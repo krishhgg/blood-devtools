@@ -1454,6 +1454,144 @@ async function main() {
     console.log("[e2e] Proof 6b (P1.4 composite scopes, P1.5 concurrent WAL reads, P2.5 1,200-line JSONL export): PASS");
 
     // -------------------------------------------------------------------------
+    // Proof 6c (P2 concurrent-read contention): 3 concurrent readers x 60 reads
+    // (180 GET /v1/admin/runs/<id>) overlapping with 60 concurrent writer batches
+    // -> 180/180 HTTP 200, 60/60 writes HTTP 200, zero HTTP 500s, exact counts.
+    // -------------------------------------------------------------------------
+    const ctBaseNs = BigInt(Date.now()) * 1_000_000n;
+    const ctTargetEvents = [];
+    for (let i = 1; i <= 20; i += 1) {
+      ctTargetEvents.push({
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: "1.0.0-rc1",
+        event_id: `evt_ct_target_${i}`,
+        producer_id: "prod_ct_target",
+        producer_seq: String(i),
+        kind: "http.request",
+        evidence_source: "instrumented_span",
+        completeness: "complete",
+        time_unix_ns: (ctBaseNs + BigInt(i)).toString(),
+        trace_id: `1000000000000000000000000000${String(i).padStart(4, "0")}`,
+        span_id: `200000000000${String(i).padStart(4, "0")}`,
+        trace_flags: "01",
+        project_id: "proj_e2e",
+        run_id: "run_contention_target",
+        request_id: `req_ct_target_${i}`,
+        payload: { method: "GET", route: "/contention/target", status_code: 200, body_omitted: true },
+      });
+    }
+    const ctSeedRes = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: "1.0.0-rc1",
+        batch_id: "batch_ct_target",
+        producer_id: "prod_ct_target",
+        sent_unix_ns: ctBaseNs.toString(),
+        dropped_before_batch: "0",
+        events: ctTargetEvents,
+      }),
+    });
+    assert.equal(ctSeedRes.status, 200, `contention target seed failed: ${ctSeedRes.body}`);
+
+    const readerTasks = [0, 1, 2].map(async (readerId) => {
+      let okCount = 0;
+      let err500Count = 0;
+      for (let iter = 0; iter < 60; iter += 1) {
+        const res = await httpRequest(`${collector.baseUrl}/v1/admin/runs/run_contention_target`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${adminToken}` },
+        });
+        if (res.status === 500) {
+          err500Count += 1;
+        }
+        assert.equal(
+          res.status,
+          200,
+          `contention reader ${readerId} iter ${iter} returned HTTP ${res.status}: ${res.body}`,
+        );
+        const parsed = JSON.parse(res.body);
+        assert.equal(
+          parsed.attributed_events.length,
+          20,
+          `contention reader ${readerId} iter ${iter} expected 20 attributed_events, got ${parsed.attributed_events.length}`,
+        );
+        okCount += 1;
+      }
+      return { okCount, err500Count };
+    });
+
+    const writerTask = (async () => {
+      let writeOkCount = 0;
+      for (let w = 0; w < 60; w += 1) {
+        const events = [];
+        for (let k = 0; k < 5; k += 1) {
+          const seq = w * 5 + k + 1;
+          events.push({
+            contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+            schema_version: "1.0.0-rc1",
+            event_id: `evt_ct_write_${seq}`,
+            producer_id: "prod_ct_writer",
+            producer_seq: String(seq),
+            kind: "http.request",
+            evidence_source: "instrumented_span",
+            completeness: "complete",
+            time_unix_ns: (ctBaseNs + BigInt(1000 + seq)).toString(),
+            trace_id: `3000000000000000000000000000${String(seq).padStart(4, "0")}`,
+            span_id: `400000000000${String(seq).padStart(4, "0")}`,
+            trace_flags: "01",
+            project_id: "proj_e2e",
+            run_id: "run_contention_writer",
+            request_id: `req_ct_write_${seq}`,
+            payload: { method: "POST", route: "/contention/write", status_code: 200, body_omitted: true },
+          });
+        }
+        const res = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${producerToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+            schema_version: "1.0.0-rc1",
+            batch_id: `batch_ct_write_${w}`,
+            producer_id: "prod_ct_writer",
+            sent_unix_ns: (ctBaseNs + BigInt(1000 + w)).toString(),
+            dropped_before_batch: "0",
+            events,
+          }),
+        });
+        assert.equal(res.status, 200, `contention writer batch ${w} returned HTTP ${res.status}: ${res.body}`);
+        writeOkCount += 1;
+      }
+      return writeOkCount;
+    })();
+
+    const [readerResults, writerOkCount] = await Promise.all([Promise.all(readerTasks), writerTask]);
+    const totalReadsOk = readerResults.reduce((acc, r) => acc + r.okCount, 0);
+    const totalReads500 = readerResults.reduce((acc, r) => acc + r.err500Count, 0);
+    assert.equal(totalReadsOk, 180, `expected 180/180 reads HTTP 200, got ${totalReadsOk}`);
+    assert.equal(totalReads500, 0, `expected 0 HTTP 500 reads, got ${totalReads500}`);
+    assert.equal(writerOkCount, 60, `expected 60/60 writes HTTP 200, got ${writerOkCount}`);
+
+    const writerRunView = await runCliJson(binPath, [
+      "run",
+      "run_contention_writer",
+      "--url",
+      collector.baseUrl,
+      "--token-file",
+      adminTokenFile,
+      "--json",
+    ]);
+    assert.equal(writerRunView.attributed_events.length, 300, "all 60x5=300 concurrent writer events must persist");
+    console.log("[e2e] Proof 6c (P2 concurrent-read contention: 180/180 reads 200, 60/60 writes 200, 0 HTTP 500): PASS");
+
+    // -------------------------------------------------------------------------
     // Proof 7: Physical user deletion increments db_generation & scrubs disk bytes
     // -------------------------------------------------------------------------
     const deleteCanaryRoute = "delete-canary-9f3a8c7e1b2d";

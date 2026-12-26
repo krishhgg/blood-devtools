@@ -1093,20 +1093,20 @@ test "age retention evicts expired records on startup and on idle read queries w
 
             let status_json = match client.status_json() {
                 .Ok(js) => js,
-                .Err(msg) => {
+                .Err(err) => {
                     close_store_client_sink(close_sink)
                     let _ = std.tasks.Task.join(move t_actor)
-                    fail AppError.Store { message: msg }
+                    fail AppError.Store { message: err.message() }
                 },
             }
             assert status_json.contains("\"retained_records\":0")
 
             let runs_json = match client.list_runs_json(10u64, .None, .All, .All) {
                 .Ok(js) => js,
-                .Err(msg) => {
+                .Err(err) => {
                     close_store_client_sink(close_sink)
                     let _ = std.tasks.Task.join(move t_actor)
-                    fail AppError.Store { message: msg }
+                    fail AppError.Store { message: err.message() }
                 },
             }
             assert !runs_json.contains("run_idle_stale")
@@ -1545,5 +1545,68 @@ test "export pagination drains over 1,000 JSONL records without silent truncatio
             }
         }
         assert line_count == 1_200u64
+    }
+}
+
+test "read-only SQLite busy contention uses progressive backoff and maps exhaustion to HTTP 503 with Retry-After" {
+    let policy = bdev.redact.RedactionPolicy.default()
+
+    // Progressive backoff increases monotonically and stays bounded across all retries.
+    let total_ms: i64 = 0i64
+    let prev: i64 = 0i64
+    for attempt in 0..(MAX_RO_READ_ATTEMPTS - 1u64) {
+        let d = ro_busy_backoff_ms(attempt)
+        assert d >= prev && d > 0i64
+        prev = d
+        total_ms = total_ms + d
+        let dec = classify_ro_attempt_error("run view query", .Sqlite(.Busy), attempt, policy)
+        assert dec == .Retry { delay_ms: d }
+    }
+    assert total_ms >= 350i64 && total_ms <= 450i64
+
+    // Exhausted Busy returns StoreReadError.Busy -> HTTP 503 + Retry-After: 1 (never 500).
+    let exhausted = classify_ro_attempt_error(
+        "run view query",
+        .Sqlite(.Busy),
+        MAX_RO_READ_ATTEMPTS - 1u64,
+        policy,
+    )
+    match exhausted {
+        .Fail(read_err) => {
+            assert read_err is .Busy { .. }
+            let resp = map_store_read_error(read_err)
+            assert resp.status == 503u16
+            assert resp.headers.contains("Retry-After: 1")
+            match resp.body {
+                .Text(js) => assert js.contains("\"code\":\"store_busy\""),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Invalid cursor/query fails immediately with 400 (no retry).
+    let inv = classify_ro_attempt_error(
+        "events query",
+        .InvalidCursor { message: "bad cursor" },
+        0u64,
+        policy,
+    )
+    match inv {
+        .Fail(read_err) => {
+            let resp = map_store_read_error(read_err)
+            assert resp.status == 400u16
+        },
+        _ => assert false,
+    }
+
+    // Genuine corruption fails immediately with 500 (no busy masquerade).
+    let corr = classify_ro_attempt_error("status query", .Sqlite(.Corrupt), 0u64, policy)
+    match corr {
+        .Fail(read_err) => {
+            let resp = map_store_read_error(read_err)
+            assert resp.status == 500u16
+        },
+        _ => assert false,
     }
 }

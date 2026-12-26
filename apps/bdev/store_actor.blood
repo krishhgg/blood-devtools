@@ -15,6 +15,88 @@ pub const MIN_IDLE_MAINTENANCE_INTERVAL_NS: u64 = 250_000_000u64
 /// destructive deletion / copy-compaction swaps.
 pub const READ_GATE_MAX_PERMITS: u64 = 64u64
 
+/// Maximum attempts for read-only WAL queries encountering transient
+/// `bsqlite.Error.Busy` contention under overlapping writes/checkpoints.
+pub const MAX_RO_READ_ATTEMPTS: u64 = 16u64
+
+/// Structured error returned by concurrent WAL read-only queries so HTTP
+/// handlers map busy contention exhaustion to `503 Service Unavailable` with
+/// `Retry-After` (never `500 Internal Server Error`).
+@derive(Eq, Show)
+pub enum StoreReadError {
+    Busy { message: str },
+    InvalidQuery { message: str },
+    Failed { message: str },
+}
+
+pub fn StoreReadError.message(err: StoreReadError) -> str {
+    match err {
+        .Busy { message } => message.clone(),
+        .InvalidQuery { message } => message.clone(),
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// Progressive backoff duration in milliseconds after attempt `attempt`
+/// (`0..MAX_RO_READ_ATTEMPTS - 1`) on transient SQLite busy contention.
+/// Cumulative backoff across 15 retries is 382ms.
+pub fn ro_busy_backoff_ms(attempt: u64) -> i64 {
+    if attempt == 0u64 { return 2i64 }
+    if attempt == 1u64 { return 4i64 }
+    if attempt == 2u64 { return 8i64 }
+    if attempt == 3u64 { return 12i64 }
+    if attempt == 4u64 { return 16i64 }
+    if attempt == 5u64 { return 20i64 }
+    if attempt == 6u64 { return 25i64 }
+    if attempt == 7u64 { return 30i64 }
+    if attempt <= 10u64 { return 35i64 }
+    40i64
+}
+
+@derive(Eq, Show)
+pub enum RoRetryDecision {
+    Retry { delay_ms: i64 },
+    Fail(StoreReadError),
+}
+
+pub fn classify_ro_attempt_error(
+    op_name: str,
+    err: bdev.store.Error,
+    attempt: u64,
+    policy: bdev.redact.RedactionPolicy,
+) -> RoRetryDecision {
+    match err {
+        .Sqlite(bsqlite.Error.Busy) => {
+            if attempt + 1u64 < MAX_RO_READ_ATTEMPTS {
+                .Retry { delay_ms: ro_busy_backoff_ms(attempt) }
+            } else {
+                .Fail(.Busy {
+                    message: "$op_name temporarily unavailable: database busy under concurrent load",
+                })
+            }
+        },
+        .Sqlite(se) => {
+            if (se is .Transaction | .Io) && attempt == 0u64 {
+                .Retry { delay_ms: ro_busy_backoff_ms(0u64) }
+            } else {
+                .Fail(.Failed {
+                    message: scrub_diagnostic("$op_name failed: $se", policy),
+                })
+            }
+        },
+        .InvalidCursor { message } | .InvalidQuery { message } => {
+            .Fail(.InvalidQuery {
+                message: scrub_diagnostic("$op_name invalid query: $message", policy),
+            })
+        },
+        other => {
+            .Fail(.Failed {
+                message: scrub_diagnostic("$op_name failed: $other", policy),
+            })
+        },
+    }
+}
+
 priv fn log_maintenance_error(
     context: str,
     err: bdev.store.Error,
@@ -1616,11 +1698,11 @@ pub fn StoreClient.record_decode_rejections(c: StoreClient, count: u64, now_ns: 
 
 pub fn StoreClient.status_json(
     c: StoreClient,
-) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
+) -> Result<str, StoreReadError> needs { std.sys.Clock, std.sys.Fs } {
     c.enforce_age_if_expired()
     let policy = c.read_cfg.redaction_policy.clone()
     let attempt: u64 = 0u64
-    while attempt < 2u64 {
+    while attempt < MAX_RO_READ_ATTEMPTS {
         c.read_gate.acquire_read()
         let res = try {
             let ro = bdev.store.SqliteReadOnlyStore.open_with_config(
@@ -1635,17 +1717,16 @@ pub fn StoreClient.status_json(
         c.read_gate.release_read()
         match res {
             .Ok(js) => return .Ok(js.clone()),
-            .Err(bdev.store.Error.Sqlite(se)) => {
-                if attempt == 0u64 {
+            .Err(e) => match classify_ro_attempt_error("status query", e, attempt, policy) {
+                .Retry { delay_ms } => {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
                     attempt = attempt + 1u64
-                } else {
-                    return .Err(scrub_diagnostic("status query failed: $se", policy))
-                }
+                },
+                .Fail(read_err) => return .Err(read_err),
             },
-            .Err(e) => return .Err(scrub_diagnostic("status query failed: $e", policy)),
         }
     }
-    .Err("status query failed after retry")
+    .Err(.Busy { message: "status query temporarily unavailable: database busy under concurrent load" })
 }
 
 pub fn StoreClient.list_runs_json(
@@ -1654,11 +1735,11 @@ pub fn StoreClient.list_runs_json(
     cursor: Option<str>,
     project_filter: bdev.linkage.ProjectFilter,
     fork_filter: bdev.linkage.ForkFilter,
-) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
+) -> Result<str, StoreReadError> needs { std.sys.Clock, std.sys.Fs } {
     let parsed_cursor = match cursor {
         .Some(raw) => match (try parse_runs_cursor(raw)) {
             .Ok(pc) => pc,
-            .Err(e) => return .Err(e.message()),
+            .Err(e) => return .Err(.InvalidQuery { message: e.message() }),
         },
         .None => RunsCursor {},
     }
@@ -1666,7 +1747,7 @@ pub fn StoreClient.list_runs_json(
     let policy = c.read_cfg.redaction_policy.clone()
     let sip_key = c.read_cfg.store_config.sip_key()
     let attempt: u64 = 0u64
-    while attempt < 2u64 {
+    while attempt < MAX_RO_READ_ATTEMPTS {
         c.read_gate.acquire_read()
         let res = try {
             let ro = bdev.store.SqliteReadOnlyStore.open_with_config(
@@ -1689,17 +1770,16 @@ pub fn StoreClient.list_runs_json(
         c.read_gate.release_read()
         match res {
             .Ok(js) => return .Ok(js.clone()),
-            .Err(bdev.store.Error.Sqlite(se)) => {
-                if attempt == 0u64 {
+            .Err(e) => match classify_ro_attempt_error("runs scan", e, attempt, policy) {
+                .Retry { delay_ms } => {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
                     attempt = attempt + 1u64
-                } else {
-                    return .Err(scrub_diagnostic("runs scan failed: $se", policy))
-                }
+                },
+                .Fail(read_err) => return .Err(read_err),
             },
-            .Err(e) => return .Err(scrub_diagnostic("runs scan failed: $e", policy)),
         }
     }
-    .Err("runs scan failed after retry")
+    .Err(.Busy { message: "runs scan temporarily unavailable: database busy under concurrent load" })
 }
 
 pub fn StoreClient.run_view_json(
@@ -1707,11 +1787,11 @@ pub fn StoreClient.run_view_json(
     run_id: str,
     fork_filter: bdev.linkage.ForkFilter,
     project_filter: bdev.linkage.ProjectFilter,
-) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
+) -> Result<str, StoreReadError> needs { std.sys.Clock, std.sys.Fs } {
     c.enforce_age_if_expired()
     let policy = c.read_cfg.redaction_policy.clone()
     let attempt: u64 = 0u64
-    while attempt < 2u64 {
+    while attempt < MAX_RO_READ_ATTEMPTS {
         c.read_gate.acquire_read()
         let res = try {
             let ro = bdev.store.SqliteReadOnlyStore.open_with_config(
@@ -1725,28 +1805,27 @@ pub fn StoreClient.run_view_json(
         c.read_gate.release_read()
         match res {
             .Ok(js) => return .Ok(js.clone()),
-            .Err(bdev.store.Error.Sqlite(se)) => {
-                if attempt == 0u64 {
+            .Err(e) => match classify_ro_attempt_error("run view query", e, attempt, policy) {
+                .Retry { delay_ms } => {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
                     attempt = attempt + 1u64
-                } else {
-                    return .Err(scrub_diagnostic("run view query failed: $se", policy))
-                }
+                },
+                .Fail(read_err) => return .Err(read_err),
             },
-            .Err(e) => return .Err(scrub_diagnostic("run view query failed: $e", policy)),
         }
     }
-    .Err("run view query failed after retry")
+    .Err(.Busy { message: "run view query temporarily unavailable: database busy under concurrent load" })
 }
 
 pub fn StoreClient.query_events_json(
     c: StoreClient,
     scope: bdev.store_api.QueryScope,
     page: bdev.store_api.PageRequest,
-) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
+) -> Result<str, StoreReadError> needs { std.sys.Clock, std.sys.Fs } {
     c.enforce_age_if_expired()
     let policy = c.read_cfg.redaction_policy.clone()
     let attempt: u64 = 0u64
-    while attempt < 2u64 {
+    while attempt < MAX_RO_READ_ATTEMPTS {
         c.read_gate.acquire_read()
         let res = try {
             let ro = bdev.store.SqliteReadOnlyStore.open_with_config(
@@ -1760,27 +1839,26 @@ pub fn StoreClient.query_events_json(
         c.read_gate.release_read()
         match res {
             .Ok(js) => return .Ok(js.clone()),
-            .Err(bdev.store.Error.Sqlite(se)) => {
-                if attempt == 0u64 {
+            .Err(e) => match classify_ro_attempt_error("events query", e, attempt, policy) {
+                .Retry { delay_ms } => {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
                     attempt = attempt + 1u64
-                } else {
-                    return .Err(scrub_diagnostic("events query failed: $se", policy))
-                }
+                },
+                .Fail(read_err) => return .Err(read_err),
             },
-            .Err(e) => return .Err(scrub_diagnostic("events query failed: $e", policy)),
         }
     }
-    .Err("events query failed after retry")
+    .Err(.Busy { message: "events query temporarily unavailable: database busy under concurrent load" })
 }
 
 pub fn StoreClient.export_page(
     c: StoreClient,
     input: ExportInput,
-) -> Result<StoreExportPage, str> needs { std.sys.Clock, std.sys.Fs } {
+) -> Result<StoreExportPage, StoreReadError> needs { std.sys.Clock, std.sys.Fs } {
     c.enforce_age_if_expired()
     let policy = c.read_cfg.redaction_policy.clone()
     let attempt: u64 = 0u64
-    while attempt < 2u64 {
+    while attempt < MAX_RO_READ_ATTEMPTS {
         c.read_gate.acquire_read()
         let res = try {
             let ro = bdev.store.SqliteReadOnlyStore.open_with_config(
@@ -1794,17 +1872,16 @@ pub fn StoreClient.export_page(
         c.read_gate.release_read()
         match res {
             .Ok(pg) => return .Ok(pg.clone()),
-            .Err(bdev.store.Error.Sqlite(se)) => {
-                if attempt == 0u64 {
+            .Err(e) => match classify_ro_attempt_error("export", e, attempt, policy) {
+                .Retry { delay_ms } => {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
                     attempt = attempt + 1u64
-                } else {
-                    return .Err(scrub_diagnostic("export failed: $se", policy))
-                }
+                },
+                .Fail(read_err) => return .Err(read_err),
             },
-            .Err(e) => return .Err(scrub_diagnostic("export failed: $e", policy)),
         }
     }
-    .Err("export failed after retry")
+    .Err(.Busy { message: "export temporarily unavailable: database busy under concurrent load" })
 }
 
 pub fn StoreClient.record_conflict_json(
