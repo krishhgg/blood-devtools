@@ -1,0 +1,50 @@
+# Blood DevTools verification map
+
+This directory is the maintained source for verifying the user-visible behavior of Blood DevTools across the `bdev-devtools` CLI, loopback HTTP collector, SQLite store, and Node SDK (`sdk/node`). Read this index before driving the app, then follow the matching feature file as the recipe.
+
+## Baseline preconditions
+
+- Launch `bdev-devtools serve` from a fresh empty `--data-dir` inside a disposable scratch directory (`SCRATCH_DIR=/tmp/bdev-verify-scratch-$RUN_ID`) with `--host 127.0.0.1 --port 0 --ready-file "$SCRATCH_DIR/ready-1.json"`.
+- Place proof artifacts in a separate evidence directory (`EVIDENCE_DIR=/tmp/bdev-verify-evidence-$RUN_ID`) outside `SCRATCH_DIR` so cleanup never removes proof files.
+- Ensure Blood `0.0.23` (`blood` on `PATH`, `$BLOOD_BIN`, or `$HOME/.blood/bin/blood`) and Node `22` are available.
+- Run `.cursor/skills/verify-blood-devtools/scripts/doctor.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR"` and require `ok: true`, `healthz_ok: true`, `admin_auth_ok: true`, `store_ready: true`, `schema_version: "1.0.0-rc1"`, and `redaction_mode: "default_deny"`.
+- Never drive a collector instance that was not started by the current verification run.
+
+## Driving conventions
+
+- Start each recipe from the verified baseline state unless its preconditions state otherwise.
+- Drive the real compiled `bdev-devtools` binary, real loopback HTTP endpoints, real SQLite/WAL files, and real `sdk/node` exports. Do not substitute mocks for the collector or store.
+- Treat quoted flags, routes, headers, and expected status codes as literal.
+- Run lifecycle helpers through `.cursor/skills/verify-blood-devtools/scripts/{launch,doctor,drive,cleanup}.mjs`.
+- Run cleanup after every pass and every failure, killing only the recorded PIDs from `$SCRATCH_DIR/instance.json` and keeping `$EVIDENCE_DIR` intact.
+
+## Proof and skip reporting
+
+- Capture the action, the resulting CLI or HTTP response and exit code, and on-disk side effects (including raw SQLite and WAL byte scans when proving redaction or physical deletion).
+- Prove both known-good behavior and negative controls for every mapped feature.
+- Never write raw `producer.token` or `admin.token` values into proof files, terminal transcripts, or git commits.
+- Record the feature ID and entry points exercised in every summary artifact.
+- Report any unreachable path with the attempted command and missing precondition. Do not claim a skipped entry point passed through a different route.
+- Never weaken a journey, assertion, or negative control to make a check pass.
+
+## Feature entry contract
+
+Each feature file starts with an H1 title and one paragraph describing the user-visible behavior. It then uses four H2 sections in this exact order:
+
+1. `Sub-features` lists short IDs with one line for each behavior.
+2. `How to get to it (user POV)` lists every user entry point.
+3. `Driving it with verify-blood-devtools` starts with `Preconditions:` and uses labeled bullets pairing each user action with an exact command and observable result.
+4. `Gotchas` lists traps that can waste or invalidate a verification run.
+
+Keep internal implementation details out of the map. Name user paths, stable CLI flags, HTTP routes, headers, required state, commands, and observable proof.
+
+## Features
+
+Update this index and the matching feature file in the same PR whenever you add, change, or remove a user-visible feature in Blood DevTools.
+
+| Feature | Phase 2 status | Scope covered |
+| --- | --- | --- |
+| [Collector lifecycle and auth](./collector-lifecycle-and-auth.md) | Covered | Ephemeral loopback launch, `0600` role-separated tokens, `/healthz`, `doctor`, `401`/`403`/`413` security gates, offline `--data-dir` queries, and restart persistence |
+| [Ingest and attribution](./ingest-and-attribution.md) | Covered | Concurrent same-route SDK isolation, `observed_during_run` unscoped activity, late carrier conflicts, and 12-case OTLP Protobuf/JSON plain/gzip ingest |
+| [Redaction, export, and deletion](./redaction-export-and-deletion.md) | Covered | Default-deny redaction, self-declared `project_id` opt-in rejection, sanitized JSON and JSONL export, physical deletion, and raw SQLite/WAL byte scans |
+| [Fail-open Node SDK](./fail-open-node-sdk.md) | Covered | `BDEV_MODE=off`, invalid mode fallback, `BDEV_MODE=null_sink` zero-network pipeline, and `BDEV_MODE=full` collector-down `200 OK` fail-open |

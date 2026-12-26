@@ -17,6 +17,6 @@ This repository is a Blood `0.0.23` workspace.
 
 ## Verification skills
 
+- Run `.cursor/skills/verify-blood-devtools/SKILL.md` (end-to-end verification across the `bdev-devtools` CLI, loopback HTTP collector, SQLite/WAL storage, and `sdk/node` using `.cursor/skills/verify-blood-devtools/scripts/{launch,doctor,drive,cleanup}.mjs`) on every PR that changes user-visible behavior in `apps/bdev/`, `sdk/node/`, `pkg/otlp/`, `pkg/store/`, `pkg/store_api/`, `pkg/redact/`, `pkg/linkage/`, or `pkg/contract/`, and update `.cursor/skills/verify-blood-devtools/features/` in the same PR when adding, changing, or removing a feature.
 - Run `.cursor/skills/verify-formal-blood-devtools/SKILL.md` (`BLOOD_NO_VERDICT_CACHE=1 blood test --db "$(mktemp -d)/formal.db" pkg/formal/`) on every PR that touches formally verified modules (`pkg/linkage/`, `pkg/contract/contract.blood`, or `pkg/formal/`), and advance its sync commit only after re-verifying against the new code.
-- Once the project-local end-to-end (`verify-blood-devtools`) skill exists under `.cursor/skills/`, run it on every PR that changes user-visible behavior, and update its feature map in the same PR when adding, changing, or removing a feature.
 - Never weaken a test, invariant, or feature check to make a check pass.
