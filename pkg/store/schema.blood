@@ -1,0 +1,548 @@
+namespace bdev.store
+
+pub const STORE_SCHEMA_VERSION: str = "1"
+
+/// Binds a UTF-8 `str` as a `bsqlite.OwnedVal.Text`.
+priv fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+/// Binds an `Option<str>` as `Text` or `Null`.
+priv fn sql_opt_text(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(s) => sql_text(s),
+        .None => .Null,
+    }
+}
+
+/// Binds a `u64` losslessly as canonical 20-digit zero-padded decimal `Text`.
+priv fn sql_u64_ord(v: u64) -> bsqlite.OwnedVal {
+    sql_text(u64_to_ord_text(v))
+}
+
+/// Binds an `Option<u64>` losslessly as canonical 20-digit decimal `Text` or `Null`.
+priv fn sql_opt_u64_ord(opt: Option<u64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(v) => sql_u64_ord(v),
+        .None => .Null,
+    }
+}
+
+/// Binds a `bool` as SQLite integer 0 or 1.
+priv fn sql_bool(v: bool) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(if v { 1i64 } else { 0i64 })
+}
+
+/// Extracts a required UTF-8 text cell from a `bsqlite.RowSet`.
+priv fn row_str(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> str fails { Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Text(raw) => try {
+            std.text.from_utf8_slice(raw.view_of())?
+        } catch {
+            _ => fail Error.CorruptData { field: field.clone(), message: "invalid UTF-8 in SQL text" }
+        },
+        _ => fail Error.CorruptData { field: field.clone(), message: "expected SQL TEXT" },
+    }
+}
+
+/// Extracts an optional UTF-8 text cell from a `bsqlite.RowSet`.
+priv fn row_opt_str(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> Option<str> fails { Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Null => .None,
+        .Text(raw) => {
+            let s = try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                _ => fail Error.CorruptData { field: field.clone(), message: "invalid UTF-8 in SQL text" }
+            }
+            .Some(s)
+        },
+        _ => fail Error.CorruptData { field: field.clone(), message: "expected SQL TEXT or NULL" },
+    }
+}
+
+/// Extracts a required exact `u64` from a canonical decimal TEXT (or non-negative INT) cell.
+priv fn row_u64_ord(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> u64 fails { Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Text(raw) => {
+            let s = try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                _ => fail Error.CorruptData { field: field.clone(), message: "invalid UTF-8 in SQL u64" }
+            }
+            parse_u64_exact(s, field)?
+        },
+        .Int(n) => {
+            if n < 0i64 {
+                fail Error.CorruptData { field: field.clone(), message: "negative integer for u64 column" }
+            }
+            n.to_u64()
+        },
+        _ => fail Error.CorruptData { field: field.clone(), message: "expected SQL TEXT/INT for u64" },
+    }
+}
+
+/// Extracts an optional exact `u64` from a nullable canonical decimal TEXT cell.
+priv fn row_opt_u64_ord(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> Option<u64> fails { Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Null => .None,
+        _ => .Some(row_u64_ord(rs, row, col, field)?),
+    }
+}
+
+/// Extracts a required `i64` cell from a `bsqlite.RowSet`.
+priv fn row_i64(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> i64 fails { Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Int(n) => n,
+        _ => fail Error.CorruptData { field: field.clone(), message: "expected SQL INT" },
+    }
+}
+
+/// Extracts a required `bool` (0/1 integer) cell from a `bsqlite.RowSet`.
+priv fn row_bool(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> bool fails { Error } {
+    row_i64(rs, row, col, field)? != 0i64
+}
+
+/// Configures WAL mode, synchronous durability, explicit busy timeout, and
+/// disables automatic background checkpointing so `SqliteStore` drives proactive
+/// `wal_checkpoint(TRUNCATE)` deterministically below the 262,144-frame limit.
+priv fn configure_writer_connection(
+    mut db: bsqlite.Database,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    stamp_db_clock(mut db, now_unix_ns)
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    try {
+        let _ = db.exec("PRAGMA journal_mode = WAL;")?
+        let _ = db.exec("PRAGMA synchronous = FULL;")?
+        let _ = db.exec("PRAGMA wal_autocheckpoint = 0;")?
+        let _ = db.exec("PRAGMA foreign_keys = OFF;")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Sets the SQLite connection wall clock from an explicit collector timestamp
+/// (clamping values above `i64::MAX` safely so SQLite clock API never overflows).
+priv fn stamp_db_clock(mut db: bsqlite.Database, collector_unix_ns: u64) {
+    let max_i64_u64: u64 = 9_223_372_036_854_775_807u64
+    let clamped: i64 = if collector_unix_ns > max_i64_u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        collector_unix_ns.to_i64()
+    }
+    db.set_clock_wall_ns(clamped)
+}
+
+/// Initializes all durable tables, explicit B-tree indexes, and baseline metadata rows.
+priv fn initialize_schema(
+    mut db: bsqlite.Database,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    stamp_db_clock(mut db, now_unix_ns)
+    let ddl = "
+CREATE TABLE IF NOT EXISTS store_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_unix_ns TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS loss_ledger (
+    id INTEGER PRIMARY KEY,
+    sdk_reported_drops TEXT NOT NULL,
+    sequence_gaps TEXT NOT NULL,
+    rejected_events TEXT NOT NULL,
+    truncated_fields TEXT NOT NULL,
+    evicted_events TEXT NOT NULL,
+    evicted_runs TEXT NOT NULL,
+    evicted_traces TEXT NOT NULL,
+    foreign_otlp_unknown TEXT NOT NULL,
+    updated_unix_ns TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telemetry_records (
+    ingest_seq TEXT PRIMARY KEY,
+    record_kind TEXT NOT NULL,
+    event_kind TEXT,
+    evidence_source TEXT NOT NULL,
+    completeness TEXT NOT NULL,
+    time_unix_ns TEXT NOT NULL,
+    received_unix_ns TEXT NOT NULL,
+    project_id TEXT,
+    fork_id TEXT,
+    run_id TEXT,
+    process_run_id TEXT,
+    trace_id TEXT,
+    span_id TEXT,
+    parent_span_id TEXT,
+    connection_id TEXT,
+    tx_id TEXT,
+    job_id TEXT,
+    action_id TEXT,
+    request_id TEXT,
+    producer_id TEXT,
+    producer_seq TEXT,
+    event_id TEXT,
+    dedup_key TEXT NOT NULL UNIQUE,
+    content_digest TEXT NOT NULL,
+    unit_id TEXT NOT NULL,
+    byte_size TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_records_run_time_seq
+    ON telemetry_records (run_id, time_unix_ns, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_run_kind_seq
+    ON telemetry_records (run_id, record_kind, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_trace_span
+    ON telemetry_records (trace_id, span_id);
+CREATE INDEX IF NOT EXISTS idx_records_trace_kind_seq
+    ON telemetry_records (trace_id, record_kind, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_project_fork_time_seq
+    ON telemetry_records (project_id, fork_id, time_unix_ns, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_tx_id
+    ON telemetry_records (tx_id, record_kind, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_job_id
+    ON telemetry_records (job_id, record_kind, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_producer_seq
+    ON telemetry_records (producer_id, producer_seq);
+CREATE INDEX IF NOT EXISTS idx_records_event_id
+    ON telemetry_records (event_id, record_kind, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_request_id
+    ON telemetry_records (request_id, record_kind, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_unit_id
+    ON telemetry_records (unit_id);
+CREATE INDEX IF NOT EXISTS idx_records_process_run_id
+    ON telemetry_records (process_run_id);
+CREATE INDEX IF NOT EXISTS idx_records_kind_time_seq
+    ON telemetry_records (record_kind, time_unix_ns, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_time_seq
+    ON telemetry_records (time_unix_ns, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_db_change_run
+    ON telemetry_records (record_kind, event_kind, run_id, ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_records_evsrc_run
+    ON telemetry_records (record_kind, evidence_source, run_id, ingest_seq);
+
+CREATE TABLE IF NOT EXISTS record_run_refs (
+    ref_run_id TEXT NOT NULL,
+    ingest_seq TEXT NOT NULL,
+    PRIMARY KEY (ref_run_id, ingest_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_record_run_refs_seq
+    ON record_run_refs (ingest_seq);
+
+CREATE TABLE IF NOT EXISTS record_trace_refs (
+    ref_trace_id TEXT NOT NULL,
+    ingest_seq TEXT NOT NULL,
+    PRIMARY KEY (ref_trace_id, ingest_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_record_trace_refs_seq
+    ON record_trace_refs (ingest_seq);
+
+CREATE TABLE IF NOT EXISTS record_event_refs (
+    ref_event_id TEXT NOT NULL,
+    ingest_seq TEXT NOT NULL,
+    PRIMARY KEY (ref_event_id, ingest_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_record_event_refs_seq
+    ON record_event_refs (ingest_seq);
+
+CREATE TABLE IF NOT EXISTS record_request_refs (
+    ref_request_id TEXT NOT NULL,
+    ingest_seq TEXT NOT NULL,
+    PRIMARY KEY (ref_request_id, ingest_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_record_request_refs_seq
+    ON record_request_refs (ingest_seq);
+
+CREATE TABLE IF NOT EXISTS record_runless_proc_refs (
+    process_run_id TEXT NOT NULL,
+    ingest_seq TEXT NOT NULL,
+    PRIMARY KEY (process_run_id, ingest_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_record_runless_proc_refs_seq
+    ON record_runless_proc_refs (ingest_seq);
+
+CREATE TABLE IF NOT EXISTS foreign_span_index (
+    trace_id TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    ingest_seq TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (trace_id, span_id)
+);
+CREATE INDEX IF NOT EXISTS idx_foreign_span_seq
+    ON foreign_span_index (ingest_seq);
+
+CREATE TABLE IF NOT EXISTS accepted_batches (
+    producer_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    dropped_before_batch TEXT,
+    member_outcomes_json TEXT NOT NULL,
+    committed_unix_ns TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    PRIMARY KEY (producer_id, batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_accepted_batches_committed
+    ON accepted_batches (committed_unix_ns, producer_id, batch_id);
+
+CREATE TABLE IF NOT EXISTS batch_record_refs (
+    producer_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    ingest_seq TEXT NOT NULL,
+    run_id TEXT,
+    project_id TEXT,
+    fork_id TEXT,
+    event_id TEXT,
+    PRIMARY KEY (producer_id, batch_id, ingest_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_batch_record_refs_seq
+    ON batch_record_refs (ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_batch_record_refs_run
+    ON batch_record_refs (run_id);
+CREATE INDEX IF NOT EXISTS idx_batch_record_refs_project
+    ON batch_record_refs (project_id);
+CREATE INDEX IF NOT EXISTS idx_batch_record_refs_fork
+    ON batch_record_refs (fork_id);
+
+CREATE TABLE IF NOT EXISTS late_carrier_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    claims_json TEXT NOT NULL,
+    created_unix_ns TEXT NOT NULL,
+    byte_size INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_late_conflicts_event_id
+    ON late_carrier_conflicts (event_id, id);
+CREATE INDEX IF NOT EXISTS idx_late_conflicts_dedup
+    ON late_carrier_conflicts (event_id, field, claims_json);
+CREATE INDEX IF NOT EXISTS idx_late_conflicts_created
+    ON late_carrier_conflicts (created_unix_ns, id);
+
+CREATE TABLE IF NOT EXISTS duplicate_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    producer_id TEXT NOT NULL,
+    producer_seq TEXT NOT NULL,
+    existing_event_id TEXT NOT NULL,
+    incoming_event_id TEXT NOT NULL,
+    existing_content_digest TEXT NOT NULL,
+    incoming_content_digest TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    existing_run_id TEXT,
+    existing_fork_id TEXT,
+    existing_project_id TEXT,
+    incoming_run_id TEXT,
+    incoming_fork_id TEXT,
+    incoming_project_id TEXT,
+    created_unix_ns TEXT NOT NULL,
+    byte_size INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dup_conflicts_producer_id
+    ON duplicate_conflicts (producer_id, id);
+CREATE INDEX IF NOT EXISTS idx_dup_conflicts_dedup
+    ON duplicate_conflicts (producer_id, producer_seq, existing_event_id, incoming_event_id, incoming_content_digest);
+CREATE INDEX IF NOT EXISTS idx_dup_conflicts_created
+    ON duplicate_conflicts (created_unix_ns, id);
+CREATE INDEX IF NOT EXISTS idx_dup_conflicts_existing_event
+    ON duplicate_conflicts (existing_event_id);
+
+CREATE TABLE IF NOT EXISTS retention_units (
+    unit_id TEXT PRIMARY KEY,
+    project_id TEXT,
+    fork_id TEXT,
+    run_id TEXT,
+    trace_id TEXT,
+    oldest_unix_ns TEXT NOT NULL,
+    newest_unix_ns TEXT NOT NULL,
+    byte_size TEXT NOT NULL,
+    record_count TEXT NOT NULL,
+    pinned_active_run INTEGER NOT NULL,
+    pinned_replay_original INTEGER NOT NULL,
+    span_ids_json TEXT NOT NULL,
+    seq_refs_json TEXT NOT NULL,
+    updated_unix_ns TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_retention_units_run_id
+    ON retention_units (run_id);
+CREATE INDEX IF NOT EXISTS idx_retention_units_oldest
+    ON retention_units (oldest_unix_ns, newest_unix_ns, unit_id);
+
+CREATE TABLE IF NOT EXISTS retention_pins (
+    pin_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    updated_unix_ns TEXT NOT NULL,
+    PRIMARY KEY (pin_kind, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS eviction_tombstones (
+    tombstone_key TEXT PRIMARY KEY,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    evicted_at_unix_ns TEXT NOT NULL,
+    expires_at_unix_ns TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    project_id TEXT,
+    fork_id TEXT,
+    run_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_kind_target
+    ON eviction_tombstones (target_kind, target_id);
+CREATE INDEX IF NOT EXISTS idx_tombstones_expires
+    ON eviction_tombstones (expires_at_unix_ns);
+
+CREATE TABLE IF NOT EXISTS evicted_units_meta (
+    unit_id TEXT PRIMARY KEY,
+    project_id TEXT,
+    fork_id TEXT,
+    run_id TEXT,
+    trace_id TEXT,
+    byte_size TEXT NOT NULL,
+    record_count TEXT NOT NULL,
+    span_ids_json TEXT NOT NULL,
+    seq_refs_json TEXT NOT NULL,
+    evicted_at_unix_ns TEXT NOT NULL,
+    expires_at_unix_ns TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evicted_units_expires
+    ON evicted_units_meta (expires_at_unix_ns);
+
+CREATE TABLE IF NOT EXISTS producer_windows (
+    producer_id TEXT PRIMARY KEY,
+    stored_seqs_json TEXT NOT NULL,
+    evicted_seqs_json TEXT NOT NULL,
+    deleted_seqs_json TEXT NOT NULL,
+    rejected_seqs_json TEXT NOT NULL,
+    terminal_watermark_seq TEXT NOT NULL DEFAULT '00000000000000000000',
+    sealed_gap_count TEXT NOT NULL DEFAULT '00000000000000000000',
+    highest_seq TEXT NOT NULL,
+    has_any_seq INTEGER NOT NULL,
+    known_gaps_json TEXT NOT NULL,
+    reported_drops TEXT NOT NULL,
+    accepted_batches_json TEXT NOT NULL,
+    updated_unix_ns TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_producer_windows_updated
+    ON producer_windows (updated_unix_ns, producer_id);
+"
+    try {
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec(ddl)?
+            let now_ord = sql_u64_ord(now_unix_ns)
+            let zero_ord = sql_u64_ord(0u64)
+            let one_ord = sql_u64_ord(1u64)
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("schema_version"), sql_text(STORE_SCHEMA_VERSION), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("db_generation"), one_ord.clone(), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("next_ingest_seq"), one_ord, now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("live_bytes"), zero_ord.clone(), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("retained_records"), zero_ord.clone(), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("refused_resurrections"), zero_ord.clone(), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("total_user_deleted_units"), zero_ord.clone(), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("total_user_deleted_records"), zero_ord.clone(), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("pending_deletion"), sql_text("0"), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO loss_ledger (id, sdk_reported_drops, sequence_gaps, rejected_events, truncated_fields, evicted_events, evicted_runs, evicted_traces, foreign_otlp_unknown, updated_unix_ns) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    zero_ord.clone(),
+                    zero_ord.clone(),
+                    zero_ord.clone(),
+                    zero_ord.clone(),
+                    zero_ord.clone(),
+                    zero_ord.clone(),
+                    zero_ord.clone(),
+                    zero_ord,
+                    now_ord,
+                ],
+            )?
+        }?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Queries SQLite's `PRAGMA page_size`, `PRAGMA page_count`, and `PRAGMA freelist_count`.
+priv fn query_sqlite_page_stats(mut db: bsqlite.Database) -> (u64, u64, u64) needs { std.sys.Fs } fails { Error } {
+    let ps_rs = try { db.query("PRAGMA page_size")? } catch { e => fail Error.Sqlite(e) }
+    let pc_rs = try { db.query("PRAGMA page_count")? } catch { e => fail Error.Sqlite(e) }
+    let fc_rs = try { db.query("PRAGMA freelist_count")? } catch { e => fail Error.Sqlite(e) }
+    let page_size = if ps_rs.len() > 0u64 {
+        let n = row_i64(ps_rs, 0u64, 0u64, "pragma.page_size")?
+        if n > 0i64 { n.to_u64() } else { 4096u64 }
+    } else {
+        4096u64
+    }
+    let page_count = if pc_rs.len() > 0u64 {
+        let n = row_i64(pc_rs, 0u64, 0u64, "pragma.page_count")?
+        if n > 0i64 { n.to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+    let freelist_count = if fc_rs.len() > 0u64 {
+        let n = row_i64(fc_rs, 0u64, 0u64, "pragma.freelist_count")?
+        if n > 0i64 { n.to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+    (page_size, page_count, freelist_count)
+}
+
+/// Computes current WAL frames on disk directly from `<db_path>-wal` file size
+/// (`(size - 32) / (24 + page_size)`), returning 0 when no WAL file exists.
+pub fn measure_wal_frames_on_disk(db_path: str, page_size: u64) -> u64 needs { std.sys.Fs } {
+    let wal_path = "${db_path}-wal"
+    let st_res = try std.sys.Fs.stat(wal_path)
+    match st_res {
+        .Ok(st) => {
+            if st.len <= 32u64 {
+                return 0u64
+            }
+            let frame_bytes = bdev.linkage.saturating_add_u64(24u64, if page_size > 0u64 { page_size } else { 4096u64 })
+            (st.len - 32u64) / frame_bytes
+        },
+        .Err(_) => 0u64,
+    }
+}
