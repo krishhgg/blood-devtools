@@ -2507,44 +2507,42 @@ const PG_PRIMARY_COLON_PREFIXES = [
   "invalid xml ",
 ];
 
-function scanQuotedDiagnosticValue(raw, start) {
+function scanPgPrimaryValueEnd(raw, start) {
   const n = raw.length;
-  let p = start;
-  while (p < n && isHorizWs(raw.charCodeAt(p))) {
-    p += 1;
-  }
-  if (p >= n || raw.charCodeAt(p) === 10 || raw.charCodeAt(p) === 13) {
-    return null;
-  }
-  const ch = raw.charCodeAt(p);
-  if (ch === 34 || ch === 39) {
-    const q = ch;
-    let scan = p + 1;
-    let closed = false;
-    while (scan < n) {
-      const cb = raw.charCodeAt(scan);
-      if (cb === 92 && scan + 1 < n) {
-        scan += 2;
-        continue;
+  let scan = start;
+  while (scan < n) {
+    const ch = raw.charCodeAt(scan);
+    if (ch === 10 || ch === 13) {
+      let nextLine = scan + 1;
+      if (ch === 13 && nextLine < n && raw.charCodeAt(nextLine) === 10) {
+        nextLine += 1;
       }
-      if (cb === q) {
-        if (scan + 1 < n && raw.charCodeAt(scan + 1) === q) {
-          scan += 2;
-          continue;
-        }
-        closed = true;
-        scan += 1;
+      if (
+        nextLine < n &&
+        (startsPgSectionAtLineStart(raw, nextLine, PG_ALL_SECTIONS) ||
+          matchPgLinePrefixEnd(raw, nextLine) !== -1)
+      ) {
         break;
       }
-      scan += 1;
+      scan = nextLine;
+      continue;
     }
-    return { valStart: p, end: scan, quote: q, closed };
-  }
-  let scan = p;
-  while (scan < n && raw.charCodeAt(scan) !== 10 && raw.charCodeAt(scan) !== 13) {
     scan += 1;
   }
-  return { valStart: p, end: scan, quote: 0, closed: true };
+  return scan;
+}
+
+function findLastInlineDiagnosticQuoteEnd(raw, valStart, quoteChar, suffix) {
+  const n = raw.length;
+  const lineEnd = scanPgPrimaryValueEnd(raw, valStart);
+  const qStr = String.fromCharCode(quoteChar);
+  const needle = `${qStr}${suffix}`.toLowerCase();
+  const sliceLower = raw.slice(valStart + 1, lineEnd).toLowerCase();
+  const idx = sliceLower.lastIndexOf(needle);
+  if (idx === -1) {
+    return -1;
+  }
+  return valStart + 1 + idx + 1;
 }
 
 function redactPostgresPrimaryValueDiagnostics(raw) {
@@ -2557,6 +2555,8 @@ function redactPostgresPrimaryValueDiagnostics(raw) {
     const atBoundary = i === 0 || isPgClauseBoundary(raw.charCodeAt(i - 1));
     if (atBoundary) {
       // 1. Colon-delimited primary value diagnostics (e.g., `invalid input syntax for type integer: "..."`).
+      // PostgreSQL interpolates rejected values without escaping embedded quotes, so fail closed
+      // across the entire value suffix up to the next top-level PG section or end of string.
       let matchedColonPrefix = null;
       for (const prefix of PG_PRIMARY_COLON_PREFIXES) {
         if (matchesIcaseAt(raw, i, prefix)) {
@@ -2582,70 +2582,76 @@ function redactPostgresPrimaryValueDiagnostics(raw) {
           }
         }
         if (colonPos !== -1) {
-          const valSpan = scanQuotedDiagnosticValue(raw, colonPos + 1);
-          if (valSpan !== null) {
-            const inner =
-              valSpan.quote !== 0 && valSpan.closed
-                ? raw.slice(valSpan.valStart + 1, valSpan.end - 1)
-                : raw.slice(valSpan.valStart, valSpan.end).trim();
-            const already = inner === REDACTED_MARKER;
-            out += raw.slice(i, valSpan.valStart);
-            if (valSpan.quote !== 0) {
-              const qStr = String.fromCharCode(valSpan.quote);
-              out += `${qStr}${REDACTED_MARKER}${qStr}`;
-            } else {
-              out += REDACTED_MARKER;
-            }
+          let valStart = colonPos + 1;
+          while (valStart < n && isHorizWs(raw.charCodeAt(valStart))) {
+            valStart += 1;
+          }
+          if (valStart < n && raw.charCodeAt(valStart) !== 10 && raw.charCodeAt(valStart) !== 13) {
+            const valEnd = scanPgPrimaryValueEnd(raw, valStart);
+            const ch = raw.charCodeAt(valStart);
+            const quote = ch === 34 || ch === 39 ? ch : 0;
+            const replacement =
+              quote !== 0
+                ? `${String.fromCharCode(quote)}${REDACTED_MARKER}${String.fromCharCode(quote)}`
+                : REDACTED_MARKER;
+            const existing = raw.slice(valStart, valEnd).trim();
+            const already = existing === replacement || existing === REDACTED_MARKER;
+            out += raw.slice(i, valStart) + replacement;
             if (!already) {
               redacted = true;
             }
-            i = valSpan.end;
+            i = valEnd;
             continue;
           }
         }
       }
 
-      // 2. `syntax error at or near "..."`.
+      // 2. `syntax error at or near "..."` (fail closed across embedded quotes through end of clause).
       if (matchesIcaseAt(raw, i, "syntax error at or near ")) {
-        const valSpan = scanQuotedDiagnosticValue(raw, i + 24);
-        if (valSpan !== null && valSpan.quote !== 0) {
-          const inner = valSpan.closed
-            ? raw.slice(valSpan.valStart + 1, valSpan.end - 1)
-            : raw.slice(valSpan.valStart + 1, valSpan.end);
-          const already = inner === REDACTED_MARKER;
-          const qStr = String.fromCharCode(valSpan.quote);
-          out += `${raw.slice(i, valSpan.valStart)}${qStr}${REDACTED_MARKER}${qStr}`;
+        let valStart = i + 24;
+        while (valStart < n && isHorizWs(raw.charCodeAt(valStart))) {
+          valStart += 1;
+        }
+        if (valStart < n && (raw.charCodeAt(valStart) === 34 || raw.charCodeAt(valStart) === 39)) {
+          const qStr = String.fromCharCode(raw.charCodeAt(valStart));
+          const valEnd = scanPgPrimaryValueEnd(raw, valStart);
+          const replacement = `${qStr}${REDACTED_MARKER}${qStr}`;
+          const already = raw.slice(valStart, valEnd).trim() === replacement;
+          out += raw.slice(i, valStart) + replacement;
           if (!already) {
             redacted = true;
           }
-          i = valSpan.end;
+          i = valEnd;
           continue;
         }
       }
 
       // 3. `value "..." is out of range` and `time zone "..." not recognized`.
+      // Match up to the LAST `<quote><suffix>` on the diagnostic clause so embedded quotes cannot escape.
       const inlineMatch = matchesIcaseAt(raw, i, "value ")
         ? { prefixLen: 6, suffix: " is out of range" }
         : matchesIcaseAt(raw, i, "time zone ")
           ? { prefixLen: 10, suffix: " not recognized" }
           : null;
       if (inlineMatch !== null) {
-        const valSpan = scanQuotedDiagnosticValue(raw, i + inlineMatch.prefixLen);
-        if (
-          valSpan !== null &&
-          valSpan.quote !== 0 &&
-          valSpan.closed &&
-          matchesIcaseAt(raw, valSpan.end, inlineMatch.suffix)
-        ) {
-          const inner = raw.slice(valSpan.valStart + 1, valSpan.end - 1);
-          const already = inner === REDACTED_MARKER;
-          const qStr = String.fromCharCode(valSpan.quote);
-          out += `${raw.slice(i, valSpan.valStart)}${qStr}${REDACTED_MARKER}${qStr}`;
-          if (!already) {
-            redacted = true;
+        let valStart = i + inlineMatch.prefixLen;
+        while (valStart < n && isHorizWs(raw.charCodeAt(valStart))) {
+          valStart += 1;
+        }
+        if (valStart < n && (raw.charCodeAt(valStart) === 34 || raw.charCodeAt(valStart) === 39)) {
+          const q = raw.charCodeAt(valStart);
+          const valEnd = findLastInlineDiagnosticQuoteEnd(raw, valStart, q, inlineMatch.suffix);
+          if (valEnd !== -1) {
+            const qStr = String.fromCharCode(q);
+            const replacement = `${qStr}${REDACTED_MARKER}${qStr}`;
+            const already = raw.slice(valStart, valEnd) === replacement;
+            out += raw.slice(i, valStart) + replacement;
+            if (!already) {
+              redacted = true;
+            }
+            i = valEnd;
+            continue;
           }
-          i = valSpan.end;
-          continue;
         }
       }
     }
@@ -2684,8 +2690,16 @@ function isEmbeddedUrlStopChar(code) {
   );
 }
 
+const SOURCE_FILE_LOCATION_RE = /^\/[^?#]+\.[A-Za-z0-9]{1,8}:[0-9]+(?::[0-9]+)?$/;
+
+function isRelativePathStartChar(code) {
+  return isAsciiAlnum(code) || code === 95 || code === 46 || code === 37 || code === 45;
+}
+
 function trimEmbeddedUrlEnd(s, start, rawEnd) {
   let end = rawEnd;
+  let bracketDelta = null;
+
   while (end > start) {
     const c = s.charCodeAt(end - 1);
     if (c === 46 || c === 44 || c === 59 || c === 58 || c === 33 || c === 41) {
@@ -2694,20 +2708,24 @@ function trimEmbeddedUrlEnd(s, start, rawEnd) {
       continue;
     }
     if (c === 93) {
-      // Preserve closing `]` when part of `[REDACTED]` or IPv6 host `[::1]`.
-      const slice = s.slice(start, end);
-      if (slice.endsWith(REDACTED_MARKER)) {
+      // Preserve closing `]` when part of `[REDACTED]` or balanced IPv6 host `[::1]`.
+      const markerStart = end - REDACTED_MARKER.length;
+      if (markerStart >= start && s.startsWith(REDACTED_MARKER, markerStart)) {
         break;
       }
-      let openBrackets = 0;
-      let closeBrackets = 0;
-      for (let k = start; k < end; k += 1) {
-        const ch = s.charCodeAt(k);
-        if (ch === 91) openBrackets += 1;
-        else if (ch === 93) closeBrackets += 1;
+      if (bracketDelta === null) {
+        let openBrackets = 0;
+        let closeBrackets = 0;
+        for (let k = start; k < end; k += 1) {
+          const ch = s.charCodeAt(k);
+          if (ch === 91) openBrackets += 1;
+          else if (ch === 93) closeBrackets += 1;
+        }
+        bracketDelta = closeBrackets - openBrackets;
       }
-      if (closeBrackets > openBrackets) {
+      if (bracketDelta > 0) {
         end -= 1;
+        bracketDelta -= 1;
         continue;
       }
     }
@@ -2789,7 +2807,9 @@ export function scrubEmbeddedUrls(input) {
       }
     }
 
-    // 2. Relative HTTP URLs carrying a query string (`?`) or following an HTTP method (`GET /...`).
+    // 2. Relative HTTP URLs (with or without query strings or preceding HTTP methods),
+    //    redacting credential/capability path segments while preserving safe static routes,
+    //    source-file stack locations (`/app/src/foo.mjs:42:10`), and local home paths.
     if (b === 47) {
       const prev = i === 0 ? 32 : s.charCodeAt(i - 1);
       const validLead =
@@ -2798,25 +2818,41 @@ export function scrubEmbeddedUrls(input) {
         prev === 39 ||
         prev === 40 ||
         prev === 91 ||
-        prev === 60;
-      if (validLead && !isLocalHomePathStart(s, i)) {
-        let end = i + 1;
-        while (end < n && !isEmbeddedUrlStopChar(s.charCodeAt(end))) {
-          end += 1;
-        }
-        const trimmedEnd = trimEmbeddedUrlEnd(s, i, end);
-        const token = s.slice(i, trimmedEnd);
-        if (
-          token.length > 1 &&
-          (token.includes("?") || isPrecededByHttpMethod(s, i))
-        ) {
-          const red = redactUrl(token, { allowRouteTemplateParams: false });
-          out += red.url;
-          if (red.url !== token) {
-            redacted = true;
+        prev === 60 ||
+        prev === 61 ||
+        prev === 58;
+      if (validLead && i + 1 < n && !isLocalHomePathStart(s, i)) {
+        const nextCh = s.charCodeAt(i + 1);
+        const isSchemeRel = nextCh === 47 && i + 2 < n && isAsciiAlnum(s.charCodeAt(i + 2));
+        if (isRelativePathStartChar(nextCh) || isSchemeRel) {
+          let end = i + 1;
+          while (end < n && !isEmbeddedUrlStopChar(s.charCodeAt(end))) {
+            end += 1;
           }
-          i = trimmedEnd;
-          continue;
+          const trimmedEnd = trimEmbeddedUrlEnd(s, i, end);
+          const token = s.slice(i, trimmedEnd);
+          if (token.length > 1 && !SOURCE_FILE_LOCATION_RE.test(token)) {
+            const red = redactUrl(token, { allowRouteTemplateParams: false });
+            if (isSchemeRel) {
+              if (!red.malformed && red.url !== token) {
+                out += red.url;
+                redacted = true;
+                i = trimmedEnd;
+                continue;
+              }
+            } else if (
+              red.url !== token ||
+              token.includes("?") ||
+              isPrecededByHttpMethod(s, i)
+            ) {
+              out += red.url;
+              if (red.url !== token) {
+                redacted = true;
+              }
+              i = trimmedEnd;
+              continue;
+            }
+          }
         }
       }
     }

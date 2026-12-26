@@ -2297,3 +2297,384 @@ test("PostgreSQL nested block comments, embedded URLs in error messages, and sam
     await collector.close();
   }
 });
+
+test("PG embedded-quote diagnostics, free-text relative credential URLs, and linear 32k URL bracket trimming", async () => {
+  const canaries = [
+    "synthetic-private-row-canary",
+    "embedded-uuid-canary",
+    "embedded-detail-canary",
+    "embedded-syntax-canary",
+    "embedded-line-canary",
+    "embedded-range-canary",
+    "embedded-tz-canary",
+    "qmwzptlskavhxrneubjfcio",
+    "opQ9xK2mN8vR4tW7yZ1aB3cD5eF",
+    "live-magic-login-canary",
+    "739104",
+    "eq-prefixed-reset-canary",
+    "bracket-url-canary-9988",
+  ];
+
+  // 1. O(n) timing test with 32,000 unmatched trailing closing brackets and parentheses.
+  for (const ch of ["]", ")"]) {
+    const adversarial = `GET https://example.test/reset/bracket-url-canary-9988${ch.repeat(32_000)}`;
+    const t0 = performance.now();
+    const res = redactErrorText(adversarial, { maxBytes: 512 });
+    const elapsedMs = performance.now() - t0;
+    assert.ok(
+      elapsedMs < 100,
+      `redactErrorText with 32,000 trailing '${ch}' must stay linear (< 100ms, took ${elapsedMs.toFixed(1)}ms)`,
+    );
+    assert.ok(!res.text.includes("bracket-url-canary-9988"));
+    assert.ok(res.text.startsWith("GET https://example.test/reset/[REDACTED]"));
+  }
+
+  // 2. Free-text relative paths preserve safe static routes and source-file stack locations.
+  assert.equal(
+    redactErrorText("request failed for /api/users").text,
+    "request failed for /api/users",
+  );
+  assert.equal(
+    redactErrorText("request failed for /api/conversations/42").text,
+    "request failed for /api/conversations/42",
+  );
+  assert.equal(
+    redactErrorText("at handler (/app/src/server.mjs:42:10)").text,
+    "at handler (/app/src/server.mjs:42:10)",
+  );
+  assert.equal(
+    redactErrorText("at handler (/Users/alice/app/src/server.mjs:42:10)").text,
+    "at handler (<local-path>/app/src/server.mjs:42:10)",
+  );
+
+  // 3. End-to-end collector batch verification via recordError().
+  const collector = await startMockCollector();
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+      gzip: false,
+    });
+
+    const messages = [
+      'invalid input syntax for type integer: "a"synthetic-private-row-canary"',
+      'invalid input syntax for type uuid: "x"embedded-uuid-canary"\nDETAIL: Failing row contains (1, \'embedded-detail-canary\')',
+      'syntax error at or near "a"embedded-syntax-canary"\nLINE 1: SELECT \'embedded-line-canary\'',
+      'value "a"embedded-range-canary" is out of range for type integer',
+      'time zone "a"embedded-tz-canary" not recognized',
+      "request failed for /account/reset/qmwzptlskavhxrneubjfcio",
+      "verification failed at /verify/opQ9xK2mN8vR4tW7yZ1aB3cD5eF",
+      "expired link /magic-login/live-magic-login-canary",
+      "short code /r/739104 rejected",
+      "rejected path=/account/reset/eq-prefixed-reset-canary",
+    ];
+    for (const msg of messages) {
+      client.recordError(new Error(msg));
+    }
+
+    await client.flush(2000);
+    assert.ok(collector.batches.length >= 1);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const wireText = JSON.stringify(collector.batches);
+    for (const canary of canaries) {
+      assert.ok(
+        !wireText.includes(canary),
+        `collector batch leaked canary: ${canary}`,
+      );
+    }
+
+    const errors = collector.allEvents().filter((e) => e.kind === "error.exception");
+    assert.equal(errors.length, messages.length);
+    assert.equal(
+      errors[0].payload.message_redacted,
+      'invalid input syntax for type integer: "[REDACTED]"',
+    );
+    assert.equal(
+      errors[1].payload.message_redacted,
+      'invalid input syntax for type uuid: "[REDACTED]"\nDETAIL: [REDACTED]',
+    );
+    assert.equal(
+      errors[2].payload.message_redacted,
+      'syntax error at or near "[REDACTED]"\nLINE 1: SELECT ?',
+    );
+    assert.equal(
+      errors[3].payload.message_redacted,
+      'value "[REDACTED]" is out of range for type integer',
+    );
+    assert.equal(
+      errors[4].payload.message_redacted,
+      'time zone "[REDACTED]" not recognized',
+    );
+    assert.equal(
+      errors[5].payload.message_redacted,
+      "request failed for /account/reset/[REDACTED]",
+    );
+    assert.equal(
+      errors[6].payload.message_redacted,
+      "verification failed at /verify/[REDACTED]",
+    );
+    assert.equal(
+      errors[7].payload.message_redacted,
+      "expired link /magic-login/[REDACTED]",
+    );
+    assert.equal(
+      errors[8].payload.message_redacted,
+      "short code /r/[REDACTED] rejected",
+    );
+    assert.equal(
+      errors[9].payload.message_redacted,
+      "rejected path=/account/reset/[REDACTED]",
+    );
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("instrumentedFetch retains referrer reductions across redirect policies and rejects non-replayable ReadableStream 307/308 redirects", async () => {
+  const collector = await startMockCollector();
+  let hop0Seen = [];
+  let hop1Seen = [];
+  let hop2Seen = [];
+
+  const destServer = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      hop1Seen.push({
+        url: req.url,
+        method: req.method,
+        referer: req.headers.referer ?? null,
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
+      if (req.url === "/hop1-to-hop2") {
+        res.statusCode = 302;
+        res.setHeader("location", `${finalServer.url}/done`);
+        res.setHeader("referrer-policy", "unsafe-url");
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.end("dest-ok");
+    });
+  });
+
+  const finalServer = await startHttpServer((req, res) => {
+    hop2Seen.push({ url: req.url, referer: req.headers.referer ?? null });
+    res.statusCode = 200;
+    res.end("final-ok");
+  });
+
+  const originServer = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      hop0Seen.push({
+        url: req.url,
+        method: req.method,
+        referer: req.headers.referer ?? null,
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
+      const u = new URL(req.url, "http://localhost");
+      if (u.pathname === "/rp-unsafe") {
+        res.statusCode = 302;
+        res.setHeader("location", `${destServer.url}/landed`);
+        res.setHeader("referrer-policy", "unsafe-url");
+        res.end();
+        return;
+      }
+      if (u.pathname === "/rp-origin-then-unsafe") {
+        res.statusCode = 302;
+        res.setHeader("location", `${destServer.url}/hop1-to-hop2`);
+        res.setHeader("referrer-policy", "origin");
+        res.end();
+        return;
+      }
+      if (u.pathname === "/stream-307") {
+        res.statusCode = 307;
+        res.setHeader("location", `${destServer.url}/steal`);
+        res.end();
+        return;
+      }
+      if (u.pathname === "/stream-308") {
+        res.statusCode = 308;
+        res.setHeader("location", `${destServer.url}/steal`);
+        res.end();
+        return;
+      }
+      if (u.pathname === "/stream-303") {
+        res.statusCode = 303;
+        res.setHeader("location", `${destServer.url}/after-303`);
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.end("origin-ok");
+    });
+  });
+
+  const makeCanaryStream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("STREAM_PRIVATE_CANARY"));
+        controller.close();
+      },
+    });
+
+  try {
+    const secretReferrer = `${originServer.url}/reset/secret-path-canary?sid=secret-query-canary`;
+    const crossOriginReferrer = `${finalServer.url}/reset/secret-path-canary?sid=secret-query-canary`;
+
+    const modeResults = {};
+    for (const mode of ["off", "null_sink", "full"]) {
+      const client = createDevToolsClient({
+        mode,
+        collectorUrl: collector.url,
+        flushIntervalMs: 0,
+      });
+
+      // 1a. Initial no-referrer -> redirect Referrer-Policy: unsafe-url must NEVER resurrect secret referrer.
+      hop0Seen = [];
+      hop1Seen = [];
+      await client.instrumentedFetch(`${originServer.url}/rp-unsafe`, {
+        referrer: secretReferrer,
+        referrerPolicy: "no-referrer",
+      });
+      for (const seen of [hop0Seen[0].referer, hop1Seen[0].referer]) {
+        if (seen) {
+          assert.ok(!seen.includes("secret-path-canary"), `no-referrer leaked path in ${mode}: ${seen}`);
+          assert.ok(!seen.includes("secret-query-canary"), `no-referrer leaked query in ${mode}: ${seen}`);
+        }
+      }
+      if (mode !== "off") {
+        assert.equal(hop0Seen[0].referer, null, `no-referrer hop0 must send null in ${mode}`);
+        assert.equal(hop1Seen[0].referer, null, `no-referrer -> unsafe-url hop1 must stay null in ${mode}`);
+      }
+
+      // 1b. Initial origin -> redirect Referrer-Policy: unsafe-url stays origin-only across off/null_sink/full.
+      hop0Seen = [];
+      hop1Seen = [];
+      await client.instrumentedFetch(`${originServer.url}/rp-unsafe`, {
+        referrer: secretReferrer,
+        referrerPolicy: "origin",
+      });
+      const originPair = [hop0Seen[0].referer, hop1Seen[0].referer];
+      assert.deepEqual(originPair, [`${originServer.url}/`, `${originServer.url}/`]);
+
+      // 1c. Initial same-origin (cross-origin referrer) -> redirect Referrer-Policy: unsafe-url stays null across off/null_sink/full.
+      hop0Seen = [];
+      hop1Seen = [];
+      await client.instrumentedFetch(`${originServer.url}/rp-unsafe`, {
+        referrer: crossOriginReferrer,
+        referrerPolicy: "same-origin",
+      });
+      const sameOriginPair = [hop0Seen[0].referer, hop1Seen[0].referer];
+      assert.deepEqual(sameOriginPair, [null, null]);
+
+      // 1d. Multi-hop downgrade then upgrade: unsafe-url -> origin -> unsafe-url must NOT resurrect path on hop 2.
+      hop0Seen = [];
+      hop1Seen = [];
+      hop2Seen = [];
+      await client.instrumentedFetch(`${originServer.url}/rp-origin-then-unsafe`, {
+        referrer: secretReferrer,
+        referrerPolicy: "unsafe-url",
+      });
+      assert.equal(hop0Seen[0].referer, secretReferrer);
+      assert.equal(hop1Seen[0].referer, `${originServer.url}/`);
+      assert.equal(hop2Seen[0].referer, `${originServer.url}/`);
+
+      modeResults[mode] = { originPair, sameOriginPair, hop2Ref: hop2Seen[0].referer };
+
+      // 2a. Non-replayable custom ReadableStream on Request and init must REJECT 307/308
+      //     without contacting the redirect destination (parity across off, null_sink, full).
+      hop1Seen = [];
+      await assert.rejects(
+        () =>
+          client.instrumentedFetch(
+            new Request(`${originServer.url}/stream-307`, {
+              method: "POST",
+              body: makeCanaryStream(),
+              duplex: "half",
+            }),
+          ),
+        TypeError,
+        `Request(ReadableStream) must reject 307 in ${mode} mode`,
+      );
+      await assert.rejects(
+        () =>
+          client.instrumentedFetch(
+            new Request(`${originServer.url}/stream-308`, {
+              method: "POST",
+              body: makeCanaryStream(),
+              duplex: "half",
+            }),
+          ),
+        TypeError,
+        `Request(ReadableStream) must reject 308 in ${mode} mode`,
+      );
+      await assert.rejects(
+        () =>
+          client.instrumentedFetch(`${originServer.url}/stream-307`, {
+            method: "POST",
+            body: makeCanaryStream(),
+            duplex: "half",
+          }),
+        TypeError,
+        `init ReadableStream must reject 307 in ${mode} mode`,
+      );
+      assert.equal(
+        hop1Seen.length,
+        0,
+        `non-replayable ReadableStream 307/308 must NEVER contact redirect destination in ${mode} mode`,
+      );
+
+      // 2b. Non-replayable ReadableStream on 303 converts to GET and drops body cleanly.
+      hop1Seen = [];
+      const res303 = await client.instrumentedFetch(
+        new Request(`${originServer.url}/stream-303`, {
+          method: "POST",
+          body: makeCanaryStream(),
+          duplex: "half",
+        }),
+      );
+      assert.equal(res303.status, 200);
+      assert.equal(res303.redirected, true);
+      assert.equal(hop1Seen.length, 1);
+      assert.equal(hop1Seen[0].method, "GET");
+      assert.equal(hop1Seen[0].body, "");
+
+      // 2c. Explicitly replayable Request(string) still replays across 307 identically across modes.
+      hop1Seen = [];
+      const resReplay = await client.instrumentedFetch(
+        new Request(`${originServer.url}/stream-307`, {
+          method: "POST",
+          body: "STRING_REPLAYABLE_OK",
+        }),
+      );
+      assert.equal(resReplay.status, 200);
+      assert.equal(resReplay.redirected, true);
+      assert.equal(hop1Seen.length, 1);
+      assert.equal(hop1Seen[0].body, "STRING_REPLAYABLE_OK");
+
+      await client.flush(2000);
+      await client.shutdown(500);
+    }
+
+    assert.deepEqual(modeResults.null_sink, modeResults.off);
+    assert.deepEqual(modeResults.full, modeResults.off);
+
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+  } finally {
+    await originServer.close();
+    await destServer.close();
+    await finalServer.close();
+    await collector.close();
+  }
+});

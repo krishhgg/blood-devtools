@@ -288,6 +288,29 @@ function isRequestObject(input) {
   return typeof Request !== "undefined" && input instanceof Request;
 }
 
+/**
+ * Explicitly establishes whether a native Request carries a replayable body source
+ * (e.g., string, Uint8Array, Blob, URLSearchParams, FormData) rather than a custom
+ * non-replayable ReadableStream. Fails closed (`false`) unless replayability is proven.
+ */
+function isReplayableRequestBody(req) {
+  if (!req || req.body === null || req.bodyUsed) {
+    return false;
+  }
+  try {
+    const stateSym = Object.getOwnPropertySymbols(req).find(
+      (sym) => sym.description === "state",
+    );
+    if (!stateSym) {
+      return false;
+    }
+    const bodyState = req[stateSym]?.body;
+    return bodyState != null && bodyState.source != null;
+  } catch {
+    return false;
+  }
+}
+
 function extractRequestDefaults(req) {
   const out = {};
   for (const key of [
@@ -613,6 +636,64 @@ function parseReferrerPolicyHeader(headerValue) {
   return selected;
 }
 
+function computeEffectiveReferrer(referrer, policy, requestUrl) {
+  if (referrer === undefined) {
+    return undefined;
+  }
+  if (referrer === "" || referrer === "no-referrer") {
+    return "";
+  }
+  if (referrer === "client" || referrer === "about:client") {
+    return referrer;
+  }
+  const effectivePolicy =
+    typeof policy === "string" && VALID_REFERRER_POLICIES.has(policy.toLowerCase())
+      ? policy.toLowerCase()
+      : "strict-origin-when-cross-origin";
+  if (effectivePolicy === "no-referrer") {
+    return "";
+  }
+  let refUrl;
+  let reqUrl;
+  try {
+    refUrl = new URL(referrer);
+    reqUrl = new URL(requestUrl);
+  } catch {
+    return "";
+  }
+  if (refUrl.protocol !== "http:" && refUrl.protocol !== "https:") {
+    return "";
+  }
+  refUrl.username = "";
+  refUrl.password = "";
+  refUrl.hash = "";
+  const fullUrl = refUrl.toString();
+  const originUrl = `${refUrl.origin}/`;
+  const sameOrigin = refUrl.origin === reqUrl.origin;
+  const isDowngrade = refUrl.protocol === "https:" && reqUrl.protocol === "http:";
+
+  switch (effectivePolicy) {
+    case "unsafe-url":
+      return fullUrl;
+    case "origin":
+      return originUrl;
+    case "same-origin":
+      return sameOrigin ? fullUrl : "";
+    case "strict-origin":
+      return isDowngrade ? "" : originUrl;
+    case "no-referrer-when-downgrade":
+      return isDowngrade ? "" : fullUrl;
+    case "origin-when-cross-origin":
+      return sameOrigin ? fullUrl : originUrl;
+    case "strict-origin-when-cross-origin":
+    default:
+      if (sameOrigin) {
+        return fullUrl;
+      }
+      return isDowngrade ? "" : originUrl;
+  }
+}
+
 function safeOrigin(urlStr) {
   try {
     return new URL(urlStr).origin;
@@ -706,11 +787,10 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   // on the terminal response; invalid recognized SRI rejects fail-closed before fetch.
   const verifySriManually = parsedSri !== null && !parsedSri.invalid;
 
-  // For body-bearing native Requests under `redirect: "follow"`, stream through a
-  // byte-bounded pass-through wrapper instead of Request.clone() so large streaming
-  // uploads keep backpressure and never buffer unboundedly in memory. Keepalive and
-  // non-cors/non-same-origin (e.g. `no-cors`) requests cannot use ReadableStream bodies,
-  // so preserve a non-streaming Buffer representation for them.
+  // Only buffer/replay Request bodies when replayability is explicitly established
+  // (e.g., string/Blob/URLSearchParams/FormData). Custom ReadableStream bodies are
+  // never buffered or replayed across 307/308 redirects, matching native fetch
+  // confidentiality and backpressure semantics.
   let replayCapture = null;
   const requestDefaults = requestInput ? extractRequestDefaults(requestInput) : null;
   const needsRequestBodyRead =
@@ -719,7 +799,18 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     requestInput.body !== null &&
     !requestInput.bodyUsed &&
     typeof requestInput.body.getReader === "function";
-  if (needsRequestBodyRead && !requiresNonStreamingBody && callerRedirectMode === "follow") {
+  const requestHasNonReplayableBody =
+    needsRequestBodyRead && !isReplayableRequestBody(requestInput);
+  const initHasNonReplayableBody =
+    hasInitBody && typeof ReadableStream !== "undefined" && safeInit.body instanceof ReadableStream;
+  let hasNonReplayableBody = requestHasNonReplayableBody || initHasNonReplayableBody;
+
+  if (
+    needsRequestBodyRead &&
+    !requestHasNonReplayableBody &&
+    !requiresNonStreamingBody &&
+    callerRedirectMode === "follow"
+  ) {
     replayCapture = createBoundedReplayStream(requestInput.body, maxRedirectBodyBytes);
   }
 
@@ -773,7 +864,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       });
     }
 
-    if (needsRequestBodyRead && requiresNonStreamingBody) {
+    if (needsRequestBodyRead && !requestHasNonReplayableBody && requiresNonStreamingBody) {
       if (effectiveKeepalive) {
         const keepaliveBuf = await readBoundedBody(requestInput.body, KEEPALIVE_MAX_BODY_BYTES);
         if (keepaliveBuf === null) {
@@ -826,8 +917,16 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         headers: hopHeaders,
         redirect: "manual",
       };
-      if (currentReferrer !== undefined) {
-        hopInit.referrer = currentReferrer;
+      const effectiveRef = computeEffectiveReferrer(
+        currentReferrer,
+        currentReferrerPolicy,
+        currentUrl,
+      );
+      if (effectiveRef !== undefined) {
+        // Carry forward the already-reduced referrer monotonically so a later permissive
+        // redirect Referrer-Policy (e.g. `unsafe-url`) cannot resurrect suppressed paths.
+        currentReferrer = effectiveRef;
+        hopInit.referrer = effectiveRef;
       }
       if (currentReferrerPolicy !== undefined) {
         hopInit.referrerPolicy = currentReferrerPolicy;
@@ -947,11 +1046,17 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       ) {
         currentMethod = "GET";
         currentBody = undefined;
+        hasNonReplayableBody = false;
         replayCapture?.release();
         replayCapture = null;
         for (const h of BODY_HEADER_NAMES) {
           baseHeaders.delete(h);
         }
+      } else if (hasNonReplayableBody) {
+        response?.body?.cancel?.().catch(() => {});
+        throw new TypeError("fetch failed", {
+          cause: new Error("Request body is not replayable on redirect"),
+        });
       } else if (replayCapture) {
         // Materialize the bounded replay buffer once for body-preserving redirects (307/308).
         const replayBuf = await replayCapture.getReplayBuffer();

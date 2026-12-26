@@ -98,6 +98,73 @@ function sleepAbortable(ms, signal, handleControl) {
   });
 }
 
+const MAX_COLLECTOR_RESPONSE_BYTES = 64 * 1024;
+
+function toNonNegativeReceiptInt(raw) {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  if (typeof raw === "string" && /^[0-9]+$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && n >= 0) {
+      return n;
+    }
+  }
+  if (Array.isArray(raw)) {
+    return raw.length;
+  }
+  return null;
+}
+
+function parseCollectorBatchReceipt(responseBody, batchEventCount) {
+  if (!responseBody || typeof responseBody !== "object" || Array.isArray(responseBody)) {
+    return {
+      accepted: batchEventCount,
+      duplicates: 0,
+      rejected: 0,
+      structured: false,
+    };
+  }
+
+  const rawAccepted =
+    responseBody.accepted ?? responseBody.accepted_count ?? responseBody.acceptedEvents;
+  const rawDuplicates =
+    responseBody.duplicates ??
+    responseBody.duplicate ??
+    responseBody.duplicate_count ??
+    responseBody.duplicateEvents;
+  const rawRejected =
+    responseBody.rejected ?? responseBody.rejected_count ?? responseBody.rejectedEvents;
+
+  const parsedAccepted = toNonNegativeReceiptInt(rawAccepted);
+  const parsedDuplicates = toNonNegativeReceiptInt(rawDuplicates);
+  const parsedRejected = toNonNegativeReceiptInt(rawRejected);
+
+  if (parsedAccepted === null && parsedDuplicates === null && parsedRejected === null) {
+    return {
+      accepted: batchEventCount,
+      duplicates: 0,
+      rejected: 0,
+      structured: false,
+    };
+  }
+
+  const rejected = Math.min(batchEventCount, parsedRejected ?? 0);
+  const remainingAfterRejected = Math.max(0, batchEventCount - rejected);
+  const duplicates = Math.min(remainingAfterRejected, parsedDuplicates ?? 0);
+  const accepted =
+    parsedAccepted !== null
+      ? Math.min(remainingAfterRejected - duplicates, parsedAccepted)
+      : Math.max(0, remainingAfterRejected - duplicates);
+
+  return {
+    accepted,
+    duplicates,
+    rejected,
+    structured: true,
+  };
+}
+
 function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal, handleControl) {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -178,10 +245,43 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal, han
         (res) => {
           const statusCode = res.statusCode ?? 0;
           const retryAfterHeader = res.headers["retry-after"];
-          res.resume();
+          const is2xx = statusCode >= 200 && statusCode < 300;
+          const responseChunks = [];
+          let responseBytes = 0;
+          let responseOverflowed = false;
+
+          if (is2xx) {
+            res.on("data", (chunk) => {
+              if (responseOverflowed) {
+                return;
+              }
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              if (responseBytes + buf.byteLength > MAX_COLLECTOR_RESPONSE_BYTES) {
+                responseOverflowed = true;
+                responseChunks.length = 0;
+                return;
+              }
+              responseChunks.push(buf);
+              responseBytes += buf.byteLength;
+            });
+          } else {
+            res.resume();
+          }
+
           res.once("end", () => {
-            if (statusCode >= 200 && statusCode < 300) {
-              finish({ ok: true, statusCode });
+            if (is2xx) {
+              let responseBody = null;
+              if (!responseOverflowed && responseChunks.length > 0) {
+                try {
+                  const text = Buffer.concat(responseChunks, responseBytes).toString("utf8").trim();
+                  if (text.length > 0) {
+                    responseBody = JSON.parse(text);
+                  }
+                } catch {
+                  responseBody = null;
+                }
+              }
+              finish({ ok: true, statusCode, responseBody });
               return;
             }
             if (statusCode === 503 || statusCode === 429) {
@@ -366,9 +466,13 @@ export function createTransport({ config, producerId }) {
           offered: 0,
           enqueued: 0,
           eventsSent: 0,
+          acceptedEvents: 0,
+          duplicateEvents: 0,
+          rejectedEvents: 0,
           eventsDiscardedNullSink: 0,
           batchesBuilt: 0,
           batchesSent: 0,
+          batchesPartiallyRejected: 0,
           batchesDiscardedNullSink: 0,
           batchesRetried: 0,
           batchesRejected: 0,
@@ -465,9 +569,13 @@ export function createTransport({ config, producerId }) {
     offered: 0,
     enqueued: 0,
     eventsSent: 0,
+    acceptedEvents: 0,
+    duplicateEvents: 0,
+    rejectedEvents: 0,
     eventsDiscardedNullSink: 0,
     batchesBuilt: 0,
     batchesSent: 0,
+    batchesPartiallyRejected: 0,
     batchesDiscardedNullSink: 0,
     batchesRetried: 0,
     batchesRejected: 0,
@@ -750,8 +858,23 @@ export function createTransport({ config, producerId }) {
       );
 
       if (outcome.ok) {
-        counters.batchesSent += 1;
-        counters.eventsSent += batch.events.length;
+        const receipt = parseCollectorBatchReceipt(outcome.responseBody, batch.events.length);
+        const delivered = receipt.accepted + receipt.duplicates;
+        counters.acceptedEvents += receipt.accepted;
+        counters.duplicateEvents += receipt.duplicates;
+        counters.rejectedEvents += receipt.rejected;
+        counters.eventsSent += delivered;
+        if (receipt.rejected > 0) {
+          counters.droppedTransport += receipt.rejected;
+          if (delivered === 0) {
+            counters.batchesRejected += 1;
+          } else {
+            counters.batchesSent += 1;
+            counters.batchesPartiallyRejected += 1;
+          }
+        } else {
+          counters.batchesSent += 1;
+        }
         return;
       }
 
@@ -769,6 +892,7 @@ export function createTransport({ config, producerId }) {
 
       if (outcome.rejected) {
         counters.batchesRejected += 1;
+        counters.rejectedEvents += batch.events.length;
         counters.droppedTransport += batch.events.length;
         return;
       }

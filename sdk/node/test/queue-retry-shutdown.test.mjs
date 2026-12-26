@@ -729,3 +729,116 @@ test("drop_oldest coalesces pending background drain microtasks under 10,000-eve
     await collector.close();
   }
 });
+
+test("transport parses collector 2xx batch receipts and separates accepted, duplicate, and rejected event counters", async () => {
+  const responses = [
+    // Batch 1 (3 events): full accept
+    { body: JSON.stringify({ ok: true, accepted: 3, duplicates: 0, rejected: 0 }) },
+    // Batch 2 (3 events): accepted + duplicates
+    { body: JSON.stringify({ ok: true, accepted: 1, duplicates: 2, rejected: 0 }) },
+    // Batch 3 (5 events): partial rejection
+    { body: JSON.stringify({ ok: true, accepted: 2, duplicates: 1, rejected: 2 }) },
+    // Batch 4 (2 events): all members rejected in 2xx using snake_case counts
+    { body: JSON.stringify({ ok: true, accepted_count: 0, duplicate_count: 0, rejected_count: 2 }) },
+    // Batch 5 (2 events): empty 200 fallback
+    { body: "" },
+    // Batch 6 (1 event): oversized > 64 KiB 200 body bounded fallback
+    { body: " ".repeat(70 * 1024) },
+  ];
+  let idx = 0;
+
+  const collector = await startMockCollector({
+    onRequest: (_req, res) => {
+      const next = responses[idx] ?? { body: JSON.stringify({ ok: true }) };
+      idx += 1;
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(next.body);
+    },
+  });
+
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      maxBatchEvents: 10,
+      flushIntervalMs: 0,
+      gzip: false,
+    });
+
+    const sendBatch = async (count, prefix) => {
+      for (let i = 0; i < count; i += 1) {
+        client.recordHttpRequest({ method: "GET", route: `/${prefix}/${i}`, status_code: 200 });
+      }
+      await client.flush(2000);
+    };
+
+    // Batch 1: 3 accepted
+    await sendBatch(3, "b1");
+    let st = client.stats();
+    assert.equal(st.acceptedEvents, 3);
+    assert.equal(st.duplicateEvents, 0);
+    assert.equal(st.rejectedEvents, 0);
+    assert.equal(st.eventsSent, 3);
+    assert.equal(st.batchesSent, 1);
+    assert.equal(st.batchesPartiallyRejected, 0);
+    assert.equal(st.batchesRejected, 0);
+
+    // Batch 2: 1 accepted, 2 duplicates
+    await sendBatch(3, "b2");
+    st = client.stats();
+    assert.equal(st.acceptedEvents, 4);
+    assert.equal(st.duplicateEvents, 2);
+    assert.equal(st.rejectedEvents, 0);
+    assert.equal(st.eventsSent, 6);
+    assert.equal(st.batchesSent, 2);
+
+    // Batch 3: 2 accepted, 1 duplicate, 2 rejected (partial rejection)
+    await sendBatch(5, "b3");
+    st = client.stats();
+    assert.equal(st.acceptedEvents, 6);
+    assert.equal(st.duplicateEvents, 3);
+    assert.equal(st.rejectedEvents, 2);
+    assert.equal(st.eventsSent, 9); // rejected events NOT counted as delivered
+    assert.equal(st.droppedTransport, 2);
+    assert.equal(st.batchesSent, 3);
+    assert.equal(st.batchesPartiallyRejected, 1);
+    assert.equal(st.batchesRejected, 0);
+
+    // Batch 4: 0 accepted, 0 duplicates, 2 rejected (all rejected in 2xx)
+    await sendBatch(2, "b4");
+    st = client.stats();
+    assert.equal(st.acceptedEvents, 6);
+    assert.equal(st.duplicateEvents, 3);
+    assert.equal(st.rejectedEvents, 4);
+    assert.equal(st.eventsSent, 9);
+    assert.equal(st.droppedTransport, 4);
+    assert.equal(st.batchesSent, 3);
+    assert.equal(st.batchesPartiallyRejected, 1);
+    assert.equal(st.batchesRejected, 1);
+
+    // Batch 5: empty 200 body falls back safely to full accept (2 events)
+    await sendBatch(2, "b5");
+    st = client.stats();
+    assert.equal(st.acceptedEvents, 8);
+    assert.equal(st.eventsSent, 11);
+    assert.equal(st.batchesSent, 4);
+
+    // Batch 6: oversized > 64 KiB 200 body stays bounded and falls back safely (1 event)
+    await sendBatch(1, "b6");
+    st = client.stats();
+    assert.equal(st.acceptedEvents, 9);
+    assert.equal(st.duplicateEvents, 3);
+    assert.equal(st.rejectedEvents, 4);
+    assert.equal(st.eventsSent, 12);
+    assert.equal(st.batchesSent, 5);
+
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});
