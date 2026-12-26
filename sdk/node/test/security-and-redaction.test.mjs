@@ -12,6 +12,7 @@ import {
   normalizeAllowedForwardHosts,
   normalizeRedisKeyPattern,
   parseRetryAfterMs,
+  redactErrorText,
   redactSqlLiteral,
   redactUrl,
   scrubInlineSecrets,
@@ -1421,6 +1422,222 @@ test("redactUrl, wrapHttpHandler, and instrumentedFetch redact opaque credential
     await defaultApp.close();
     await templatedApp.close();
     await upstream.close();
+    await collector.close();
+  }
+});
+
+test("recordError and redactErrorText redact complete Authorization and Proxy-Authorization values regardless of scheme", async () => {
+  const canaries = [
+    "NEGOTIATE_CRED_CANARY_111",
+    "PROXY_NEG_CANARY_222",
+    "DIGEST_RESP_CANARY_333",
+    "DIGEST_OPAQUE_CANARY_444",
+    "AWS4_CRED_CANARY_555",
+    "AWS4_SIG_CANARY_666",
+    "BARE_DIGEST_CANARY_777",
+    "QUOTED_NEG_CANARY_888",
+  ];
+
+  // Direct redactErrorText unit checks (including preserving subsequent lines and idempotency).
+  const negRed = redactErrorText(
+    "upstream 401\nAuthorization: Negotiate NEGOTIATE_CRED_CANARY_111\nHost: api.local",
+  );
+  assert.equal(negRed.text, "upstream 401\nAuthorization: [REDACTED]\nHost: api.local");
+  assert.equal(negRed.redacted, true);
+
+  const idempotent = redactErrorText("Authorization: [REDACTED]\nHost: api.local");
+  assert.equal(idempotent.text, "Authorization: [REDACTED]\nHost: api.local");
+  assert.equal(idempotent.redacted, false);
+
+  const quotedNeg = redactErrorText(
+    "failed header 'Authorization: Negotiate QUOTED_NEG_CANARY_888' on retry",
+  );
+  assert.equal(quotedNeg.text, "failed header 'Authorization: [REDACTED]' on retry");
+
+  const bareDigest = redactErrorText(
+    'challenge failed: Digest username="Mufasa", realm="testrealm", response="BARE_DIGEST_CANARY_777"',
+  );
+  assert.ok(!bareDigest.text.includes("BARE_DIGEST_CANARY_777"));
+  assert.ok(!bareDigest.text.includes("Mufasa"));
+
+  // End-to-end collector batch verification via recordError().
+  const collector = await startMockCollector();
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+      gzip: false,
+    });
+
+    const messages = [
+      "HTTP 401 rejected\nAuthorization: Negotiate NEGOTIATE_CRED_CANARY_111\nRetry: false",
+      "Proxy 407 rejected\nProxy-Authorization: Negotiate PROXY_NEG_CANARY_222",
+      'Authorization: Digest username="Mufasa", realm="testrealm", nonce="dcd98b71", response="DIGEST_RESP_CANARY_333", opaque="DIGEST_OPAQUE_CANARY_444"',
+      "Proxy-Authorization: AWS4-HMAC-SHA256 Credential=AWS4_CRED_CANARY_555/20261226/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=AWS4_SIG_CANARY_666",
+      'bare Digest username="u", response="BARE_DIGEST_CANARY_777"',
+      "rejected 'Authorization: Negotiate QUOTED_NEG_CANARY_888' upstream",
+    ];
+    for (const message of messages) {
+      client.recordError({ error_type: "UpstreamAuthError", message });
+    }
+
+    await client.flush(2000);
+    assert.ok(collector.batches.length >= 1);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const wireText = JSON.stringify(collector.batches);
+    for (const canary of canaries) {
+      assert.ok(
+        !wireText.includes(canary),
+        `collector batch leaked authorization credential canary: ${canary}`,
+      );
+    }
+
+    const events = collector.allEvents();
+    assert.equal(events.length, messages.length);
+    assert.ok(events[0].payload.message_redacted.includes("Authorization: [REDACTED]"));
+    assert.ok(events[0].payload.message_redacted.includes("Retry: false"));
+    assert.ok(events[1].payload.message_redacted.includes("Proxy-Authorization: [REDACTED]"));
+    assert.ok(events[2].payload.message_redacted.includes("Authorization: [REDACTED]"));
+    assert.ok(events[3].payload.message_redacted.includes("Proxy-Authorization: [REDACTED]"));
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("instrumentedFetch preserves keepalive body-bearing Requests and verifies SRI integrity on terminal responses only", async () => {
+  const { createHash } = await import("node:crypto");
+  const { gzipSync } = await import("node:zlib");
+
+  const finalBody = "terminal-verified-payload-v1";
+  const goodSha256 = `sha256-${createHash("sha256").update(finalBody).digest("base64")}`;
+  const badSha256 = `sha256-${createHash("sha256").update("wrong-body").digest("base64")}`;
+  const goodSha512 = `sha512-${createHash("sha512").update(finalBody).digest("base64")}`;
+
+  const collector = await startMockCollector();
+  const server = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      if (req.url === "/ka-307") {
+        res.statusCode = 307;
+        res.setHeader("location", "/ka-echo");
+        res.end();
+        return;
+      }
+      if (req.url === "/ka-echo") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ method: req.method, body }));
+        return;
+      }
+      if (req.url === "/sri-302") {
+        res.statusCode = 302;
+        res.setHeader("location", "/sri-final");
+        res.end("intermediate redirect body does NOT match terminal digest");
+        return;
+      }
+      if (req.url === "/sri-302-gzip") {
+        res.statusCode = 302;
+        res.setHeader("location", "/sri-final-gzip");
+        res.end("redirecting to gzip");
+        return;
+      }
+      if (req.url === "/sri-final-gzip") {
+        res.statusCode = 200;
+        res.setHeader("content-encoding", "gzip");
+        res.end(gzipSync(finalBody));
+        return;
+      }
+      if (req.url === "/sri-final") {
+        res.statusCode = 200;
+        res.end(finalBody);
+        return;
+      }
+      res.statusCode = 200;
+      res.end("ok");
+    });
+  });
+
+  try {
+    for (const mode of ["off", "null_sink", "full"]) {
+      const client = createDevToolsClient({
+        mode,
+        collectorUrl: collector.url,
+        flushIntervalMs: 0,
+      });
+
+      // 1. keepalive: true on body-bearing Request succeeds directly and across 307 redirect.
+      const kaReq = new Request(`${server.url}/ka-echo`, {
+        method: "POST",
+        body: `keepalive-${mode}`,
+        keepalive: true,
+      });
+      const kaRes = await client.instrumentedFetch(kaReq);
+      assert.equal(kaRes.status, 200, `keepalive direct POST must succeed in ${mode} mode`);
+      const kaJson = await kaRes.json();
+      assert.equal(kaJson.method, "POST");
+      assert.equal(kaJson.body, `keepalive-${mode}`);
+
+      const kaRedirReq = new Request(`${server.url}/ka-307`, {
+        method: "POST",
+        body: `keepalive-307-${mode}`,
+        keepalive: true,
+      });
+      const kaRedirRes = await client.instrumentedFetch(kaRedirReq);
+      assert.equal(kaRedirRes.status, 200, `keepalive 307 POST must succeed in ${mode} mode`);
+      assert.equal(kaRedirRes.redirected, true);
+      assert.equal((await kaRedirRes.json()).body, `keepalive-307-${mode}`);
+
+      // 2. 302 -> 200 with valid terminal SHA-256 integrity succeeds (intermediate redirect body ignored).
+      const sriOk = await client.instrumentedFetch(`${server.url}/sri-302`, {
+        integrity: goodSha256,
+      });
+      assert.equal(sriOk.status, 200, `valid SRI across 302 must succeed in ${mode} mode`);
+      assert.equal(sriOk.redirected, true);
+      assert.equal(await sriOk.text(), finalBody);
+
+      // 3. 302 -> 200 gzipped response with valid SHA-256 succeeds.
+      const sriGzip = await client.instrumentedFetch(`${server.url}/sri-302-gzip`, {
+        integrity: goodSha256,
+      });
+      assert.equal(sriGzip.status, 200);
+      assert.equal(await sriGzip.text(), finalBody);
+
+      // 4. Strongest-algorithm precedence (bad sha256 + good sha512) succeeds.
+      const sriMulti = await client.instrumentedFetch(
+        new Request(`${server.url}/sri-302`, { integrity: `${badSha256} ${goodSha512}` }),
+      );
+      assert.equal(sriMulti.status, 200);
+      assert.equal(await sriMulti.text(), finalBody);
+
+      // 5. Invalid terminal SRI rejects on both redirected 302 -> 200 and direct 200.
+      await assert.rejects(
+        () => client.instrumentedFetch(`${server.url}/sri-302`, { integrity: badSha256 }),
+        TypeError,
+        `invalid SRI on 302 -> 200 must reject in ${mode} mode`,
+      );
+      await assert.rejects(
+        () => client.instrumentedFetch(`${server.url}/sri-final`, { integrity: badSha256 }),
+        TypeError,
+        `invalid SRI on direct 200 must reject in ${mode} mode`,
+      );
+
+      await client.flush(2000);
+      await client.shutdown(500);
+    }
+
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+  } finally {
+    await server.close();
     await collector.close();
   }
 });

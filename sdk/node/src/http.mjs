@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   buildOutboundPropagationHeaders,
   extractContextFromHeaders,
@@ -30,6 +31,8 @@ const VALID_HTTP_METHODS = new Set([
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_MAX_REDIRECTS = 20;
 const DEFAULT_MAX_REDIRECT_BODY_BYTES = 256 * 1024;
+const KEEPALIVE_MAX_BODY_BYTES = 64 * 1024;
+const SRI_ALG_PRIORITY = { sha256: 1, sha384: 2, sha512: 3 };
 const CROSS_ORIGIN_STRIP_HEADERS = ["authorization", "proxy-authorization", "cookie", "host"];
 const BODY_HEADER_NAMES = [
   "content-length",
@@ -293,6 +296,86 @@ function extractRequestDefaults(req) {
   return out;
 }
 
+async function readBoundedBody(sourceStream, maxBytes) {
+  const reader = sourceStream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel errors.
+          }
+          return null;
+        }
+        chunks.push(Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)));
+      }
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore release errors.
+    }
+  }
+}
+
+function normalizeSriBase64(b64) {
+  const std = b64.replace(/-/g, "+").replace(/_/g, "/");
+  const mod = std.length % 4;
+  return mod === 0 ? std : std + "=".repeat(4 - mod);
+}
+
+function parseSriMetadata(integrityStr) {
+  if (typeof integrityStr !== "string" || integrityStr.trim().length === 0) {
+    return null;
+  }
+  let bestPriority = 0;
+  let bestAlg = null;
+  let digests = [];
+
+  for (const rawToken of integrityStr.trim().split(/\s+/)) {
+    const core = rawToken.split("?")[0];
+    const m = /^(sha256|sha384|sha512)-([A-Za-z0-9+/=_-]+)$/i.exec(core);
+    if (!m) {
+      continue;
+    }
+    const alg = m[1].toLowerCase();
+    const prio = SRI_ALG_PRIORITY[alg] ?? 0;
+    if (prio > bestPriority) {
+      bestPriority = prio;
+      bestAlg = alg;
+      digests = [m[2]];
+    } else if (prio === bestPriority) {
+      digests.push(m[2]);
+    }
+  }
+
+  if (!bestAlg || digests.length === 0) {
+    return null;
+  }
+  return { algorithm: bestAlg, digests };
+}
+
+function verifySriDigest(bodyBuf, parsedSri) {
+  const actual = createHash(parsedSri.algorithm).update(bodyBuf).digest("base64");
+  for (const expected of parsedSri.digests) {
+    if (expected === actual || normalizeSriBase64(expected) === actual) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Wraps a Request's ReadableStream body in a strictly byte-bounded pass-through
  * stream that preserves upload backpressure and immediately drops buffered chunks
@@ -551,19 +634,29 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       ? options.maxRedirectBodyBytes
       : DEFAULT_MAX_REDIRECT_BODY_BYTES;
 
+  const effectiveKeepalive =
+    safeInit.keepalive !== undefined
+      ? Boolean(safeInit.keepalive)
+      : Boolean(requestInput?.keepalive);
+  const rawIntegrity =
+    safeInit.integrity !== undefined ? safeInit.integrity : requestInput?.integrity;
+  const effectiveIntegrity = typeof rawIntegrity === "string" ? rawIntegrity.trim() : "";
+  const verifySriManually = callerRedirectMode === "follow" && effectiveIntegrity.length > 0;
+  const parsedSri = verifySriManually ? parseSriMetadata(effectiveIntegrity) : null;
+
   // For body-bearing native Requests under `redirect: "follow"`, stream through a
   // byte-bounded pass-through wrapper instead of Request.clone() so large streaming
-  // uploads keep backpressure and never buffer unboundedly in memory.
+  // uploads keep backpressure and never buffer unboundedly in memory. Keepalive
+  // requests cannot use ReadableStream bodies, so buffer them within the 64 KiB cap.
   let replayCapture = null;
   const requestDefaults = requestInput ? extractRequestDefaults(requestInput) : null;
-  if (
+  const needsRequestBodyRead =
     requestInput &&
     !hasInitBody &&
-    callerRedirectMode === "follow" &&
     requestInput.body !== null &&
     !requestInput.bodyUsed &&
-    typeof requestInput.body.getReader === "function"
-  ) {
+    typeof requestInput.body.getReader === "function";
+  if (needsRequestBodyRead && !effectiveKeepalive && callerRedirectMode === "follow") {
     replayCapture = createBoundedReplayStream(requestInput.body, maxRedirectBodyBytes);
   }
 
@@ -611,6 +704,16 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   let followedRedirect = false;
 
   try {
+    if (needsRequestBodyRead && effectiveKeepalive) {
+      const keepaliveBuf = await readBoundedBody(requestInput.body, KEEPALIVE_MAX_BODY_BYTES);
+      if (keepaliveBuf === null) {
+        throw new TypeError("fetch failed", {
+          cause: new Error("keepalive body exceeds 64 KiB limit"),
+        });
+      }
+      currentBody = keepaliveBuf;
+    }
+
     let response;
     for (let hop = 0; ; hop += 1) {
       if (hop > 0 && effectiveSignal?.aborted) {
@@ -640,6 +743,11 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         headers: hopHeaders,
         redirect: "manual",
       };
+      if (verifySriManually) {
+        // Apply SRI only to the terminal response, never intermediate redirect bodies.
+        // Set empty string explicitly so Request.integrity is overridden when hopInput is a Request.
+        hopInit.integrity = "";
+      }
       if (effectiveSignal !== undefined) {
         hopInit.signal = effectiveSignal;
       }
@@ -651,12 +759,12 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         if (hopInit.duplex === undefined) {
           hopInit.duplex = "half";
         }
-      } else if (hop === 0 && requestInput && !hasInitBody) {
+      } else if (hop === 0 && requestInput && !hasInitBody && currentBody === undefined) {
         // Let native fetch use Request's own body and duplex semantics on the initial hop.
         hopInput = input;
         delete hopInit.body;
       } else if (currentBody !== undefined && currentBody !== null) {
-        hopInput = hop === 0 ? input : currentUrl;
+        hopInput = hop === 0 && !requestInput ? input : currentUrl;
         hopInit.body = currentBody;
         if (
           hopInit.duplex === undefined &&
@@ -666,7 +774,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
           hopInit.duplex = "half";
         }
       } else {
-        hopInput = hop === 0 ? input : currentUrl;
+        hopInput = hop === 0 && !requestInput ? input : currentUrl;
         delete hopInit.body;
       }
 
@@ -747,6 +855,16 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       followedRedirect = true;
       response?.body?.cancel?.().catch(() => {});
       currentUrl = nextUrlObj.toString();
+    }
+
+    if (verifySriManually && parsedSri !== null && response && typeof response.clone === "function") {
+      const bodyBuf = Buffer.from(await response.clone().arrayBuffer());
+      if (!verifySriDigest(bodyBuf, parsedSri)) {
+        response.body?.cancel?.().catch(() => {});
+        throw new TypeError("fetch failed", {
+          cause: new Error("integrity mismatch"),
+        });
+      }
     }
 
     if (followedRedirect) {

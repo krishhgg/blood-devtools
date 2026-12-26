@@ -680,3 +680,52 @@ test("drop_oldest uses O(1) head-indexed queue under 100,000-event saturation an
     await collector.close();
   }
 });
+
+test("drop_oldest coalesces pending background drain microtasks under 10,000-event saturation", async () => {
+  const collector = await startMockCollector();
+  const origQueueMicrotask = globalThis.queueMicrotask;
+  let scheduledMicrotasks = 0;
+
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      maxQueueEvents: 1,
+      maxBatchEvents: 1,
+      flushIntervalMs: 0,
+      dropPolicy: "drop_oldest",
+    });
+
+    globalThis.queueMicrotask = (fn) => {
+      scheduledMicrotasks += 1;
+      return origQueueMicrotask(fn);
+    };
+
+    try {
+      for (let i = 1; i <= 10_000; i += 1) {
+        client.recordHttpRequest({ method: "GET", route: "/burst", status_code: 200 });
+      }
+    } finally {
+      globalThis.queueMicrotask = origQueueMicrotask;
+    }
+
+    assert.equal(
+      scheduledMicrotasks,
+      1,
+      `10,000 synchronous saturated offers must schedule exactly 1 coalesced drain microtask (got ${scheduledMicrotasks})`,
+    );
+
+    await client.flush(2000);
+    assert.equal(collector.batches.length, 1);
+    const batch = collector.batches[0];
+    assertValidBatch(batch);
+    assert.equal(batch.dropped_before_batch, "9999");
+    assert.equal(batch.events.length, 1);
+    assert.equal(batch.events[0].producer_seq, "10000");
+
+    await client.shutdown(500);
+  } finally {
+    globalThis.queueMicrotask = origQueueMicrotask;
+    await collector.close();
+  }
+});

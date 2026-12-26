@@ -506,6 +506,110 @@ function matchAuthSchemeLen(s, at) {
   return 0;
 }
 
+function scanDigestParamsEnd(s, start) {
+  const n = s.length;
+  let pos = start;
+  let matchedAny = false;
+
+  while (pos < n) {
+    let keyEnd = pos;
+    while (keyEnd < n && isKeyChar(s.charCodeAt(keyEnd))) {
+      keyEnd += 1;
+    }
+    if (keyEnd === pos || keyEnd >= n || s.charCodeAt(keyEnd) !== 61) {
+      break;
+    }
+    matchedAny = true;
+    let valPos = keyEnd + 1;
+    if (valPos < n && (s.charCodeAt(valPos) === 34 || s.charCodeAt(valPos) === 39)) {
+      const q = s.charCodeAt(valPos);
+      valPos += 1;
+      while (valPos < n && s.charCodeAt(valPos) !== q && s.charCodeAt(valPos) !== 10 && s.charCodeAt(valPos) !== 13) {
+        if (s.charCodeAt(valPos) === 92 && valPos + 1 < n) {
+          valPos += 2;
+        } else {
+          valPos += 1;
+        }
+      }
+      if (valPos < n && s.charCodeAt(valPos) === q) {
+        valPos += 1;
+      }
+    } else {
+      while (valPos < n) {
+        const b = s.charCodeAt(valPos);
+        if (
+          isAsciiWs(b) ||
+          b === 44 ||
+          b === 59 ||
+          b === 125 ||
+          b === 93 ||
+          b === 34 ||
+          b === 39
+        ) {
+          break;
+        }
+        valPos += 1;
+      }
+    }
+    pos = valPos;
+
+    let nextPos = pos;
+    while (nextPos < n && isHorizWs(s.charCodeAt(nextPos))) {
+      nextPos += 1;
+    }
+    if (nextPos < n && s.charCodeAt(nextPos) === 44) {
+      nextPos += 1;
+      while (nextPos < n && isHorizWs(s.charCodeAt(nextPos))) {
+        nextPos += 1;
+      }
+      pos = nextPos;
+      continue;
+    }
+    break;
+  }
+
+  return matchedAny ? pos : -1;
+}
+
+function scanAuthorizationHeaderValueEnd(s, valStart, outerQuote) {
+  const n = s.length;
+  let valEnd = valStart;
+  let inQuote = 0;
+
+  while (valEnd < n) {
+    const cb = s.charCodeAt(valEnd);
+    if (cb === 10 || cb === 13) {
+      break;
+    }
+    if (inQuote !== 0) {
+      if (cb === 92 && valEnd + 1 < n) {
+        const nextB = s.charCodeAt(valEnd + 1);
+        if (nextB !== 10 && nextB !== 13) {
+          valEnd += 2;
+          continue;
+        }
+      }
+      if (cb === inQuote) {
+        inQuote = 0;
+      }
+      valEnd += 1;
+      continue;
+    }
+    if (outerQuote !== 0 && cb === outerQuote) {
+      break;
+    }
+    if (cb === 125 || cb === 93) {
+      break;
+    }
+    if (cb === 34 || cb === 39) {
+      inQuote = cb;
+    }
+    valEnd += 1;
+  }
+
+  return valEnd;
+}
+
 export function scrubInlineSecrets(input) {
   const s = typeof input === "string" ? input : String(input ?? "");
   const n = s.length;
@@ -588,11 +692,18 @@ export function scrubInlineSecrets(input) {
               i = endMark;
               continue;
             }
-            let valEnd = wsEnd;
-            while (valEnd < n && !isAuthValueStop(s.charCodeAt(valEnd))) {
-              valEnd += 1;
+            const schemeText = s.slice(i, i + schemeLen);
+            let valEnd = -1;
+            if (schemeText.toLowerCase() === "digest") {
+              valEnd = scanDigestParamsEnd(s, wsEnd);
             }
-            out += `${s.slice(i, i + schemeLen)} ${REDACTED_MARKER}`;
+            if (valEnd === -1) {
+              valEnd = wsEnd;
+              while (valEnd < n && !isAuthValueStop(s.charCodeAt(valEnd))) {
+                valEnd += 1;
+              }
+            }
+            out += `${schemeText} ${REDACTED_MARKER}`;
             redacted = true;
             i = valEnd;
             continue;
@@ -699,6 +810,20 @@ export function scrubInlineSecrets(input) {
                   }
 
                   const lowerKey = keyStr.toLowerCase();
+                  if (lowerKey === "authorization" || lowerKey === "proxy-authorization") {
+                    const prevCh = i > 0 ? s.charCodeAt(i - 1) : 0;
+                    const outerQuote = prevCh === 34 || prevCh === 39 ? prevCh : 0;
+                    const valEnd = scanAuthorizationHeaderValueEnd(s, valStart, outerQuote);
+                    const rawVal = s.slice(valStart, valEnd).trim();
+                    const already = rawVal === REDACTED_MARKER;
+                    out += s.slice(i, valStart) + REDACTED_MARKER;
+                    if (!already) {
+                      redacted = true;
+                    }
+                    i = valEnd;
+                    continue;
+                  }
+
                   if ((lowerKey === "cookie" || lowerKey === "set-cookie") && sepCode === 58) {
                     let valEnd = valStart;
                     while (valEnd < n) {
@@ -723,22 +848,6 @@ export function scrubInlineSecrets(input) {
 
                   if (!isKvValueStop(firstV)) {
                     let valEnd = valStart;
-                    if (lowerKey === "authorization" || lowerKey === "proxy-authorization") {
-                      const slen = matchAuthSchemeLen(s, valStart);
-                      if (slen > 0 && valStart + slen < n && isHorizWs(s.charCodeAt(valStart + slen))) {
-                        let afterS = valStart + slen;
-                        while (afterS < n && isHorizWs(s.charCodeAt(afterS))) {
-                          afterS += 1;
-                        }
-                        if (s.startsWith(REDACTED_MARKER, afterS)) {
-                          const endMark = afterS + REDACTED_MARKER.length;
-                          out += s.slice(i, endMark);
-                          i = endMark;
-                          continue;
-                        }
-                        valEnd = afterS;
-                      }
-                    }
                     while (valEnd < n && !isKvValueStop(s.charCodeAt(valEnd))) {
                       valEnd += 1;
                     }

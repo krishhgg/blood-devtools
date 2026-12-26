@@ -398,6 +398,7 @@ export function createTransport({ config, producerId }) {
 
   let flushTimer = null;
   let drainPromise = null;
+  let drainMicrotaskScheduled = false;
   let activeDeadlineMs = null;
   let shutdownDeadlineExceeded = false;
   let closed = false;
@@ -486,6 +487,19 @@ export function createTransport({ config, producerId }) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
+  }
+
+  function scheduleBackgroundDrain() {
+    if (closed || drainMicrotaskScheduled || drainPromise !== null || queue.length === 0) {
+      return;
+    }
+    drainMicrotaskScheduled = true;
+    queueMicrotask(() => {
+      drainMicrotaskScheduled = false;
+      if (!closed && queue.length > 0) {
+        void kickDrain(null);
+      }
+    });
   }
 
   function scheduleFlushTimer() {
@@ -596,9 +610,7 @@ export function createTransport({ config, producerId }) {
       queueBytes + maxBatchWrapperBytes >= config.maxBatchBytes
     ) {
       clearFlushTimer();
-      queueMicrotask(() => {
-        void kickDrain(null);
-      });
+      scheduleBackgroundDrain();
     } else {
       scheduleFlushTimer();
     }
@@ -836,7 +848,14 @@ export function createTransport({ config, producerId }) {
         if (!closed) {
           activeDeadlineMs = null;
           if (queue.length > 0) {
-            scheduleFlushTimer();
+            if (
+              queue.length >= config.maxBatchEvents ||
+              queueBytes + maxBatchWrapperBytes >= config.maxBatchBytes
+            ) {
+              scheduleBackgroundDrain();
+            } else {
+              scheduleFlushTimer();
+            }
           }
         }
       }
