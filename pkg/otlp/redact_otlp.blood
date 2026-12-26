@@ -830,7 +830,7 @@ priv fn sanitize_wire_str_with_modes(
     // 3. SQL fingerprint (unconditional) or SQL/Redis statement sanitization.
     if modes.sql_fingerprint {
         let prepared = if has_sql_credential_keyword_or_ddl(cur) {
-            redact_sql_double_quoted_after_cred(cur, field_name, mut report)
+            redact_sql_credential_operands(cur, field_name, mut report)
         } else {
             cur
         }
@@ -847,7 +847,7 @@ priv fn sanitize_wire_str_with_modes(
         } else {
             let has_cred_sql = has_sql_credential_keyword_or_ddl(cur)
             if has_cred_sql {
-                cur = redact_sql_double_quoted_after_cred(cur, field_name, mut report)
+                cur = redact_sql_credential_operands(cur, field_name, mut report)
             }
             if has_cred_sql || !eff.allows_category_for_project(.SqlParams, project_id) {
                 let red_sql = bdev.redact.redact_sql_literal(cur)
@@ -1286,24 +1286,67 @@ priv fn sanitize_wire_array(
     .Str(w.buf.into_str_lossy())
 }
 
+priv const MAX_REDIS_STREAM_TOKENS: u64 = 256u64
+
+@derive(Copy)
+priv struct TokenSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+priv fn next_ascii_ws_token(s: str, from: u64) -> Option<TokenSpan> {
+    let n = s.len()
+    let i = from
+    while i < n && is_ascii_ws_byte(s.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let start = i
+    while i < n && !is_ascii_ws_byte(s.byte(i)) {
+        i = i + 1u64
+    }
+    .Some(TokenSpan { start, end: i })
+}
+
+priv fn slice_token_bounded(s: str, span: TokenSpan, cap_bytes: u64) -> str {
+    let raw_len = span.end - span.start
+    let take = if raw_len <= cap_bytes { raw_len } else { cap_bytes }
+    let buf = std.bytes.Bytes.with_capacity(take)
+    buf.push_str_range(s, span.start, take)
+    if raw_len > cap_bytes {
+        bdev.redact.truncate_utf8_bytes(buf.into_str_lossy(), cap_bytes).text
+    } else {
+        buf.into_str_lossy()
+    }
+}
+
 priv fn looks_like_redis_command(stmt: str) -> bool {
-    let trimmed = stmt.trim()
-    let tokens = split_ascii_ws_tokens(trimmed)
-    if tokens.is_empty() {
+    let .Some(sp0) = next_ascii_ws_token(stmt, 0u64) else {
         return false
     }
-    let cmd = tokens[0]
+    // Redis command names are short ASCII identifiers (<= 32 bytes); avoid allocating huge tokens.
+    if sp0.end - sp0.start > 32u64 {
+        return false
+    }
+    let cmd = slice_token_bounded(stmt, sp0, 32u64)
+    let sp1_opt = next_ascii_ws_token(stmt, sp0.end)
     if bdev.redact.eq_ascii_icase(cmd, "SET") {
         // Distinguish SQL `SET param = value` / `SET param TO value` from Redis `SET key value`.
-        if tokens.len() >= 3u64 {
-            let t2 = tokens[2]
-            if t2 == "=" || bdev.redact.eq_ascii_icase(t2, "TO") {
-                return false
+        if sp1_opt is .Some(sp1) {
+            if next_ascii_ws_token(stmt, sp1.end) is .Some(sp2) {
+                if sp2.end - sp2.start <= 8u64 {
+                    let t2 = slice_token_bounded(stmt, sp2, 8u64)
+                    if t2 == "=" || bdev.redact.eq_ascii_icase(t2, "TO") {
+                        return false
+                    }
+                }
             }
         }
         return true
     }
-    if tokens.len() >= 2u64
+    if sp1_opt.is_some()
         && (bdev.redact.eq_ascii_icase(cmd, "HELLO")
             || bdev.redact.eq_ascii_icase(cmd, "ACL")
             || bdev.redact.eq_ascii_icase(cmd, "CONFIG")
@@ -1349,6 +1392,8 @@ priv fn is_redis_post_auth_keyword(tok: str) -> bool {
         || bdev.redact.eq_ascii_icase(tok, "REPLACE")
 }
 
+/// Sanitizes a Redis statement by streaming bounded leading tokens without
+/// materializing every operand into a `Vec<str>`.
 priv fn sanitize_redis_statement(
     stmt: str,
     field_name: str,
@@ -1356,12 +1401,14 @@ priv fn sanitize_redis_statement(
     project_id: Option<str>,
     mut report: bdev.redact.RedactionReport,
 ) -> str {
-    let trimmed = stmt.trim()
-    let tokens = split_ascii_ws_tokens(trimmed)
-    if tokens.is_empty() {
+    let .Some(sp0) = next_ascii_ws_token(stmt, 0u64) else {
         return ""
     }
-    let cmd = tokens[0]
+    let tok_cap = eff.max_field_bytes
+    let cmd = slice_token_bounded(stmt, sp0, tok_cap)
+    if sp0.end - sp0.start > tok_cap {
+        record_truncated_bounded(mut report, field_name)
+    }
     let cmd_upper = to_ascii_upper(cmd)
 
     // Unconditional credential-bearing Redis commands (never permitted by synthetic opt-in):
@@ -1371,13 +1418,16 @@ priv fn sanitize_redis_statement(
         return "AUTH [REDACTED]"
     }
 
+    let sp1_opt = next_ascii_ws_token(stmt, sp0.end)
+
     // 2. ACL SETUSER / GENPASS / credential-bearing ACL subcommands
     if cmd_upper == "ACL" {
-        if tokens.len() == 1u64 {
+        let .Some(sp1) = sp1_opt else {
             return "ACL"
         }
-        let sub = to_ascii_upper(tokens[1])
-        if sub == "SETUSER" || sub == "GENPASS" || tokens.len() > 2u64 {
+        let sub = to_ascii_upper(slice_token_bounded(stmt, sp1, tok_cap))
+        let has_more = next_ascii_ws_token(stmt, sp1.end).is_some()
+        if sub == "SETUSER" || sub == "GENPASS" || has_more {
             record_redacted_bounded(mut report, field_name)
             return "ACL $sub [REDACTED]"
         }
@@ -1385,111 +1435,173 @@ priv fn sanitize_redis_statement(
     }
 
     // 3. CONFIG SET (e.g., requirepass, masterauth, tls-key-file-pass)
-    if cmd_upper == "CONFIG" && tokens.len() >= 2u64 && to_ascii_upper(tokens[1]) == "SET" {
-        record_redacted_bounded(mut report, field_name)
-        return "CONFIG SET [REDACTED]"
+    if cmd_upper == "CONFIG" {
+        if sp1_opt is .Some(sp1) {
+            if sp1.end - sp1.start == 3u64
+                && to_ascii_upper(slice_token_bounded(stmt, sp1, 8u64)) == "SET"
+            {
+                record_redacted_bounded(mut report, field_name)
+                return "CONFIG SET [REDACTED]"
+            }
+        }
     }
 
     // 4. HELLO [protover [AUTH username password] [SETNAME clientname]]
     if cmd_upper == "HELLO" {
         let out = std.bytes.Bytes.new()
         out.push_str("HELLO")
-        let idx: u64 = 1u64
-        while idx < tokens.len() {
-            let tok = tokens[idx]
+        let allow_vals = eff.allows_category_for_project(.RedisValue, project_id)
+        let cur_pos = sp0.end
+        let tok_idx: u64 = 1u64
+        let emitted_redacted_tail = false
+        while true {
+            let .Some(sp) = next_ascii_ws_token(stmt, cur_pos) else { break }
+            if tok_idx >= MAX_REDIS_STREAM_TOKENS || out.len() >= eff.max_field_bytes {
+                record_truncated_bounded(mut report, field_name)
+                if !allow_vals && !emitted_redacted_tail {
+                    out.push_byte(' ')
+                    out.push_str(bdev.redact.REDACTED_MARKER)
+                    record_redacted_bounded(mut report, field_name)
+                }
+                break
+            }
+            let tok = slice_token_bounded(stmt, sp, tok_cap)
+            cur_pos = sp.end
             if bdev.redact.eq_ascii_icase(tok, "AUTH") || bdev.redact.eq_ascii_icase(tok, "AUTH2") {
                 out.push_byte(' ')
                 out.push_str(to_ascii_upper(tok))
                 out.push_byte(' ')
                 out.push_str(bdev.redact.REDACTED_MARKER)
                 record_redacted_bounded(mut report, field_name)
-                idx = idx + 1u64
+                tok_idx = tok_idx + 1u64
+                emitted_redacted_tail = false
                 let skipped: u64 = 0u64
-                while idx < tokens.len() {
-                    if skipped >= 2u64 && bdev.redact.eq_ascii_icase(tokens[idx], "SETNAME") {
+                while true {
+                    let .Some(next_sp) = next_ascii_ws_token(stmt, cur_pos) else { break }
+                    let next_tok = slice_token_bounded(stmt, next_sp, 16u64)
+                    if skipped >= 2u64 && bdev.redact.eq_ascii_icase(next_tok, "SETNAME") {
                         break
                     }
-                    idx = idx + 1u64
+                    cur_pos = next_sp.end
                     skipped = skipped + 1u64
+                    if skipped >= MAX_REDIS_STREAM_TOKENS {
+                        record_truncated_bounded(mut report, field_name)
+                        cur_pos = stmt.len()
+                        break
+                    }
                 }
             } else if bdev.redact.eq_ascii_icase(tok, "SETNAME") {
                 out.push_str(" SETNAME")
-                idx = idx + 1u64
-                if idx < tokens.len() {
+                tok_idx = tok_idx + 1u64
+                emitted_redacted_tail = false
+                if next_ascii_ws_token(stmt, cur_pos) is .Some(name_sp) {
+                    cur_pos = name_sp.end
+                    tok_idx = tok_idx + 1u64
                     out.push_byte(' ')
-                    let clean_name = sanitize_otlp_text(tokens[idx], field_name, eff, false, mut report)
+                    let raw_name = slice_token_bounded(stmt, name_sp, tok_cap)
+                    let clean_name = sanitize_otlp_text(raw_name, field_name, eff, false, mut report)
                     out.push_str(clean_name)
-                    idx = idx + 1u64
                 }
-            } else if idx == 1u64 && is_ascii_digits_only(tok) {
+            } else if tok_idx == 1u64 && is_ascii_digits_only(tok) {
                 out.push_byte(' ')
                 out.push_str(tok)
-                idx = idx + 1u64
-            } else if !eff.allows_category_for_project(.RedisValue, project_id) {
-                out.push_byte(' ')
-                out.push_str(bdev.redact.REDACTED_MARKER)
-                record_redacted_bounded(mut report, field_name)
-                idx = idx + 1u64
+                tok_idx = tok_idx + 1u64
+                emitted_redacted_tail = false
+            } else if !allow_vals {
+                if !emitted_redacted_tail {
+                    out.push_byte(' ')
+                    out.push_str(bdev.redact.REDACTED_MARKER)
+                    record_redacted_bounded(mut report, field_name)
+                    emitted_redacted_tail = true
+                }
+                tok_idx = tok_idx + 1u64
             } else {
                 out.push_byte(' ')
                 let scrubbed = sanitize_otlp_text(tok, field_name, eff, false, mut report)
                 out.push_str(scrubbed)
-                idx = idx + 1u64
+                tok_idx = tok_idx + 1u64
             }
         }
         return sanitize_otlp_text(out.into_str_lossy(), field_name, eff, false, mut report)
     }
 
-    if tokens.len() == 1u64 {
+    let .Some(sp1) = sp1_opt else {
         return sanitize_otlp_text(cmd_upper, field_name, eff, false, mut report)
     }
 
-    // Only preserve tokens[1] as a normalized key when the command grammar
+    let allow_vals = eff.allows_category_for_project(.RedisValue, project_id)
+
+    // Only preserve operand 1 as a normalized key when the command grammar
     // explicitly defines operand 1 as a Redis key (or target host for MIGRATE).
     // Commands with non-key first operands (ECHO, PING <msg>, EVAL, SCRIPT,
-    // PUBLISH, unknown commands) redact operands by default.
+    // PUBLISH, unknown commands) fail closed to `<CMD> [REDACTED]` immediately
+    // without tokenizing or allocating any operands.
     if cmd_upper != "MIGRATE" && !redis_first_operand_is_key(cmd_upper) {
-        if !eff.allows_category_for_project(.RedisValue, project_id) {
+        if !allow_vals {
             record_redacted_bounded(mut report, field_name)
             return "$cmd_upper [REDACTED]"
         }
         let out_nonkey = std.bytes.Bytes.new()
         out_nonkey.push_str(cmd_upper)
-        for idx in 1..tokens.len() {
+        let cur_pos = sp0.end
+        let tok_idx: u64 = 1u64
+        while true {
+            let .Some(sp) = next_ascii_ws_token(stmt, cur_pos) else { break }
+            if tok_idx >= MAX_REDIS_STREAM_TOKENS || out_nonkey.len() >= eff.max_field_bytes {
+                record_truncated_bounded(mut report, field_name)
+                break
+            }
+            cur_pos = sp.end
+            tok_idx = tok_idx + 1u64
+            let raw_tok = slice_token_bounded(stmt, sp, tok_cap)
             out_nonkey.push_byte(' ')
-            out_nonkey.push_str(sanitize_otlp_text(tokens[idx], field_name, eff, false, mut report))
+            out_nonkey.push_str(sanitize_otlp_text(raw_tok, field_name, eff, false, mut report))
         }
         return sanitize_otlp_text(out_nonkey.into_str_lossy(), field_name, eff, false, mut report)
     }
 
     // Second token is the target host for MIGRATE (strip userinfo) or the Redis key
     // for key-first commands (normalize key pattern unconditionally).
+    let tok1 = slice_token_bounded(stmt, sp1, tok_cap)
+    if sp1.end - sp1.start > tok_cap {
+        record_truncated_bounded(mut report, field_name)
+    }
     let out = std.bytes.Bytes.new()
     out.push_str(cmd_upper)
     out.push_byte(' ')
     if cmd_upper == "MIGRATE" {
-        let stripped = bdev.redact.strip_host_userinfo(tokens[1])
+        let stripped = bdev.redact.strip_host_userinfo(tok1)
         if stripped.redacted {
             record_redacted_bounded(mut report, field_name)
         }
         out.push_str(sanitize_otlp_text(stripped.text, field_name, eff, false, mut report))
     } else {
-        let norm_key = bdev.redact.normalize_redis_key_pattern(tokens[1])
+        let norm_key = bdev.redact.normalize_redis_key_pattern(tok1)
         if norm_key.report.has_redactions() {
             record_redacted_bounded(mut report, field_name)
         }
         out.push_str(norm_key.text)
     }
 
-    if tokens.len() > 2u64 {
-        if !eff.allows_category_for_project(.RedisValue, project_id) {
+    let sp2_opt = next_ascii_ws_token(stmt, sp1.end)
+    if sp2_opt.is_some() {
+        if !allow_vals {
+            // Default-deny: collapse all remaining operands immediately in O(1)
+            // without materializing or scanning the rest of the statement.
             out.push_byte(' ')
             out.push_str(bdev.redact.REDACTED_MARKER)
             record_redacted_bounded(mut report, field_name)
         } else {
-            let idx: u64 = 2u64
-            while idx < tokens.len() {
-                let tok = tokens[idx]
+            let cur_pos = sp1.end
+            let tok_idx: u64 = 2u64
+            while true {
+                let .Some(sp) = next_ascii_ws_token(stmt, cur_pos) else { break }
+                if tok_idx >= MAX_REDIS_STREAM_TOKENS || out.len() >= eff.max_field_bytes {
+                    record_truncated_bounded(mut report, field_name)
+                    break
+                }
+                let tok = slice_token_bounded(stmt, sp, tok_cap)
+                cur_pos = sp.end
                 // Even under scoped synthetic opt-in, inline AUTH / AUTH2 operands
                 // (e.g., MIGRATE ... AUTH pass / AUTH2 user pass) are unconditionally redacted.
                 if bdev.redact.eq_ascii_icase(tok, "AUTH") || bdev.redact.eq_ascii_icase(tok, "AUTH2") {
@@ -1500,28 +1612,36 @@ priv fn sanitize_redis_statement(
                     out.push_byte(' ')
                     out.push_str(bdev.redact.REDACTED_MARKER)
                     record_redacted_bounded(mut report, field_name)
-                    idx = idx + 1u64
+                    tok_idx = tok_idx + 1u64
                     let skipped: u64 = 0u64
-                    while idx < tokens.len() {
-                        if skipped >= min_skip && is_redis_post_auth_keyword(tokens[idx]) {
+                    while true {
+                        let .Some(next_sp) = next_ascii_ws_token(stmt, cur_pos) else { break }
+                        let next_tok = slice_token_bounded(stmt, next_sp, 16u64)
+                        if skipped >= min_skip && is_redis_post_auth_keyword(next_tok) {
                             break
                         }
-                        idx = idx + 1u64
+                        cur_pos = next_sp.end
                         skipped = skipped + 1u64
+                        tok_idx = tok_idx + 1u64
+                        if skipped >= MAX_REDIS_STREAM_TOKENS {
+                            record_truncated_bounded(mut report, field_name)
+                            cur_pos = stmt.len()
+                            break
+                        }
                     }
-                } else if cmd_upper == "MIGRATE" && idx == 3u64 && tok != "\"\"" {
+                } else if cmd_upper == "MIGRATE" && tok_idx == 3u64 && tok != "\"\"" {
                     let norm_mig_key = bdev.redact.normalize_redis_key_pattern(tok)
                     if norm_mig_key.report.has_redactions() {
                         record_redacted_bounded(mut report, field_name)
                     }
                     out.push_byte(' ')
                     out.push_str(norm_mig_key.text)
-                    idx = idx + 1u64
+                    tok_idx = tok_idx + 1u64
                 } else {
                     out.push_byte(' ')
                     let scrubbed = sanitize_otlp_text(tok, field_name, eff, false, mut report)
                     out.push_str(scrubbed)
-                    idx = idx + 1u64
+                    tok_idx = tok_idx + 1u64
                 }
             }
         }
@@ -1609,10 +1729,60 @@ priv fn has_sql_credential_keyword_or_ddl(sql: str) -> bool {
     false
 }
 
-/// Redacts double-quoted credential string literals (e.g., MySQL
-/// `IDENTIFIED BY "secret"` or `PASSWORD "secret"`) before `redact_sql_literal`
-/// handles single-quoted and dollar-quoted literals.
-priv fn redact_sql_double_quoted_after_cred(
+priv fn is_sql_no_value_keyword(tok: str) -> bool {
+    bdev.redact.eq_ascii_icase(tok, "null")
+        || bdev.redact.eq_ascii_icase(tok, "default")
+        || bdev.redact.eq_ascii_icase(tok, "expire")
+        || bdev.redact.eq_ascii_icase(tok, "none")
+        || bdev.redact.eq_ascii_icase(tok, "random")
+        || bdev.redact.eq_ascii_icase(tok, "current")
+        || bdev.redact.eq_ascii_icase(tok, "optional")
+        || bdev.redact.eq_ascii_icase(tok, "never")
+        || bdev.redact.eq_ascii_icase(tok, "history")
+        || bdev.redact.eq_ascii_icase(tok, "reuse")
+        || bdev.redact.eq_ascii_icase(tok, "require")
+        || bdev.redact.eq_ascii_icase(tok, "lock")
+        || bdev.redact.eq_ascii_icase(tok, "unlock")
+        || bdev.redact.eq_ascii_icase(tok, "interval")
+        || bdev.redact.eq_ascii_icase(tok, "valid")
+        || bdev.redact.eq_ascii_icase(tok, "until")
+        || bdev.redact.eq_ascii_icase(tok, "with")
+        || bdev.redact.eq_ascii_icase(tok, "from")
+        || bdev.redact.eq_ascii_icase(tok, "for")
+        || bdev.redact.eq_ascii_icase(tok, "to")
+        || bdev.redact.eq_ascii_icase(tok, "in")
+        || bdev.redact.eq_ascii_icase(tok, "on")
+        || bdev.redact.eq_ascii_icase(tok, "as")
+        || bdev.redact.eq_ascii_icase(tok, "set")
+        || bdev.redact.eq_ascii_icase(tok, "where")
+        || bdev.redact.eq_ascii_icase(tok, "and")
+        || bdev.redact.eq_ascii_icase(tok, "or")
+}
+
+priv fn is_sql_operand_delim(b: u8) -> bool {
+    is_ascii_ws_byte(b) || b == ',' || b == ';' || b == ')' || b == '('
+}
+
+priv fn is_sql_dollar_quote_start(sql: str, pos: u64) -> bool {
+    let n = sql.len()
+    if pos + 1u64 >= n || sql.byte(pos) != '$' {
+        return false
+    }
+    let j = pos + 1u64
+    if sql.byte(j) == '$' {
+        return true
+    }
+    while j < n && is_sql_word_byte(sql.byte(j)) {
+        j = j + 1u64
+    }
+    j < n && sql.byte(j) == '$'
+}
+
+/// Redacts double-quoted and unquoted credential operands (e.g.,
+/// `CREATE USER app IDENTIFIED BY hunter2`, `IDENTIFIED BY "secret"`,
+/// `ALTER ROLE app WITH PASSWORD hunter2`, `PRAGMA key = hunter2`) before
+/// `redact_sql_literal` replaces single-quoted and dollar-quoted literals.
+priv fn redact_sql_credential_operands(
     sql: str,
     field_name: str,
     mut report: bdev.redact.RedactionReport,
@@ -1621,6 +1791,8 @@ priv fn redact_sql_double_quoted_after_cred(
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
     let expect_cred_val = false
+    let saw_identified = false
+    let saw_key_ctx = false
 
     while i < n {
         let b = sql.byte(i)
@@ -1629,6 +1801,34 @@ priv fn redact_sql_double_quoted_after_cred(
             i = i + 1u64
             continue
         }
+        if b == ';' {
+            expect_cred_val = false
+            saw_identified = false
+            saw_key_ctx = false
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        // Single-quoted literal: copy through for redact_sql_literal to replace with `?`.
+        if b == '\'' {
+            let start = i
+            i = i + 1u64
+            while i < n {
+                let cb = sql.byte(i)
+                i = i + 1u64
+                if cb == '\'' {
+                    if i < n && sql.byte(i) == '\'' {
+                        i = i + 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            out.push_str_range(sql, start, i - start)
+            expect_cred_val = false
+            continue
+        }
+        // Double-quoted literal: redact when expected as a credential operand, else keep identifier.
         if b == '"' {
             let start = i
             i = i + 1u64
@@ -1654,6 +1854,49 @@ priv fn redact_sql_double_quoted_after_cred(
             }
             continue
         }
+        // When a credential operand is expected, redact any unquoted token (including
+        // passwords containing punctuation such as `hunter2` or `p@ss-word!`) unless it is
+        // a dollar-quoted literal (left for redact_sql_literal) or a no-value SQL keyword.
+        if expect_cred_val && !is_sql_operand_delim(b) {
+            if b == '$' && is_sql_dollar_quote_start(sql, i) {
+                expect_cred_val = false
+                out.push_byte(b)
+                i = i + 1u64
+                continue
+            }
+            if (b == 'E' || b == 'e' || b == 'N' || b == 'n' || b == 'X' || b == 'x' || b == 'B' || b == 'b')
+                && i + 1u64 < n
+                && sql.byte(i + 1u64) == '\''
+            {
+                expect_cred_val = false
+                out.push_byte(b)
+                i = i + 1u64
+                continue
+            }
+            let start = i
+            while i < n && !is_sql_operand_delim(sql.byte(i)) {
+                i = i + 1u64
+            }
+            let wbuf = std.bytes.Bytes.with_capacity(i - start)
+            wbuf.push_str_range(sql, start, i - start)
+            let tok = wbuf.into_str_lossy()
+            if is_sql_no_value_keyword(tok) {
+                out.push_str(tok)
+                if bdev.redact.eq_ascii_icase(tok, "random") {
+                    expect_cred_val = true
+                } else {
+                    expect_cred_val = false
+                }
+            } else if is_sql_unconditional_cred_word(tok) {
+                out.push_str(tok)
+                expect_cred_val = true
+            } else {
+                out.push_byte('?')
+                record_redacted_bounded(mut report, field_name)
+                expect_cred_val = false
+            }
+            continue
+        }
         if is_sql_word_byte(b) {
             let start = i
             while i < n && is_sql_word_byte(sql.byte(i)) {
@@ -1663,9 +1906,28 @@ priv fn redact_sql_double_quoted_after_cred(
             wbuf.push_str_range(sql, start, i - start)
             let tok = wbuf.into_str_lossy()
             out.push_str(tok)
-            expect_cred_val = is_sql_unconditional_cred_word(tok)
-                || bdev.redact.eq_ascii_icase(tok, "by")
-                || bdev.redact.eq_ascii_icase(tok, "key")
+
+            if bdev.redact.eq_ascii_icase(tok, "identified") {
+                saw_identified = true
+                expect_cred_val = false
+            } else if bdev.redact.eq_ascii_icase(tok, "by") && saw_identified {
+                expect_cred_val = true
+                saw_identified = false
+            } else if is_sql_unconditional_cred_word(tok) {
+                expect_cred_val = true
+            } else if bdev.redact.eq_ascii_icase(tok, "pragma")
+                || bdev.redact.eq_ascii_icase(tok, "attach")
+                || bdev.redact.eq_ascii_icase(tok, "master")
+                || bdev.redact.eq_ascii_icase(tok, "encryption")
+            {
+                saw_key_ctx = true
+                expect_cred_val = false
+            } else if bdev.redact.eq_ascii_icase(tok, "key") && saw_key_ctx {
+                expect_cred_val = true
+                saw_key_ctx = false
+            } else {
+                expect_cred_val = false
+            }
             continue
         }
         expect_cred_val = false
@@ -1788,28 +2050,6 @@ priv fn redis_first_operand_is_key(cmd_upper: str) -> bool {
         || cmd_upper == "GEOADD"
         || cmd_upper == "GEOPOS"
         || cmd_upper == "GEODIST"
-}
-
-priv fn split_ascii_ws_tokens(s: str) -> Vec<str> {
-    let n = s.len()
-    let out: Vec<str> = []
-    let i: u64 = 0
-    while i < n {
-        while i < n && is_ascii_ws_byte(s.byte(i)) {
-            i = i + 1u64
-        }
-        if i >= n {
-            break
-        }
-        let start = i
-        while i < n && !is_ascii_ws_byte(s.byte(i)) {
-            i = i + 1u64
-        }
-        let buf = std.bytes.Bytes.with_capacity(i - start)
-        buf.push_str_range(s, start, i - start)
-        out.push(buf.into_str_lossy())
-    }
-    out
 }
 
 priv fn is_ascii_ws_byte(b: u8) -> bool {
