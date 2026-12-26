@@ -1641,3 +1641,140 @@ test("instrumentedFetch preserves keepalive body-bearing Requests and verifies S
     await collector.close();
   }
 });
+
+test("redactUrl and wrapHttpHandler redact short lowercase/base32 capability tokens, and recordError redacts PostgreSQL CONTEXT/WHERE/LINE SQL", async () => {
+  const pathCanaries = [
+    "qmwzptlskavhxrneubjfcio", // 23-char lowercase base-26 token
+    "xkqzvmpwlrtnbshf", // 16-char lowercase token
+    "abekorunimopasdt", // 16-char vowel-bearing high-entropy lowercase token
+    "mfrggzdfmztwq2lk", // 16-char base32 token with single digit
+    "bvxkqzjwnpmt", // 12-char lowercase token
+    "qmwz-ptls-kavh-xrne", // hyphenated random capability token
+  ];
+
+  for (const tok of pathCanaries) {
+    assert.equal(
+      redactUrl(`/c/${tok}`, { allowRouteTemplateParams: false }).route,
+      "/c/[REDACTED]",
+      `must redact short lowercase/base32 capability token: ${tok}`,
+    );
+  }
+
+  // Real English multi-character static segments remain intact.
+  for (const safeRoute of [
+    "/api/conversations/42",
+    "/api/subscriptions",
+    "/api/notifications",
+    "/api/organizations",
+    "/api/configurations",
+    "/api/downstream",
+    "/api/healthchecks",
+    "/api/observability",
+    "/api/instrumentation",
+    "/api/sidebar",
+    "/healthz",
+    "/v1/traces",
+    "/_bdev/attest",
+  ]) {
+    assert.equal(
+      redactUrl(safeRoute, { allowRouteTemplateParams: false }).route,
+      safeRoute,
+      `clean static route must stay intact: ${safeRoute}`,
+    );
+  }
+
+  const sqlCanaries = [
+    "PRIVATE_ROW_VALUE_9f41",
+    "PRIVATE_COPY_CSV_CANARY",
+    "PRIVATE_WHERE_SQL_CANARY",
+    "PRIVATE_LINE_SQL_CANARY",
+    "PRIVATE_BARE_STMT_CANARY",
+    "PRIVATE_PARAM_BIND_CANARY",
+  ];
+
+  const collector = await startMockCollector();
+  const client = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    flushIntervalMs: 0,
+    gzip: false,
+  });
+
+  const app = await startHttpServer(
+    client.wrapHttpHandler((_req, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    }),
+  );
+
+  try {
+    // 1. End-to-end HTTP requests carrying short lowercase/base32 capability tokens.
+    for (const tok of pathCanaries) {
+      const r = await fetch(`${app.url}/c/${tok}`);
+      assert.equal(r.status, 200);
+      await r.text();
+    }
+
+    // 2. End-to-end PostgreSQL CONTEXT, WHERE, LINE, and bare SQL statement error redaction.
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        'duplicate key value violates unique constraint\n' +
+        'CONTEXT: SQL statement "INSERT INTO users (email) VALUES (\'PRIVATE_ROW_VALUE_9f41\')"\n' +
+        "PL/pgSQL function create_user(text) line 3 at SQL statement\n" +
+        "HINT: check email uniqueness",
+    });
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        'invalid input syntax\n' +
+        'CONTEXT: COPY users, line 42: "alice\\tPRIVATE_COPY_CSV_CANARY"\n' +
+        "unnamed portal parameter $1 = 'PRIVATE_PARAM_BIND_CANARY'",
+    });
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        'permission denied\n' +
+        'WHERE: SQL statement "UPDATE secrets SET val = \'PRIVATE_WHERE_SQL_CANARY\'"',
+    });
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        'syntax error at or near ")"\n' +
+        "LINE 1: INSERT INTO notes VALUES ('PRIVATE_LINE_SQL_CANARY', 42)",
+    });
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        'trigger failed: SQL statement "INSERT INTO audit VALUES (\'PRIVATE_BARE_STMT_CANARY\')"',
+    });
+
+    await client.flush(2000);
+    assert.ok(collector.batches.length >= 1);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const wireText = JSON.stringify(collector.batches);
+    for (const canary of [...pathCanaries, ...sqlCanaries]) {
+      assert.ok(
+        !wireText.includes(canary),
+        `collector batch leaked security canary: ${canary}`,
+      );
+    }
+
+    const errors = collector.allEvents().filter((e) => e.kind === "error.exception");
+    assert.equal(errors.length, 5);
+    assert.ok(errors[0].payload.message_redacted.includes("CONTEXT: [REDACTED]"));
+    assert.ok(errors[0].payload.message_redacted.includes("HINT: check email uniqueness"));
+    assert.ok(errors[1].payload.message_redacted.includes("CONTEXT: [REDACTED]"));
+    assert.ok(errors[2].payload.message_redacted.includes("WHERE: [REDACTED]"));
+    assert.ok(errors[3].payload.message_redacted.includes("LINE 1: INSERT INTO notes VALUES (?, ?)"));
+    assert.ok(errors[4].payload.message_redacted.includes('SQL statement "INSERT INTO audit VALUES (?)"'));
+
+    await client.shutdown(500);
+  } finally {
+    await app.close();
+    await collector.close();
+  }
+});

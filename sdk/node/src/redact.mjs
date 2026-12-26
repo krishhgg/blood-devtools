@@ -1292,6 +1292,117 @@ function hasSensitivePathKeywordInDecoded(decoded) {
   return false;
 }
 
+const TOP_ENGLISH_BIGRAMS = new Set([
+  "th", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "ti", "es", "or", "te", "of", "ed",
+  "is", "it", "al", "ar", "st", "to", "nt", "ng", "se", "ha", "as", "ou", "io", "le", "ve", "co",
+  "me", "de", "hi", "ri", "ro", "ic", "ne", "ea", "ra", "ce", "li", "ch", "ll", "be", "ma", "si",
+  "om", "ur", "ca", "el", "ta", "la", "ns", "di", "fo", "ho", "pe", "ec", "pr", "no", "ct", "us",
+  "ac", "ot", "il", "tr", "ly", "nc", "et", "ut", "ss", "so", "rs", "un", "lo", "wa", "ge", "ie",
+  "wh", "ee", "wi", "em", "ad", "ol", "rt", "po", "we", "na", "ul", "ni", "ts", "mo", "ow", "pa",
+  "im", "mi", "ai", "sh", "ir", "su", "id", "os", "iv", "ia", "am", "fi", "ci", "vi", "pl", "ig",
+  "tu", "ev", "ld", "ry", "mp", "fe", "bl", "ab", "gh", "ty", "op", "wo", "sa", "ay", "ex", "ke",
+  "fr", "oo", "av", "ag", "if", "ap", "gr", "od", "bo", "sp", "rd", "do", "uc", "bu", "ei", "ov",
+  "by", "rm", "ep", "tt", "oc", "fa", "ef", "cu", "rn", "sc", "gi", "da", "cr", "cl", "du", "ga",
+  "qu", "ue", "ck", "sk", "rk", "nk", "lk", "ok", "up", "ip", "bi", "ob", "ba", "go", "gu", "nu",
+  "mu", "lu", "ru", "pu", "my", "cy", "ny", "py", "sy", "br", "dr", "fl", "gl", "sl", "sn", "sm",
+  "mm", "nn", "pp", "dd", "ff", "gg", "cc", "bs", "ds", "gs", "ks", "ls", "ms", "ps", "mb", "rb",
+  "lb", "pt", "ft", "lt", "wn", "aw", "ew", "sw", "tw", "iz", "ze", "ax", "ox", "ix", "ph", "ql",
+  "wl", "kn", "gn", "wr", "xp", "xt", "xy", "yt", "ys", "yn", "yc", "ym", "yp", "yr",
+]);
+
+function isHighEntropyAlphaToken(s) {
+  const len = s.length;
+  if (len < 10) {
+    return false;
+  }
+  const lower = s.toLowerCase();
+  if (!/^[a-z]+$/.test(lower)) {
+    return false;
+  }
+
+  const freq = new Uint8Array(26);
+  let vowels = 0;
+  let curCons = 0;
+  let maxCons = 0;
+  for (let i = 0; i < len; i += 1) {
+    const idx = lower.charCodeAt(i) - 97;
+    freq[idx] += 1;
+    if (idx === 0 || idx === 4 || idx === 8 || idx === 14 || idx === 20 || idx === 24) {
+      vowels += 1;
+      curCons = 0;
+    } else {
+      curCons += 1;
+      if (curCons > maxCons) {
+        maxCons = curCons;
+      }
+    }
+  }
+
+  let h = 0;
+  for (let i = 0; i < 26; i += 1) {
+    if (freq[i] > 0) {
+      const p = freq[i] / len;
+      h -= p * Math.log2(p);
+    }
+  }
+  const totalBits = h * len;
+
+  let bigramHits = 0;
+  for (let i = 0; i < len - 1; i += 1) {
+    if (TOP_ENGLISH_BIGRAMS.has(lower.slice(i, i + 2))) {
+      bigramHits += 1;
+    }
+  }
+  const bigramRate = bigramHits / (len - 1);
+
+  if (maxCons >= 6 || vowels / len < 0.12) {
+    return true;
+  }
+  if (bigramRate < 0.65) {
+    return true;
+  }
+  if (len >= 12 && h >= 3.45) {
+    return true;
+  }
+  if (len >= 14 && totalBits >= 50) {
+    return true;
+  }
+  if (len >= 22) {
+    return true;
+  }
+  return false;
+}
+
+function isOpaqueAlnumEntropyToken(s) {
+  const len = s.length;
+  if (len < 12) {
+    return false;
+  }
+  const lower = s.toLowerCase();
+  const counts = new Map();
+  let lettersOnly = "";
+  for (let i = 0; i < len; i += 1) {
+    const ch = lower[i];
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+    const code = lower.charCodeAt(i);
+    if (code >= 97 && code <= 122) {
+      lettersOnly += ch;
+    }
+  }
+  let h = 0;
+  for (const c of counts.values()) {
+    const p = c / len;
+    h -= p * Math.log2(p);
+  }
+  if (h >= 3.45 || h * len >= 48) {
+    return true;
+  }
+  if (lettersOnly.length >= 10 && isHighEntropyAlphaToken(lettersOnly)) {
+    return true;
+  }
+  return false;
+}
+
 function isOpaqueTokenString(s) {
   const len = s.length;
   if (len === 0) {
@@ -1381,13 +1492,26 @@ function isOpaqueTokenString(s) {
     if (len >= 8 && digits >= 3 && digitTransitions >= 4) {
       return true;
     }
+    if (!hasSep && isOpaqueAlnumEntropyToken(s)) {
+      return true;
+    }
   }
   if (upper > 0 && lower > 0) {
     if (len >= 16 && upper >= 4 && lower >= 4 && caseTransitions >= 5) {
       return true;
     }
+    if (!hasSep) {
+      for (const word of splitPathKeywordTokens(s)) {
+        if (word.length >= 10 && isHighEntropyAlphaToken(word)) {
+          return true;
+        }
+      }
+    }
   }
   if (upper >= 16 && lower === 0) {
+    return true;
+  }
+  if (!hasSep && digits === 0 && (lower === len || upper === len) && isHighEntropyAlphaToken(s)) {
     return true;
   }
 
@@ -1453,10 +1577,18 @@ function isOpaquePathSegment(rawSeg, options = {}) {
   }
 
   if (decoded.includes("-") || decoded.includes("_")) {
-    for (const sub of decoded.split(/[-_]/)) {
+    const subs = decoded.split(/[-_]/);
+    let vowelFreeLongParts = 0;
+    for (const sub of subs) {
       if (sub.length > 0 && isOpaqueTokenString(sub)) {
         return { opaque: true, decoded };
       }
+      if (sub.length >= 4 && /^[a-zA-Z]+$/.test(sub) && !/[aeiouyAEIOUY]/.test(sub)) {
+        vowelFreeLongParts += 1;
+      }
+    }
+    if (vowelFreeLongParts >= 2) {
+      return { opaque: true, decoded };
     }
   }
 
@@ -2012,7 +2144,46 @@ const PG_NON_DETAIL_SECTIONS = [
   "sqlstate:",
 ];
 
+const PG_NON_CONTEXT_SECTIONS = [
+  "detail:",
+  "hint:",
+  "statement:",
+  "query:",
+  "where:",
+  "location:",
+  "sqlstate:",
+];
+
+const PG_NON_WHERE_SECTIONS = [
+  "detail:",
+  "hint:",
+  "context:",
+  "statement:",
+  "query:",
+  "location:",
+  "sqlstate:",
+];
+
 const PG_ALL_SECTIONS = ["detail:", ...PG_NON_DETAIL_SECTIONS];
+
+function matchPgLinePrefixEnd(raw, start) {
+  if (!matchesIcaseAt(raw, start, "line ")) {
+    return -1;
+  }
+  let p = start + 5;
+  const n = raw.length;
+  while (p < n && isHorizWs(raw.charCodeAt(p))) {
+    p += 1;
+  }
+  const digitStart = p;
+  while (p < n && isAsciiDigit(raw.charCodeAt(p))) {
+    p += 1;
+  }
+  if (p === digitStart || p >= n || raw.charCodeAt(p) !== 58) {
+    return -1;
+  }
+  return p + 1;
+}
 
 function startsPgSectionAtLineStart(raw, pos, prefixes) {
   for (const prefix of prefixes) {
@@ -2054,11 +2225,35 @@ function stripPostgresDetailAndStatement(raw) {
   while (i < n) {
     const atBoundary = i === 0 || isPgClauseBoundary(raw.charCodeAt(i - 1));
     if (atBoundary && matchesIcaseAt(raw, i, "detail:")) {
+      const clauseEnd = scanPgMultilineClauseEnd(raw, i + 7, PG_NON_DETAIL_SECTIONS);
+      const already = raw.slice(i + 7, clauseEnd).trim() === REDACTED_MARKER;
       out += `DETAIL: ${REDACTED_MARKER}`;
-      strippedDetail = true;
-      // Fail closed across continuation lines until a recognized top-level
-      // PostgreSQL diagnostic section starts at column 0, or end of string.
-      i = scanPgMultilineClauseEnd(raw, i + 7, PG_NON_DETAIL_SECTIONS);
+      if (!already) {
+        strippedDetail = true;
+      }
+      i = clauseEnd;
+      continue;
+    }
+
+    if (atBoundary && matchesIcaseAt(raw, i, "context:")) {
+      const clauseEnd = scanPgMultilineClauseEnd(raw, i + 8, PG_NON_CONTEXT_SECTIONS);
+      const already = raw.slice(i + 8, clauseEnd).trim() === REDACTED_MARKER;
+      out += `CONTEXT: ${REDACTED_MARKER}`;
+      if (!already) {
+        strippedDetail = true;
+      }
+      i = clauseEnd;
+      continue;
+    }
+
+    if (atBoundary && matchesIcaseAt(raw, i, "where:")) {
+      const clauseEnd = scanPgMultilineClauseEnd(raw, i + 6, PG_NON_WHERE_SECTIONS);
+      const already = raw.slice(i + 6, clauseEnd).trim() === REDACTED_MARKER;
+      out += `WHERE: ${REDACTED_MARKER}`;
+      if (!already) {
+        strippedDetail = true;
+      }
+      i = clauseEnd;
       continue;
     }
 
@@ -2092,6 +2287,55 @@ function stripPostgresDetailAndStatement(raw) {
       }
       i = clauseEnd;
       continue;
+    }
+
+    if (atBoundary) {
+      const linePrefixEnd = matchPgLinePrefixEnd(raw, i);
+      if (linePrefixEnd !== -1) {
+        out += `${raw.slice(i, linePrefixEnd)} `;
+        let scan = linePrefixEnd;
+        while (scan < n && isHorizWs(raw.charCodeAt(scan))) {
+          scan += 1;
+        }
+        const clauseEnd = scanPgMultilineClauseEnd(raw, scan, PG_ALL_SECTIONS);
+        const redStmt = redactSqlLiteral(raw.slice(scan, clauseEnd));
+        out += redStmt.text;
+        if (redStmt.redacted) {
+          redactedStatement = true;
+        }
+        i = clauseEnd;
+        continue;
+      }
+
+      // Also redact bare PostgreSQL `SQL statement "..."` diagnostic clauses
+      // (such as node-postgres `err.where` formatted without a `CONTEXT:` prefix).
+      if (matchesIcaseAt(raw, i, 'sql statement "')) {
+        const innerStart = i + 15;
+        let scan = innerStart;
+        while (scan < n) {
+          const ch = raw.charCodeAt(scan);
+          if (ch === 34) {
+            if (scan + 1 < n && raw.charCodeAt(scan + 1) === 34) {
+              scan += 2;
+              continue;
+            }
+            break;
+          }
+          scan += 1;
+        }
+        const innerSql = raw.slice(innerStart, scan);
+        const redStmt = redactSqlLiteral(innerSql);
+        out += `${raw.slice(i, innerStart)}${redStmt.text}`;
+        if (scan < n && raw.charCodeAt(scan) === 34) {
+          out += '"';
+          scan += 1;
+        }
+        if (redStmt.redacted) {
+          redactedStatement = true;
+        }
+        i = scan;
+        continue;
+      }
     }
 
     out += raw[i];
