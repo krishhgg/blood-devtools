@@ -376,14 +376,27 @@ function isUsernameStop(code) {
 }
 
 function matchesIcaseAt(str, at, needle) {
-  if (at + needle.length > str.length) {
+  const len = needle.length;
+  if (at + len > str.length) {
     return false;
   }
-  return str.slice(at, at + needle.length).toLowerCase() === needle;
+  for (let j = 0; j < len; j += 1) {
+    let c = str.charCodeAt(at + j);
+    if (c >= 65 && c <= 90) {
+      c += 32;
+    }
+    if (c !== needle.charCodeAt(j)) {
+      return false;
+    }
+  }
+  return true;
 }
 
-function matchPemPrivateKeyEnd(s, at) {
+function matchPemPrivateKeyEnd(s, at, pemState) {
   if (!matchesIcaseAt(s, at, "-----begin ")) {
+    return -1;
+  }
+  if (pemState && at < pemState.noHeaderBefore) {
     return -1;
   }
   const n = s.length;
@@ -402,11 +415,14 @@ function matchPemPrivateKeyEnd(s, at) {
     headerEnd += 1;
   }
   if (!foundPk) {
+    if (pemState && headerEnd > pemState.noHeaderBefore) {
+      pemState.noHeaderBefore = headerEnd;
+    }
     return -1;
   }
   let pos = headerEnd;
   while (pos < n) {
-    if (matchesIcaseAt(s, pos, "-----end ")) {
+    if (s.charCodeAt(pos) === 45 && matchesIcaseAt(s, pos, "-----end ")) {
       let scan = pos + 9;
       while (scan < n) {
         if (matchesIcaseAt(s, scan, "private key-----")) {
@@ -416,8 +432,13 @@ function matchPemPrivateKeyEnd(s, at) {
         if (ch === 10 || ch === 13) {
           break;
         }
+        if (ch === 45 && matchesIcaseAt(s, scan, "-----end ")) {
+          break;
+        }
         scan += 1;
       }
+      pos = scan;
+      continue;
     }
     pos += 1;
   }
@@ -488,6 +509,7 @@ function matchAuthSchemeLen(s, at) {
 export function scrubInlineSecrets(input) {
   const s = typeof input === "string" ? input : String(input ?? "");
   const n = s.length;
+  const pemState = { noHeaderBefore: -1 };
   let out = "";
   let redacted = false;
   let i = 0;
@@ -495,9 +517,9 @@ export function scrubInlineSecrets(input) {
   while (i < n) {
     const code = s.charCodeAt(i);
 
-    // 1. PEM private keys.
+    // 1. PEM private keys (single-pass O(n) with cached non-match line boundary).
     if (code === 45) {
-      const pemEnd = matchPemPrivateKeyEnd(s, i);
+      const pemEnd = matchPemPrivateKeyEnd(s, i, pemState);
       if (pemEnd !== -1) {
         out += REDACTED_PRIVATE_KEY;
         redacted = true;
@@ -667,7 +689,7 @@ export function scrubInlineSecrets(input) {
                   }
 
                   if (firstV === 45) {
-                    const pemEnd = matchPemPrivateKeyEnd(s, valStart);
+                    const pemEnd = matchPemPrivateKeyEnd(s, valStart, pemState);
                     if (pemEnd !== -1) {
                       out += s.slice(i, valStart) + REDACTED_PRIVATE_KEY;
                       redacted = true;
@@ -1285,7 +1307,7 @@ function ansiSqlQuotesBalancedFrom(sql, start) {
   return true;
 }
 
-function scanStandardSqlLiteralFailClosed(sql, quotePos) {
+function scanStandardSqlLiteralFailClosed(sql, quotePos, sqlState) {
   const n = sql.length;
   const endAnsi = findClosedSingleQuote(sql, quotePos, false);
   if (endAnsi === -1 || endAnsi >= n) {
@@ -1298,8 +1320,17 @@ function scanStandardSqlLiteralFailClosed(sql, quotePos) {
     p -= 1;
   }
   if ((bsCount & 1) === 1) {
-    if (!isValidPostSqlLiteralChar(sql.charCodeAt(endAnsi)) || !ansiSqlQuotesBalancedFrom(sql, endAnsi)) {
+    if (!isValidPostSqlLiteralChar(sql.charCodeAt(endAnsi))) {
       return n;
+    }
+    if (sqlState && endAnsi >= sqlState.verifiedBalancedFrom) {
+      return endAnsi;
+    }
+    if (!ansiSqlQuotesBalancedFrom(sql, endAnsi)) {
+      return n;
+    }
+    if (sqlState) {
+      sqlState.verifiedBalancedFrom = endAnsi;
     }
   }
   return endAnsi;
@@ -1346,6 +1377,7 @@ function scanSqlNumber(sql, start) {
 export function redactSqlLiteral(sql) {
   const s = typeof sql === "string" ? sql : String(sql ?? "");
   const n = s.length;
+  const sqlState = { verifiedBalancedFrom: Infinity };
   let out = "";
   let redacted = false;
   let i = 0;
@@ -1411,7 +1443,7 @@ export function redactSqlLiteral(sql) {
     }
 
     if (b === 39) {
-      const endLit = scanStandardSqlLiteralFailClosed(s, i);
+      const endLit = scanStandardSqlLiteralFailClosed(s, i, sqlState);
       out += "?";
       redacted = true;
       i = endLit;

@@ -4,6 +4,7 @@ import {
   ALL_BDEV_HEADER_NAMES,
   CANONICAL_BDEV_HEADERS,
   REDACTED_MALFORMED_URL,
+  REDACTED_PRIVATE_KEY,
   createDevToolsClient,
   isAllowedLocalTarget,
   normalizeAllowedForwardHosts,
@@ -11,6 +12,7 @@ import {
   parseRetryAfterMs,
   redactSqlLiteral,
   redactUrl,
+  scrubInlineSecrets,
   validateCollectorUrl,
 } from "../src/index.mjs";
 import {
@@ -748,6 +750,81 @@ test("instrumentedFetch preserves Request body/duplex semantics, Request.signal 
     await fullClient.shutdown(500);
   } finally {
     await server.close();
+    await collector.close();
+  }
+});
+
+test("PEM and SQL scanners run in linear O(n) time against adversarial 15KB User-Agent and SQL inputs", async () => {
+  // 1. Direct scanner timing on 15,000+ byte adversarial inputs.
+  const falseBeginUa = "-----BEGIN ".repeat(1400); // 15,400 bytes
+  const t0 = performance.now();
+  const resFalseBegin = scrubInlineSecrets(falseBeginUa);
+  const falseBeginMs = performance.now() - t0;
+  assert.equal(resFalseBegin.redacted, false);
+  assert.equal(resFalseBegin.text, falseBeginUa);
+  assert.ok(falseBeginMs < 50, `false PEM marker scan must be O(n) (took ${falseBeginMs.toFixed(1)}ms)`);
+
+  // Adversarial repeated -----END markers after a genuine BEGIN PRIVATE KEY header.
+  const falseEndPem = `-----BEGIN RSA PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n${"-----END ".repeat(1600)}`;
+  const t1 = performance.now();
+  const resFalseEnd = scrubInlineSecrets(falseEndPem);
+  const falseEndMs = performance.now() - t1;
+  assert.equal(resFalseEnd.redacted, true);
+  assert.equal(resFalseEnd.text, REDACTED_PRIVATE_KEY);
+  assert.ok(!resFalseEnd.text.includes("SECRET_KEY_MATERIAL"));
+  assert.ok(falseEndMs < 50, `false PEM END marker scan must be O(n) (took ${falseEndMs.toFixed(1)}ms)`);
+
+  // Genuine PEM still redacts cleanly with surrounding text preserved.
+  const validPem =
+    "before -----BEGIN EC PRIVATE KEY-----\nMIGH_SECRET_KEY\n-----END EC PRIVATE KEY----- after";
+  const resValidPem = scrubInlineSecrets(validPem);
+  assert.equal(resValidPem.redacted, true);
+  assert.equal(resValidPem.text, `before ${REDACTED_PRIVATE_KEY} after`);
+
+  // Adversarial SQL with thousands of balanced trailing-backslash single-quoted literals.
+  const adversarialSql = `SELECT ${"'\\\\',".repeat(2500)} 'end'`;
+  const t2 = performance.now();
+  const resSql = redactSqlLiteral(adversarialSql);
+  const sqlMs = performance.now() - t2;
+  assert.equal(resSql.redacted, true);
+  assert.ok(!resSql.text.includes("'end'"));
+  assert.ok(sqlMs < 50, `adversarial SQL literal scan must be O(n) (took ${sqlMs.toFixed(1)}ms)`);
+
+  // 2. End-to-end wrapHttpHandler test with a 15,000-byte false-BEGIN User-Agent header.
+  const collector = await startMockCollector();
+  const client = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    flushIntervalMs: 0,
+  });
+  const app = await startHttpServer(
+    client.wrapHttpHandler((_req, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    }),
+  );
+
+  try {
+    const reqStart = performance.now();
+    const res = await fetch(`${app.url}/pem-dos-check`, {
+      headers: {
+        "user-agent": falseBeginUa,
+      },
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const reqElapsedMs = performance.now() - reqStart;
+    assert.ok(
+      reqElapsedMs < 200,
+      `wrapped HTTP request with 15KB false-BEGIN User-Agent must stay fast (took ${reqElapsedMs.toFixed(1)}ms)`,
+    );
+
+    await client.flush(2000);
+    assert.equal(collector.batches.length, 1);
+    assertValidBatch(collector.batches[0]);
+    await client.shutdown(500);
+  } finally {
+    await app.close();
     await collector.close();
   }
 });
