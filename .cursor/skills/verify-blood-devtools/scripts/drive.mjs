@@ -629,13 +629,43 @@ async function driveIngestAndAttribution(state, evidenceDir) {
         body: payload,
       });
       assert.equal(res.status, 200, `OTLP ${tc.endpoint} (${tc.file}, gzip=${tc.gzip}) failed: ${res.body}`);
-      otlpResults.push({
-        endpoint: tc.endpoint,
-        fixture: tc.file,
-        gzip: tc.gzip,
-        status: res.status,
-        body: JSON.parse(res.body),
-      });
+      const respContentType = String(res.headers["content-type"] ?? "").toLowerCase();
+      if (tc.contentType === "application/x-protobuf") {
+        assert.equal(
+          respContentType,
+          "application/x-protobuf",
+          `OTLP Protobuf ${tc.endpoint} must reply with application/x-protobuf (got ${respContentType})`,
+        );
+        assert.equal(
+          res.rawBody.byteLength,
+          0,
+          `OTLP Protobuf full-success ${tc.endpoint} must return empty Export*ServiceResponse bytes (got ${res.rawBody.byteLength})`,
+        );
+        otlpResults.push({
+          endpoint: tc.endpoint,
+          fixture: tc.file,
+          gzip: tc.gzip,
+          status: res.status,
+          response_content_type: respContentType,
+          response_bytes: res.rawBody.byteLength,
+        });
+      } else {
+        assert.equal(
+          respContentType,
+          "application/json",
+          `OTLP JSON ${tc.endpoint} must reply with application/json (got ${respContentType})`,
+        );
+        const parsedAck = JSON.parse(res.body);
+        assert.equal(parsedAck.ok, true);
+        otlpResults.push({
+          endpoint: tc.endpoint,
+          fixture: tc.file,
+          gzip: tc.gzip,
+          status: res.status,
+          response_content_type: respContentType,
+          body: parsedAck,
+        });
+      }
     }
 
     const statusAfterOtlp = (

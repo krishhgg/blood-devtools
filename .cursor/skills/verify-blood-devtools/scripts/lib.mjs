@@ -207,10 +207,12 @@ export function httpRequest(urlStr, { method = "GET", headers = {}, body = null,
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
+          const rawBody = Buffer.concat(chunks);
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
+            body: rawBody.toString("utf8"),
+            rawBody,
           });
         });
       },
