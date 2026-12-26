@@ -1036,8 +1036,386 @@ export function sanitizeHost(rawHost) {
   return capped.length > 0 ? capped : null;
 }
 
+const SENSITIVE_PATH_KEYWORDS = new Set([
+  "reset",
+  "resetpassword",
+  "passwordreset",
+  "verify",
+  "verification",
+  "verifyemail",
+  "emailverify",
+  "token",
+  "tokens",
+  "accesstoken",
+  "refreshtoken",
+  "authtoken",
+  "magic",
+  "magiclink",
+  "invite",
+  "invites",
+  "invitation",
+  "confirm",
+  "confirmation",
+  "activate",
+  "activation",
+  "session",
+  "sessions",
+  "sessionid",
+  "sess",
+  "auth",
+  "oauth",
+  "oauth2",
+  "sso",
+  "saml",
+  "oidc",
+  "callback",
+  "login",
+  "signin",
+  "secret",
+  "secrets",
+  "clientsecret",
+  "key",
+  "keys",
+  "apikey",
+  "password",
+  "passwd",
+  "pwd",
+  "passcode",
+  "passphrase",
+  "otp",
+  "totp",
+  "mfa",
+  "2fa",
+  "signed",
+  "presigned",
+  "signedurl",
+  "presignedurl",
+  "signature",
+  "sig",
+  "hmac",
+  "share",
+  "shared",
+  "sharing",
+  "webhook",
+  "webhooks",
+  "unsubscribe",
+  "recover",
+  "recovery",
+  "redeem",
+  "claim",
+  "credential",
+  "credentials",
+  "bearer",
+  "jwt",
+  "cookie",
+  "csrf",
+  "xsrf",
+  "nonce",
+  "ticket",
+  "grant",
+]);
+
+const PREFIXED_PATH_TOKEN_RE =
+  /^(?:tok|tkn|sec|key|sig|sess|auth|whsec|pwd|otp|rst|ver|inv|mag)_[A-Za-z0-9._-]{4,}$/i;
+
+const ROUTE_TEMPLATE_PARAM_RE =
+  /^(?::[A-Za-z_][A-Za-z0-9_]{0,31}|\{[A-Za-z_][A-Za-z0-9_]{0,31}\}|\[(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]{0,31}\]|\*)$/;
+
+const UUID_PATH_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+const ULID_PATH_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+
+function splitPathKeywordTokens(seg) {
+  const words = [];
+  let cur = "";
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg.charCodeAt(i);
+    if (ch === 45 || ch === 95 || ch === 46) {
+      if (cur.length > 0) {
+        words.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    const isUpper = ch >= 65 && ch <= 90;
+    if (isUpper && cur.length > 0) {
+      const prev = seg.charCodeAt(i - 1);
+      const prevIsLowerOrDigit =
+        (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+      const next = i + 1 < seg.length ? seg.charCodeAt(i + 1) : 0;
+      const nextIsLower = next >= 97 && next <= 122;
+      if (prevIsLowerOrDigit || (prev >= 65 && prev <= 90 && nextIsLower)) {
+        words.push(cur);
+        cur = "";
+      }
+    }
+    cur += isUpper ? String.fromCharCode(ch + 32) : seg[i];
+  }
+  if (cur.length > 0) {
+    words.push(cur);
+  }
+  return words;
+}
+
+function isSensitivePathKeywordSegment(decodedSeg) {
+  if (!decodedSeg || decodedSeg.length > 128) {
+    return false;
+  }
+  const words = splitPathKeywordTokens(decodedSeg);
+  for (const w of words) {
+    if (SENSITIVE_PATH_KEYWORDS.has(w)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSensitivePathKeywordInDecoded(decoded) {
+  if (!decoded || decoded.length > 128) {
+    return false;
+  }
+  for (const part of decoded.split(/[\\/]/)) {
+    if (part.length > 0 && isSensitivePathKeywordSegment(part)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isOpaqueTokenString(s) {
+  const len = s.length;
+  if (len === 0) {
+    return false;
+  }
+
+  // Pure numeric segments: keep small numeric IDs (up to 10 digits) and redact longer tokens.
+  if (/^[0-9]+$/.test(s)) {
+    return len >= 11;
+  }
+
+  if (UUID_PATH_RE.test(s) || ULID_PATH_RE.test(s) || PREFIXED_PATH_TOKEN_RE.test(s)) {
+    return true;
+  }
+
+  if (scrubInlineSecrets(s).redacted) {
+    return true;
+  }
+
+  // Hex token detection (16+ hex chars, or 12+ mixed hex digits+letters).
+  const compact = s.replace(/[-_]/g, "");
+  if (/^[0-9a-fA-F]+$/.test(compact)) {
+    if (compact.length >= 16) {
+      return true;
+    }
+    if (compact.length >= 12 && /[0-9]/.test(compact) && /[a-fA-F]/.test(compact)) {
+      return true;
+    }
+  }
+
+  const hasSep = s.includes("-") || s.includes("_");
+  if (!hasSep && len >= 24) {
+    return true;
+  }
+  if (hasSep && len >= 40) {
+    return true;
+  }
+
+  let lower = 0;
+  let upper = 0;
+  let digits = 0;
+  let caseTransitions = 0;
+  let digitTransitions = 0;
+  let prevClass = 0; // 0=other, 1=lower, 2=upper, 3=digit
+
+  for (let i = 0; i < len; i += 1) {
+    const c = s.charCodeAt(i);
+    let curClass = 0;
+    if (c >= 97 && c <= 122) {
+      lower += 1;
+      curClass = 1;
+    } else if (c >= 65 && c <= 90) {
+      upper += 1;
+      curClass = 2;
+    } else if (c >= 48 && c <= 57) {
+      digits += 1;
+      curClass = 3;
+    }
+
+    if (prevClass !== 0 && curClass !== 0) {
+      if ((prevClass === 1 && curClass === 2) || (prevClass === 2 && curClass === 1)) {
+        caseTransitions += 1;
+      }
+      if (
+        (prevClass === 3 && (curClass === 1 || curClass === 2)) ||
+        ((prevClass === 1 || prevClass === 2) && curClass === 3)
+      ) {
+        digitTransitions += 1;
+      }
+    }
+    prevClass = curClass;
+  }
+
+  const letters = lower + upper;
+  if (upper > 0 && lower > 0 && digits > 0) {
+    if (len >= 12 || (digits >= 2 && len >= 8)) {
+      return true;
+    }
+  }
+  if (letters > 0 && digits > 0) {
+    if (len >= 16 && digits >= 2) {
+      return true;
+    }
+    if (len >= 12 && digits >= 3 && digitTransitions >= 2) {
+      return true;
+    }
+    if (len >= 8 && digits >= 3 && digitTransitions >= 4) {
+      return true;
+    }
+  }
+  if (upper > 0 && lower > 0) {
+    if (len >= 16 && upper >= 4 && lower >= 4 && caseTransitions >= 5) {
+      return true;
+    }
+  }
+  if (upper >= 16 && lower === 0) {
+    return true;
+  }
+
+  return false;
+}
+
+function isOpaquePathSegment(rawSeg, options = {}) {
+  const allowRouteTemplateParams = options.allowRouteTemplateParams !== false;
+  if (rawSeg.length === 0) {
+    return { opaque: false, decoded: "" };
+  }
+  if (
+    rawSeg === REDACTED_MARKER ||
+    rawSeg === "<redacted>" ||
+    rawSeg === "<id>" ||
+    rawSeg === "<uuid>" ||
+    rawSeg === "<ip>"
+  ) {
+    return { opaque: false, decoded: rawSeg };
+  }
+  if (allowRouteTemplateParams && ROUTE_TEMPLATE_PARAM_RE.test(rawSeg)) {
+    return { opaque: false, decoded: rawSeg };
+  }
+  // Fail closed in O(1) on abnormally long path segments.
+  if (rawSeg.length > 128) {
+    return { opaque: true, decoded: rawSeg };
+  }
+
+  let decoded = rawSeg;
+  if (rawSeg.includes("%")) {
+    try {
+      decoded = decodeURIComponent(rawSeg);
+    } catch {
+      return { opaque: true, decoded: rawSeg };
+    }
+    for (let i = 0; i < decoded.length; i += 1) {
+      const b = decoded.charCodeAt(i);
+      if (b <= 0x20 || b === 0x7f || b === 47 || b === 92 || b === 63 || b === 35) {
+        return { opaque: true, decoded, hadEncodedSep: true };
+      }
+    }
+  }
+
+  // Matrix params (`;`, `=`), emails (`@`), base64 padding/chars (`+`, `=`),
+  // untrusted `:param` (when not allowed above), and other non-route symbols fail closed.
+  if (/[^A-Za-z0-9._-]/.test(decoded)) {
+    return { opaque: true, decoded };
+  }
+
+  if (isOpaqueTokenString(decoded)) {
+    return { opaque: true, decoded };
+  }
+  if (decoded !== rawSeg && isOpaqueTokenString(rawSeg)) {
+    return { opaque: true, decoded };
+  }
+
+  if (decoded.includes(".")) {
+    for (const dotPart of decoded.split(".")) {
+      if (dotPart.length > 0 && isOpaqueTokenString(dotPart)) {
+        return { opaque: true, decoded };
+      }
+    }
+  }
+
+  if (decoded.includes("-") || decoded.includes("_")) {
+    for (const sub of decoded.split(/[-_]/)) {
+      if (sub.length > 0 && isOpaqueTokenString(sub)) {
+        return { opaque: true, decoded };
+      }
+    }
+  }
+
+  return { opaque: false, decoded };
+}
+
+function redactUrlPath(rawPath, options = {}) {
+  const allowRouteTemplateParams = options.allowRouteTemplateParams !== false;
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    return { path: rawPath ?? "", redacted: false };
+  }
+
+  const segments = rawPath.split("/");
+  const out = new Array(segments.length);
+  let redactFollowing = false;
+  let redacted = false;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.length === 0) {
+      out[i] = "";
+      continue;
+    }
+
+    if (
+      seg === REDACTED_MARKER ||
+      seg === "<redacted>" ||
+      seg === "<id>" ||
+      seg === "<uuid>" ||
+      seg === "<ip>"
+    ) {
+      out[i] = seg;
+      continue;
+    }
+
+    if (allowRouteTemplateParams && ROUTE_TEMPLATE_PARAM_RE.test(seg)) {
+      out[i] = seg;
+      continue;
+    }
+
+    if (redactFollowing) {
+      out[i] = REDACTED_MARKER;
+      redacted = true;
+      continue;
+    }
+
+    const check = isOpaquePathSegment(seg, { allowRouteTemplateParams });
+    if (check.opaque) {
+      out[i] = REDACTED_MARKER;
+      redacted = true;
+      if (check.hadEncodedSep && hasSensitivePathKeywordInDecoded(check.decoded)) {
+        redactFollowing = true;
+      }
+      continue;
+    }
+
+    out[i] = seg;
+    if (isSensitivePathKeywordSegment(check.decoded)) {
+      redactFollowing = true;
+    }
+  }
+
+  return { path: out.join("/"), redacted };
+}
+
 export function redactUrl(rawUrl, options = {}) {
   const maxFieldBytes = options.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES;
+  const allowRouteTemplateParams = options.allowRouteTemplateParams !== false;
   if (typeof rawUrl !== "string" || rawUrl.length === 0 || hasDisallowedUrlBytes(rawUrl)) {
     return {
       url: REDACTED_MALFORMED_URL,
@@ -1046,6 +1424,7 @@ export function redactUrl(rawUrl, options = {}) {
       hadUserinfo: false,
       hadQuery: false,
       hadFragment: false,
+      hadPathRedaction: true,
       malformed: true,
       truncated: false,
     };
@@ -1060,6 +1439,7 @@ export function redactUrl(rawUrl, options = {}) {
   const beforeQuery = hadQuery ? queryIdx : beforeFrag;
 
   let hadUserinfo = false;
+  let hadPathRedaction = false;
   let outUrl = "";
   let routeRaw = "/";
   let targetHost = null;
@@ -1075,18 +1455,23 @@ export function redactUrl(rawUrl, options = {}) {
           hadUserinfo: false,
           hadQuery,
           hadFragment,
+          hadPathRedaction: true,
           malformed: true,
           truncated: false,
         };
       }
       hadUserinfo = auth.hadUserinfo;
       targetHost = sanitizeHost(auth.hostPort);
-      outUrl = `//${auth.hostPort}${auth.path}`;
-      routeRaw = auth.path.length > 0 ? auth.path : "/";
+      const pathRes = redactUrlPath(auth.path, { allowRouteTemplateParams });
+      hadPathRedaction = pathRes.redacted;
+      outUrl = `//${auth.hostPort}${pathRes.path}`;
+      routeRaw = pathRes.path.length > 0 ? pathRes.path : "/";
     } else {
       const p = rawUrl.slice(0, beforeQuery);
-      outUrl = p;
-      routeRaw = p.length > 0 ? p : "/";
+      const pathRes = redactUrlPath(p, { allowRouteTemplateParams });
+      hadPathRedaction = pathRes.redacted;
+      outUrl = pathRes.path;
+      routeRaw = pathRes.path.length > 0 ? pathRes.path : "/";
     }
   } else {
     const schemeSep = rawUrl.indexOf("://");
@@ -1098,6 +1483,7 @@ export function redactUrl(rawUrl, options = {}) {
         hadUserinfo: false,
         hadQuery,
         hadFragment,
+        hadPathRedaction: true,
         malformed: true,
         truncated: false,
       };
@@ -1111,6 +1497,7 @@ export function redactUrl(rawUrl, options = {}) {
         hadUserinfo: false,
         hadQuery,
         hadFragment,
+        hadPathRedaction: true,
         malformed: true,
         truncated: false,
       };
@@ -1124,14 +1511,17 @@ export function redactUrl(rawUrl, options = {}) {
         hadUserinfo: false,
         hadQuery,
         hadFragment,
+        hadPathRedaction: true,
         malformed: true,
         truncated: false,
       };
     }
     hadUserinfo = auth.hadUserinfo;
     targetHost = sanitizeHost(auth.hostPort);
-    outUrl = `${scheme.toLowerCase()}://${auth.hostPort}${auth.path}`;
-    routeRaw = auth.path.length > 0 ? auth.path : "/";
+    const pathRes = redactUrlPath(auth.path, { allowRouteTemplateParams });
+    hadPathRedaction = pathRes.redacted;
+    outUrl = `${scheme.toLowerCase()}://${auth.hostPort}${pathRes.path}`;
+    routeRaw = pathRes.path.length > 0 ? pathRes.path : "/";
   }
 
   const scrubbedUrl = scrubLocalPaths(scrubInlineSecrets(outUrl).text).text;
@@ -1148,6 +1538,7 @@ export function redactUrl(rawUrl, options = {}) {
     hadUserinfo,
     hadQuery,
     hadFragment,
+    hadPathRedaction,
     malformed: false,
     truncated: cappedUrl.truncated || cappedRoute.truncated,
   };

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import test from "node:test";
 import {
   ALL_BDEV_HEADER_NAMES,
@@ -16,10 +18,13 @@ import {
   validateCollectorUrl,
 } from "../src/index.mjs";
 import {
+  REPO_ROOT,
   assertValidBatch,
   startHttpServer,
   startMockCollector,
 } from "./helpers.mjs";
+
+const execFileAsync = promisify(execFile);
 
 test("collectorUrl validates loopback-only by default and rejects embedded credentials or wildcard allowlists", () => {
   assert.throws(
@@ -958,6 +963,9 @@ test("instrumentedFetch replays Request bodies across consecutive 307/308 redire
     });
     const multiRes = await client.instrumentedFetch(multiHopReq);
     assert.equal(multiRes.status, 200);
+    assert.equal(multiRes.redirected, true, "followed redirect must set response.redirected === true");
+    assert.equal(multiRes.clone().redirected, true, "cloned redirected response must preserve redirected === true");
+    assert.equal(multiRes instanceof Response, true);
     const multiJson = await multiRes.json();
     assert.equal(multiJson.method, "POST");
     assert.equal(multiJson.body, "replayable-across-307-and-308");
@@ -982,6 +990,7 @@ test("instrumentedFetch replays Request bodies across consecutive 307/308 redire
       headers: { "x-fresh": "2" },
     });
     assert.equal(replaceRes.status, 200);
+    assert.equal(replaceRes.redirected, false, "non-redirected response must keep redirected === false");
     const replaceJson = await replaceRes.json();
     assert.equal(replaceJson.headers["x-fresh"], "2");
     assert.equal(replaceJson.headers["x-stale"], undefined, "init.headers must replace Request.headers, not merge");
@@ -1012,6 +1021,406 @@ test("instrumentedFetch replays Request bodies across consecutive 307/308 redire
     await client.shutdown(500);
   } finally {
     await server.close();
+    await collector.close();
+  }
+});
+
+test("instrumentedFetch streams large Request uploads with bounded replay buffering and preserves response.redirected across modes", async () => {
+  const collector = await startMockCollector();
+  const server = await startHttpServer((req, res) => {
+    if (req.url === "/go-302") {
+      res.statusCode = 302;
+      res.setHeader("location", "/landed-302");
+      res.end();
+      return;
+    }
+    if (req.url === "/landed-302") {
+      res.statusCode = 200;
+      res.end("landed");
+      return;
+    }
+    let receivedBytes = 0;
+    req.on("data", (chunk) => {
+      receivedBytes += chunk.byteLength;
+    });
+    req.on("end", () => {
+      if (req.url === "/stream-307") {
+        res.statusCode = 307;
+        res.setHeader("location", "/upload");
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ receivedBytes }));
+    });
+  });
+
+  try {
+    // 1. response.redirected parity across off, null_sink, and full modes.
+    for (const mode of ["off", "null_sink", "full"]) {
+      const client = createDevToolsClient({
+        mode,
+        collectorUrl: collector.url,
+        flushIntervalMs: 0,
+      });
+      const rRedir = await client.instrumentedFetch(`${server.url}/go-302`);
+      assert.equal(rRedir.status, 200);
+      assert.equal(rRedir.redirected, true, `redirected must be true in ${mode} mode`);
+      assert.equal(rRedir.url, `${server.url}/landed-302`);
+      assert.equal(await rRedir.text(), "landed");
+
+      const rDirect = await client.instrumentedFetch(`${server.url}/landed-302`);
+      assert.equal(rDirect.status, 200);
+      assert.equal(rDirect.redirected, false, `redirected must be false for direct 200 in ${mode} mode`);
+      await rDirect.text();
+
+      await client.flush(1000);
+      await client.shutdown(500);
+    }
+
+    // 2. Large streaming Request upload (64 MiB) streams with backpressure and bounded replay memory.
+    const memScript = `
+      import { createDevToolsClient } from "./sdk/node/src/index.mjs";
+      const client = createDevToolsClient({
+        mode: "full",
+        collectorUrl: ${JSON.stringify(collector.url)},
+        flushIntervalMs: 0,
+      });
+      global.gc();
+      const before = process.memoryUsage().arrayBuffers;
+      let peak = before;
+      const totalChunks = 64; // 64 * 1 MiB = 64 MiB
+      const chunkSize = 1024 * 1024;
+      let produced = 0;
+      const largeStream = new ReadableStream({
+        pull(controller) {
+          if (produced >= totalChunks) {
+            controller.close();
+            return;
+          }
+          produced += 1;
+          controller.enqueue(new Uint8Array(chunkSize));
+        },
+      });
+      const uploadReq = new Request("http://127.0.0.1:4312/upload-64m", {
+        method: "POST",
+        body: largeStream,
+        duplex: "half",
+      });
+      const res = await client.instrumentedFetch(
+        uploadReq,
+        {},
+        {
+          maxRedirectBodyBytes: 64 * 1024,
+          fetchImpl: async (inp, init) => {
+            const bodyStream = init?.body ?? inp?.body;
+            const reader = bodyStream.getReader();
+            let receivedBytes = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              receivedBytes += value.byteLength;
+              global.gc();
+              peak = Math.max(peak, process.memoryUsage().arrayBuffers);
+            }
+            return new Response(JSON.stringify({ receivedBytes }), { status: 200 });
+          },
+        },
+      );
+      const json = await res.json();
+      global.gc();
+      const after = process.memoryUsage().arrayBuffers;
+      await client.flush(2000);
+      await client.shutdown(500);
+      console.log(JSON.stringify({
+        receivedBytes: json.receivedBytes,
+        peakDelta: peak - before,
+        afterDelta: after - before,
+      }));
+    `;
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--expose-gc", "--input-type=module", "-e", memScript],
+      { cwd: REPO_ROOT, timeout: 10_000 },
+    );
+    const memResult = JSON.parse(stdout.trim());
+    assert.equal(memResult.receivedBytes, 64 * 1024 * 1024);
+    assert.ok(
+      memResult.peakDelta < 8 * 1024 * 1024,
+      `64 MiB streaming upload must keep replay memory bounded (peakDelta=${memResult.peakDelta})`,
+    );
+    assert.ok(
+      memResult.afterDelta < 2 * 1024 * 1024,
+      `64 MiB streaming upload must release buffers after completion (afterDelta=${memResult.afterDelta})`,
+    );
+
+    // 3. End-to-end real HTTP server streaming upload (1 MiB) and 307 overflow rejection.
+    const fullClient = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+    });
+    let realChunks = 0;
+    const realStream = new ReadableStream({
+      pull(controller) {
+        if (realChunks >= 16) {
+          controller.close();
+          return;
+        }
+        realChunks += 1;
+        controller.enqueue(new Uint8Array(64 * 1024));
+      },
+    });
+    const realUploadRes = await fullClient.instrumentedFetch(
+      new Request(`${server.url}/upload`, { method: "POST", body: realStream, duplex: "half" }),
+      {},
+      { maxRedirectBodyBytes: 64 * 1024 },
+    );
+    assert.equal(realUploadRes.status, 200);
+    assert.equal((await realUploadRes.json()).receivedBytes, 16 * 64 * 1024);
+
+    let overflowChunks = 0;
+    const overflowStream = new ReadableStream({
+      pull(controller) {
+        if (overflowChunks >= 4) {
+          controller.close();
+          return;
+        }
+        overflowChunks += 1;
+        controller.enqueue(new Uint8Array(32 * 1024)); // 128 KiB total > 64 KiB cap
+      },
+    });
+    const overflowReq = new Request(`${server.url}/stream-307`, {
+      method: "POST",
+      body: overflowStream,
+      duplex: "half",
+    });
+    await assert.rejects(
+      () => fullClient.instrumentedFetch(overflowReq, {}, { maxRedirectBodyBytes: 64 * 1024 }),
+      TypeError,
+    );
+
+    await fullClient.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    await fullClient.shutdown(500);
+  } finally {
+    await server.close();
+    await collector.close();
+  }
+});
+
+test("redactUrl, wrapHttpHandler, and instrumentedFetch redact opaque credentials from URL paths while preserving static routes and templates", async () => {
+  const canaries = [
+    "opQ9xK2mN8vR4tW7yZ1aB3cD5eF",
+    "live-secret-canary",
+    "abc123def4567890fedcba0987654321",
+    "smuggled_colon_secret_99",
+    "verify-email-canary",
+    "invite-code-canary",
+    "session-token-canary",
+    "9f8e7d6c5b4a3210fedcba9876543210",
+    "550e8400-e29b-41d4-a716-446655440000",
+    "JSESSIONID_CANARY_42",
+    "encoded-slash-canary",
+    "encoded-keyword-canary",
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+  ];
+
+  // 1. Direct redactUrl() unit checks for credential keywords, opaque tokens, and evasion forms.
+  assert.equal(
+    redactUrl("/account/reset/opQ9xK2mN8vR4tW7yZ1aB3cD5eF").route,
+    "/account/reset/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/magic-link/live-secret-canary").route,
+    "/magic-link/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/signed/abc123def4567890fedcba0987654321").route,
+    "/signed/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("https://example.com/verify-email/verify-email-canary/confirm?next=/home").url,
+    "https://example.com/verify-email/[REDACTED]/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/invite/invite-code-canary").route,
+    "/invite/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/users/42/sessions/session-token-canary").route,
+    "/users/42/sessions/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/r/opQ9xK2mN8vR4tW7yZ1aB3cD5eF").route,
+    "/r/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/downloads/9f8e7d6c5b4a3210fedcba9876543210.pdf").route,
+    "/downloads/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/docs/550e8400-e29b-41d4-a716-446655440000/view").route,
+    "/docs/[REDACTED]/view",
+  );
+  assert.equal(
+    redactUrl("/items/entry;jsessionid=JSESSIONID_CANARY_42").route,
+    "/items/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/u/eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c").route,
+    "/u/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("/account/reset%2Fencoded-slash-canary").route,
+    "/account/[REDACTED]",
+  );
+  const encKw = redactUrl("/account/%72eset/encoded-keyword-canary").route;
+  assert.ok(!encKw.includes("encoded-keyword-canary"), `encoded keyword must redact following token: ${encKw}`);
+
+  // Clean static routes, small numeric IDs, and explicit templates remain intact.
+  assert.equal(redactUrl("/api/conversations/42").route, "/api/conversations/42");
+  assert.equal(redactUrl("/api/sidebar").route, "/api/sidebar");
+  assert.equal(redactUrl("/healthz").route, "/healthz");
+  assert.equal(redactUrl("/v1/traces").route, "/v1/traces");
+  assert.equal(redactUrl("/_bdev/attest").route, "/_bdev/attest");
+  assert.equal(redactUrl("/api/conversations/:id").route, "/api/conversations/:id");
+  assert.equal(redactUrl("/account/reset/:token").route, "/account/reset/:token");
+  assert.equal(
+    redactUrl("/account/reset/:smuggled_colon_secret_99", { allowRouteTemplateParams: false }).route,
+    "/account/reset/[REDACTED]",
+  );
+
+  // Linear-time bound on adversarial 64KB path.
+  const t0 = performance.now();
+  const hugePath = redactUrl(`/${"a".repeat(65000)}`);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(hugePath.route, "/[REDACTED]");
+  assert.ok(elapsedMs < 50, `redactUrl must stay linear on huge paths (elapsed=${elapsedMs.toFixed(1)}ms)`);
+
+  // 2. End-to-end wrapHttpHandler (default resolver + explicit routeResolver) and instrumentedFetch in full mode.
+  const collector = await startMockCollector();
+  const client = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    flushIntervalMs: 0,
+    gzip: false,
+  });
+
+  const defaultApp = await startHttpServer(
+    client.wrapHttpHandler((req, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    }),
+  );
+
+  const templatedApp = await startHttpServer(
+    client.wrapHttpHandler(
+      (req, res) => {
+        res.statusCode = 200;
+        res.end("templated");
+      },
+      {
+        routeResolver: (req) =>
+          req.url.startsWith("/account/reset/")
+            ? "/account/reset/:token"
+            : "/api/conversations/:id",
+      },
+    ),
+  );
+
+  const upstream = await startHttpServer((req, res) => {
+    res.statusCode = 200;
+    res.end("upstream-ok");
+  });
+
+  try {
+    // Hit default-wrapped server with credential URLs and safe static URLs.
+    const defaultPaths = [
+      "/account/reset/opQ9xK2mN8vR4tW7yZ1aB3cD5eF",
+      "/magic-link/live-secret-canary",
+      "/signed/abc123def4567890fedcba0987654321",
+      "/account/reset/:smuggled_colon_secret_99",
+      "/r/9f8e7d6c5b4a3210fedcba9876543210",
+      "/api/conversations/42",
+      "/api/sidebar",
+      "/healthz",
+      "/v1/traces",
+      "/_bdev/attest",
+    ];
+    for (const p of defaultPaths) {
+      const r = await fetch(`${defaultApp.url}${p}`);
+      assert.equal(r.status, 200);
+      await r.text();
+    }
+
+    // Hit templated-wrapped server.
+    const tRes1 = await fetch(`${templatedApp.url}/api/conversations/42`);
+    assert.equal(tRes1.status, 200);
+    await tRes1.text();
+    const tRes2 = await fetch(`${templatedApp.url}/account/reset/opQ9xK2mN8vR4tW7yZ1aB3cD5eF`);
+    assert.equal(tRes2.status, 200);
+    await tRes2.text();
+
+    // Outbound instrumentedFetch to credential paths.
+    const out1 = await client.instrumentedFetch(
+      `${upstream.url}/signed/abc123def4567890fedcba0987654321`,
+    );
+    assert.equal(out1.status, 200);
+    await out1.text();
+    const out2 = await client.instrumentedFetch(
+      `${upstream.url}/magic-link/live-secret-canary`,
+    );
+    assert.equal(out2.status, 200);
+    await out2.text();
+
+    // Direct emitEvent boundary check.
+    client.emitEvent({
+      kind: "http.request",
+      payload: {
+        method: "GET",
+        route: "/account/reset/opQ9xK2mN8vR4tW7yZ1aB3cD5eF",
+        status_code: 200,
+      },
+    });
+
+    await client.flush(2000);
+    assert.ok(collector.batches.length >= 1);
+
+    const allEvents = collector.allEvents();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const wireText = JSON.stringify(collector.batches);
+    for (const canary of canaries) {
+      assert.ok(
+        !wireText.includes(canary),
+        `collector wire payload leaked URL path credential canary: ${canary}`,
+      );
+    }
+
+    const routes = allEvents.filter((e) => e.kind === "http.request").map((e) => e.payload.route);
+    assert.ok(routes.includes("/account/reset/[REDACTED]"));
+    assert.ok(routes.includes("/magic-link/[REDACTED]"));
+    assert.ok(routes.includes("/signed/[REDACTED]"));
+    assert.ok(routes.includes("/r/[REDACTED]"));
+    assert.ok(routes.includes("/api/conversations/42"));
+    assert.ok(routes.includes("/api/sidebar"));
+    assert.ok(routes.includes("/healthz"));
+    assert.ok(routes.includes("/v1/traces"));
+    assert.ok(routes.includes("/_bdev/attest"));
+    assert.ok(routes.includes("/api/conversations/:id"));
+    assert.ok(routes.includes("/account/reset/:token"));
+
+    await client.shutdown(500);
+  } finally {
+    await defaultApp.close();
+    await templatedApp.close();
+    await upstream.close();
     await collector.close();
   }
 });

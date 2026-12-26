@@ -11,6 +11,7 @@ import {
   isSafeHeader,
   normalizeContractHeaderName,
   redactHeaders,
+  redactUrl,
 } from "./redact.mjs";
 import { nowMonoNs, nowUnixNs } from "./transport.mjs";
 
@@ -28,6 +29,7 @@ const VALID_HTTP_METHODS = new Set([
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_MAX_REDIRECTS = 20;
+const DEFAULT_MAX_REDIRECT_BODY_BYTES = 256 * 1024;
 const CROSS_ORIGIN_STRIP_HEADERS = ["authorization", "proxy-authorization", "cookie", "host"];
 const BODY_HEADER_NAMES = [
   "content-length",
@@ -152,8 +154,14 @@ export function wrapHttpHandler(client, handler, options = {}) {
       }
 
       method = normalizeHttpMethod(req?.method);
-      rawRoute =
-        typeof options.routeResolver === "function" ? options.routeResolver(req) : req?.url || "/";
+      const hasCustomRouteResolver = typeof options.routeResolver === "function";
+      const resolvedRouteInput = hasCustomRouteResolver
+        ? options.routeResolver(req)
+        : req?.url || "/";
+      rawRoute = redactUrl(resolvedRouteInput, {
+        maxFieldBytes: client.config.maxFieldBytes,
+        allowRouteTemplateParams: hasCustomRouteResolver,
+      }).route;
       rawHost = req?.headers?.host;
       reqRedactedNames = redactHeaders(req?.headers, {
         maxFieldBytes: client.config.maxFieldBytes,
@@ -267,6 +275,174 @@ function isRequestObject(input) {
   return typeof Request !== "undefined" && input instanceof Request;
 }
 
+function extractRequestDefaults(req) {
+  const out = {};
+  for (const key of [
+    "cache",
+    "credentials",
+    "integrity",
+    "keepalive",
+    "mode",
+    "referrer",
+    "referrerPolicy",
+  ]) {
+    if (req[key] !== undefined) {
+      out[key] = req[key];
+    }
+  }
+  return out;
+}
+
+/**
+ * Wraps a Request's ReadableStream body in a strictly byte-bounded pass-through
+ * stream that preserves upload backpressure and immediately drops buffered chunks
+ * once `maxBytes` is exceeded, avoiding unbounded memory retention on large uploads.
+ */
+function createBoundedReplayStream(sourceStream, maxBytes) {
+  const chunks = [];
+  let bufferedBytes = 0;
+  let overflowed = maxBytes <= 0;
+  let finished = false;
+  let redirecting = false;
+  let activeRead = null;
+  const reader = sourceStream.getReader();
+
+  const dropBuffer = () => {
+    chunks.length = 0;
+    bufferedBytes = 0;
+  };
+
+  const readFromSource = () => {
+    if (activeRead) {
+      return activeRead;
+    }
+    const p = (async () => {
+      try {
+        const step = await reader.read();
+        if (step.done) {
+          finished = true;
+          return step;
+        }
+        const value = step.value;
+        if (!overflowed && value && value.byteLength > 0) {
+          const chunkLen = value.byteLength;
+          if (bufferedBytes + chunkLen <= maxBytes) {
+            chunks.push(
+              Buffer.from(new Uint8Array(value.buffer, value.byteOffset, chunkLen)),
+            );
+            bufferedBytes += chunkLen;
+          } else {
+            overflowed = true;
+            dropBuffer();
+          }
+        }
+        return step;
+      } finally {
+        activeRead = null;
+      }
+    })();
+    activeRead = p;
+    return p;
+  };
+
+  const stream = new ReadableStream({
+    async pull(controller) {
+      if (redirecting || finished) {
+        controller.close();
+        return;
+      }
+      try {
+        const { done, value } = await readFromSource();
+        if (done || redirecting) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        overflowed = true;
+        dropBuffer();
+        throw err;
+      }
+    },
+    async cancel(reason) {
+      if (redirecting) {
+        return;
+      }
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // Ignore cancel errors on already-closed streams.
+      }
+    },
+  });
+
+  return {
+    stream,
+    async getReplayBuffer() {
+      redirecting = true;
+      if (activeRead) {
+        try {
+          await activeRead;
+        } catch {
+          overflowed = true;
+          dropBuffer();
+          return null;
+        }
+      }
+      if (overflowed) {
+        return null;
+      }
+      while (!finished) {
+        try {
+          await readFromSource();
+        } catch {
+          overflowed = true;
+          dropBuffer();
+          return null;
+        }
+        if (overflowed) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel errors.
+          }
+          return null;
+        }
+      }
+      return Buffer.concat(chunks, bufferedBytes);
+    },
+    release() {
+      dropBuffer();
+    },
+  };
+}
+
+function markResponseRedirected(response) {
+  if (!response || typeof response !== "object") {
+    return response;
+  }
+  try {
+    Object.defineProperty(response, "redirected", {
+      value: true,
+      enumerable: true,
+      configurable: true,
+    });
+    if (typeof response.clone === "function") {
+      const origClone = response.clone.bind(response);
+      Object.defineProperty(response, "clone", {
+        value: function cloneRedirectedResponse() {
+          return markResponseRedirected(origClone());
+        },
+        configurable: true,
+        writable: true,
+      });
+    }
+  } catch {
+    // Ignore non-extensible custom response objects fail-open.
+  }
+  return response;
+}
+
 function resolveRedirectMode(input, init) {
   const mode =
     init && typeof init.redirect === "string"
@@ -370,19 +546,25 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   let currentUrl = initialUrl;
   let currentMethod = resolveWireFetchMethod(input, safeInit);
   let currentBody = hasInitBody ? safeInit.body : undefined;
-  let replayRequestTemplate = null;
+  const maxRedirectBodyBytes =
+    Number.isInteger(options.maxRedirectBodyBytes) && options.maxRedirectBodyBytes >= 0
+      ? options.maxRedirectBodyBytes
+      : DEFAULT_MAX_REDIRECT_BODY_BYTES;
+
+  // For body-bearing native Requests under `redirect: "follow"`, stream through a
+  // byte-bounded pass-through wrapper instead of Request.clone() so large streaming
+  // uploads keep backpressure and never buffer unboundedly in memory.
+  let replayCapture = null;
+  const requestDefaults = requestInput ? extractRequestDefaults(requestInput) : null;
   if (
     requestInput &&
     !hasInitBody &&
     callerRedirectMode === "follow" &&
     requestInput.body !== null &&
-    typeof requestInput.clone === "function"
+    !requestInput.bodyUsed &&
+    typeof requestInput.body.getReader === "function"
   ) {
-    try {
-      replayRequestTemplate = requestInput.clone();
-    } catch {
-      replayRequestTemplate = null;
-    }
+    replayCapture = createBoundedReplayStream(requestInput.body, maxRedirectBodyBytes);
   }
 
   const emitFetchEvent = (finalUrl, finalMethod, statusCode, resHeaders, aborted) => {
@@ -400,9 +582,15 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         resRedacted,
       );
 
+      const redUrl = redactUrl(finalUrl, {
+        maxFieldBytes: client.config.maxFieldBytes,
+        allowRouteTemplateParams: false,
+      });
+
       client.recordHttpRequest({
         method: finalMethod,
-        route: finalUrl,
+        route: redUrl.route,
+        target_host: redUrl.targetHost,
         status_code: clampStatusCode(statusCode, 599),
         body_omitted: true,
         redacted_header_names: redactedHeaderNames,
@@ -419,6 +607,8 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       // Fail-open: never disturb outbound fetch result.
     }
   };
+
+  let followedRedirect = false;
 
   try {
     let response;
@@ -444,6 +634,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       }
 
       const hopInit = {
+        ...(requestDefaults ?? {}),
         ...safeInit,
         method: currentMethod,
         headers: hopHeaders,
@@ -453,18 +644,19 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         hopInit.signal = effectiveSignal;
       }
 
-      if (hop === 0 && requestInput && !hasInitBody) {
-        // Let native fetch use Request's own body and duplex semantics on the initial hop.
-        delete hopInit.body;
-      } else if (hop > 0 && !hasInitBody && replayRequestTemplate) {
-        // Clone a fresh stream per body-preserving redirect hop so multiple consecutive
-        // 307/308 redirects remain replayable without disturbing the template.
-        const hopClone = replayRequestTemplate.clone();
-        hopInit.body = hopClone.body;
+      let hopInput;
+      if (hop === 0 && replayCapture) {
+        hopInput = currentUrl;
+        hopInit.body = replayCapture.stream;
         if (hopInit.duplex === undefined) {
           hopInit.duplex = "half";
         }
+      } else if (hop === 0 && requestInput && !hasInitBody) {
+        // Let native fetch use Request's own body and duplex semantics on the initial hop.
+        hopInput = input;
+        delete hopInit.body;
       } else if (currentBody !== undefined && currentBody !== null) {
+        hopInput = hop === 0 ? input : currentUrl;
         hopInit.body = currentBody;
         if (
           hopInit.duplex === undefined &&
@@ -474,10 +666,10 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
           hopInit.duplex = "half";
         }
       } else {
+        hopInput = hop === 0 ? input : currentUrl;
         delete hopInit.body;
       }
 
-      const hopInput = hop === 0 ? input : currentUrl;
       response = await fetchImpl(hopInput, hopInit);
 
       const status = response?.status ?? 200;
@@ -533,15 +725,32 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       ) {
         currentMethod = "GET";
         currentBody = undefined;
-        replayRequestTemplate?.body?.cancel?.().catch(() => {});
-        replayRequestTemplate = null;
+        replayCapture?.release();
+        replayCapture = null;
         for (const h of BODY_HEADER_NAMES) {
           baseHeaders.delete(h);
         }
+      } else if (replayCapture) {
+        // Materialize the bounded replay buffer once for body-preserving redirects (307/308).
+        const replayBuf = await replayCapture.getReplayBuffer();
+        replayCapture.release();
+        replayCapture = null;
+        if (replayBuf === null) {
+          response?.body?.cancel?.().catch(() => {});
+          throw new TypeError(
+            "fetch failed: streaming Request body exceeded replay buffer limit on redirect",
+          );
+        }
+        currentBody = replayBuf;
       }
 
+      followedRedirect = true;
       response?.body?.cancel?.().catch(() => {});
       currentUrl = nextUrlObj.toString();
+    }
+
+    if (followedRedirect) {
+      markResponseRedirected(response);
     }
 
     emitFetchEvent(currentUrl, currentMethod, response?.status ?? 200, response?.headers, false);
@@ -550,7 +759,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     emitFetchEvent(currentUrl, currentMethod, 599, null, true);
     throw err;
   } finally {
-    replayRequestTemplate?.body?.cancel?.().catch(() => {});
-    replayRequestTemplate = null;
+    replayCapture?.release();
+    replayCapture = null;
   }
 }

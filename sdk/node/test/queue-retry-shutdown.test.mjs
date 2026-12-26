@@ -446,7 +446,7 @@ test("maxQueueBytes bound and oversized event rejection increment producer_seq b
     // Second event pushes queueBytes past 900 bytes and drops with seq "2".
     const r2 = client.recordHttpRequest({
       method: "GET",
-      route: `/s2/${"a".repeat(450)}`,
+      route: `/s2${"/item".repeat(90)}`,
       status_code: 200,
     });
     assert.equal(r1.accepted, true);
@@ -556,10 +556,10 @@ test("actual serialized batch wrapper size enforces maxBatchBytes even with a 12
       gzip: false,
     });
 
-    // Oversized event with 128-char producerId + long route that previously exceeded 1000 bytes.
+    // Oversized event with 128-char producerId + long static route that previously exceeded 1000 bytes.
     const bigRes = client.recordHttpRequest({
       method: "GET",
-      route: `/${"r".repeat(120)}`,
+      route: "/items".repeat(20),
       status_code: 200,
     });
     assert.equal(bigRes.producer_seq, "1");
