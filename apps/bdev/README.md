@@ -38,13 +38,13 @@ node scripts/e2e/vertical-slice.mjs
 | `POST /v1/traces` | Producer token | OTLP traces (`application/x-protobuf` or `application/json`, `identity` or `gzip`) |
 | `POST /v1/logs` | Producer token | OTLP logs (`application/x-protobuf` or `application/json`, `identity` or `gzip`) |
 | `POST /v1/metrics` | Producer token | OTLP metrics (`application/x-protobuf` or `application/json`, `identity` or `gzip`) |
-| `GET /v1/admin/status` | Admin token | Store health, `db_generation`, retention stats, `loss_ledger`, redaction mode |
-| `GET /v1/admin/runs` | Admin token | Bounded paginated listing of known runs |
-| `GET /v1/admin/runs/<run_id>` | Admin token | Resolved `RunView` with `attributed_events`, `observed_during_run`, `conflicting_events`, `missing_parents`, `evicted_parents`, and `loss_ledger` |
-| `GET /v1/admin/events` | Admin token | Bounded cursor-paginated filtered telemetry records |
+| `GET /v1/admin/status` | Admin token | Concurrent WAL read-only store health, `db_generation`, retention stats, `loss_ledger`, redaction mode |
+| `GET /v1/admin/runs` | Admin token | Concurrent WAL bounded paginated listing grouped by `(run_id, project_id, fork_id)` |
+| `GET /v1/admin/runs/<run_id>` | Admin token | Concurrent WAL resolved `RunView` with `attributed_events`, `observed_during_run`, `conflicting_events`, `missing_parents`, `evicted_parents`, `generic_records`, and `loss_ledger` |
+| `GET /v1/admin/events` | Admin token | Concurrent WAL bounded cursor-paginated filtered telemetry records |
 | `POST /v1/admin/conflicts` | Admin token | Record late carrier conflict evidence |
-| `POST /v1/admin/delete` | Admin token | Scoped physical deletion (`run_id`, `project_id`, `fork_id`, or `all`) |
-| `POST /v1/admin/export` | Admin token | `PreExport`-sanitized JSON bundle or JSONL export |
+| `POST /v1/admin/delete` | Admin token | Scoped physical deletion (`run_id`, `project_id`, `fork_id`, or `all`), draining active WAL readers before compaction |
+| `POST /v1/admin/export` | Admin token | Concurrent WAL `PreExport`-sanitized JSON bundle or JSONL export accepting optional `cursor` and emitting `X-Bdev-Export-Truncated`, `X-Bdev-Export-Count`, and `X-Bdev-Next-Cursor` headers |
 | `POST /v1/admin/shutdown` | Admin token | Graceful drain, WAL truncate checkpoint, and clean SQLite close |
 
 ## CLI commands

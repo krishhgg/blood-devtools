@@ -24,18 +24,15 @@ pub layer LoopbackOnlyHostLookup: http.HostLookup {
     }
 }
 
-/// Executes a single loopback-only HTTP request via Blood's `http.Client.Reactor`.
-///
-/// Cleartext HTTP and private-IP dialing are enabled strictly inside this helper
-/// ONLY after `validate_loopback_base_url` confirms the target is loopback AND
-/// `LoopbackOnlyHostLookup` enforces loopback-only resolution.
-pub fn cli_loopback_http(
+/// Executes a single loopback-only HTTP request returning `(status, headers, body)`
+/// via Blood's `http.Client.Reactor`.
+pub fn cli_loopback_http_full(
     method: http.Method,
     raw_base_url: str,
     path_and_query: str,
     bearer_token: Option<str>,
     json_body: Option<str>,
-) -> (u16, str) needs {
+) -> (u16, http.ClientHeaders, str) needs {
     std.sys.Clock,
     std.sys.Net,
     std.sys.Poll,
@@ -88,7 +85,30 @@ pub fn cli_loopback_http(
     } catch {
         _ => fail AppError.Http { message: "collector response body was not valid UTF-8" }
     }
-    (resp.status, text)
+    (resp.status, resp.headers, text)
+}
+
+/// Executes a single loopback-only HTTP request via Blood's `http.Client.Reactor`.
+///
+/// Cleartext HTTP and private-IP dialing are enabled strictly inside this helper
+/// ONLY after `validate_loopback_base_url` confirms the target is loopback AND
+/// `LoopbackOnlyHostLookup` enforces loopback-only resolution.
+pub fn cli_loopback_http(
+    method: http.Method,
+    raw_base_url: str,
+    path_and_query: str,
+    bearer_token: Option<str>,
+    json_body: Option<str>,
+) -> (u16, str) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let (st, _, text) = cli_loopback_http_full(method, raw_base_url, path_and_query, bearer_token, json_body)?
+    (st, text)
 }
 
 priv fn format_safe_client_error(err: http.ClientError) -> str {
@@ -273,6 +293,7 @@ priv fn encode_export_body(
     scope: bdev.store_api.QueryScope,
     format: bdev.store_api.ExportFormat,
     max_records: u64,
+    cursor: Option<str>,
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -295,6 +316,9 @@ priv fn encode_export_body(
     w.field_str("format", fmt_str)
     w.field_u64("max_records", max_records)
     w.field_bool("include_loss_ledger", true)
+    if cursor is .Some(cur) {
+        w.field_str("cursor", cur)
+    }
     w.end_object()
     w.finish()
 }
@@ -567,9 +591,10 @@ priv fn run_cli_run_detail(
         let conf_n = extract_json_array_len(raw_json, "conflicting_events")
         let miss_n = extract_json_array_len(raw_json, "missing_parents")
         let evict_n = extract_json_array_len(raw_json, "evicted_parents")
+        let gen_rec_n = extract_json_u64_field(raw_json, "generic_record_count") ?? 0u64
         let trunc = extract_json_bool_field(raw_json, "truncated_by_slice_limit") ?? false
         write_stdout_line(
-            "run: id=$run_id db_generation=$gen attributed=$attr_n observed_during_run=$obs_n conflicts=$conf_n missing_parents=$miss_n evicted_parents=$evict_n truncated=$trunc",
+            "run: id=$run_id db_generation=$gen attributed=$attr_n observed_during_run=$obs_n conflicts=$conf_n missing_parents=$miss_n evicted_parents=$evict_n generic_records=$gen_rec_n truncated=$trunc",
         )?
     }
 }
@@ -607,11 +632,155 @@ priv fn run_cli_delete(
     }
 }
 
+priv fn push_u8_slice(mut buf: std.bytes.Bytes, s: [u8]) {
+    for i in 0..s.len() {
+        buf.push_byte(s[i])
+    }
+}
+
+priv fn append_bundle_records_raw(
+    page_json: str,
+    mut records_buf: std.bytes.Bytes,
+    mut total_appended: u64,
+    mut db_gen_out: str,
+    mut loss_ledger_raw_out: Option<str>,
+) fails { AppError } {
+    if extract_json_str_field(page_json, "db_generation") is .Some(g) {
+        db_gen_out = g
+    }
+    let bytes = std.bytes.of_str(page_json)
+    let c_loss = std.json.Cursor.new(bytes.view_of())
+    if (try c_loss.get_field("loss_ledger")) is .Ok(.Some(lc)) {
+        if (try lc.raw()) is .Ok(raw_l) {
+            let lbuf = std.bytes.Bytes.with_capacity(raw_l.len())
+            push_u8_slice(mut lbuf, raw_l)
+            loss_ledger_raw_out = .Some(lbuf.into_str_lossy())
+        }
+    }
+    let c_recs = std.json.Cursor.new(bytes.view_of())
+    let arr_opt = match (try c_recs.get_field("records")) {
+        .Ok(v) => v,
+        .Err(_) => fail AppError.Http { message: "malformed export JSON bundle response" },
+    }
+    let .Some(arr) = arr_opt else { return }
+    while true {
+        let el_opt = match (try arr.next_elem()) {
+            .Ok(v) => v,
+            .Err(_) => fail AppError.Http { message: "malformed record element in export JSON bundle" },
+        }
+        let .Some(el) = el_opt else { break }
+        let raw_el = match (try el.raw()) {
+            .Ok(v) => v,
+            .Err(_) => fail AppError.Http { message: "failed to slice record JSON in export bundle" },
+        }
+        if total_appended > 0u64 {
+            records_buf.push_byte(',')
+        }
+        push_u8_slice(mut records_buf, raw_el)
+        total_appended = bdev.linkage.saturating_add_u64(total_appended, 1u64)
+    }
+}
+
+priv fn build_combined_bundle_json(
+    db_generation: str,
+    exported_records: u64,
+    truncated: bool,
+    next_cursor: Option<str>,
+    loss_ledger_raw: Option<str>,
+    records_inner_bytes: [u8],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(bdev.linkage.saturating_add_u64(records_inner_bytes.len(), 256u64))
+    out.push_str("{\"db_generation\":\"")
+    out.push_str(db_generation)
+    out.push_str("\",\"exported_records\":")
+    out.push_u64(exported_records)
+    out.push_str(",\"truncated_by_limit\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    match next_cursor {
+        .Some(nc) => {
+            out.push_str(",\"next_cursor\":\"")
+            out.push_str(nc)
+            out.push_byte('"')
+        },
+        .None => out.push_str(",\"next_cursor\":null"),
+    }
+    if loss_ledger_raw is .Some(lr) {
+        out.push_str(",\"loss_ledger\":")
+        out.push_str(lr)
+    }
+    out.push_str(",\"records\":[")
+    push_u8_slice(mut out, records_inner_bytes)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn parse_export_page_headers(
+    headers: http.ClientHeaders,
+    format: bdev.store_api.ExportFormat,
+    body: str,
+) -> (u64, bool, Option<str>) {
+    let hdr_trunc: Option<bool> = match headers.get("x-bdev-export-truncated") {
+        .Some(v) => {
+            let norm = bdev.redact.to_ascii_lower(v.trim())
+            if norm == "true" { .Some(true) } else if norm == "false" { .Some(false) } else { .None }
+        },
+        .None => .None,
+    }
+    let hdr_count: Option<u64> = match headers.get("x-bdev-export-count") {
+        .Some(v) => match (try parse_u64_strict(v, "x-bdev-export-count")) {
+            .Ok(n) => .Some(n),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    let hdr_next: Option<str> = match headers.get("x-bdev-next-cursor") {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+    let count = match hdr_count {
+        .Some(n) => n,
+        .None => match format {
+            .EvidenceBundleJson => extract_json_u64_field(body, "exported_records") ?? 0u64,
+            .JsonLines => {
+                if body.trim().is_empty() {
+                    0u64
+                } else {
+                    let lines: u64 = 1u64
+                    for i in 0..body.len() {
+                        if body.byte(i) == '\n' {
+                            lines = bdev.linkage.saturating_add_u64(lines, 1u64)
+                        }
+                    }
+                    lines
+                }
+            },
+        },
+    }
+    let truncated = match hdr_trunc {
+        .Some(b) => b,
+        .None => match format {
+            .EvidenceBundleJson => extract_json_bool_field(body, "truncated_by_limit") ?? false,
+            .JsonLines => hdr_next.is_some(),
+        },
+    }
+    let next_cursor: Option<str> = match hdr_next {
+        .Some(c) => .Some(c),
+        .None => match format {
+            .EvidenceBundleJson => extract_json_str_field(body, "next_cursor"),
+            .JsonLines => .None,
+        },
+    }
+    (count, truncated, next_cursor)
+}
+
 priv fn run_cli_export(
     scope: bdev.store_api.QueryScope,
     target: QueryTarget,
     format: bdev.store_api.ExportFormat,
-    max_records: u64,
+    max_records: Option<u64>,
     out_file: Option<str>,
     json: bool,
 ) needs {
@@ -624,28 +793,189 @@ priv fn run_cli_export(
     std.sys.TlsRoots,
     std.tasks.Tasks,
 } fails { AppError } {
-    let payload = match target {
+    let jsonl_buf = std.bytes.Bytes.new()
+    let bundle_records_buf = std.bytes.Bytes.new()
+    let bundle_records_count: u64 = 0u64
+    let last_db_gen: str = "0"
+    let last_loss_ledger_raw: Option<str> = .None
+    let single_bundle_payload: Option<str> = .None
+    let total_exported: u64 = 0u64
+    let final_truncated = false
+    let final_next_cursor: Option<str> = .None
+    let cursor: Option<str> = .None
+    let pages_fetched: u64 = 0u64
+
+    match target {
         .Remote { url, token_file } => {
             let token = read_token_file(token_file)?
-            let req_body = encode_export_body(scope, format, max_records)
-            let (st, body) = cli_loopback_http(.Post, url, "/v1/admin/export", .Some(token), .Some(req_body))?
-            check_http_ok(st, body, "export")?
-            body
+            while pages_fetched < 10_000u64 {
+                let page_limit = match max_records {
+                    .Some(cap) => {
+                        if total_exported >= cap {
+                            break
+                        }
+                        let rem = cap - total_exported
+                        if rem > bdev.store_api.MAX_PAGE_LIMIT {
+                            bdev.store_api.MAX_PAGE_LIMIT
+                        } else {
+                            rem
+                        }
+                    },
+                    .None => bdev.store_api.MAX_PAGE_LIMIT,
+                }
+                let req_body = encode_export_body(scope, format, page_limit, cursor)
+                let (st, hdrs, body) = cli_loopback_http_full(
+                    .Post,
+                    url,
+                    "/v1/admin/export",
+                    .Some(token.clone()),
+                    .Some(req_body),
+                )?
+                check_http_ok(st, body, "export")?
+                let (pg_count, pg_trunc, pg_next) = parse_export_page_headers(hdrs, format, body)
+                pages_fetched = pages_fetched + 1u64
+                total_exported = bdev.linkage.saturating_add_u64(total_exported, pg_count)
+
+                match format {
+                    .JsonLines => {
+                        if !body.is_empty() {
+                            if jsonl_buf.len() > 0u64 {
+                                jsonl_buf.push_byte('\n')
+                            }
+                            jsonl_buf.push_str(body)
+                        }
+                    },
+                    .EvidenceBundleJson => {
+                        if pages_fetched == 1u64 && !pg_trunc {
+                            single_bundle_payload = .Some(body)
+                        } else {
+                            append_bundle_records_raw(
+                                body,
+                                mut bundle_records_buf,
+                                mut bundle_records_count,
+                                mut last_db_gen,
+                                mut last_loss_ledger_raw,
+                            )?
+                        }
+                    },
+                }
+
+                if !pg_trunc || pg_next.is_none() {
+                    final_truncated = false
+                    final_next_cursor = .None
+                    break
+                }
+                if max_records is .Some(cap) {
+                    if total_exported >= cap {
+                        final_truncated = true
+                        final_next_cursor = pg_next
+                        break
+                    }
+                }
+                if pg_count == 0u64 {
+                    final_truncated = pg_trunc
+                    final_next_cursor = pg_next
+                    break
+                }
+                cursor = pg_next
+                final_truncated = true
+                final_next_cursor = cursor.clone()
+            }
         },
         .Offline { data_dir } => {
             let (store, _) = open_offline_store(data_dir)?
-            let input = ExportInput {
-                scope: scope.clone(),
-                format,
-                max_records,
-                include_loss_ledger: true,
+            defer bdev.store.SqliteStore.close(move store)
+            while pages_fetched < 10_000u64 {
+                let page_limit = match max_records {
+                    .Some(cap) => {
+                        if total_exported >= cap {
+                            break
+                        }
+                        let rem = cap - total_exported
+                        if rem > bdev.store_api.MAX_PAGE_LIMIT {
+                            bdev.store_api.MAX_PAGE_LIMIT
+                        } else {
+                            rem
+                        }
+                    },
+                    .None => bdev.store_api.MAX_PAGE_LIMIT,
+                }
+                let input = ExportInput {
+                    scope: scope.clone(),
+                    format,
+                    max_records: page_limit,
+                    include_loss_ledger: true,
+                    cursor: cursor.clone(),
+                }
+                let pg = store_export_page(mut store, input)?
+                pages_fetched = pages_fetched + 1u64
+                total_exported = bdev.linkage.saturating_add_u64(total_exported, pg.exported_count)
+
+                match format {
+                    .JsonLines => {
+                        if !pg.payload.is_empty() {
+                            if jsonl_buf.len() > 0u64 {
+                                jsonl_buf.push_byte('\n')
+                            }
+                            jsonl_buf.push_str(pg.payload)
+                        }
+                    },
+                    .EvidenceBundleJson => {
+                        if pages_fetched == 1u64 && !pg.truncated {
+                            single_bundle_payload = .Some(pg.payload)
+                        } else {
+                            append_bundle_records_raw(
+                                pg.payload,
+                                mut bundle_records_buf,
+                                mut bundle_records_count,
+                                mut last_db_gen,
+                                mut last_loss_ledger_raw,
+                            )?
+                        }
+                    },
+                }
+
+                if !pg.truncated || pg.next_cursor.is_none() {
+                    final_truncated = false
+                    final_next_cursor = .None
+                    break
+                }
+                if max_records is .Some(cap) {
+                    if total_exported >= cap {
+                        final_truncated = true
+                        final_next_cursor = pg.next_cursor
+                        break
+                    }
+                }
+                if pg.exported_count == 0u64 {
+                    final_truncated = pg.truncated
+                    final_next_cursor = pg.next_cursor
+                    break
+                }
+                cursor = pg.next_cursor
+                final_truncated = true
+                final_next_cursor = cursor.clone()
             }
-            let res = try store_export_payload(mut store, input)
-            bdev.store.SqliteStore.close(move store)
-            match res {
-                .Ok((_, data)) => data,
-                .Err(e) => fail e,
+        },
+    }
+
+    let payload = match format {
+        .JsonLines => {
+            if jsonl_buf.len() > 0u64 {
+                jsonl_buf.push_byte('\n')
             }
+            jsonl_buf.into_str_lossy()
+        },
+        .EvidenceBundleJson => match single_bundle_payload {
+            .Some(s) => s,
+            .None => build_combined_bundle_json(
+                last_db_gen,
+                total_exported,
+                final_truncated,
+                final_next_cursor,
+                last_loss_ledger_raw,
+                bundle_records_buf.view_of(),
+            ),
         },
     }
 
@@ -663,10 +993,14 @@ priv fn run_cli_export(
                 w.field_bool("ok", true)
                 w.field_str("out_file", path)
                 w.field_u64("bytes_written", payload.len())
+                w.field_u64("exported_records", total_exported)
+                w.field_bool("truncated", final_truncated)
                 w.end_object()
                 write_stdout_line(w.finish())?
             } else {
-                write_stdout_line("export: wrote ${payload.len()} bytes to $path")?
+                write_stdout_line(
+                    "export: wrote $total_exported records (${payload.len()} bytes, truncated=$final_truncated) to $path",
+                )?
             }
         },
         .None => write_stdout_line(payload)?,

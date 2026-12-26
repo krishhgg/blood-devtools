@@ -22,6 +22,49 @@ priv fn make_raw_request(method: str, target: str, headers: str, body: str) -> h
     }
 }
 
+priv fn make_test_actor_wiring(
+    mut store: bdev.store.SqliteStore,
+    policy: bdev.redact.RedactionPolicy,
+    ch_cap: u64,
+) -> (StoreClient, std.sync.Channel<StoreMsg>, StoreActorSync) needs { std.sys.Fs } {
+    let initial_stats = snapshot_runtime_stats_from_store(mut store)
+    let read_cfg = StoreReadConfig {
+        db_path: store.db_path(),
+        store_config: store.config(),
+        redaction_policy: policy.clone(),
+        synthetic_project: .None,
+        synthetic_active: false,
+    }
+    let actor_sync = StoreActorSync {
+        read_gate: ReadGate.new(),
+        stats: StoreStatsHandle.new(initial_stats),
+    }
+    let client_sync = actor_sync.share()
+    let store_ch = std.sync.Channel.new<StoreMsg>(ch_cap)
+    let store_client = StoreClient.new(store_ch.sink(), move client_sync, move read_cfg)
+    (store_client, move store_ch, actor_sync)
+}
+
+priv fn sample_native_event_scoped_json(
+    event_id: str,
+    run_id: str,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+    seq: str,
+    time_ns: u64,
+) -> str {
+    let ts = bdev.store.u64_to_dec(time_ns)
+    let proj_field = match project_id {
+        .Some(p) => "\"project_id\":\"$p\",",
+        .None => "",
+    }
+    let fork_field = match fork_id {
+        .Some(f) => "\"fork_id\":\"$f\",",
+        .None => "",
+    }
+    "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"$event_id\",\"producer_id\":\"prod_scope_test\",\"producer_seq\":\"$seq\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"$ts\",$proj_field$fork_field\"run_id\":\"$run_id\",\"payload\":{\"method\":\"GET\",\"route\":\"/scoped\",\"status_code\":200,\"body_omitted\":true}}"
+}
+
 priv fn sample_native_event_json(event_id: str, run_id: str, route: str, seq: str, time_ns: u64) -> str {
     let ts = bdev.store.u64_to_dec(time_ns)
     "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"$event_id\",\"producer_id\":\"prod_test_app\",\"producer_seq\":\"$seq\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"$ts\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"00f067aa0ba902b7\",\"trace_flags\":\"01\",\"project_id\":\"proj_app_test\",\"run_id\":\"$run_id\",\"request_id\":\"req_$event_id\",\"payload\":{\"method\":\"GET\",\"route\":\"$route\",\"status_code\":200,\"body_omitted\":true}}"
@@ -307,6 +350,7 @@ test "live loopback collector enforces auth, Host/Origin, 413, 503 backpressure,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
+        std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.Net.Live,
@@ -329,12 +373,11 @@ test "live loopback collector enforces auth, Host/Origin, 413, 503 backpressure,
         }
         let tokens = load_or_create_tokens(cfg.data_dir, .None, .None)?
         let (store, policy) = open_collector_store(cfg)?
-        let store_ch = std.sync.Channel.new<StoreMsg>(64u64)
-        let store_client = StoreClient.new(store_ch.sink())
+        let (store_client, store_ch, actor_sync) = make_test_actor_wiring(mut store, policy, 64u64)
         defer store_client.release()
 
         let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
-            .Some(StoreActorBoot { store: move store, ch: move store_ch }),
+            .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
         )
         defer cleanup_store_handoff(move store_handoff)
 
@@ -379,8 +422,8 @@ test "live loopback collector enforces auth, Host/Origin, 413, 503 backpressure,
                     }
                     match move boot_opt {
                         .Some(boot) => {
-                            let StoreActorBoot { store: s, ch: c } = move boot
-                            run_store_actor(move s, move c, .None, false)
+                            let StoreActorBoot { store: s, ch: c, sync } = move boot
+                            run_store_actor(move s, move c, .None, move sync)
                         },
                         .None => (),
                     }
@@ -533,6 +576,7 @@ test "store_maintenance_after_write enforces age cap and retains fresh records" 
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
+        std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.sys.Random.Live,
     } {
@@ -574,7 +618,8 @@ test "store_maintenance_after_write enforces age cap and retains fresh records" 
         assert store.retained_records() == 2u64
 
         let ckpt_counter: u64 = 0u64
-        store_maintenance_after_write(mut store, now_ns, mut ckpt_counter)
+        let did_evict = store_maintenance_after_write(mut store, now_ns, mut ckpt_counter)
+        assert did_evict
         assert store.retained_records() == 1u64
         assert store.loss_ledger().evicted_events >= 1u64
         let runs_pg = store_list_runs(mut store, 10u64, .None, .All, .All)?
@@ -588,6 +633,7 @@ test "trusted project SyntheticOptIn applies strictly to configured project and 
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
+        std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.sys.Random.Live,
     } {
@@ -666,13 +712,13 @@ test "trusted project SyntheticOptIn applies strictly to configured project and 
         }
 
         // PreExport unconditionally strips synthetic opt-in even for proj_trusted.
-        let (_, exp_json) = store_export_payload(
+        let exp_pg = store_export_page(
             mut store,
             ExportInput {
                 scope: bdev.store_api.QueryScope { run_id: .Some("run_trusted") },
             },
         )?
-        assert exp_json.contains("\"body_omitted\":true")
+        assert exp_pg.payload.contains("\"body_omitted\":true")
     }
 }
 
@@ -697,6 +743,7 @@ test "runs pagination advances underlying scan cursor past the scan window cap" 
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
+        std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.sys.Random.Live,
     } {
@@ -768,6 +815,7 @@ test "OTLP protobuf encoding, log retry dedup, and durable decode-stage rejectio
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
+        std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.Net.Live,
@@ -785,12 +833,11 @@ test "OTLP protobuf encoding, log retry dedup, and durable decode-stage rejectio
         }
         let tokens = load_or_create_tokens(cfg.data_dir, .None, .None)?
         let (store, policy) = open_collector_store(cfg)?
-        let store_ch = std.sync.Channel.new<StoreMsg>(64u64)
-        let store_client = StoreClient.new(store_ch.sink())
+        let (store_client, store_ch, actor_sync) = make_test_actor_wiring(mut store, policy, 64u64)
         defer store_client.release()
 
         let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
-            .Some(StoreActorBoot { store: move store, ch: move store_ch }),
+            .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
         )
         defer cleanup_store_handoff(move store_handoff)
 
@@ -833,8 +880,8 @@ test "OTLP protobuf encoding, log retry dedup, and durable decode-stage rejectio
                     }
                     match move boot_opt {
                         .Some(boot) => {
-                            let StoreActorBoot { store: s, ch: c } = move boot
-                            run_store_actor(move s, move c, .None, false)
+                            let StoreActorBoot { store: s, ch: c, sync } = move boot
+                            run_store_actor(move s, move c, .None, move sync)
                         },
                         .None => (),
                     }
@@ -940,6 +987,7 @@ test "age retention evicts expired records on startup and on idle read queries w
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
+        std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.tasks.PoolTasks,
@@ -1019,14 +1067,13 @@ test "age retention evicts expired records on startup and on idle read queries w
             fail e
         }
 
-        let store_ch = std.sync.Channel.new<StoreMsg>(16u64)
-        let client = StoreClient.new(store_ch.sink())
+        let (client, store_ch, actor_sync) = make_test_actor_wiring(mut s2, p2, 16u64)
         defer client.release()
         let close_sink = client.share()
         defer close_sink.release()
 
         let handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
-            .Some(StoreActorBoot { store: move s2, ch: move store_ch }),
+            .Some(StoreActorBoot { store: move s2, ch: move store_ch, sync: actor_sync }),
         )
         defer cleanup_store_handoff(move handoff)
 
@@ -1037,8 +1084,8 @@ test "age retention evicts expired records on startup and on idle read queries w
                 }
                 match move boot_opt {
                     .Some(boot) => {
-                        let StoreActorBoot { store: s, ch: c } = move boot
-                        run_store_actor_with_opts(move s, move c, .None, false, 250_000_000u64, false)
+                        let StoreActorBoot { store: s, ch: c, sync } = move boot
+                        run_store_actor_with_opts(move s, move c, .None, move sync, 250_000_000u64, false)
                     },
                     .None => (),
                 }
@@ -1067,5 +1114,436 @@ test "age retention evicts expired records on startup and on idle read queries w
             close_store_client_sink(close_sink)
             let _ = std.tasks.Task.join(move t_actor)
         }
+    }
+}
+
+test "runs listing groups by composite (run_id, project_id, fork_id) across projects, forks, and forkless scopes" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-composite")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 86_400u64,
+        }
+        let (store, policy) = open_collector_store(cfg)?
+        defer bdev.store.SqliteStore.close(move store)
+
+        let now_ns = bdev.store.current_wall_unix_ns()
+        let opts = bdev.otlp.DecodeOptions.default().with_policy(policy)
+
+        // Five records sharing `run_shared` across 4 distinct composite scopes:
+        // 1. (project=None, fork=None)       -> 1 record
+        // 2. (project=proj_1, fork=None)     -> 1 record
+        // 3. (project=proj_1, fork=fork_1)   -> 2 records
+        // 4. (project=proj_2, fork=fork_2)   -> 1 record
+        let specs: Vec<(str, Option<str>, Option<str>, str, u64)> = [
+            ("evt_sc_1", .Some("proj_1"), .Some("fork_1"), "1", now_ns + 10u64),
+            ("evt_sc_2", .Some("proj_2"), .Some("fork_2"), "2", now_ns + 20u64),
+            ("evt_sc_3", .Some("proj_1"), .Some("fork_1"), "3", now_ns + 30u64),
+            ("evt_sc_4", .Some("proj_1"), .None, "4", now_ns + 40u64),
+            ("evt_sc_5", .None, .None, "5", now_ns + 50u64),
+        ]
+        for sp in specs {
+            let ev_json = sample_native_event_scoped_json(sp.0, "run_shared", sp.1, sp.2, sp.3, sp.4)
+            let dec = bdev.otlp.decode_native_event_json(ev_json, opts)
+            assert dec.is_ok()
+            let _ = bdev.store.write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    sent_unix_ns: now_ns,
+                    received_unix_ns: now_ns,
+                    records: dec.telemetry_records(),
+                },
+            )?
+        }
+
+        // Single-page listing must return 4 distinct summaries in deterministic composite order.
+        let full = store_list_runs(mut store, 10u64, .None, .All, .All)?
+        assert full.runs.len() == 4u64
+        assert !full.truncated_by_limit
+        assert full.runs[0].project_id == .None && full.runs[0].fork_id == .None && full.runs[0].record_count == 1u64
+        assert full.runs[1].project_id == .Some("proj_1") && full.runs[1].fork_id == .None && full.runs[1].record_count == 1u64
+        assert full.runs[2].project_id == .Some("proj_1") && full.runs[2].fork_id == .Some("fork_1") && full.runs[2].record_count == 2u64
+        assert full.runs[3].project_id == .Some("proj_2") && full.runs[3].fork_id == .Some("fork_2") && full.runs[3].record_count == 1u64
+
+        // Paginate with limit=1 across all 4 shared-run_id scopes: zero drops, zero duplicates.
+        let collected: Vec<RunSummary> = []
+        let cur: Option<str> = .None
+        let guard: u64 = 0u64
+        while guard < 10u64 {
+            guard = guard + 1u64
+            let pg = store_list_runs(mut store, 1u64, cur, .All, .All)?
+            for r in pg.runs {
+                collected.push(r.clone())
+            }
+            if pg.next_cursor is .Some(nc) {
+                assert nc.starts_with("v3~")
+                cur = .Some(nc)
+            } else {
+                break
+            }
+        }
+        assert collected.len() == 4u64
+        assert collected[0].project_id == .None && collected[0].fork_id == .None
+        assert collected[1].project_id == .Some("proj_1") && collected[1].fork_id == .None
+        assert collected[2].project_id == .Some("proj_1") && collected[2].fork_id == .Some("fork_1")
+        assert collected[3].project_id == .Some("proj_2") && collected[3].fork_id == .Some("fork_2")
+
+        // Malformed v3 cursor fails cleanly.
+        assert (try parse_runs_cursor("v3~~")).is_err()
+        assert (try parse_runs_cursor("v3~~999:short~0~0")).is_err()
+        assert (try parse_runs_cursor("v3~~3:abc~9~0")).is_err()
+    }
+}
+
+test "startup enforces reduced --max-live-bytes size cap immediately on restart" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-sizecap")?
+        defer dir.close_quiet()
+
+        let now_ns = bdev.store.current_wall_unix_ns()
+        let initial_live: u64 = 0u64
+        {
+            let big_cfg = ServeConfig {
+                data_dir: dir.path(),
+                max_live_bytes: 1_048_576u64,
+                max_age_seconds: 86_400u64,
+            }
+            let (s1, p1) = open_collector_store(big_cfg)?
+            defer bdev.store.SqliteStore.close(move s1)
+            let opts = bdev.otlp.DecodeOptions.default().with_policy(p1)
+            for i in 0..20u64 {
+                let seq = bdev.store.u64_to_dec(i + 1u64)
+                let eid = "evt_sz_$seq"
+                let rid = "run_sz_$seq"
+                let ev_json = sample_native_event_json(
+                    eid,
+                    rid,
+                    "/api/size-cap-padding/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    seq,
+                    now_ns + i * 1_000u64,
+                )
+                let dec = bdev.otlp.decode_native_event_json(ev_json, opts)
+                assert dec.is_ok()
+                let _ = bdev.store.write_batch(
+                    mut s1,
+                    bdev.store_api.BatchWriteRequest {
+                        sent_unix_ns: now_ns,
+                        received_unix_ns: now_ns,
+                        records: dec.telemetry_records(),
+                    },
+                )?
+            }
+            initial_live = s1.live_bytes()
+            assert s1.retained_records() == 20u64
+            assert initial_live > 4_096u64
+        }
+
+        // Reopen with reduced max_live_bytes = 1024; startup maintenance must enforce it
+        // immediately before any new ingest arrives.
+        let small_cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_live_bytes: 1_024u64,
+            max_age_seconds: 86_400u64,
+        }
+        let (s2, _) = open_collector_store(small_cfg)?
+        defer bdev.store.SqliteStore.close(move s2)
+        assert s2.live_bytes() <= 1_024u64
+        assert s2.retained_records() < 20u64
+        assert s2.loss_ledger().evicted_events > 0u64
+    }
+}
+
+priv fn run_concurrent_read_write_burst(
+    base_url: str,
+    tokens: TokenPair,
+    now_ns: u64,
+) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    scope {
+        let t_writer = fork {
+            let ptok = tokens.producer.clone()
+            for i in 0..12u64 {
+                let seq = bdev.store.u64_to_dec(i + 1u64)
+                let ev = sample_native_event_json("evt_cw_$seq", "run_cw", "/cw", seq, now_ns + i * 100u64)
+                let (st_w, _) = cli_loopback_http(.Post, base_url, "/v1/bdev/events", .Some(ptok.clone()), .Some(ev))?
+                assert st_w == 200u16
+            }
+        }
+        let t_reader = fork {
+            let atok = tokens.admin.clone()
+            for _ in 0..8u64 {
+                let (st_s, _) = cli_loopback_http(.Get, base_url, "/v1/admin/status", .Some(atok.clone()), .None)?
+                assert st_s == 200u16
+                let (st_r, _) = cli_loopback_http(.Get, base_url, "/v1/admin/runs/run_sdk_01", .Some(atok.clone()), .None)?
+                assert st_r == 200u16
+            }
+        }
+        let wr = std.tasks.Task.join(move t_writer)
+        let rr = std.tasks.Task.join(move t_reader)
+        assert wr.is_ok()
+        assert rr.is_ok()
+    }
+}
+
+test "OTLP-only run view exposes generic_records, concurrent WAL reads work alongside writes, and export paginates cleanly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-concurrent")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            port: 0u16,
+            max_age_seconds: 315_360_000u64,
+        }
+        let tokens = load_or_create_tokens(cfg.data_dir, .None, .None)?
+        let (store, policy) = open_collector_store(cfg)?
+        let (store_client, store_ch, actor_sync) = make_test_actor_wiring(mut store, policy, 128u64)
+        defer store_client.release()
+
+        let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
+            .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
+        )
+        defer cleanup_store_handoff(move store_handoff)
+
+        let (bound_server, server_handle) = bind_loopback_server(cfg)?
+        defer server_handle.release()
+
+        let bound_port = server_handle.port()
+        let rt_cfg = CollectorRuntimeConfig {
+            bound_port,
+            tokens: tokens.clone(),
+            codec_limits: cfg.codec_limits(),
+            redaction_policy: policy,
+            trusted_project_id: .None,
+        }
+        let shutdown_trigger = ShutdownTrigger.from_server_handle(server_handle.share())
+        defer shutdown_trigger.release()
+
+        let pool_res = try http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 32u64, retry_after_secs: .Some(1u64) },
+            workers: 4u64,
+        })
+        let pool = match move pool_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                bound_server.close()
+                fail AppError.Http { message: "worker pool failed: $e" }
+            },
+        }
+        defer pool.release()
+
+        let close_sink = store_client.share()
+        defer close_sink.release()
+        let base_url = "http://127.0.0.1:$bound_port"
+
+        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            scope {
+                let t_store = fork {
+                    let boot_opt = std.sync.Mutex.with<Option<StoreActorBoot>, Option<StoreActorBoot>>(store_handoff) { mut slot =>
+                        std.mem.replace<Option<StoreActorBoot>>(mut slot, .None)
+                    }
+                    match move boot_opt {
+                        .Some(boot) => {
+                            let StoreActorBoot { store: s, ch: c, sync } = move boot
+                            run_store_actor(move s, move c, .None, move sync)
+                        },
+                        .None => (),
+                    }
+                }
+                let t_pool = fork {
+                    let wc = store_client.share()
+                    defer wc.release()
+                    let wt = shutdown_trigger.share()
+                    defer wt.release()
+                    let wcfg = rt_cfg.clone_cfg()
+                    provide { CollectorWorker(wcfg, wc, wt) } {
+                        pool.run()
+                    }
+                }
+                let t_client = fork {
+                    let prod_tok = tokens.producer.clone()
+                    let admin_tok = tokens.admin.clone()
+                    let now_ns = bdev.store.current_wall_unix_ns()
+                    let ts = bdev.store.u64_to_dec(now_ns)
+
+                    // 1. P2.4: Ingest OTLP-only span associated with `run_sdk_01` (zero ContractEvents).
+                    let otlp_run_body = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"bdev.run_id\",\"value\":{\"stringValue\":\"run_sdk_01\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"otlp_only_span\",\"startTimeUnixNano\":\"$ts\",\"endTimeUnixNano\":\"$ts\"}]}]}]}"
+                    let (st_o, _) = cli_loopback_http(.Post, base_url, "/v1/traces", .Some(prod_tok), .Some(otlp_run_body))?
+                    assert st_o == 200u16
+
+                    let (st_rv, body_rv) = cli_loopback_http(.Get, base_url, "/v1/admin/runs/run_sdk_01", .Some(admin_tok.clone()), .None)?
+                    assert st_rv == 200u16
+                    assert body_rv.contains("\"attributed_events\":[]")
+                    assert body_rv.contains("\"generic_record_count\":1")
+                    assert body_rv.contains("\"generic_records_truncated\":false")
+                    assert body_rv.contains("\"record_kind\":\"generic_span\"")
+
+                    // 2. P1.5: Run concurrent writer task + concurrent WAL reader task simultaneously.
+                    run_concurrent_read_write_burst(base_url, tokens.clone(), now_ns)
+
+                    // 3. P2.5: HTTP paginated JSONL export exposes explicit headers and drains cleanly across pages.
+                    let (st_e1, hdr_e1, body_e1) = cli_loopback_http_full(
+                        .Post,
+                        base_url,
+                        "/v1/admin/export",
+                        .Some(admin_tok.clone()),
+                        .Some("{\"run_id\":\"run_cw\",\"format\":\"jsonl\",\"max_records\":5}"),
+                    )?
+                    assert st_e1 == 200u16
+                    assert hdr_e1.get("x-bdev-export-truncated") == .Some("true")
+                    assert hdr_e1.get("x-bdev-export-count") == .Some("5")
+                    let .Some(cur1) = hdr_e1.get("x-bdev-next-cursor") else {
+                        assert false
+                        ""
+                    }
+                    assert !body_e1.is_empty()
+
+                    let (st_e2, hdr_e2, _) = cli_loopback_http_full(
+                        .Post,
+                        base_url,
+                        "/v1/admin/export",
+                        .Some(admin_tok.clone()),
+                        .Some("{\"run_id\":\"run_cw\",\"format\":\"jsonl\",\"max_records\":10,\"cursor\":\"$cur1\"}"),
+                    )?
+                    assert st_e2 == 200u16
+                    assert hdr_e2.get("x-bdev-export-truncated") == .Some("false")
+                    assert hdr_e2.get("x-bdev-export-count") == .Some("7")
+                    assert hdr_e2.get("x-bdev-next-cursor").is_none()
+
+                    let (st_sh, _) = cli_loopback_http(.Post, base_url, "/v1/admin/shutdown", .Some(admin_tok.clone()), .None)?
+                    assert st_sh == 200u16
+                }
+
+                let srv_err: Option<AppError> = provide {
+                    http.WorkerLane.FromPool(pool),
+                    CollectorExchange(rt_cfg, store_client, shutdown_trigger),
+                } {
+                    try {
+                        bound_server.run()?
+                        Option<AppError>.None
+                    } catch {
+                        std.sys.IoError { kind, .. } => Option<AppError>.Some(AppError.Http {
+                            message: "io_error:$kind",
+                        }),
+                        _ => Option<AppError>.Some(AppError.Http {
+                            message: "route_conflict",
+                        }),
+                    }
+                }
+                let cli_res = std.tasks.Task.join(move t_client)
+                pool.close()
+                let _ = std.tasks.Task.join(move t_pool)
+                close_store_client_sink(close_sink)
+                let _ = std.tasks.Task.join(move t_store)
+                assert srv_err.is_none()
+                assert cli_res.is_ok()
+            }
+        }
+    }
+}
+
+test "export pagination drains over 1,000 JSONL records without silent truncation" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-bulkexp")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 86_400u64,
+        }
+        let now_ns = bdev.store.current_wall_unix_ns()
+        {
+            let (store, policy) = open_collector_store(cfg)?
+            defer bdev.store.SqliteStore.close(move store)
+            let opts = bdev.otlp.DecodeOptions.default().with_policy(policy)
+            // Insert 1,200 events in 12 batches of 100.
+            let seq_num: u64 = 1u64
+            for b in 0..12u64 {
+                let batch_recs: Vec<bdev.store_api.TelemetryRecord> = []
+                for _ in 0..100u64 {
+                    let s = bdev.store.u64_to_dec(seq_num)
+                    let ev_json = sample_native_event_json("evt_bk_$s", "run_bulk_exp", "/bulk", s, now_ns + seq_num)
+                    let dec = bdev.otlp.decode_native_event_json(ev_json, opts)
+                    assert dec.is_ok()
+                    for r in dec.telemetry_records() {
+                        batch_recs.push(r.clone())
+                    }
+                    seq_num = seq_num + 1u64
+                }
+                let _ = bdev.store.write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        sent_unix_ns: now_ns,
+                        received_unix_ns: now_ns,
+                        records: batch_recs,
+                    },
+                )?
+                let _ = b
+            }
+            assert store.retained_records() == 1_200u64
+        }
+
+        // Run offline CLI export without --max-records and confirm all 1,200 JSONL lines are written.
+        let out_jsonl = std.path.join(dir.path(), "bulk_export.jsonl")
+        run_cli_export(
+            bdev.store_api.QueryScope { run_id: .Some("run_bulk_exp") },
+            .Offline { data_dir: dir.path() },
+            .JsonLines,
+            .None,
+            .Some(out_jsonl.clone()),
+            true,
+        )?
+        let text = std.sys.Fs.read_text(out_jsonl)?
+        let line_count: u64 = 0u64
+        for i in 0..text.len() {
+            if text.byte(i) == '\n' {
+                line_count = line_count + 1u64
+            }
+        }
+        assert line_count == 1_200u64
     }
 }

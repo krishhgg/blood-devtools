@@ -313,7 +313,7 @@ pub fn dispatch_collector_request(
     store_client: StoreClient,
     shutdown_trigger: ShutdownTrigger,
     req: http.Request,
-) -> http.Response needs { std.sys.Clock } {
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     // Re-enforce Host/Origin/Auth defensively in case a test dispatches without check_head.
     if check_collector_head(cfg, req) is .Reply(early) {
         return early
@@ -771,7 +771,10 @@ priv fn parse_filter_params(
     (project_filter, fork_filter, limit, cursor)
 }
 
-priv fn handle_admin_runs(store_client: StoreClient, raw_query: [u8]) -> http.Response {
+priv fn handle_admin_runs(
+    store_client: StoreClient,
+    raw_query: [u8],
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     let (project_filter, fork_filter, limit, cursor) = match (try parse_filter_params(raw_query)) {
         .Ok(v) => v,
         .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
@@ -787,7 +790,10 @@ priv fn handle_admin_runs(store_client: StoreClient, raw_query: [u8]) -> http.Re
     }
 }
 
-priv fn handle_admin_run_detail(store_client: StoreClient, req: http.Request) -> http.Response {
+priv fn handle_admin_run_detail(
+    store_client: StoreClient,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     let .Some(raw_run_id) = req.param(0u64) else {
         return json_error_resp(400u16, "bad_request", "missing_run_id", "missing run_id path parameter")
     }
@@ -868,7 +874,10 @@ priv fn parse_events_query(
     (scope, page)
 }
 
-priv fn handle_admin_events(store_client: StoreClient, raw_query: [u8]) -> http.Response {
+priv fn handle_admin_events(
+    store_client: StoreClient,
+    raw_query: [u8],
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     let (scope, page) = match (try parse_events_query(raw_query)) {
         .Ok(v) => v,
         .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
@@ -909,17 +918,36 @@ priv fn handle_admin_delete(
     }
 }
 
-priv fn handle_admin_export(store_client: StoreClient, body: [u8]) -> http.Response {
+priv fn handle_admin_export(
+    store_client: StoreClient,
+    body: [u8],
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     let input = match (try decode_export_request_json(body)) {
         .Ok(v) => v,
         .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
     }
-    match store_client.export_payload(input) {
-        .Ok((ct, payload)) => http.Response {
-            status: 200u16,
-            content_type: ct,
-            headers: "Cache-Control: no-store\r\n",
-            body: .Text(payload),
+    match store_client.export_page(input) {
+        .Ok(pg) => {
+            let hdrs = std.bytes.Bytes.with_capacity(160u64)
+            hdrs.push_str("Cache-Control: no-store\r\n")
+            hdrs.push_str("X-Bdev-Export-Truncated: ")
+            hdrs.push_str(if pg.truncated { "true\r\n" } else { "false\r\n" })
+            hdrs.push_str("X-Bdev-Export-Count: ")
+            hdrs.push_u64(pg.exported_count)
+            hdrs.push_str("\r\n")
+            if pg.truncated {
+                if pg.next_cursor is .Some(nc) {
+                    hdrs.push_str("X-Bdev-Next-Cursor: ")
+                    hdrs.push_str(nc)
+                    hdrs.push_str("\r\n")
+                }
+            }
+            http.Response {
+                status: 200u16,
+                content_type: pg.content_type,
+                headers: hdrs.into_str_lossy(),
+                body: .Text(pg.payload),
+            }
         },
         .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
     }
@@ -931,7 +959,7 @@ pub layer CollectorExchange(
     cfg: CollectorRuntimeConfig,
     store_client: StoreClient,
     shutdown_trigger: ShutdownTrigger,
-): http.Exchange needs { std.sys.Clock } {
+): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_collector_routes(mut b)?
     }
@@ -945,13 +973,13 @@ pub layer CollectorExchange(
     }
 }
 
-/// Shareable worker-pool handler running ingest decoding, redaction, and store commands
-/// off the poll reactor thread so concurrent requests pipeline and group-commit cleanly.
+/// Shareable worker-pool handler running ingest decoding, redaction, concurrent
+/// WAL read-only queries, and write submissions off the poll reactor thread.
 pub layer CollectorWorker(
     cfg: CollectorRuntimeConfig,
     store_client: StoreClient,
     shutdown_trigger: ShutdownTrigger,
-): http.WorkerHandler needs { std.sys.Clock } {
+): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(dispatch_collector_request(cfg, store_client, shutdown_trigger, req))
     }
@@ -1063,13 +1091,15 @@ priv fn write_ready_file_atomic(
 priv linear struct StoreActorBoot {
     priv store: bdev.store.SqliteStore,
     priv ch: std.sync.Channel<StoreMsg>,
+    priv sync: StoreActorSync,
 }
 
 priv fn cleanup_store_handoff(move m: std.sync.Mutex<Option<StoreActorBoot>>) needs { std.sys.Fs } {
     let rem = std.sync.Mutex.into_inner<Option<StoreActorBoot>>(move m)
     match move rem {
         .Some(boot) => {
-            let StoreActorBoot { store: s, ch: c } = move boot
+            let StoreActorBoot { store: s, ch: c, sync } = move boot
+            sync.release()
             std.sync.Channel.close_drain(move c) { move msg => drop_store_msg(move msg) }
             bdev.store.SqliteStore.close(move s)
         },
@@ -1098,8 +1128,16 @@ pub fn run_serve(
         cfg.admin_token_file,
     )?
     let (store, policy) = open_collector_store(cfg)?
-    let initial_gen = store.db_generation()
+    let initial_stats = snapshot_runtime_stats_from_store(mut store)
+    let initial_gen = initial_stats.db_generation
     let db_path = store.db_path()
+    let read_cfg = StoreReadConfig {
+        db_path: db_path.clone(),
+        store_config: store.config(),
+        redaction_policy: policy.clone(),
+        synthetic_project: cfg.synthetic_opt_in_project.clone(),
+        synthetic_active: cfg.synthetic_opt_in.is_active(),
+    }
 
     let (bound_server, server_handle) = try {
         bind_loopback_server(cfg)?
@@ -1122,9 +1160,15 @@ pub fn run_serve(
         trusted_project_id: cfg.synthetic_opt_in_project.clone(),
     }
 
+    let actor_sync = StoreActorSync {
+        read_gate: ReadGate.new(),
+        stats: StoreStatsHandle.new(initial_stats),
+    }
+    let client_sync = actor_sync.share()
+
     let store_ch = std.sync.Channel.new<StoreMsg>(256u64)
     let store_sink = store_ch.sink()
-    let store_client = StoreClient.new(move store_sink)
+    let store_client = StoreClient.new(move store_sink, move client_sync, move read_cfg)
     defer store_client.release()
 
     let shutdown_trigger = ShutdownTrigger.from_server_handle(server_handle.share())
@@ -1149,6 +1193,7 @@ pub fn run_serve(
         .Ok(p) => p,
         .Err(e) => {
             bound_server.close()
+            actor_sync.release()
             std.sync.Channel.close_drain(move store_ch) { move m => drop_store_msg(move m) }
             bdev.store.SqliteStore.close(move store)
             fail AppError.Http { message: "failed to create HTTP worker pool: $e" }
@@ -1160,6 +1205,7 @@ pub fn run_serve(
         .Ok(s) => s,
         .Err(e) => {
             bound_server.close()
+            actor_sync.release()
             std.sync.Channel.close_drain(move store_ch) { move m => drop_store_msg(move m) }
             bdev.store.SqliteStore.close(move store)
             fail AppError.Io { message: "failed to install signal watcher: $e" }
@@ -1174,6 +1220,7 @@ pub fn run_serve(
         let rf_res = try write_ready_file_atomic(rf, ready_json)
         if rf_res is .Err(e) {
             bound_server.close()
+            actor_sync.release()
             std.sync.Channel.close_drain(move store_ch) { move m => drop_store_msg(move m) }
             bdev.store.SqliteStore.close(move store)
             fail e
@@ -1184,13 +1231,12 @@ pub fn run_serve(
         .Err(_) => (),
     }
 
-    let synth_active = cfg.synthetic_opt_in.is_active()
     let trusted_proj = cfg.synthetic_opt_in_project.clone()
     let close_store_sink = store_client.share()
     defer close_store_sink.release()
 
     let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
-        .Some(StoreActorBoot { store: move store, ch: move store_ch }),
+        .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
     )
     defer cleanup_store_handoff(move store_handoff)
 
@@ -1202,8 +1248,8 @@ pub fn run_serve(
                 }
                 match move boot_opt {
                     .Some(boot) => {
-                        let StoreActorBoot { store: s, ch: c } = move boot
-                        run_store_actor(move s, move c, trusted_proj.clone(), synth_active)
+                        let StoreActorBoot { store: s, ch: c, sync } = move boot
+                        run_store_actor(move s, move c, trusted_proj.clone(), move sync)
                     },
                     .None => (),
                 }

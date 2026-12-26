@@ -298,6 +298,15 @@ function startInstrumentedAppServer(client) {
           input_tokens: 42,
           output_tokens: 18,
         });
+        // P1.1: PG embedded-quote diagnostic and free-text relative URL canaries via SDK.
+        client.recordError({
+          error_type: "DatabaseError",
+          message:
+            "Key (email)=(o''neil_CANARY_SDK_PG_QUOTE_101@example.com) already exists.\n" +
+            "DETAIL: Key (token)=(a''b_CANARY_SDK_PG_DETAIL_102) already exists.\n" +
+            "failed fetching /api/reset?token=CANARY_SDK_REL_URL_QUERY_103&next=/home and /oauth/callback/tok_CANARY_SDK_REL_URL_PATH_104",
+          handled: true,
+        });
 
         const payload = JSON.stringify({ ok: true, route: "/api/items", run_id: runTag });
         res.writeHead(200, { "content-type": "application/json" });
@@ -506,6 +515,35 @@ async function main() {
     assert.ok(tracesA.size >= 1 && tracesB.size >= 1, "both runs must have distinct trace_ids");
     for (const t of tracesA) {
       assert.ok(!tracesB.has(t), "overlapping same-route requests must never share a trace_id");
+    }
+
+    // P2.1: Verify attributed_events[*].ingest_seq in RunView matches durable ingest_seq from /v1/admin/events.
+    for (const [targetRunId, runViewObj] of [
+      ["run_iso_a", runA],
+      ["run_iso_b", runB],
+    ]) {
+      const evByRunResp = await httpRequest(
+        `${collector.baseUrl}/v1/admin/events?run_id=${encodeURIComponent(targetRunId)}&limit=100`,
+        {
+          method: "GET",
+          headers: { authorization: `Bearer ${adminToken}` },
+        },
+      );
+      assert.equal(evByRunResp.status, 200);
+      const evByRun = JSON.parse(evByRunResp.body).events;
+      const durableSeqByEventId = new Map(
+        evByRun
+          .filter((row) => row.record && row.record.event_id)
+          .map((row) => [row.record.event_id, String(row.ingest_seq)]),
+      );
+      assert.ok(durableSeqByEventId.size >= 4, `expected >= 4 durable events for ${targetRunId}`);
+      for (const attr of runViewObj.attributed_events) {
+        assert.equal(
+          String(attr.ingest_seq),
+          durableSeqByEventId.get(attr.event_id),
+          `RunView ingest_seq for ${attr.event_id} must match durable /v1/admin/events ingest_seq`,
+        );
+      }
     }
 
     // Proof 2 assertions: unscoped event appears in observed_during_run, NEVER attributed_events.
@@ -869,6 +907,57 @@ async function main() {
       "foreign OTLP records must increment foreign_otlp_unknown_completeness_records",
     );
 
+    // P2.4: OTLP-only run (`run_otlp_only_01`) exposes generic_records while keeping attributed_events empty.
+    const otlpOnlyNowNs = String(Date.now() * 1_000_000);
+    const otlpOnlyPayload = JSON.stringify({
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: "bdev.run_id", value: { stringValue: "run_otlp_only_01" } },
+              { key: "bdev.project_id", value: { stringValue: "proj_e2e" } },
+            ],
+          },
+          scopeSpans: [
+            {
+              spans: [
+                {
+                  traceId: "1234567890abcdef1234567890abcdef",
+                  spanId: "1234567890abcdef",
+                  name: "otlp_only_span",
+                  startTimeUnixNano: otlpOnlyNowNs,
+                  endTimeUnixNano: otlpOnlyNowNs,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const otlpOnlyRes = await httpRequest(`${collector.baseUrl}/v1/traces`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: otlpOnlyPayload,
+    });
+    assert.equal(otlpOnlyRes.status, 200, `OTLP-only span ingest failed: ${otlpOnlyRes.body}`);
+
+    const otlpOnlyRunView = await runCliJson(binPath, [
+      "run",
+      "run_otlp_only_01",
+      "--url",
+      collector.baseUrl,
+      "--token-file",
+      adminTokenFile,
+      "--json",
+    ]);
+    assert.equal(otlpOnlyRunView.attributed_events.length, 0, "OTLP-only run must keep attributed_events empty");
+    assert.ok(otlpOnlyRunView.generic_record_count >= 1, "OTLP-only run must report generic_record_count >= 1");
+    assert.equal(otlpOnlyRunView.generic_records.length, otlpOnlyRunView.generic_record_count);
+    assert.equal(otlpOnlyRunView.generic_records[0].record_kind, "generic_span");
+
     for (const rk of ["generic_span", "generic_log", "generic_metric"]) {
       const evResp = await httpRequest(`${collector.baseUrl}/v1/admin/events?record_kind=${rk}`, {
         method: "GET",
@@ -878,7 +967,7 @@ async function main() {
       const evJson = JSON.parse(evResp.body);
       assert.ok(evJson.events.length > 0, `expected persisted OTLP records for record_kind=${rk}`);
     }
-    console.log("[e2e] Proof 5 (real OTLP Protobuf/JSON + gzip/plain ingest): PASS");
+    console.log("[e2e] Proof 5 (real OTLP Protobuf/JSON + gzip/plain ingest + P2.4 OTLP-only run view): PASS");
 
     // -------------------------------------------------------------------------
     // Proof 6: Security boundary & default-deny redaction enforcement
@@ -1025,6 +1114,29 @@ async function main() {
             params_omitted: false,
           },
         },
+        // P1.1: Raw collector PG embedded-quote + free-text relative URL canaries.
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: "1.0.0-rc1",
+          event_id: "evt_raw_pg_relurl_canary",
+          producer_id: "prod_untrusted_optin",
+          producer_seq: "3",
+          kind: "error.exception",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: nowNsStr,
+          project_id: "proj_self_declared_optin",
+          run_id: "run_self_declared",
+          payload: {
+            error_type: "DatabaseError",
+            fingerprint: "err_fp_raw_pg_relurl",
+            message_redacted:
+              "Key (email)=(o''neil_CANARY_RAW_PG_QUOTE_201@example.com) already exists.\n" +
+              "DETAIL: Key (token)=(x''y_CANARY_RAW_PG_DETAIL_202) already exists.\n" +
+              "failed request /api/reset?token=CANARY_RAW_REL_URL_QUERY_203&next=/home and /oauth/callback/tok_CANARY_RAW_REL_URL_PATH_204",
+            handled: true,
+          },
+        },
       ],
     };
     const selfDeclRes = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
@@ -1043,7 +1155,7 @@ async function main() {
     });
     assert.equal(selfDeclEventsResp.status, 200);
     const selfDeclEvents = JSON.parse(selfDeclEventsResp.body).events;
-    assert.equal(selfDeclEvents.length, 2);
+    assert.equal(selfDeclEvents.length, 3);
     const httpEv = selfDeclEvents.find((e) => e.record.event_id === "evt_self_decl_http");
     const sqlEv = selfDeclEvents.find((e) => e.record.event_id === "evt_self_decl_sql");
     assert.equal(httpEv.record.payload.body_omitted, true, "self-declared project_id must not unlock body_omitted=false");
@@ -1083,6 +1195,14 @@ async function main() {
       "CANARY_SDK_REDIS_VAL_888",
       "CANARY_SDK_AI_PROMPT_999",
       "CANARY_SDK_AI_OUTPUT_999",
+      "CANARY_SDK_PG_QUOTE_101",
+      "CANARY_SDK_PG_DETAIL_102",
+      "CANARY_SDK_REL_URL_QUERY_103",
+      "CANARY_SDK_REL_URL_PATH_104",
+      "CANARY_RAW_PG_QUOTE_201",
+      "CANARY_RAW_PG_DETAIL_202",
+      "CANARY_RAW_REL_URL_QUERY_203",
+      "CANARY_RAW_REL_URL_PATH_204",
       "CANARY_SELF_DECLARED_QUERY_555",
       "CANARY_SELF_DECLARED_SQL_666",
       "CANARY_AUTH_TOKEN_999",
@@ -1114,7 +1234,224 @@ async function main() {
         `raw SQLite/WAL files on disk leaked secret canary ${canary} in: ${diskHits.join(", ")}`,
       );
     }
-    console.log("[e2e] Proof 6 (auth, Host/Origin, default-deny redaction, zero disk secret leaks): PASS");
+    console.log("[e2e] Proof 6 (auth, Host/Origin, default-deny redaction, P1.1 PG/relURL, zero disk secret leaks): PASS");
+
+    // -------------------------------------------------------------------------
+    // Proof 6b (P1.4, P1.5, P2.5): Composite (project_id, fork_id, run_id) scopes,
+    // concurrent WAL reads + writes, and >1,000-record paginated JSONL export
+    // -------------------------------------------------------------------------
+    const scopeNow = BigInt(Date.now()) * 1_000_000n;
+    const sharedScopeBatch = {
+      contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+      schema_version: "1.0.0-rc1",
+      batch_id: "batch_shared_scope",
+      producer_id: "prod_shared_scope",
+      sent_unix_ns: scopeNow.toString(),
+      dropped_before_batch: "0",
+      events: [
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: "1.0.0-rc1",
+          event_id: "evt_sh_1",
+          producer_id: "prod_shared_scope",
+          producer_seq: "1",
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (scopeNow + 1n).toString(),
+          project_id: "proj_scope_1",
+          fork_id: "fork_scope_1",
+          run_id: "run_shared_e2e",
+          payload: { method: "GET", route: "/s1", status_code: 200, body_omitted: true },
+        },
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: "1.0.0-rc1",
+          event_id: "evt_sh_2",
+          producer_id: "prod_shared_scope",
+          producer_seq: "2",
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (scopeNow + 2n).toString(),
+          project_id: "proj_scope_1",
+          fork_id: "fork_scope_1",
+          run_id: "run_shared_e2e",
+          payload: { method: "GET", route: "/s1b", status_code: 200, body_omitted: true },
+        },
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: "1.0.0-rc1",
+          event_id: "evt_sh_3",
+          producer_id: "prod_shared_scope",
+          producer_seq: "3",
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (scopeNow + 3n).toString(),
+          project_id: "proj_scope_2",
+          fork_id: "fork_scope_2",
+          run_id: "run_shared_e2e",
+          payload: { method: "GET", route: "/s2", status_code: 200, body_omitted: true },
+        },
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: "1.0.0-rc1",
+          event_id: "evt_sh_4",
+          producer_id: "prod_shared_scope",
+          producer_seq: "4",
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (scopeNow + 4n).toString(),
+          project_id: "proj_scope_1",
+          run_id: "run_shared_e2e",
+          payload: { method: "GET", route: "/s3", status_code: 200, body_omitted: true },
+        },
+      ],
+    };
+    const shRes = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(sharedScopeBatch),
+    });
+    assert.equal(shRes.status, 200, `shared scope batch failed: ${shRes.body}`);
+
+    // Paginate /v1/admin/runs with limit=2 and verify all 3 composite entries for run_shared_e2e appear distinctly.
+    const pagedRuns = [];
+    let runsCursor = null;
+    for (let guard = 0; guard < 30; guard += 1) {
+      const qs = runsCursor ? `?limit=2&cursor=${encodeURIComponent(runsCursor)}` : "?limit=2";
+      const rPageRes = await httpRequest(`${collector.baseUrl}/v1/admin/runs${qs}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(rPageRes.status, 200, `runs page failed: ${rPageRes.body}`);
+      const rPage = JSON.parse(rPageRes.body);
+      pagedRuns.push(...rPage.runs);
+      if (!rPage.next_cursor) {
+        break;
+      }
+      runsCursor = rPage.next_cursor;
+    }
+    const sharedSummaries = pagedRuns.filter((r) => r.run_id === "run_shared_e2e");
+    assert.equal(sharedSummaries.length, 3, `expected 3 distinct composite scopes for run_shared_e2e, got ${JSON.stringify(sharedSummaries)}`);
+    assert.ok(sharedSummaries.some((r) => r.project_id === "proj_scope_1" && r.fork_id === "fork_scope_1" && r.record_count === 2));
+    assert.ok(sharedSummaries.some((r) => r.project_id === "proj_scope_2" && r.fork_id === "fork_scope_2" && r.record_count === 1));
+    assert.ok(sharedSummaries.some((r) => r.project_id === "proj_scope_1" && r.fork_id === null && r.record_count === 1));
+
+    // P2.5 + P1.5: Ingest 1,200 events in run_export_bulk concurrently with WAL read queries.
+    const bulkBaseNs = BigInt(Date.now()) * 1_000_000n;
+    const bulkWritePromises = [];
+    for (let b = 0; b < 12; b += 1) {
+      const events = [];
+      for (let j = 0; j < 100; j += 1) {
+        const seq = b * 100 + j + 1;
+        events.push({
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: "1.0.0-rc1",
+          event_id: `evt_bulk_${seq}`,
+          producer_id: "prod_bulk_export",
+          producer_seq: String(seq),
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (bulkBaseNs + BigInt(seq)).toString(),
+          project_id: "proj_e2e",
+          run_id: "run_export_bulk",
+          payload: { method: "GET", route: "/bulk", status_code: 200, body_omitted: true },
+        });
+      }
+      const payload = JSON.stringify({
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: "1.0.0-rc1",
+        batch_id: `batch_bulk_${b}`,
+        producer_id: "prod_bulk_export",
+        sent_unix_ns: bulkBaseNs.toString(),
+        dropped_before_batch: "0",
+        events,
+      });
+      bulkWritePromises.push(
+        httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${producerToken}`,
+            "content-type": "application/json",
+          },
+          body: payload,
+        }),
+      );
+    }
+    const concurrentReadPromises = [
+      httpRequest(`${collector.baseUrl}/v1/admin/status`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+      httpRequest(`${collector.baseUrl}/v1/admin/runs/run_iso_a`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+      httpRequest(`${collector.baseUrl}/v1/admin/events?run_id=run_iso_a&limit=50`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+    ];
+    const [bulkWriteResults, concurrentReadResults] = await Promise.all([
+      Promise.all(bulkWritePromises),
+      Promise.all(concurrentReadPromises),
+    ]);
+    for (const r of bulkWriteResults) {
+      assert.equal(r.status, 200, `bulk ingest failed: ${r.body}`);
+    }
+    for (const r of concurrentReadResults) {
+      assert.equal(r.status, 200, `concurrent WAL read failed: ${r.body}`);
+    }
+
+    // Single-page HTTP /v1/admin/export must explicitly report X-Bdev-Export-Truncated + X-Bdev-Next-Cursor.
+    const httpExp1 = await httpRequest(`${collector.baseUrl}/v1/admin/export`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ run_id: "run_export_bulk", format: "jsonl" }),
+    });
+    assert.equal(httpExp1.status, 200);
+    assert.equal(httpExp1.headers["x-bdev-export-truncated"], "true");
+    assert.equal(httpExp1.headers["x-bdev-export-count"], "1000");
+    assert.ok(httpExp1.headers["x-bdev-next-cursor"], "truncated export must emit X-Bdev-Next-Cursor");
+
+    // CLI bdev-devtools export --format jsonl (no --max-records) must drain all 1,200 lines cleanly.
+    const bulkJsonlOut = path.join(tmpRoot, "bulk-export.jsonl");
+    const bulkCliMeta = await runCliJson(binPath, [
+      "export",
+      "--run-id",
+      "run_export_bulk",
+      "--format",
+      "jsonl",
+      "--url",
+      collector.baseUrl,
+      "--token-file",
+      adminTokenFile,
+      "--out",
+      bulkJsonlOut,
+      "--json",
+    ]);
+    assert.equal(bulkCliMeta.ok, true);
+    assert.equal(bulkCliMeta.exported_records, 1200);
+    assert.equal(bulkCliMeta.truncated, false);
+    const bulkLines = fs
+      .readFileSync(bulkJsonlOut, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    assert.equal(bulkLines.length, 1200, `CLI JSONL export must write all 1,200 lines (got ${bulkLines.length})`);
+    for (const line of [bulkLines[0], bulkLines[999], bulkLines[1199]]) {
+      assert.ok(JSON.parse(line).event_id.startsWith("evt_bulk_"));
+    }
+    console.log("[e2e] Proof 6b (P1.4 composite scopes, P1.5 concurrent WAL reads, P2.5 1,200-line JSONL export): PASS");
 
     // -------------------------------------------------------------------------
     // Proof 7: Physical user deletion increments db_generation & scrubs disk bytes
@@ -1242,7 +1579,107 @@ async function main() {
     await closeHttpServer(appServer.server);
     appServer = null;
     console.log("[e2e] Proof 8 (collector-down fail-open): PASS");
-    console.log("[e2e] ALL 8 VERTICAL-SLICE E2E PROOFS PASSED");
+    // -------------------------------------------------------------------------
+    // Proof 8b (P2.3): Startup reduced --max-live-bytes cap enforced on restart
+    // -------------------------------------------------------------------------
+    const capDataDir = path.join(tmpRoot, "size-cap-data");
+    const capReady1 = path.join(tmpRoot, "cap-ready-1.json");
+    const capReady2 = path.join(tmpRoot, "cap-ready-2.json");
+    let capCollector = await startCollector(binPath, capDataDir, capReady1, ["--max-live-bytes", "1048576"]);
+    const capProdTok = fs.readFileSync(path.join(capDataDir, "producer.token"), "utf8").trim();
+    const capAdminFile = path.join(capDataDir, "admin.token");
+    const capNow = BigInt(Date.now()) * 1_000_000n;
+    const capEvents = [];
+    for (let i = 1; i <= 20; i += 1) {
+      capEvents.push({
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: "1.0.0-rc1",
+        event_id: `evt_cap_${i}`,
+        producer_id: "prod_cap_repro",
+        producer_seq: String(i),
+        kind: "http.request",
+        evidence_source: "instrumented_span",
+        completeness: "complete",
+        time_unix_ns: (capNow + BigInt(i)).toString(),
+        project_id: "proj_cap",
+        run_id: `run_cap_${i}`,
+        payload: {
+          method: "GET",
+          route: `/api/cap-pad/${"x".repeat(400)}/${i}`,
+          status_code: 200,
+          body_omitted: true,
+        },
+      });
+    }
+    const capIngRes = await httpRequest(`${capCollector.baseUrl}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${capProdTok}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: "1.0.0-rc1",
+        batch_id: "batch_cap_repro",
+        producer_id: "prod_cap_repro",
+        sent_unix_ns: capNow.toString(),
+        dropped_before_batch: "0",
+        events: capEvents,
+      }),
+    });
+    assert.equal(capIngRes.status, 200, `size-cap seed ingest failed: ${capIngRes.body}`);
+    const capPreStatus = await runCliJson(binPath, [
+      "status",
+      "--url",
+      capCollector.baseUrl,
+      "--token-file",
+      capAdminFile,
+      "--json",
+    ]);
+    assert.equal(capPreStatus.retained_records, 20);
+    assert.ok(capPreStatus.live_bytes > 4096, `expected > 4096 live_bytes before restart, got ${capPreStatus.live_bytes}`);
+
+    await runCliJson(binPath, [
+      "shutdown",
+      "--url",
+      capCollector.baseUrl,
+      "--token-file",
+      capAdminFile,
+      "--json",
+    ]);
+    const capExit1 = await capCollector.exitPromise;
+    assert.equal(capExit1.code, 0);
+
+    // Restart with reduced --max-live-bytes 1024 and verify startup enforces cap with zero new writes.
+    capCollector = await startCollector(binPath, capDataDir, capReady2, ["--max-live-bytes", "1024"]);
+    const capPostStatus = await runCliJson(binPath, [
+      "status",
+      "--url",
+      capCollector.baseUrl,
+      "--token-file",
+      capAdminFile,
+      "--json",
+    ]);
+    assert.ok(
+      capPostStatus.live_bytes <= 1024,
+      `startup must enforce reduced --max-live-bytes 1024 (got live_bytes=${capPostStatus.live_bytes})`,
+    );
+    assert.ok(capPostStatus.retained_records < 20, "reduced startup size cap must evict excess records");
+    assert.ok(BigInt(capPostStatus.loss_ledger.evicted_events) > 0n, "startup size eviction must record evicted_events");
+
+    await runCliJson(binPath, [
+      "shutdown",
+      "--url",
+      capCollector.baseUrl,
+      "--token-file",
+      capAdminFile,
+      "--json",
+    ]);
+    const capExit2 = await capCollector.exitPromise;
+    assert.equal(capExit2.code, 0);
+    console.log("[e2e] Proof 8b (P2.3 startup reduced --max-live-bytes enforcement): PASS");
+
+    console.log("[e2e] ALL VERTICAL-SLICE E2E PROOFS PASSED");
   } finally {
     if (sdkClient) {
       try {
