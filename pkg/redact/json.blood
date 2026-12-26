@@ -196,36 +196,36 @@ priv fn sanitize_json_object(
         let .Some(f) = c.next_field()? else { break }
         let raw_key = f.key_str()?
         let key_capped = truncate_utf8_bytes(raw_key, state.policy.max_field_bytes)
-        let key = key_capped.text
-        let field_path = join_field_path(path, key)
+        let emitted_key = key_capped.text
+        let field_path = join_field_path(path, emitted_key)
         if key_capped.truncated {
             state.report.record_truncated(field_path)
         }
 
         let val_cursor = f.value
 
-        // Rule 1 (Hard credential invariant): sensitive keys are ALWAYS redacted
-        // at any nesting depth, even when synthetic_opt_in == true.
-        if is_sensitive_key(key) {
+        // Rule 1 (Hard credential invariant): classify on original `raw_key` BEFORE
+        // truncation so short `max_field_bytes` caps can never weaken redaction.
+        if is_sensitive_key(raw_key) {
             val_cursor.skip_value()?
             state.report.record_redacted(field_path)
             let marker = encode_json_string(REDACTED_MARKER)
-            entries.insert(move key, move marker)
+            entries.insert(move emitted_key, move marker)
             continue
         }
 
         // Rule 2: HTTP header objects inside JSON apply default-deny header policy.
-        if is_headers_object_key(key) {
+        if is_headers_object_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Object {
                 let hdr_json = sanitize_json_headers_object(mut val_cursor, mut state, field_path)?
-                entries.insert(move key, move hdr_json)
+                entries.insert(move emitted_key, move hdr_json)
                 continue
             }
         }
 
         // Rule 3: URL / DSN string fields apply URL sanitizer (always strips userinfo).
-        if is_url_field_key(key) {
+        if is_url_field_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_u = val_cursor.as_str()?
@@ -237,20 +237,23 @@ priv fn sanitize_json_object(
                     state.report.record_truncated(field_path)
                 }
                 let encoded = encode_json_string(red_u.url)
-                entries.insert(move key, move encoded)
+                entries.insert(move emitted_key, move encoded)
                 continue
             }
         }
 
-        // Rule 4: Policy-restricted payload categories.
-        let cat_opt = classify_policy_category(key)
+        // Rule 4: Policy-restricted payload categories (classified on `raw_key`).
+        let cat_opt = classify_policy_category(raw_key)
         if cat_opt is .Some(cat) {
             let raw_slice = val_cursor.raw()?
             let raw_val_len = raw_slice.len
             if !state.policy.allows_category(cat) {
                 state.report.record_omitted(field_path)
-                let marker = format_omitted_category_marker(raw_val_len, cat)
-                entries.insert(move key, move marker)
+                let marker = match try_preserve_omitted_category_marker(raw_slice, cat) {
+                    .Some(preserved) => preserved,
+                    .None => format_omitted_category_marker(raw_val_len, cat),
+                }
+                entries.insert(move emitted_key, move marker)
                 continue
             }
             // Category permitted under scoped synthetic opt-in: still sanitize
@@ -270,12 +273,12 @@ priv fn sanitize_json_object(
                     walked
                 }
             }
-            entries.insert(move key, move allowed_json)
+            entries.insert(move emitted_key, move allowed_json)
             continue
         }
 
-        // Rule 5: Error / log / SQL string fields.
-        if is_error_text_key(key) {
+        // Rule 5: Error / log / SQL string fields (classified on `raw_key`).
+        if is_error_text_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_err = val_cursor.as_str()?
@@ -287,12 +290,12 @@ priv fn sanitize_json_object(
                     state.report.record_truncated(field_path)
                 }
                 let encoded = encode_json_string(red_err.text)
-                entries.insert(move key, move encoded)
+                entries.insert(move emitted_key, move encoded)
                 continue
             }
         }
 
-        if is_sql_text_key(key) {
+        if is_sql_text_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_sql = val_cursor.as_str()?
@@ -307,14 +310,14 @@ priv fn sanitize_json_object(
                 }
                 let final_sql = sanitize_plain_json_string(cleaned_sql, mut state, field_path, state.policy.max_field_bytes)
                 let encoded = encode_json_string(final_sql)
-                entries.insert(move key, move encoded)
+                entries.insert(move emitted_key, move encoded)
                 continue
             }
         }
 
         // Rule 6: Recurse on all other values.
         let child_json = sanitize_json_value(mut val_cursor, mut state, field_path, next_depth)?
-        entries.insert(move key, move child_json)
+        entries.insert(move emitted_key, move child_json)
     }
 
     emit_secure_map_as_json_object(entries)
@@ -331,14 +334,19 @@ priv fn sanitize_json_headers_object(
         let .Some(f) = c.next_field()? else { break }
         let raw_name = f.key_str()?
         let lower_name = to_ascii_lower(raw_name.trim())
-        let field_path = join_field_path(path, lower_name)
+        let name_capped = truncate_utf8_bytes(lower_name, state.policy.max_field_bytes)
+        let emitted_name = name_capped.text
+        let field_path = join_field_path(path, emitted_name)
+        if name_capped.truncated {
+            state.report.record_truncated(field_path)
+        }
         let val_cursor = f.value
 
         if !is_safe_header(lower_name) {
             val_cursor.skip_value()?
             state.report.record_redacted(field_path)
             let marker = encode_json_string(REDACTED_MARKER)
-            entries.insert(move lower_name, move marker)
+            entries.insert(move emitted_name, move marker)
             continue
         }
 
@@ -347,12 +355,12 @@ priv fn sanitize_json_headers_object(
             let raw_v = val_cursor.as_str()?
             let cleaned = sanitize_plain_json_string(raw_v, mut state, field_path, state.policy.max_field_bytes)
             let encoded = encode_json_string(cleaned)
-            entries.insert(move lower_name, move encoded)
+            entries.insert(move emitted_name, move encoded)
         } else {
             val_cursor.skip_value()?
             state.report.record_redacted(field_path)
             let marker = encode_json_string(REDACTED_MARKER)
-            entries.insert(move lower_name, move marker)
+            entries.insert(move emitted_name, move marker)
         }
     }
 
@@ -417,6 +425,95 @@ priv fn encode_json_string(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
     std.json.push_str(mut out, s)
     out.into_str_lossy()
+}
+
+/// Recognizes an already-sanitized `{"omitted_by_policy":true,"byte_len":N,...}`
+/// marker and re-emits it canonically to keep multi-pass redaction idempotent.
+///
+/// Rejects any object containing extra keys, duplicate keys, non-true
+/// `omitted_by_policy`, invalid `byte_len`, or a mismatched `category`, so
+/// callers cannot spoof an omission marker to smuggle private fields.
+priv fn try_preserve_omitted_category_marker(
+    raw_slice: [u8],
+    expected_cat: PayloadCategory,
+) -> Option<str> {
+    let parsed: Option<u64> = try {
+        parse_valid_omitted_marker_byte_len(raw_slice, expected_cat)?
+    } catch {
+        b => {
+            let _ = b.at
+            .None
+        }
+    }
+    match parsed {
+        .Some(orig_len) => .Some(format_omitted_category_marker(orig_len, expected_cat)),
+        .None => .None,
+    }
+}
+
+priv fn parse_valid_omitted_marker_byte_len(
+    raw_slice: [u8],
+    expected_cat: PayloadCategory,
+) -> Option<u64> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw_slice)
+    let k = c.kind()?
+    if !(k is .Object) {
+        return .None
+    }
+    let seen_omitted = false
+    let seen_byte_len = false
+    let byte_len: u64 = 0
+    let seen_category = false
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let key = f.key_str()?
+        if key == "omitted_by_policy" {
+            if seen_omitted {
+                return .None
+            }
+            let vk = f.value.kind()?
+            if !(vk is .Bool) {
+                return .None
+            }
+            if !f.value.as_bool()? {
+                return .None
+            }
+            seen_omitted = true
+        } else if key == "byte_len" {
+            if seen_byte_len {
+                return .None
+            }
+            let vk = f.value.kind()?
+            if !(vk is .Number) {
+                return .None
+            }
+            byte_len = f.value.as_u64()?
+            seen_byte_len = true
+        } else if key == "category" {
+            if seen_category {
+                return .None
+            }
+            let vk = f.value.kind()?
+            if !(vk is .Str) {
+                return .None
+            }
+            let cat_str = f.value.as_str()?
+            if cat_str != expected_cat.as_str() {
+                return .None
+            }
+            seen_category = true
+        } else {
+            // Any unexpected field invalidates the marker (fail closed).
+            return .None
+        }
+    }
+
+    if seen_omitted && seen_byte_len {
+        .Some(byte_len)
+    } else {
+        .None
+    }
 }
 
 priv fn format_omitted_category_marker(byte_len: u64, cat: PayloadCategory) -> str {
