@@ -40,3 +40,11 @@ Pure OpenTelemetry OTLP and native `/v1/bdev/events` ingest decoders for Blood D
 - **Foreign log dedupe.** Each log carries `DedupKey.ForeignLog { batch_identity, content_digest, batch_record_index }`, where `batch_identity` defaults to `bdev.store_api.foreign_log_batch_identity(normalized_logs)` (or an explicit caller override via `DecodeOptions.with_log_batch_identity`). Identical logs at different indices in one batch or across distinct batches stay separate while exact batch retries share the same dedupe key.
 - **Foreign metric dedupe.** Each metric point carries `DedupKey.ForeignMetric { content_digest }`, keeping distinct timestamps, attributes, and values separate while deduplicating exact retries.
 - **Native contract events.** Sequenced events deduplicate on `(producer_id, producer_seq)` and unsequenced `external_otlp` contract events deduplicate on `event_id`.
+
+## Offline OpenTelemetry SDK fixtures
+
+- `pkg/otlp/fixtures/generate-sdk-fixtures.mjs` runs the pinned OpenTelemetry JS SDK v3.2.0 providers and in-memory exporters (`TracerProvider` with `SimpleSpanProcessor` and `InMemorySpanExporter`, `LoggerProvider` with `SimpleLogRecordProcessor` and `InMemoryLogRecordExporter`, and `MeterProvider` with `PeriodicExportingMetricReader` and `InMemoryMetricExporter`) with deterministic IDs, sampler, attribute limits, and timestamps. It serializes the captured spans, log records, and collected `ResourceMetrics` batches with `@opentelemetry/otlp-transformer` (`Protobuf*Serializer` and `Json*Serializer`).
+- The generator writes committed `.pb`, `.json`, and `.expected.json` files for traces, logs, and metrics under `pkg/otlp/fixtures/` so `pkg/otlp/otlp_fixture_tests.blood` runs offline in CI without Node or network access.
+- To regenerate the fixtures locally after installing the pinned generator lockfile:
+  - `cd pkg/otlp/fixtures/generator && npm ci --ignore-scripts`
+  - `node pkg/otlp/fixtures/generate-sdk-fixtures.mjs`

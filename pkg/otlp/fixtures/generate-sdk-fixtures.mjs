@@ -2,14 +2,20 @@
 /**
  * Generates deterministic OpenTelemetry OTLP Protobuf (.pb), OTLP JSON (.json),
  * and independent expected-output (.expected.json) fixtures for all three signals
- * (traces, logs, metrics) using pinned @opentelemetry/* SDK and transformer packages.
+ * (traces, logs, metrics) by driving the pinned OpenTelemetry JS SDK providers
+ * and in-memory exporters:
+ *   - Traces:  TracerProvider + SimpleSpanProcessor + InMemorySpanExporter
+ *   - Logs:    LoggerProvider + SimpleLogRecordProcessor + InMemoryLogRecordExporter
+ *   - Metrics: MeterProvider + PeriodicExportingMetricReader + InMemoryMetricExporter
+ * and serializing the captured SDK outputs through @opentelemetry/otlp-transformer
+ * (Protobuf*Serializer and Json*Serializer).
  *
  * Usage:
  *   cd pkg/otlp/fixtures/generator && npm ci --ignore-scripts
  *   node pkg/otlp/fixtures/generate-sdk-fixtures.mjs
  *
  * The generated binary .pb, .json, and .expected.json files are committed so
- * Blood tests run completely offline in CI with zero network access.
+ * Blood tests run offline in CI with zero network access.
  */
 
 import { createHash } from 'node:crypto';
@@ -17,9 +23,34 @@ import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createTraceState, SeverityNumber, SpanKind, SpanStatusCode, TraceFlags, ValueType } from './generator/node_modules/@opentelemetry/api/dist/index.mjs';
+import {
+  createTraceState,
+  ROOT_CONTEXT,
+  SeverityNumber,
+  SpanKind,
+  SpanStatusCode,
+  trace,
+  TraceFlags,
+  ValueType,
+} from './generator/node_modules/@opentelemetry/api/dist/index.mjs';
 import { resourceFromAttributes } from './generator/node_modules/@opentelemetry/resources/dist/index.mjs';
-import { AggregationTemporality, DataPointType } from './generator/node_modules/@opentelemetry/sdk-metrics/dist/index.mjs';
+import {
+  InMemorySpanExporter,
+  SamplingDecision,
+  SimpleSpanProcessor,
+  TracerProvider,
+} from './generator/node_modules/@opentelemetry/sdk-trace/dist/index.mjs';
+import {
+  InMemoryLogRecordExporter,
+  LoggerProvider,
+  SimpleLogRecordProcessor,
+} from './generator/node_modules/@opentelemetry/sdk-logs/dist/index.mjs';
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  MeterProvider,
+  PeriodicExportingMetricReader,
+} from './generator/node_modules/@opentelemetry/sdk-metrics/dist/index.mjs';
 import {
   JsonLogsSerializer,
   JsonMetricsSerializer,
@@ -52,14 +83,8 @@ function makeResource(serviceName, serviceVersion) {
   );
 }
 
-function generateTraceFixtures() {
+async function generateTraceFixtures() {
   const resource = makeResource('checkout-api', '2.1.0');
-  const scope = {
-    name: '@bdev/otel-sdk-fixture',
-    version: '0.303.0',
-    schemaUrl: SCHEMA_URL,
-  };
-
   const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
   const rootSpanId = '00f067aa0ba902b7';
   const childSpanId = '00f067aa0ba902b8';
@@ -74,30 +99,41 @@ function generateTraceFixtures() {
   const childStart = [1735200000, 140000000];
   const childEnd = [1735200000, 175000000];
 
-  const rootCtx = {
-    traceId,
-    spanId: rootSpanId,
-    traceFlags: TraceFlags.SAMPLED,
-    traceState: createTraceState('bdev=1,vendor=ok'),
-    isRemote: false,
-  };
+  const spanIds = [rootSpanId, childSpanId];
+  let spanIdIndex = 0;
 
-  const childCtx = {
-    traceId,
-    spanId: childSpanId,
-    traceFlags: TraceFlags.SAMPLED,
-    isRemote: false,
-  };
+  const exporter = new InMemorySpanExporter();
+  const provider = new TracerProvider({
+    resource,
+    spanProcessors: [new SimpleSpanProcessor({ exporter })],
+    // Allow 11 attributes per span so the 12th attribute on the root span is
+    // dropped by the SDK itself, producing droppedAttributesCount = 1.
+    spanLimits: { attributeCountLimit: 11 },
+    idGenerator: {
+      generateTraceId: () => traceId,
+      generateSpanId: () => {
+        if (spanIdIndex >= spanIds.length) {
+          throw new Error('Unexpected extra span generated');
+        }
+        return spanIds[spanIdIndex++];
+      },
+    },
+    sampler: {
+      shouldSample: (_ctx, _tid, spanName) => ({
+        decision: SamplingDecision.RECORD_AND_SAMPLED,
+        traceState: spanName === 'POST /v1/orders' ? createTraceState('bdev=1,vendor=ok') : undefined,
+      }),
+      toString: () => 'DeterministicFixtureSampler',
+    },
+  });
 
-  const spans = [
+  const tracer = provider.getTracer('@bdev/otel-sdk-fixture', '0.303.0', { schemaUrl: SCHEMA_URL });
+
+  const rootSpan = tracer.startSpan(
+    'POST /v1/orders',
     {
-      name: 'POST /v1/orders',
       kind: SpanKind.SERVER,
-      spanContext: () => rootCtx,
-      parentSpanContext: undefined,
       startTime: rootStart,
-      endTime: rootEnd,
-      status: { code: SpanStatusCode.OK },
       attributes: {
         'http.request.method': 'POST',
         'http.route': '/v1/orders',
@@ -110,6 +146,7 @@ function generateTraceFixtures() {
         'custom.retries': [1, 2, 3],
         'custom.ratio': 0.75,
         'custom.blob': blobBytes,
+        'custom.dropped_overflow': 'dropped-by-sdk-attribute-limit',
       },
       links: [
         {
@@ -122,44 +159,27 @@ function generateTraceFixtures() {
           attributes: {
             'link.reason': 'async_origin',
           },
-          droppedAttributesCount: 0,
         },
       ],
-      events: [
-        {
-          name: 'order.validated',
-          time: eventTime,
-          attributes: {
-            'order.ok': true,
-            'db.query.text': "SELECT * FROM orders WHERE email = 'CANARY_SQL_EMAIL@example.com' AND pin = 987654",
-          },
-          droppedAttributesCount: 0,
-        },
-      ],
-      duration: [0, 62000000],
-      ended: true,
-      resource,
-      instrumentationScope: scope,
-      droppedAttributesCount: 1,
-      droppedEventsCount: 0,
-      droppedLinksCount: 0,
     },
+    ROOT_CONTEXT,
+  );
+  rootSpan.addEvent(
+    'order.validated',
     {
-      name: 'llm.complete',
+      'order.ok': true,
+      'db.query.text': "SELECT * FROM orders WHERE email = 'CANARY_SQL_EMAIL@example.com' AND pin = 987654",
+    },
+    eventTime,
+  );
+  rootSpan.setStatus({ code: SpanStatusCode.OK });
+
+  const childCtx = trace.setSpan(ROOT_CONTEXT, rootSpan);
+  const childSpan = tracer.startSpan(
+    'llm.complete',
+    {
       kind: SpanKind.CLIENT,
-      spanContext: () => childCtx,
-      parentSpanContext: {
-        traceId,
-        spanId: rootSpanId,
-        traceFlags: TraceFlags.SAMPLED,
-        isRemote: false,
-      },
       startTime: childStart,
-      endTime: childEnd,
-      status: {
-        code: SpanStatusCode.ERROR,
-        message: 'Upstream error at /Users/alice/app/src/llm.ts with Bearer CANARY_STATUS_SECRET',
-      },
       attributes: {
         'gen_ai.system': 'openai',
         'gen_ai.usage.input_tokens': 120,
@@ -171,17 +191,30 @@ function generateTraceFixtures() {
         'db.redis.key': 'session:abcdef1234567890',
         'db.statement': 'SET session:abcdef1234567890 CANARY_REDIS_CMD_SECRET',
       },
-      links: [],
-      events: [],
-      duration: [0, 35000000],
-      ended: true,
-      resource,
-      instrumentationScope: scope,
-      droppedAttributesCount: 0,
-      droppedEventsCount: 0,
-      droppedLinksCount: 0,
     },
-  ];
+    childCtx,
+  );
+  childSpan.setStatus({
+    code: SpanStatusCode.ERROR,
+    message: 'Upstream error at /Users/alice/app/src/llm.ts with Bearer CANARY_STATUS_SECRET',
+  });
+
+  // End root before child so SimpleSpanProcessor exports [rootSpan, childSpan] in index order.
+  rootSpan.end(rootEnd);
+  childSpan.end(childEnd);
+
+  await provider.forceFlush();
+  const spans = [...exporter.getFinishedSpans()];
+  await provider.shutdown();
+
+  if (spans.length !== 2) {
+    throw new Error(`Expected 2 SDK spans, got ${spans.length}`);
+  }
+  if (spans[0].droppedAttributesCount !== 1 || spans[1].droppedAttributesCount !== 0) {
+    throw new Error(
+      `Unexpected SDK droppedAttributesCount: [${spans[0].droppedAttributesCount}, ${spans[1].droppedAttributesCount}]`,
+    );
+  }
 
   const pbBytes = ProtobufTraceSerializer.serializeRequest(spans);
   const jsonBytes = JsonTraceSerializer.serializeRequest(spans);
@@ -254,14 +287,8 @@ function generateTraceFixtures() {
   writeFileSync(join(__dirname, 'traces.expected.json'), JSON.stringify(expected, null, 2) + '\n');
 }
 
-function generateLogFixtures() {
+async function generateLogFixtures() {
   const resource = makeResource('checkout-worker', '2.1.0');
-  const scope = {
-    name: '@bdev/otel-logs-fixture',
-    version: '0.303.0',
-    schemaUrl: SCHEMA_URL,
-  };
-
   const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
   const spanId = '00f067aa0ba902b7';
   const t0 = [1735200001, 100000000];
@@ -269,58 +296,74 @@ function generateLogFixtures() {
   const t1 = [1735200002, 200000000];
   const obs1 = [1735200002, 200500000];
 
-  const logs = [
-    {
-      hrTime: t0,
-      hrTimeObserved: obs0,
-      severityNumber: SeverityNumber.WARN,
-      severityText: 'WARN',
-      body: 'User login failed Authorization: Bearer CANARY_LOG_BODY_SECRET',
-      attributes: {
-        component: 'auth',
-        api_key: 'CANARY_LOG_API_KEY',
-        'url.full': 'https://user:CANARY_LOG_URL_PASS@auth.local/login?code=CANARY_OAUTH_CODE',
-      },
-      droppedAttributesCount: 2,
-      spanContext: {
-        traceId,
-        spanId,
-        traceFlags: TraceFlags.SAMPLED,
-      },
-      resource,
-      instrumentationScope: scope,
+  const exporter = new InMemoryLogRecordExporter();
+  const provider = new LoggerProvider({
+    resource,
+    processors: [new SimpleLogRecordProcessor({ exporter })],
+    // Allow 3 attributes per log record so the 4th and 5th attributes on log 0
+    // are dropped by the SDK itself, producing droppedAttributesCount = 2.
+    logRecordLimits: { attributeCountLimit: 3 },
+  });
+
+  const logger = provider.getLogger('@bdev/otel-logs-fixture', '0.303.0', { schemaUrl: SCHEMA_URL });
+  const spanCtx = trace.setSpanContext(ROOT_CONTEXT, {
+    traceId,
+    spanId,
+    traceFlags: TraceFlags.SAMPLED,
+  });
+
+  logger.emit({
+    timestamp: t0,
+    observedTimestamp: obs0,
+    severityNumber: SeverityNumber.WARN,
+    severityText: 'WARN',
+    body: 'User login failed Authorization: Bearer CANARY_LOG_BODY_SECRET',
+    attributes: {
+      component: 'auth',
+      api_key: 'CANARY_LOG_API_KEY',
+      'url.full': 'https://user:CANARY_LOG_URL_PASS@auth.local/login?code=CANARY_OAUTH_CODE',
+      'dropped.extra_1': 'dropped-by-sdk-attribute-limit-1',
+      'dropped.extra_2': 'dropped-by-sdk-attribute-limit-2',
     },
-    {
-      hrTime: t1,
-      hrTimeObserved: obs1,
-      severityNumber: SeverityNumber.INFO,
-      severityText: 'INFO',
-      body: 'CANARY_LOG_BODY_DUPLICATE',
-      attributes: {
-        'worker.queue': 'emails',
-        attempt: 1,
-      },
-      droppedAttributesCount: 0,
-      spanContext: undefined,
-      resource,
-      instrumentationScope: scope,
+    context: spanCtx,
+  });
+
+  logger.emit({
+    timestamp: t1,
+    observedTimestamp: obs1,
+    severityNumber: SeverityNumber.INFO,
+    severityText: 'INFO',
+    body: 'CANARY_LOG_BODY_DUPLICATE',
+    attributes: {
+      'worker.queue': 'emails',
+      attempt: 1,
     },
-    {
-      hrTime: t1,
-      hrTimeObserved: obs1,
-      severityNumber: SeverityNumber.INFO,
-      severityText: 'INFO',
-      body: 'CANARY_LOG_BODY_DUPLICATE',
-      attributes: {
-        'worker.queue': 'emails',
-        attempt: 1,
-      },
-      droppedAttributesCount: 0,
-      spanContext: undefined,
-      resource,
-      instrumentationScope: scope,
+  });
+
+  logger.emit({
+    timestamp: t1,
+    observedTimestamp: obs1,
+    severityNumber: SeverityNumber.INFO,
+    severityText: 'INFO',
+    body: 'CANARY_LOG_BODY_DUPLICATE',
+    attributes: {
+      'worker.queue': 'emails',
+      attempt: 1,
     },
-  ];
+  });
+
+  await provider.forceFlush();
+  const logs = [...exporter.getFinishedLogRecords()];
+  await provider.shutdown();
+
+  if (logs.length !== 3) {
+    throw new Error(`Expected 3 SDK log records, got ${logs.length}`);
+  }
+  if (logs[0].droppedAttributesCount !== 2 || logs[1].droppedAttributesCount !== 0 || logs[2].droppedAttributesCount !== 0) {
+    throw new Error(
+      `Unexpected SDK log droppedAttributesCount: [${logs.map((l) => l.droppedAttributesCount).join(', ')}]`,
+    );
+  }
 
   const pbBytes = ProtobufLogsSerializer.serializeRequest(logs);
   const jsonBytes = JsonLogsSerializer.serializeRequest(logs);
@@ -387,106 +430,85 @@ function generateLogFixtures() {
   writeFileSync(join(__dirname, 'logs.expected.json'), JSON.stringify(expected, null, 2) + '\n');
 }
 
-function generateMetricFixtures() {
+async function generateMetricFixtures() {
   const resource = makeResource('checkout-billing', '2.1.0');
-  const scope = {
-    name: '@bdev/otel-metrics-fixture',
-    version: '0.303.0',
-    schemaUrl: SCHEMA_URL,
-  };
 
   const tStart = [1735200000, 0];
   const t1 = [1735200010, 0];
   const t2 = [1735200020, 0];
 
+  const gaugeAttrs = {
+    'http.route': '/v1/orders',
+    'http.request.header.authorization': 'Bearer CANARY_METRIC_AUTH',
+  };
+  const queryAttrs = {
+    'db.system': 'postgresql',
+    'db.query.text': "SELECT count(*) FROM users WHERE ssn = 'CANARY_METRIC_SQL_SSN'",
+  };
+
+  const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+  const reader = new PeriodicExportingMetricReader({
+    exporter,
+    exportIntervalMillis: 600_000,
+  });
+
+  // Pin Date.now deterministically during MeterProvider recording and collection
+  // so generated .pb and .json fixtures are byte-for-byte reproducible across runs.
+  const realDateNow = Date.now;
+  let fakeNowMs = tStart[0] * 1_000;
+  Date.now = () => fakeNowMs;
+
+  let batches;
+  try {
+    const provider = new MeterProvider({
+      resource,
+      readers: [reader],
+    });
+    const meter = provider.getMeter('@bdev/otel-metrics-fixture', '0.303.0', { schemaUrl: SCHEMA_URL });
+
+    const activeRequests = meter.createGauge('http.server.active_requests', {
+      description: 'Active HTTP requests',
+      unit: '1',
+      valueType: ValueType.DOUBLE,
+    });
+    const dbQueries = meter.createCounter('db.client.queries', {
+      description: 'Total database queries',
+      unit: '{query}',
+      valueType: ValueType.INT,
+    });
+    const requestDuration = meter.createHistogram('http.server.request.duration', {
+      description: 'HTTP request latency',
+      unit: 'ms',
+      valueType: ValueType.DOUBLE,
+      advice: { explicitBucketBoundaries: [10, 50, 100] },
+    });
+
+    activeRequests.record(12.5, gaugeAttrs);
+    dbQueries.add(42, queryAttrs);
+
+    fakeNowMs = t1[0] * 1_000;
+    await provider.forceFlush();
+
+    activeRequests.record(15.5, gaugeAttrs);
+    dbQueries.add(7, queryAttrs);
+    for (const sampleMs of [5.0, 20.0, 30.0, 60.0, 110.5]) {
+      requestDuration.record(sampleMs, { 'http.request.method': 'POST' });
+    }
+
+    fakeNowMs = t2[0] * 1_000;
+    await provider.shutdown();
+    batches = exporter.getMetrics();
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  if (batches.length !== 2) {
+    throw new Error(`Expected 2 SDK metric collection batches, got ${batches.length}`);
+  }
+
   const resourceMetrics = {
-    resource,
-    scopeMetrics: [
-      {
-        scope,
-        metrics: [
-          {
-            descriptor: {
-              name: 'http.server.active_requests',
-              description: 'Active HTTP requests',
-              unit: '1',
-              valueType: ValueType.DOUBLE,
-            },
-            dataPointType: DataPointType.GAUGE,
-            aggregationTemporality: AggregationTemporality.CUMULATIVE,
-            dataPoints: [
-              {
-                startTime: tStart,
-                endTime: t1,
-                value: 12.5,
-                attributes: {
-                  'http.route': '/v1/orders',
-                  'http.request.header.authorization': 'Bearer CANARY_METRIC_AUTH',
-                },
-              },
-            ],
-          },
-          {
-            descriptor: {
-              name: 'db.client.queries',
-              description: 'Total database queries',
-              unit: '{query}',
-              valueType: ValueType.INT,
-            },
-            dataPointType: DataPointType.SUM,
-            aggregationTemporality: AggregationTemporality.CUMULATIVE,
-            isMonotonic: true,
-            dataPoints: [
-              {
-                startTime: tStart,
-                endTime: t1,
-                value: 42,
-                attributes: {
-                  'db.system': 'postgresql',
-                  'db.query.text': "SELECT count(*) FROM users WHERE ssn = 'CANARY_METRIC_SQL_SSN'",
-                },
-              },
-              {
-                startTime: tStart,
-                endTime: t2,
-                value: 49,
-                attributes: {
-                  'db.system': 'postgresql',
-                  'db.query.text': "SELECT count(*) FROM users WHERE ssn = 'CANARY_METRIC_SQL_SSN'",
-                },
-              },
-            ],
-          },
-          {
-            descriptor: {
-              name: 'http.server.request.duration',
-              description: 'HTTP request latency',
-              unit: 'ms',
-              valueType: ValueType.DOUBLE,
-            },
-            dataPointType: DataPointType.HISTOGRAM,
-            aggregationTemporality: AggregationTemporality.CUMULATIVE,
-            dataPoints: [
-              {
-                startTime: tStart,
-                endTime: t2,
-                value: {
-                  count: 5,
-                  sum: 123.5,
-                  buckets: {
-                    boundaries: [10, 50, 100],
-                    counts: [1, 2, 1, 1],
-                  },
-                },
-                attributes: {
-                  'http.request.method': 'POST',
-                },
-              },
-            ],
-          },
-        ],
-      },
-    ],
+    resource: batches[0].resource,
+    scopeMetrics: batches.flatMap((batch) => batch.scopeMetrics),
   };
 
   const pbBytes = ProtobufMetricsSerializer.serializeRequest(resourceMetrics);
@@ -497,7 +519,7 @@ function generateMetricFixtures() {
 
   const expected = {
     signal: 'metrics',
-    record_count: 4,
+    record_count: 5,
     completeness: 'unknown',
     evidence_source: 'external_otlp',
     service_name: 'checkout-billing',
@@ -528,6 +550,14 @@ function generateMetricFixtures() {
         int_value: 42,
       },
       {
+        metric_name: 'http.server.active_requests',
+        metric_kind: 'gauge',
+        temporality: 'unspecified',
+        is_monotonic: null,
+        start_unix_ns: hrToNsString(tStart),
+        time_unix_ns: hrToNsString(t2),
+      },
+      {
         metric_name: 'db.client.queries',
         metric_kind: 'sum',
         temporality: 'cumulative',
@@ -541,7 +571,7 @@ function generateMetricFixtures() {
         metric_kind: 'histogram',
         temporality: 'cumulative',
         is_monotonic: null,
-        start_unix_ns: hrToNsString(tStart),
+        start_unix_ns: hrToNsString(t1),
         time_unix_ns: hrToNsString(t2),
         hist_count: 5,
       },
@@ -553,7 +583,7 @@ function generateMetricFixtures() {
   writeFileSync(join(__dirname, 'metrics.expected.json'), JSON.stringify(expected, null, 2) + '\n');
 }
 
-generateTraceFixtures();
-generateLogFixtures();
-generateMetricFixtures();
-console.log('Generated real OpenTelemetry SDK fixtures for traces, logs, and metrics.');
+await generateTraceFixtures();
+await generateLogFixtures();
+await generateMetricFixtures();
+console.log('Generated OpenTelemetry SDK provider fixtures for traces, logs, and metrics.');
