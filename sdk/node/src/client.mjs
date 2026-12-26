@@ -380,8 +380,12 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
 
     case "db.query": {
       const engine = VALID_DB_ENGINES.has(rawPayload.engine) ? rawPayload.engine : "postgres";
+      const dialectHint =
+        typeof rawPayload.engine === "string" && rawPayload.engine.trim().length > 0
+          ? rawPayload.engine.trim().toLowerCase()
+          : engine;
       const rawSql = String(rawPayload.statement_fingerprint ?? rawPayload.sql ?? "SELECT 1");
-      const redSql = redactSqlLiteral(rawSql);
+      const redSql = redactSqlLiteral(rawSql, { engine: dialectHint });
       const pathClean = scrubLocalPaths(redSql.text).text;
       const fpCapped = truncateUtf8Bytes(pathClean.length > 0 ? pathClean : "?", 512);
       if (fpCapped.truncated) {

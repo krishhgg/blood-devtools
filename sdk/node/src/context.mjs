@@ -522,7 +522,7 @@ export function buildOutboundPropagationHeaders(ctx, targetUrl, options = {}) {
     return {
       allowed: false,
       headers: Object.create(null),
-      stripHeaders: [...ALL_BDEV_HEADER_NAMES, "baggage"],
+      stripHeaders: [...ALL_BDEV_HEADER_NAMES, "baggage", "traceparent", "tracestate"],
     };
   }
 

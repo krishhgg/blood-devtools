@@ -1778,3 +1778,158 @@ test("redactUrl and wrapHttpHandler redact short lowercase/base32 capability tok
     await collector.close();
   }
 });
+
+test("recordError redacts PostgreSQL primary error values, SQLite/MySQL double-quoted literals redact to ?, and non-allowlisted outbound requests strip caller trace headers", async () => {
+  const canaries = [
+    "synthetic-private-int-value",
+    "synthetic-private-uuid-value",
+    "synthetic-private-enum-value",
+    "synthetic-private-range-value",
+    "synthetic-private-date-value",
+    "synthetic-private-array-value",
+    "synthetic-private-syntax-token",
+    "synthetic-private-tz-value",
+    "synthetic-private-param-value",
+    "synthetic-private-row-value",
+    "singlewordsqlitesecret",
+    "mysql_escaped_secret_value",
+  ];
+
+  const collector = await startMockCollector();
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+      gzip: false,
+    });
+
+    // 1. PostgreSQL primary error messages carrying rejected parameter values.
+    const primaryMessages = [
+      'invalid input syntax for type integer: "synthetic-private-int-value"',
+      'invalid input syntax for type uuid: "synthetic-private-uuid-value"',
+      'invalid input value for enum status_kind: "synthetic-private-enum-value"',
+      'value "synthetic-private-range-value" is out of range for type integer',
+      'date/time field value out of range: "synthetic-private-date-value"',
+      'malformed array literal: "{synthetic-private-array-value}"',
+      'syntax error at or near "synthetic-private-syntax-token"',
+      'time zone "synthetic-private-tz-value" not recognized',
+      'invalid value for parameter "app.custom": "synthetic-private-param-value"',
+      'duplicate key value violates unique constraint "users_pkey"',
+    ];
+    for (const msg of primaryMessages) {
+      client.recordError(new Error(msg));
+    }
+
+    // 2. SQLite and MySQL double-quoted string values + Postgres identifier preservation.
+    client.recordDbQuery({
+      engine: "sqlite",
+      sql: 'INSERT INTO notes(body) VALUES ("synthetic-private-row-value")',
+    });
+    client.recordDbQuery({
+      engine: "sqlite",
+      sql: 'SELECT id, body FROM notes WHERE body = "singlewordsqlitesecret"',
+    });
+    client.recordDbQuery({
+      engine: "mysql",
+      sql: 'INSERT INTO notes(body) VALUES ("mysql_escaped_secret_value")',
+    });
+    client.recordDbQuery({
+      engine: "postgres",
+      sql: 'SELECT "user_id" FROM users WHERE body = "synthetic-private-row-value"',
+    });
+
+    // 3. Caller-supplied traceparent and tracestate stripped for non-allowlisted third-party hosts
+    //    both when passed via init.headers and via Request.headers.
+    const capturedThirdPartyHeaders = [];
+    const mockFetch = async (_inp, init) => {
+      capturedThirdPartyHeaders.push(new Headers(init?.headers));
+      return new Response("ok", { status: 200 });
+    };
+
+    const callerTraceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const callerTracestate = "bdev=r:run_secret_third_party;f:fk_secret_01,vendor=1";
+
+    await client.instrumentedFetch(
+      "https://third-party.example.com/v1/ingest",
+      {
+        headers: {
+          traceparent: callerTraceparent,
+          tracestate: callerTracestate,
+          "x-bdev-run-id": "run_secret_third_party",
+          baggage: "tenant=secret",
+          "x-custom": "keep-me",
+        },
+      },
+      { fetchImpl: mockFetch },
+    );
+
+    await client.instrumentedFetch(
+      new Request("https://third-party.example.com/v1/from-request", {
+        headers: {
+          traceparent: callerTraceparent,
+          tracestate: callerTracestate,
+          "x-bdev-run-id": "run_secret_third_party",
+          "x-custom": "keep-req",
+        },
+      }),
+      {},
+      { fetchImpl: mockFetch },
+    );
+
+    assert.equal(capturedThirdPartyHeaders.length, 2);
+    for (const h of capturedThirdPartyHeaders) {
+      assert.equal(h.get("traceparent"), null, "caller traceparent must be stripped for third-party hosts");
+      assert.equal(h.get("tracestate"), null, "caller tracestate must be stripped for third-party hosts");
+      assert.equal(h.get("x-bdev-run-id"), null);
+      assert.equal(h.get("baggage"), null);
+    }
+    assert.equal(capturedThirdPartyHeaders[0].get("x-custom"), "keep-me");
+    assert.equal(capturedThirdPartyHeaders[1].get("x-custom"), "keep-req");
+
+    await client.flush(2000);
+    assert.ok(collector.batches.length >= 1);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const wireText = JSON.stringify(collector.batches);
+    for (const canary of canaries) {
+      assert.ok(
+        !wireText.includes(canary),
+        `collector batch leaked private value canary: ${canary}`,
+      );
+    }
+
+    const events = collector.allEvents();
+    const errors = events.filter((e) => e.kind === "error.exception");
+    assert.equal(
+      errors[0].payload.message_redacted,
+      'invalid input syntax for type integer: "[REDACTED]"',
+    );
+    assert.equal(
+      errors[3].payload.message_redacted,
+      'value "[REDACTED]" is out of range for type integer',
+    );
+    assert.equal(
+      errors[9].payload.message_redacted,
+      'duplicate key value violates unique constraint "users_pkey"',
+    );
+
+    const dbQueries = events.filter((e) => e.kind === "db.query");
+    assert.equal(dbQueries[0].payload.statement_fingerprint, "INSERT INTO notes(body) VALUES (?)");
+    assert.equal(
+      dbQueries[1].payload.statement_fingerprint,
+      "SELECT id, body FROM notes WHERE body = ?",
+    );
+    assert.equal(dbQueries[2].payload.statement_fingerprint, "INSERT INTO notes(body) VALUES (?)");
+    assert.equal(
+      dbQueries[3].payload.statement_fingerprint,
+      'SELECT "user_id" FROM users WHERE body = ?',
+    );
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});

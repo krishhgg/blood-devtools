@@ -2006,8 +2006,16 @@ function scanSqlNumber(sql, start) {
   return i;
 }
 
-export function redactSqlLiteral(sql) {
+const PLAIN_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_$]{0,63}$/;
+
+export function redactSqlLiteral(sql, options = {}) {
   const s = typeof sql === "string" ? sql : String(sql ?? "");
+  const engine =
+    typeof options.engine === "string" && options.engine.trim().length > 0
+      ? options.engine.trim().toLowerCase()
+      : "postgres";
+  const treatDoubleQuotesAsLiteral = engine !== "postgres";
+  const allowDoubleQuoteBackslash = engine === "mysql" || engine === "mariadb";
   const n = s.length;
   const sqlState = { verifiedBalancedFrom: Infinity };
   let out = "";
@@ -2043,16 +2051,15 @@ export function redactSqlLiteral(sql) {
       continue;
     }
 
-    if (b === 34 || b === 96) {
-      const q = b;
+    if (b === 96) {
       out += s[i];
       i += 1;
       while (i < n) {
         const cb = s.charCodeAt(i);
         out += s[i];
         i += 1;
-        if (cb === q) {
-          if (i < n && s.charCodeAt(i) === q) {
+        if (cb === 96) {
+          if (i < n && s.charCodeAt(i) === 96) {
             out += s[i];
             i += 1;
           } else {
@@ -2060,6 +2067,43 @@ export function redactSqlLiteral(sql) {
           }
         }
       }
+      continue;
+    }
+
+    if (b === 34) {
+      let scan = i + 1;
+      let closed = false;
+      while (scan < n) {
+        const cb = s.charCodeAt(scan);
+        if (allowDoubleQuoteBackslash && cb === 92 && scan + 1 < n) {
+          scan += 2;
+          continue;
+        }
+        if (cb === 34) {
+          if (scan + 1 < n && s.charCodeAt(scan + 1) === 34) {
+            scan += 2;
+            continue;
+          }
+          closed = true;
+          scan += 1;
+          break;
+        }
+        scan += 1;
+      }
+      if (!closed || treatDoubleQuotesAsLiteral) {
+        out += "?";
+        redacted = true;
+        i = scan;
+        continue;
+      }
+      const inner = s.slice(i + 1, scan - 1);
+      if (PLAIN_SQL_IDENT_RE.test(inner)) {
+        out += s.slice(i, scan);
+      } else {
+        out += "?";
+        redacted = true;
+      }
+      i = scan;
       continue;
     }
 
@@ -2345,16 +2389,190 @@ function stripPostgresDetailAndStatement(raw) {
   return { text: out, strippedDetail, redactedStatement };
 }
 
+const PG_PRIMARY_COLON_PREFIXES = [
+  "invalid input syntax for ",
+  "invalid input value for ",
+  "invalid value for parameter ",
+  "invalid input for ",
+  "invalid byte sequence for encoding ",
+  "invalid base64 ",
+  "invalid unicode ",
+  "date/time field value out of range:",
+  "malformed array literal:",
+  "malformed record literal:",
+  "malformed range literal:",
+  "malformed multirange literal:",
+  "invalid hexadecimal data:",
+  "invalid json ",
+  "invalid xml ",
+];
+
+function scanQuotedDiagnosticValue(raw, start) {
+  const n = raw.length;
+  let p = start;
+  while (p < n && isHorizWs(raw.charCodeAt(p))) {
+    p += 1;
+  }
+  if (p >= n || raw.charCodeAt(p) === 10 || raw.charCodeAt(p) === 13) {
+    return null;
+  }
+  const ch = raw.charCodeAt(p);
+  if (ch === 34 || ch === 39) {
+    const q = ch;
+    let scan = p + 1;
+    let closed = false;
+    while (scan < n) {
+      const cb = raw.charCodeAt(scan);
+      if (cb === 92 && scan + 1 < n) {
+        scan += 2;
+        continue;
+      }
+      if (cb === q) {
+        if (scan + 1 < n && raw.charCodeAt(scan + 1) === q) {
+          scan += 2;
+          continue;
+        }
+        closed = true;
+        scan += 1;
+        break;
+      }
+      scan += 1;
+    }
+    return { valStart: p, end: scan, quote: q, closed };
+  }
+  let scan = p;
+  while (scan < n && raw.charCodeAt(scan) !== 10 && raw.charCodeAt(scan) !== 13) {
+    scan += 1;
+  }
+  return { valStart: p, end: scan, quote: 0, closed: true };
+}
+
+function redactPostgresPrimaryValueDiagnostics(raw) {
+  const n = raw.length;
+  let out = "";
+  let redacted = false;
+  let i = 0;
+
+  while (i < n) {
+    const atBoundary = i === 0 || isPgClauseBoundary(raw.charCodeAt(i - 1));
+    if (atBoundary) {
+      // 1. Colon-delimited primary value diagnostics (e.g., `invalid input syntax for type integer: "..."`).
+      let matchedColonPrefix = null;
+      for (const prefix of PG_PRIMARY_COLON_PREFIXES) {
+        if (matchesIcaseAt(raw, i, prefix)) {
+          matchedColonPrefix = prefix;
+          break;
+        }
+      }
+      if (matchedColonPrefix !== null) {
+        let colonPos = -1;
+        if (matchedColonPrefix.endsWith(":")) {
+          colonPos = i + matchedColonPrefix.length - 1;
+        } else {
+          const limit = Math.min(n, i + matchedColonPrefix.length + 96);
+          for (let p = i + matchedColonPrefix.length; p < limit; p += 1) {
+            const cb = raw.charCodeAt(p);
+            if (cb === 10 || cb === 13) {
+              break;
+            }
+            if (cb === 58) {
+              colonPos = p;
+              break;
+            }
+          }
+        }
+        if (colonPos !== -1) {
+          const valSpan = scanQuotedDiagnosticValue(raw, colonPos + 1);
+          if (valSpan !== null) {
+            const inner =
+              valSpan.quote !== 0 && valSpan.closed
+                ? raw.slice(valSpan.valStart + 1, valSpan.end - 1)
+                : raw.slice(valSpan.valStart, valSpan.end).trim();
+            const already = inner === REDACTED_MARKER;
+            out += raw.slice(i, valSpan.valStart);
+            if (valSpan.quote !== 0) {
+              const qStr = String.fromCharCode(valSpan.quote);
+              out += `${qStr}${REDACTED_MARKER}${qStr}`;
+            } else {
+              out += REDACTED_MARKER;
+            }
+            if (!already) {
+              redacted = true;
+            }
+            i = valSpan.end;
+            continue;
+          }
+        }
+      }
+
+      // 2. `syntax error at or near "..."`.
+      if (matchesIcaseAt(raw, i, "syntax error at or near ")) {
+        const valSpan = scanQuotedDiagnosticValue(raw, i + 24);
+        if (valSpan !== null && valSpan.quote !== 0) {
+          const inner = valSpan.closed
+            ? raw.slice(valSpan.valStart + 1, valSpan.end - 1)
+            : raw.slice(valSpan.valStart + 1, valSpan.end);
+          const already = inner === REDACTED_MARKER;
+          const qStr = String.fromCharCode(valSpan.quote);
+          out += `${raw.slice(i, valSpan.valStart)}${qStr}${REDACTED_MARKER}${qStr}`;
+          if (!already) {
+            redacted = true;
+          }
+          i = valSpan.end;
+          continue;
+        }
+      }
+
+      // 3. `value "..." is out of range` and `time zone "..." not recognized`.
+      const inlineMatch = matchesIcaseAt(raw, i, "value ")
+        ? { prefixLen: 6, suffix: " is out of range" }
+        : matchesIcaseAt(raw, i, "time zone ")
+          ? { prefixLen: 10, suffix: " not recognized" }
+          : null;
+      if (inlineMatch !== null) {
+        const valSpan = scanQuotedDiagnosticValue(raw, i + inlineMatch.prefixLen);
+        if (
+          valSpan !== null &&
+          valSpan.quote !== 0 &&
+          valSpan.closed &&
+          matchesIcaseAt(raw, valSpan.end, inlineMatch.suffix)
+        ) {
+          const inner = raw.slice(valSpan.valStart + 1, valSpan.end - 1);
+          const already = inner === REDACTED_MARKER;
+          const qStr = String.fromCharCode(valSpan.quote);
+          out += `${raw.slice(i, valSpan.valStart)}${qStr}${REDACTED_MARKER}${qStr}`;
+          if (!already) {
+            redacted = true;
+          }
+          i = valSpan.end;
+          continue;
+        }
+      }
+    }
+
+    out += raw[i];
+    i += 1;
+  }
+
+  return { text: out, redacted };
+}
+
 export function redactErrorText(raw, options = {}) {
   const maxBytes = options.maxBytes ?? 512;
   const s = typeof raw === "string" ? raw : String(raw ?? "");
   const pg = stripPostgresDetailAndStatement(s);
-  const inline = scrubInlineSecrets(pg.text);
+  const pgPrimary = redactPostgresPrimaryValueDiagnostics(pg.text);
+  const inline = scrubInlineSecrets(pgPrimary.text);
   const paths = scrubLocalPaths(inline.text);
   const capped = truncateUtf8Bytes(paths.text, maxBytes);
   return {
     text: capped.text,
-    redacted: pg.strippedDetail || pg.redactedStatement || inline.redacted || paths.redacted,
+    redacted:
+      pg.strippedDetail ||
+      pg.redactedStatement ||
+      pgPrimary.redacted ||
+      inline.redacted ||
+      paths.redacted,
     truncated: capped.truncated,
   };
 }
