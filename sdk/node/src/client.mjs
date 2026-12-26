@@ -26,6 +26,7 @@ import {
   redactSqlLiteral,
   redactUrl,
   sanitizeHost,
+  scrubEmbeddedUrls,
   scrubInlineSecrets,
   scrubLocalPaths,
   truncateUtf8Bytes,
@@ -187,7 +188,8 @@ function inferSqlOperation(sql) {
 }
 
 function scrubTextField(raw, maxBytes, fallback = "") {
-  const scrubbed = scrubLocalPaths(scrubInlineSecrets(String(raw ?? "")).text).text;
+  const urlClean = scrubEmbeddedUrls(String(raw ?? "")).text;
+  const scrubbed = scrubLocalPaths(scrubInlineSecrets(urlClean).text).text;
   const capped = truncateUtf8Bytes(scrubbed, maxBytes);
   return {
     text: capped.text.length > 0 ? capped.text : fallback,

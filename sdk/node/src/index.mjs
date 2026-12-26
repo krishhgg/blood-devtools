@@ -55,6 +55,7 @@ export {
   redactSqlLiteral,
   redactUrl,
   sanitizeHost,
+  scrubEmbeddedUrls,
   scrubInlineSecrets,
   scrubLocalPaths,
   truncateUtf8Bytes,

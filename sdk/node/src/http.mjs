@@ -638,6 +638,12 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     safeInit.keepalive !== undefined
       ? Boolean(safeInit.keepalive)
       : Boolean(requestInput?.keepalive);
+  const effectiveMode =
+    typeof safeInit.mode === "string"
+      ? safeInit.mode
+      : requestInput && typeof requestInput.mode === "string"
+        ? requestInput.mode
+        : "cors";
   const rawIntegrity =
     safeInit.integrity !== undefined ? safeInit.integrity : requestInput?.integrity;
   const effectiveIntegrity = typeof rawIntegrity === "string" ? rawIntegrity.trim() : "";
@@ -817,9 +823,15 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         throw new TypeError(`fetch failed: unsupported redirect protocol ${nextUrlObj.protocol}`);
       }
 
-      // Apply Fetch spec cross-origin sensitive header stripping.
+      // Apply Fetch spec cross-origin mode enforcement and sensitive header stripping.
       const prevOrigin = safeOrigin(currentUrl);
       if (prevOrigin && nextUrlObj.origin !== prevOrigin) {
+        if (effectiveMode === "same-origin") {
+          response?.body?.cancel?.().catch(() => {});
+          throw new TypeError("fetch failed", {
+            cause: new Error('request mode cannot be "same-origin"'),
+          });
+        }
         for (const h of CROSS_ORIGIN_STRIP_HEADERS) {
           baseHeaders.delete(h);
         }

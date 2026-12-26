@@ -1437,7 +1437,7 @@ function isOpaqueTokenString(s) {
   if (!hasSep && len >= 24) {
     return true;
   }
-  if (hasSep && len >= 40) {
+  if (hasSep && len >= 24) {
     return true;
   }
 
@@ -1501,7 +1501,17 @@ function isOpaqueTokenString(s) {
       return true;
     }
     if (!hasSep) {
-      for (const word of splitPathKeywordTokens(s)) {
+      const camelWords = splitPathKeywordTokens(s);
+      if (camelWords.length >= 4) {
+        return true;
+      }
+      if (
+        camelWords.length >= 3 &&
+        (len >= 18 || camelWords.filter((w) => w.length >= 4).length >= 3)
+      ) {
+        return true;
+      }
+      for (const word of camelWords) {
         if (word.length >= 10 && isHighEntropyAlphaToken(word)) {
           return true;
         }
@@ -1569,23 +1579,39 @@ function isOpaquePathSegment(rawSeg, options = {}) {
   }
 
   if (decoded.includes(".")) {
-    for (const dotPart of decoded.split(".")) {
-      if (dotPart.length > 0 && isOpaqueTokenString(dotPart)) {
+    const dotParts = decoded.split(".").filter((part) => part.length > 0);
+    if (dotParts.length >= 4) {
+      return { opaque: true, decoded };
+    }
+    for (const dotPart of dotParts) {
+      if (isOpaqueTokenString(dotPart)) {
         return { opaque: true, decoded };
       }
     }
   }
 
   if (decoded.includes("-") || decoded.includes("_")) {
-    const subs = decoded.split(/[-_]/);
+    const subs = decoded.split(/[-_]/).filter((sub) => sub.length > 0);
+    // Multi-word passphrase / diceware capabilities (e.g. `mint-wolf-echo-frog-jade`
+    // or `mint-wolf-echo`) fail closed rather than relying on per-word checks.
+    if (subs.length >= 4) {
+      return { opaque: true, decoded };
+    }
+    let longWordParts = 0;
     let vowelFreeLongParts = 0;
     for (const sub of subs) {
-      if (sub.length > 0 && isOpaqueTokenString(sub)) {
+      if (isOpaqueTokenString(sub)) {
         return { opaque: true, decoded };
       }
-      if (sub.length >= 4 && /^[a-zA-Z]+$/.test(sub) && !/[aeiouyAEIOUY]/.test(sub)) {
-        vowelFreeLongParts += 1;
+      if (sub.length >= 4 && /^[a-zA-Z]+$/.test(sub)) {
+        longWordParts += 1;
+        if (!/[aeiouyAEIOUY]/.test(sub)) {
+          vowelFreeLongParts += 1;
+        }
       }
+    }
+    if (subs.length >= 3 && (decoded.length >= 18 || longWordParts >= 3)) {
+      return { opaque: true, decoded };
     }
     if (vowelFreeLongParts >= 2) {
       return { opaque: true, decoded };
@@ -1593,6 +1619,10 @@ function isOpaquePathSegment(rawSeg, options = {}) {
   }
 
   return { opaque: false, decoded };
+}
+
+function isShortCapabilityPrefix(seg) {
+  return seg.length === 1 && isAsciiAlpha(seg.charCodeAt(0));
 }
 
 function redactUrlPath(rawPath, options = {}) {
@@ -1604,6 +1634,7 @@ function redactUrlPath(rawPath, options = {}) {
   const segments = rawPath.split("/");
   const out = new Array(segments.length);
   let redactFollowing = false;
+  let afterShortPrefix = false;
   let redacted = false;
 
   for (let i = 0; i < segments.length; i += 1) {
@@ -1621,15 +1652,30 @@ function redactUrlPath(rawPath, options = {}) {
       seg === "<ip>"
     ) {
       out[i] = seg;
+      afterShortPrefix = false;
       continue;
     }
 
     if (allowRouteTemplateParams && ROUTE_TEMPLATE_PARAM_RE.test(seg)) {
       out[i] = seg;
+      afterShortPrefix = false;
       continue;
     }
 
     if (redactFollowing) {
+      out[i] = REDACTED_MARKER;
+      redacted = true;
+      continue;
+    }
+
+    if (afterShortPrefix) {
+      afterShortPrefix = false;
+      // Preserve small numeric IDs under single-letter paths (e.g. `/e/1`),
+      // but fail closed on non-numeric capability/short-link payloads (e.g. `/c/mint-wolf`).
+      if (/^[0-9]{1,10}$/.test(seg)) {
+        out[i] = seg;
+        continue;
+      }
       out[i] = REDACTED_MARKER;
       redacted = true;
       continue;
@@ -1648,6 +1694,8 @@ function redactUrlPath(rawPath, options = {}) {
     out[i] = seg;
     if (isSensitivePathKeywordSegment(check.decoded)) {
       redactFollowing = true;
+    } else if (isShortCapabilityPrefix(check.decoded)) {
+      afterShortPrefix = true;
     }
   }
 
@@ -1880,7 +1928,32 @@ function isValidPostSqlLiteralChar(code) {
   );
 }
 
-function ansiSqlQuotesBalancedFrom(sql, start) {
+function scanSqlBlockCommentEnd(sql, start, nested) {
+  const n = sql.length;
+  if (!nested) {
+    const close = sql.indexOf("*/", start + 2);
+    return close === -1 ? -1 : close + 2;
+  }
+  let depth = 1;
+  let i = start + 2;
+  while (i < n && depth > 0) {
+    const b = sql.charCodeAt(i);
+    if (b === 47 && i + 1 < n && sql.charCodeAt(i + 1) === 42) {
+      depth += 1;
+      i += 2;
+      continue;
+    }
+    if (b === 42 && i + 1 < n && sql.charCodeAt(i + 1) === 47) {
+      depth -= 1;
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+function ansiSqlQuotesBalancedFrom(sql, start, nestedComments = true) {
   const n = sql.length;
   let i = start;
   while (i < n) {
@@ -1893,11 +1966,11 @@ function ansiSqlQuotesBalancedFrom(sql, start) {
       continue;
     }
     if (b === 47 && i + 1 < n && sql.charCodeAt(i + 1) === 42) {
-      const end = sql.indexOf("*/", i + 2);
+      const end = scanSqlBlockCommentEnd(sql, i, nestedComments);
       if (end === -1) {
         return false;
       }
-      i = end + 2;
+      i = end;
       continue;
     }
     if (b === 34 || b === 96) {
@@ -1952,7 +2025,7 @@ function ansiSqlQuotesBalancedFrom(sql, start) {
   return true;
 }
 
-function scanStandardSqlLiteralFailClosed(sql, quotePos, sqlState) {
+function scanStandardSqlLiteralFailClosed(sql, quotePos, sqlState, nestedComments = true) {
   const n = sql.length;
   const endAnsi = findClosedSingleQuote(sql, quotePos, false);
   if (endAnsi === -1 || endAnsi >= n) {
@@ -1971,7 +2044,7 @@ function scanStandardSqlLiteralFailClosed(sql, quotePos, sqlState) {
     if (sqlState && endAnsi >= sqlState.verifiedBalancedFrom) {
       return endAnsi;
     }
-    if (!ansiSqlQuotesBalancedFrom(sql, endAnsi)) {
+    if (!ansiSqlQuotesBalancedFrom(sql, endAnsi, nestedComments)) {
       return n;
     }
     if (sqlState) {
@@ -2029,6 +2102,7 @@ export function redactSqlLiteral(sql, options = {}) {
       : "postgres";
   const treatDoubleQuotesAsLiteral = engine !== "postgres";
   const allowDoubleQuoteBackslash = engine === "mysql" || engine === "mariadb";
+  const nestedBlockComments = engine === "postgres";
   const n = s.length;
   const sqlState = { verifiedBalancedFrom: Infinity };
   let out = "";
@@ -2053,8 +2127,8 @@ export function redactSqlLiteral(sql, options = {}) {
     }
 
     if (b === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) {
-      const close = s.indexOf("*/", i + 2);
-      const endPos = close === -1 ? n : close + 2;
+      const commentEnd = scanSqlBlockCommentEnd(s, i, nestedBlockComments);
+      const endPos = commentEnd === -1 ? n : commentEnd;
       const cscrub = scrubInlineSecrets(s.slice(i, endPos));
       out += cscrub.text;
       if (cscrub.redacted) {
@@ -2132,7 +2206,7 @@ export function redactSqlLiteral(sql, options = {}) {
     }
 
     if (b === 39) {
-      const endLit = scanStandardSqlLiteralFailClosed(s, i, sqlState);
+      const endLit = scanStandardSqlLiteralFailClosed(s, i, sqlState, nestedBlockComments);
       out += "?";
       redacted = true;
       i = endLit;
@@ -2570,12 +2644,184 @@ function redactPostgresPrimaryValueDiagnostics(raw) {
   return { text: out, redacted };
 }
 
+const EMBEDDED_HTTP_METHOD_PREFIXES = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+  "TRACE",
+  "CONNECT",
+]);
+
+function isEmbeddedUrlStopChar(code) {
+  return (
+    code <= 0x20 ||
+    code === 0x7f ||
+    code === 34 || // "
+    code === 39 || // '
+    code === 60 || // <
+    code === 62 || // >
+    code === 92 || // \
+    code === 96 || // `
+    code === 123 || // {
+    code === 125 // }
+  );
+}
+
+function trimEmbeddedUrlEnd(s, start, rawEnd) {
+  let end = rawEnd;
+  while (end > start) {
+    const c = s.charCodeAt(end - 1);
+    if (c === 46 || c === 44 || c === 59 || c === 58 || c === 33 || c === 41) {
+      // .,;:!)
+      end -= 1;
+      continue;
+    }
+    if (c === 93) {
+      // Preserve closing `]` when part of `[REDACTED]` or IPv6 host `[::1]`.
+      const slice = s.slice(start, end);
+      if (slice.endsWith(REDACTED_MARKER)) {
+        break;
+      }
+      let openBrackets = 0;
+      let closeBrackets = 0;
+      for (let k = start; k < end; k += 1) {
+        const ch = s.charCodeAt(k);
+        if (ch === 91) openBrackets += 1;
+        else if (ch === 93) closeBrackets += 1;
+      }
+      if (closeBrackets > openBrackets) {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return end;
+}
+
+function isPrecededByHttpMethod(s, pos) {
+  let p = pos - 1;
+  if (p < 0 || !isHorizWs(s.charCodeAt(p))) {
+    return false;
+  }
+  while (p >= 0 && isHorizWs(s.charCodeAt(p))) {
+    p -= 1;
+  }
+  const wordEnd = p + 1;
+  while (p >= 0 && isAsciiAlpha(s.charCodeAt(p))) {
+    p -= 1;
+  }
+  const wordStart = p + 1;
+  if (wordStart > 0 && isKeyChar(s.charCodeAt(wordStart - 1))) {
+    return false;
+  }
+  const word = s.slice(wordStart, wordEnd).toUpperCase();
+  return EMBEDDED_HTTP_METHOD_PREFIXES.has(word);
+}
+
+function isLocalHomePathStart(s, pos) {
+  return (
+    s.startsWith("/Users/", pos) ||
+    s.startsWith("/private/Users/", pos) ||
+    s.startsWith("/home/", pos)
+  );
+}
+
+export function scrubEmbeddedUrls(input) {
+  const s = typeof input === "string" ? input : String(input ?? "");
+  const n = s.length;
+  let out = "";
+  let redacted = false;
+  let i = 0;
+
+  while (i < n) {
+    const b = s.charCodeAt(i);
+    const atBoundary = i === 0 || !isKeyChar(s.charCodeAt(i - 1));
+
+    // 1. Full network URLs (`scheme://...`, excluding `file://` which scrubLocalPaths handles).
+    if (atBoundary && isAsciiAlpha(b)) {
+      let sp = i + 1;
+      const schemeLimit = Math.min(n, i + 16);
+      while (sp < schemeLimit) {
+        const sc = s.charCodeAt(sp);
+        if (isAsciiAlnum(sc) || sc === 43 || sc === 45 || sc === 46) {
+          sp += 1;
+        } else {
+          break;
+        }
+      }
+      if (sp + 3 <= n && s.startsWith("://", sp)) {
+        const scheme = s.slice(i, sp).toLowerCase();
+        if (scheme !== "file") {
+          let end = sp + 3;
+          while (end < n && !isEmbeddedUrlStopChar(s.charCodeAt(end))) {
+            end += 1;
+          }
+          const trimmedEnd = trimEmbeddedUrlEnd(s, i, end);
+          if (trimmedEnd > sp + 3) {
+            const rawToken = s.slice(i, trimmedEnd);
+            const red = redactUrl(rawToken, { allowRouteTemplateParams: false });
+            out += red.url;
+            if (red.url !== rawToken) {
+              redacted = true;
+            }
+            i = trimmedEnd;
+            continue;
+          }
+        }
+      }
+    }
+
+    // 2. Relative HTTP URLs carrying a query string (`?`) or following an HTTP method (`GET /...`).
+    if (b === 47) {
+      const prev = i === 0 ? 32 : s.charCodeAt(i - 1);
+      const validLead =
+        prev <= 0x20 ||
+        prev === 34 ||
+        prev === 39 ||
+        prev === 40 ||
+        prev === 91 ||
+        prev === 60;
+      if (validLead && !isLocalHomePathStart(s, i)) {
+        let end = i + 1;
+        while (end < n && !isEmbeddedUrlStopChar(s.charCodeAt(end))) {
+          end += 1;
+        }
+        const trimmedEnd = trimEmbeddedUrlEnd(s, i, end);
+        const token = s.slice(i, trimmedEnd);
+        if (
+          token.length > 1 &&
+          (token.includes("?") || isPrecededByHttpMethod(s, i))
+        ) {
+          const red = redactUrl(token, { allowRouteTemplateParams: false });
+          out += red.url;
+          if (red.url !== token) {
+            redacted = true;
+          }
+          i = trimmedEnd;
+          continue;
+        }
+      }
+    }
+
+    out += s[i];
+    i += 1;
+  }
+
+  return { text: out, redacted };
+}
+
 export function redactErrorText(raw, options = {}) {
   const maxBytes = options.maxBytes ?? 512;
   const s = typeof raw === "string" ? raw : String(raw ?? "");
   const pg = stripPostgresDetailAndStatement(s);
   const pgPrimary = redactPostgresPrimaryValueDiagnostics(pg.text);
-  const inline = scrubInlineSecrets(pgPrimary.text);
+  const urls = scrubEmbeddedUrls(pgPrimary.text);
+  const inline = scrubInlineSecrets(urls.text);
   const paths = scrubLocalPaths(inline.text);
   const capped = truncateUtf8Bytes(paths.text, maxBytes);
   return {
@@ -2584,6 +2830,7 @@ export function redactErrorText(raw, options = {}) {
       pg.strippedDetail ||
       pg.redactedStatement ||
       pgPrimary.redacted ||
+      urls.redacted ||
       inline.redacted ||
       paths.redacted,
     truncated: capped.truncated,

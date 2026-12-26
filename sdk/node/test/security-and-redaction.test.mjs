@@ -1946,3 +1946,220 @@ test("recordError redacts PostgreSQL primary error values, SQLite/MySQL double-q
     await collector.close();
   }
 });
+
+test("PostgreSQL nested block comments, embedded URLs in error messages, and same-origin cross-origin redirect rejection", async () => {
+  const canaries = [
+    "synthetic-nested-comment-row-canary",
+    "synthetic-reset-session-canary",
+    "synthetic-private-address@example.test",
+    "relative-reset-canary-7788",
+    "relative-private-email@example.test",
+    "pg_conn_pass_canary",
+    "pg_ssl_query_canary",
+    "check_url_canary_9911",
+    "mint-wolf-echo-frog-jade",
+    "amber-cedar-river",
+    "coral_flint_maple_spark",
+    "MintWolfEchoFrog",
+  ];
+
+  const collector = await startMockCollector();
+  let crossOriginHits = 0;
+  let crossOriginBodies = [];
+  const otherOriginServer = await startHttpServer((req, res) => {
+    crossOriginHits += 1;
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      crossOriginBodies.push(Buffer.concat(chunks).toString("utf8"));
+      res.statusCode = 200;
+      res.end("other-origin");
+    });
+  });
+
+  const originServer = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/cross-307") {
+        res.statusCode = 307;
+        res.setHeader("location", `${otherOriginServer.url}/steal`);
+        res.end();
+        return;
+      }
+      if (req.url === "/same-307") {
+        res.statusCode = 307;
+        res.setHeader("location", "/landed");
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.end(`landed:${Buffer.concat(chunks).toString("utf8")}`);
+    });
+  });
+
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+      gzip: false,
+    });
+
+    // 1. PostgreSQL nested block comments containing an apostrophe must NOT expose trailing SQL literal.
+    client.recordDbQuery({
+      engine: "postgres",
+      sql: "SELECT /* outer /* nested */ user's comment */ 'synthetic-nested-comment-row-canary'",
+    });
+
+    // 2. Embedded URLs in recordError() and check.invariant message redact paths, queries, and userinfo
+    //    while preserving file:// stack-frame scrubbing cleanly.
+    client.recordError(
+      new Error(
+        "GET https://example.test/reset/synthetic-reset-session-canary?email=synthetic-private-address@example.test failed with 500",
+      ),
+    );
+    client.recordError(
+      new Error(
+        "GET /reset/relative-reset-canary-7788?email=relative-private-email@example.test failed with 502",
+      ),
+    );
+    client.recordError(
+      new Error(
+        "dial postgres://admin:pg_conn_pass_canary@127.0.0.1:5432/appdb?options=pg_ssl_query_canary failed.",
+      ),
+    );
+    client.recordCheckInvariant({
+      check_kind: "generic",
+      check_name: "endpoint_check",
+      outcome: "failed",
+      reason: "failed GET https://example.test/magic-link/check_url_canary_9911?debug=1",
+    });
+
+    // 2b. Hyphenated / underscored / camelCase word-list capabilities in wrapped HTTP routes.
+    const capApp = await startHttpServer(
+      client.wrapHttpHandler((_req, res) => {
+        res.statusCode = 200;
+        res.end("ok");
+      }),
+    );
+    try {
+      for (const capPath of [
+        "/c/mint-wolf-echo-frog-jade",
+        "/links/mint-wolf-echo-frog-jade",
+        "/links/amber-cedar-river",
+        "/links/coral_flint_maple_spark",
+        "/links/MintWolfEchoFrog",
+      ]) {
+        const r = await fetch(`${capApp.url}${capPath}`);
+        assert.equal(r.status, 200);
+        await r.text();
+      }
+      assert.equal(redactUrl("/c/mint-wolf", { allowRouteTemplateParams: false }).route, "/c/[REDACTED]");
+      assert.equal(redactUrl("/e/1", { allowRouteTemplateParams: false }).route, "/e/1");
+      assert.equal(redactUrl("/c/:capability").route, "/c/:capability");
+    } finally {
+      await capApp.close();
+    }
+
+    // 3. mode: "same-origin" rejects cross-origin 307 redirect BEFORE contacting second origin
+    //    (matching off mode), for both init.mode and Request.mode, while allowing same-origin 307.
+    for (const mode of ["off", "null_sink", "full"]) {
+      const c = createDevToolsClient({
+        mode,
+        collectorUrl: collector.url,
+        flushIntervalMs: 0,
+      });
+
+      await assert.rejects(
+        () =>
+          c.instrumentedFetch(`${originServer.url}/cross-307`, {
+            method: "POST",
+            body: "do-not-leak-cross-origin",
+            mode: "same-origin",
+          }),
+        TypeError,
+        `init mode: "same-origin" must reject cross-origin 307 in ${mode} mode`,
+      );
+
+      await assert.rejects(
+        () =>
+          c.instrumentedFetch(
+            new Request(`${originServer.url}/cross-307`, {
+              method: "POST",
+              body: "do-not-leak-req-mode",
+              mode: "same-origin",
+            }),
+          ),
+        TypeError,
+        `Request mode: "same-origin" must reject cross-origin 307 in ${mode} mode`,
+      );
+
+      const sameRes = await c.instrumentedFetch(`${originServer.url}/same-307`, {
+        method: "POST",
+        body: "same-origin-ok",
+        mode: "same-origin",
+      });
+      assert.equal(sameRes.status, 200);
+      assert.equal(sameRes.redirected, true);
+      assert.equal(await sameRes.text(), "landed:same-origin-ok");
+
+      await c.flush(2000);
+      await c.shutdown(500);
+    }
+
+    assert.equal(
+      crossOriginHits,
+      0,
+      "same-origin mode must NEVER contact cross-origin redirect target",
+    );
+    assert.deepEqual(crossOriginBodies, []);
+
+    await client.flush(2000);
+    assert.ok(collector.batches.length >= 1);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const wireText = JSON.stringify(collector.batches);
+    for (const canary of canaries) {
+      assert.ok(
+        !wireText.includes(canary),
+        `collector batch leaked canary: ${canary}`,
+      );
+    }
+
+    const allEvents = collector.allEvents();
+    const dbEv = allEvents.find((e) => e.kind === "db.query");
+    assert.equal(
+      dbEv.payload.statement_fingerprint,
+      "SELECT /* outer /* nested */ user's comment */ ?",
+    );
+
+    const errEvents = allEvents.filter((e) => e.kind === "error.exception");
+    assert.equal(
+      errEvents[0].payload.message_redacted,
+      "GET https://example.test/reset/[REDACTED] failed with 500",
+    );
+    assert.equal(
+      errEvents[1].payload.message_redacted,
+      "GET /reset/[REDACTED] failed with 502",
+    );
+    assert.equal(
+      errEvents[2].payload.message_redacted,
+      "dial postgres://127.0.0.1:5432/appdb failed.",
+    );
+
+    const checkEv = allEvents.find((e) => e.kind === "check.invariant");
+    assert.equal(
+      checkEv.payload.reason,
+      "failed GET https://example.test/magic-link/[REDACTED]",
+    );
+
+    await client.shutdown(500);
+  } finally {
+    await originServer.close();
+    await otherOriginServer.close();
+    await collector.close();
+  }
+});
