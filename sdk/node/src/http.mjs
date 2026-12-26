@@ -344,26 +344,39 @@ function parseSriMetadata(integrityStr) {
   let digests = [];
 
   for (const rawToken of integrityStr.trim().split(/\s+/)) {
-    const core = rawToken.split("?")[0];
-    const m = /^(sha256|sha384|sha512)-([A-Za-z0-9+/=_-]+)$/i.exec(core);
-    if (!m) {
+    const algMatch = /^(sha256|sha384|sha512)-(.*)$/i.exec(rawToken);
+    if (!algMatch) {
       continue;
     }
-    const alg = m[1].toLowerCase();
+    const alg = algMatch[1].toLowerCase();
+    const rest = algMatch[2];
+    const qIdx = rest.indexOf("?");
+    const digestPart = qIdx === -1 ? rest : rest.slice(0, qIdx);
+    const optPart = qIdx === -1 ? "" : rest.slice(qIdx + 1);
+
+    // Fail closed on malformed recognized SRI tokens (empty digest, non-base64 chars,
+    // or invalid options) so unparseable SRI never clears native checks silently.
+    if (
+      digestPart.length === 0 ||
+      !/^[A-Za-z0-9+/=_-]+$/.test(digestPart) ||
+      (qIdx !== -1 && (optPart.length === 0 || /[^\x21-\x7e]/.test(optPart)))
+    ) {
+      return { invalid: true };
+    }
     const prio = SRI_ALG_PRIORITY[alg] ?? 0;
     if (prio > bestPriority) {
       bestPriority = prio;
       bestAlg = alg;
-      digests = [m[2]];
+      digests = [digestPart];
     } else if (prio === bestPriority) {
-      digests.push(m[2]);
+      digests.push(digestPart);
     }
   }
 
   if (!bestAlg || digests.length === 0) {
     return null;
   }
-  return { algorithm: bestAlg, digests };
+  return { invalid: false, algorithm: bestAlg, digests };
 }
 
 function verifySriDigest(bodyBuf, parsedSri) {
@@ -644,16 +657,24 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       : requestInput && typeof requestInput.mode === "string"
         ? requestInput.mode
         : "cors";
+  const requiresNonStreamingBody =
+    effectiveKeepalive || (effectiveMode !== "cors" && effectiveMode !== "same-origin");
   const rawIntegrity =
     safeInit.integrity !== undefined ? safeInit.integrity : requestInput?.integrity;
   const effectiveIntegrity = typeof rawIntegrity === "string" ? rawIntegrity.trim() : "";
-  const verifySriManually = callerRedirectMode === "follow" && effectiveIntegrity.length > 0;
-  const parsedSri = verifySriManually ? parseSriMetadata(effectiveIntegrity) : null;
+  const parsedSri =
+    callerRedirectMode === "follow" && effectiveIntegrity.length > 0
+      ? parseSriMetadata(effectiveIntegrity)
+      : null;
+  // Clear native per-hop integrity ONLY when we have valid parsed metadata to verify
+  // on the terminal response; invalid recognized SRI rejects fail-closed before fetch.
+  const verifySriManually = parsedSri !== null && !parsedSri.invalid;
 
   // For body-bearing native Requests under `redirect: "follow"`, stream through a
   // byte-bounded pass-through wrapper instead of Request.clone() so large streaming
-  // uploads keep backpressure and never buffer unboundedly in memory. Keepalive
-  // requests cannot use ReadableStream bodies, so buffer them within the 64 KiB cap.
+  // uploads keep backpressure and never buffer unboundedly in memory. Keepalive and
+  // non-cors/non-same-origin (e.g. `no-cors`) requests cannot use ReadableStream bodies,
+  // so preserve a non-streaming Buffer representation for them.
   let replayCapture = null;
   const requestDefaults = requestInput ? extractRequestDefaults(requestInput) : null;
   const needsRequestBodyRead =
@@ -662,7 +683,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     requestInput.body !== null &&
     !requestInput.bodyUsed &&
     typeof requestInput.body.getReader === "function";
-  if (needsRequestBodyRead && !effectiveKeepalive && callerRedirectMode === "follow") {
+  if (needsRequestBodyRead && !requiresNonStreamingBody && callerRedirectMode === "follow") {
     replayCapture = createBoundedReplayStream(requestInput.body, maxRedirectBodyBytes);
   }
 
@@ -710,14 +731,34 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   let followedRedirect = false;
 
   try {
-    if (needsRequestBodyRead && effectiveKeepalive) {
-      const keepaliveBuf = await readBoundedBody(requestInput.body, KEEPALIVE_MAX_BODY_BYTES);
-      if (keepaliveBuf === null) {
-        throw new TypeError("fetch failed", {
-          cause: new Error("keepalive body exceeds 64 KiB limit"),
-        });
+    if (parsedSri?.invalid) {
+      throw new TypeError("fetch failed", {
+        cause: new Error("integrity mismatch"),
+      });
+    }
+
+    if (needsRequestBodyRead && requiresNonStreamingBody) {
+      if (effectiveKeepalive) {
+        const keepaliveBuf = await readBoundedBody(requestInput.body, KEEPALIVE_MAX_BODY_BYTES);
+        if (keepaliveBuf === null) {
+          throw new TypeError("fetch failed", {
+            cause: new Error("keepalive body exceeds 64 KiB limit"),
+          });
+        }
+        currentBody = keepaliveBuf;
+      } else if (requestInput.mode === effectiveMode) {
+        currentBody = Buffer.from(await requestInput.arrayBuffer());
+      } else {
+        const nonStreamBuf = await readBoundedBody(requestInput.body, maxRedirectBodyBytes);
+        if (nonStreamBuf === null) {
+          throw new TypeError("fetch failed", {
+            cause: new Error(
+              'If request is made from ReadableStream, mode should be "same-origin" or "cors"',
+            ),
+          });
+        }
+        currentBody = nonStreamBuf;
       }
-      currentBody = keepaliveBuf;
     }
 
     let response;

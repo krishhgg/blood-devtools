@@ -1617,7 +1617,8 @@ test("instrumentedFetch preserves keepalive body-bearing Requests and verifies S
       assert.equal(sriMulti.status, 200);
       assert.equal(await sriMulti.text(), finalBody);
 
-      // 5. Invalid terminal SRI rejects on both redirected 302 -> 200 and direct 200.
+      // 5. Invalid terminal SRI rejects on both redirected 302 -> 200 and direct 200,
+      //    including malformed recognized SRI metadata (e.g. `sha256-not!!!`, `sha256-`).
       await assert.rejects(
         () => client.instrumentedFetch(`${server.url}/sri-302`, { integrity: badSha256 }),
         TypeError,
@@ -1628,6 +1629,40 @@ test("instrumentedFetch preserves keepalive body-bearing Requests and verifies S
         TypeError,
         `invalid SRI on direct 200 must reject in ${mode} mode`,
       );
+      for (const malformedSri of ["sha256-not!!!", "sha256-", `sha256-not!!! ${goodSha256}`]) {
+        await assert.rejects(
+          () => client.instrumentedFetch(`${server.url}/sri-final`, { integrity: malformedSri }),
+          TypeError,
+          `malformed recognized SRI (${malformedSri}) must reject on direct 200 in ${mode} mode`,
+        );
+        await assert.rejects(
+          () => client.instrumentedFetch(`${server.url}/sri-302`, { integrity: malformedSri }),
+          TypeError,
+          `malformed recognized SRI (${malformedSri}) must reject on 302 -> 200 in ${mode} mode`,
+        );
+      }
+
+      // 6. mode: "no-cors" body-bearing Requests succeed directly and across 307 redirect.
+      const ncDirect = await client.instrumentedFetch(
+        new Request(`${server.url}/ka-echo`, {
+          method: "POST",
+          body: `no-cors-direct-${mode}`,
+          mode: "no-cors",
+        }),
+      );
+      assert.equal(ncDirect.status, 200, `no-cors direct POST must succeed in ${mode} mode`);
+      assert.equal((await ncDirect.json()).body, `no-cors-direct-${mode}`);
+
+      const ncRedir = await client.instrumentedFetch(
+        new Request(`${server.url}/ka-307`, {
+          method: "POST",
+          body: `no-cors-307-${mode}`,
+          mode: "no-cors",
+        }),
+      );
+      assert.equal(ncRedir.status, 200, `no-cors 307 POST must succeed in ${mode} mode`);
+      assert.equal(ncRedir.redirected, true);
+      assert.equal((await ncRedir.json()).body, `no-cors-307-${mode}`);
 
       await client.flush(2000);
       await client.shutdown(500);
