@@ -23,9 +23,10 @@ priv struct TxGroupAnalysis {
 
 priv struct LinkReplayAnalysis {
     pub conflicts: Vec<bdev.contract.CarrierConflict>,
+    pub inherited_run_id: Option<str>,
+    pub inherited_project_id: Option<str>,
     pub replay_lineage: Option<ReplayLineageSummary>,
     pub replay_violates_isolation: bool,
-    pub solo_isolated_check_snapshot_diff: bool,
 }
 
 priv fn cmp_event_order(time_a: u64, id_a: str, time_b: u64, id_b: str) -> Ordering {
@@ -646,6 +647,7 @@ priv fn analyze_tx_group(
 
     let saw_committed = false
     let saw_rolled_back = false
+    let anchor_invalid = false
     let anchor_idxs: Vec<u64> = []
     let preferred_anchor_idxs: Vec<u64> = []
     let event_ids: Vec<str> = []
@@ -667,6 +669,14 @@ priv fn analyze_tx_group(
             push_all_conflicts(mut conflicts, l1)
             let pw = walk_parent_chain(state, idx)
             push_all_conflicts(mut conflicts, pw.conflicts)
+            if pw.link_state == .InvalidParent {
+                anchor_invalid = true
+            }
+            let lr = analyze_links_and_replay(state, idx)
+            push_all_conflicts(mut conflicts, lr.conflicts)
+            if lr.replay_violates_isolation {
+                anchor_invalid = true
+            }
         }
     }
 
@@ -682,7 +692,7 @@ priv fn analyze_tx_group(
     }
 
     let norm_conflicts = normalize_conflicts(conflicts)
-    let has_conflict = norm_conflicts.len() > 0 || durability_conflict
+    let has_conflict = norm_conflicts.len() > 0 || durability_conflict || anchor_invalid
     let sorted_ids = sort_and_dedup_strings(event_ids)
 
     let chosen_anchor: Option<u64> = if has_conflict || anchor_idxs.len() == 0 {
@@ -704,9 +714,10 @@ priv fn analyze_tx_group(
         writer_known = true
         let aev = state.events[aidx].event
         let apw = walk_parent_chain(state, aidx)
+        let alr = analyze_links_and_replay(state, aidx)
         anchor_event_id = .Some(aev.event_id.clone())
-        attributed_project_id = opt_or_str(aev.ids.project_id, apw.inherited_project_id)
-        attributed_run_id = opt_or_str(aev.ids.run_id, apw.inherited_run_id)
+        attributed_project_id = opt_or_str(opt_or_str(aev.ids.project_id, apw.inherited_project_id), alr.inherited_project_id)
+        attributed_run_id = opt_or_str(opt_or_str(aev.ids.run_id, apw.inherited_run_id), alr.inherited_run_id)
         attributed_trace_id = aev.trace.trace_id.clone()
         attributed_request_id = aev.ids.request_id.clone()
         // Fill any missing non-conflicting fields from other agreeing anchors in canonical order.
@@ -812,13 +823,70 @@ priv fn process_run_matches_any_run(state: State, process_run_id: Option<str>) -
     false
 }
 
+priv fn is_unlinked_or_conflicted_db_writer(state: State, event_idx: u64) -> bool {
+    let other = state.events[event_idx].event
+    if !(is_tx_evidence_source(other.evidence_source) || other.kind == .DbChange) {
+        return false
+    }
+    if other.trace.trace_id.is_some() || other.ids.request_id.is_some() {
+        let l1 = collect_event_layer1_conflicts(state, event_idx)
+        if l1.len() > 0 {
+            return true
+        }
+        let pw = walk_parent_chain(state, event_idx)
+        if pw.conflicts.len() > 0 || pw.link_state == .InvalidParent {
+            return true
+        }
+        let lr = analyze_links_and_replay(state, event_idx)
+        if lr.conflicts.len() > 0 || lr.replay_violates_isolation {
+            return true
+        }
+        if other.ids.connection_id is .Some(cid) {
+            if other.ids.tx_id is .Some(txid) {
+                if analyze_tx_group(state, cid, txid) is .Some(txg) {
+                    if txg.has_conflict {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    if other.ids.connection_id is .Some(cid) {
+        if other.ids.tx_id is .Some(txid) {
+            if analyze_tx_group(state, cid, txid) is .Some(txg) {
+                if !txg.has_conflict && txg.writer_known {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Layer 4: Verifies whether a `db.snapshot_diff` is explicitly scoped to a solo isolated
+/// `check.invariant` with zero competing unlinked or runless process-associated DB writers.
 priv fn check_snapshot_diff_solo_isolated_check(
     state: State,
     event_idx: u64,
+    snap_run_id: Option<str>,
+    snap_project_id: Option<str>,
 ) -> bool {
     let ev = state.events[event_idx].event
     if !(ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff) {
         return false
+    }
+
+    // Must be explicitly scoped to an isolated check/fork/verification.
+    if ev.ids.verification_id.is_none() && ev.ids.fork_id.is_none() {
+        return false
+    }
+
+    // Collect process_run_ids belonging to this snapshot, its linked explicit checks, or its run.
+    let snap_process_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
+    if ev.ids.process_run_id is .Some(prid) {
+        snap_process_ids.insert(prid.clone(), true)
     }
 
     // Must be explicitly linked via CausedBy to a non-conflicting CheckInvariant (ExplicitCheck).
@@ -829,8 +897,19 @@ priv fn check_snapshot_diff_solo_isolated_check(
             for tidx in targets {
                 let tev = state.events[tidx].event
                 if tev.kind == .CheckInvariant && tev.evidence_source == .ExplicitCheck {
-                    if collect_event_layer1_conflicts(state, tidx).len() == 0 {
+                    let t_l1 = collect_event_layer1_conflicts(state, tidx)
+                    let t_pw = walk_parent_chain(state, tidx)
+                    let t_lr = analyze_links_and_replay(state, tidx)
+                    if t_l1.len() == 0
+                        && t_pw.conflicts.len() == 0
+                        && t_pw.link_state != .InvalidParent
+                        && t_lr.conflicts.len() == 0
+                        && !t_lr.replay_violates_isolation
+                    {
                         linked_to_check = true
+                        if tev.ids.process_run_id is .Some(tprid) {
+                            snap_process_ids.insert(tprid.clone(), true)
+                        }
                     }
                 }
             }
@@ -840,28 +919,73 @@ priv fn check_snapshot_diff_solo_isolated_check(
         return false
     }
 
-    // Must be explicitly scoped to an isolated check/fork/verification with zero unlinked writers.
-    if ev.ids.verification_id.is_none() && ev.ids.fork_id.is_none() {
-        return false
+    if snap_run_id is .Some(srid) {
+        for i in 0..state.events.len() {
+            let other = state.events[i].event
+            let other_pw = walk_parent_chain(state, i)
+            let other_lr = analyze_links_and_replay(state, i)
+            let other_run = opt_or_str(opt_or_str(other.ids.run_id, other_pw.inherited_run_id), other_lr.inherited_run_id)
+            if other_run == .Some(srid.clone()) || other.ids.run_id == .Some(srid.clone()) {
+                if other.ids.process_run_id is .Some(oprid) {
+                    snap_process_ids.insert(oprid.clone(), true)
+                }
+            }
+        }
     }
+
     for i in 0..state.events.len() {
         if i == event_idx {
             continue
         }
+        if !is_unlinked_or_conflicted_db_writer(state, i) {
+            continue
+        }
         let other = state.events[i].event
-        if other.ids.run_id == ev.ids.run_id && other.ids.fork_id == ev.ids.fork_id {
-            if is_tx_evidence_source(other.evidence_source)
-                && other.trace.trace_id.is_none()
-                && other.ids.request_id.is_none()
-            {
+
+        // Exclude writers provably scoped to a different project.
+        if snap_project_id is .Some(sp) {
+            if other.ids.project_id is .Some(op) {
+                if sp != op {
+                    continue
+                }
+            }
+        }
+
+        // Exclude writers provably scoped to a different fork; keep forkless writers conservatively.
+        if ev.ids.fork_id is .Some(sf) {
+            if other.ids.fork_id is .Some(ofk) {
+                if sf != ofk {
+                    continue
+                }
+            }
+        }
+
+        if other.ids.run_id is .Some(orid) {
+            if snap_run_id.is_none() || snap_run_id == .Some(orid.clone()) {
                 return false
+            }
+        } else {
+            // Runless concurrent writer: check process association, matching fork, or unscoped ambiguity.
+            match other.ids.process_run_id {
+                .Some(oprid) => {
+                    let shares_process = snap_process_ids.contains_str(oprid)
+                    let shares_fork = ev.ids.fork_id.is_some() && other.ids.fork_id == ev.ids.fork_id
+                    let run_has_no_process_ids = snap_process_ids.len() == 0
+                    if shares_process || shares_fork || run_has_no_process_ids {
+                        return false
+                    }
+                },
+                .None => {
+                    return false
+                },
             }
         }
     }
     true
 }
 
-/// Layer 4: Explicit `links[]` and `ReplayLink` consistency and replay lineage extraction.
+/// Layer 3A: Explicit `links[]` and `ReplayLink` consistency, causal-link run inheritance,
+/// and replay lineage extraction (depends only on Layer 1 and Layer 2).
 priv fn analyze_links_and_replay(
     state: State,
     event_idx: u64,
@@ -870,6 +994,11 @@ priv fn analyze_links_and_replay(
     let conflicts: Vec<bdev.contract.CarrierConflict> = []
     let replay_violates_isolation = false
     let is_child_of_original_trace = false
+
+    let allow_caused_by_run_inherit = ev.kind != .JobExecution && !is_replay_event(ev)
+    let seen_caused_by_run_src: Option<str> = .None
+    let seen_caused_by_run_val: Option<str> = .None
+    let caused_by_run_conflict = false
 
     let seen_causal_project_src: Option<str> = if ev.ids.project_id.is_some() {
         .Some("event:${ev.event_id}")
@@ -902,7 +1031,8 @@ priv fn analyze_links_and_replay(
         .None => .None,
     }
 
-    for link in ev.links {
+    let sorted_links = sort_and_dedup_links(ev.links)
+    for link in sorted_links {
         let targets = resolve_link_target_indices(state, link)
         let is_causal = link.kind is .JobOrigin | .CausedBy
 
@@ -938,6 +1068,22 @@ priv fn analyze_links_and_replay(
             }
         }
 
+        // Direct run_id on CausedBy links resolves run context for non-job/non-replay events.
+        if link.kind == .CausedBy && allow_caused_by_run_inherit {
+            if link.run_id is .Some(lrun) {
+                if seen_caused_by_run_val is .Some(prev_r) {
+                    if lrun != prev_r {
+                        let prev_src = seen_caused_by_run_src ?? "link:caused_by"
+                        conflicts.push(make_field_conflict(.RunId, claim(prev_src, prev_r), claim("link:caused_by", lrun)))
+                        caused_by_run_conflict = true
+                    }
+                } else {
+                    seen_caused_by_run_src = .Some("link:caused_by")
+                    seen_caused_by_run_val = .Some(lrun.clone())
+                }
+            }
+        }
+
         // Direct fork_id on a causal link must not conflict with event or other causal links.
         if is_causal {
             if link.fork_id is .Some(lf) {
@@ -955,10 +1101,13 @@ priv fn analyze_links_and_replay(
 
         for tidx in targets {
             let tev = state.events[tidx].event
+            let t_l1 = collect_event_layer1_conflicts(state, tidx)
+            let t_pw = walk_parent_chain(state, tidx)
+            let target_project = opt_or_str(tev.ids.project_id, t_pw.inherited_project_id)
 
             // Cross-project links are forbidden across all link kinds.
             if ev.ids.project_id is .Some(ep) {
-                if tev.ids.project_id is .Some(tp) {
+                if target_project is .Some(tp) {
                     if ep != tp {
                         conflicts.push(make_field_conflict(
                             .ProjectId,
@@ -970,7 +1119,7 @@ priv fn analyze_links_and_replay(
             }
 
             if is_causal {
-                if tev.ids.project_id is .Some(tp) {
+                if target_project is .Some(tp) {
                     if seen_causal_project_val is .Some(prev_p) {
                         if tp != prev_p {
                             let prev_src = seen_causal_project_src ?? "event:${ev.event_id}"
@@ -1002,10 +1151,52 @@ priv fn analyze_links_and_replay(
                     }
                 }
 
-                let t_l1 = collect_event_layer1_conflicts(state, tidx)
                 for tc in t_l1 {
                     if tc.field is .ProjectId | .ForkId {
                         conflicts.push(tc.clone())
+                    }
+                }
+                for tc in t_pw.conflicts {
+                    if tc.field is .ProjectId | .ForkId {
+                        conflicts.push(tc.clone())
+                    }
+                }
+            }
+
+            // CausedBy target run resolution for non-job/non-replay events.
+            if link.kind == .CausedBy && allow_caused_by_run_inherit {
+                let target_run_conflicted = false
+                for tc in t_l1 {
+                    if tc.field == .RunId {
+                        conflicts.push(tc.clone())
+                        target_run_conflicted = true
+                        caused_by_run_conflict = true
+                    }
+                }
+                for tc in t_pw.conflicts {
+                    if tc.field == .RunId {
+                        conflicts.push(tc.clone())
+                        target_run_conflicted = true
+                        caused_by_run_conflict = true
+                    }
+                }
+                if !target_run_conflicted {
+                    let target_run = opt_or_str(tev.ids.run_id, t_pw.inherited_run_id)
+                    if target_run is .Some(trun) {
+                        if seen_caused_by_run_val is .Some(prev_r) {
+                            if trun != prev_r {
+                                let prev_src = seen_caused_by_run_src ?? "link:caused_by"
+                                conflicts.push(make_field_conflict(
+                                    .RunId,
+                                    claim(prev_src, prev_r),
+                                    claim("link_target:${tev.event_id}", trun),
+                                ))
+                                caused_by_run_conflict = true
+                            }
+                        } else {
+                            seen_caused_by_run_src = .Some("link_target:${tev.event_id}")
+                            seen_caused_by_run_val = .Some(trun.clone())
+                        }
                     }
                 }
             }
@@ -1116,13 +1307,26 @@ priv fn analyze_links_and_replay(
         .None
     }
 
-    let solo_isolated = check_snapshot_diff_solo_isolated_check(state, event_idx)
+    let inherited_run_id: Option<str> = if allow_caused_by_run_inherit && !caused_by_run_conflict {
+        seen_caused_by_run_val
+    } else {
+        .None
+    }
+
+    let inherited_project_id: Option<str> = if ev.ids.project_id.is_none()
+        && !has_conflict_for_field(conflicts, .ProjectId)
+    {
+        seen_causal_project_val
+    } else {
+        .None
+    }
 
     LinkReplayAnalysis {
         conflicts,
+        inherited_run_id,
+        inherited_project_id,
         replay_lineage,
         replay_violates_isolation,
-        solo_isolated_check_snapshot_diff: solo_isolated,
     }
 }
 
@@ -1134,6 +1338,9 @@ priv fn resolve_event_at_idx(state: State, event_idx: u64) -> ResolvedAttributio
     let all_conflicts = collect_event_layer1_conflicts(state, event_idx)
     let parent_walk = walk_parent_chain(state, event_idx)
     push_all_conflicts(mut all_conflicts, parent_walk.conflicts)
+
+    let link_replay = analyze_links_and_replay(state, event_idx)
+    push_all_conflicts(mut all_conflicts, link_replay.conflicts)
 
     let tx_anchor_event_id: Option<str> = .None
     let tx_inherited_project_id: Option<str> = .None
@@ -1165,9 +1372,6 @@ priv fn resolve_event_at_idx(state: State, event_idx: u64) -> ResolvedAttributio
         }
     }
 
-    let link_replay = analyze_links_and_replay(state, event_idx)
-    push_all_conflicts(mut all_conflicts, link_replay.conflicts)
-
     let norm_conflicts = normalize_conflicts(all_conflicts)
 
     let link_state = if link_replay.replay_violates_isolation && ev.trace.parent_span_id.is_some() {
@@ -1189,10 +1393,13 @@ priv fn resolve_event_at_idx(state: State, event_idx: u64) -> ResolvedAttributio
     let effective_project_id: Option<str> = if has_conflict_for_field(norm_conflicts, .ProjectId) {
         .None
     } else {
-        opt_or_str(opt_or_str(ev.ids.project_id, parent_walk.inherited_project_id), tx_inherited_project_id)
+        opt_or_str(
+            opt_or_str(opt_or_str(ev.ids.project_id, parent_walk.inherited_project_id), tx_inherited_project_id),
+            link_replay.inherited_project_id,
+        )
     }
 
-    // Never fabricate fork_id onto a forkless event from an ancestor or transaction partner.
+    // Never fabricate fork_id onto a forkless event from an ancestor, transaction partner, or link.
     let effective_fork_id: Option<str> = if has_conflict_for_field(norm_conflicts, .ForkId) {
         .None
     } else {
@@ -1202,7 +1409,10 @@ priv fn resolve_event_at_idx(state: State, event_idx: u64) -> ResolvedAttributio
     let effective_run_id: Option<str> = if has_conflict_for_field(norm_conflicts, .RunId) {
         .None
     } else {
-        opt_or_str(opt_or_str(ev.ids.run_id, parent_walk.inherited_run_id), tx_inherited_run_id)
+        opt_or_str(
+            opt_or_str(opt_or_str(ev.ids.run_id, parent_walk.inherited_run_id), tx_inherited_run_id),
+            link_replay.inherited_run_id,
+        )
     }
 
     let effective_trace_id: Option<str> = if has_conflict_for_field(norm_conflicts, .TraceId) {
@@ -1227,9 +1437,15 @@ priv fn resolve_event_at_idx(state: State, event_idx: u64) -> ResolvedAttributio
     } else if ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff {
         // Snapshot diffs NEVER assert a causal writer.
         writer_known = false
-        if link_replay.solo_isolated_check_snapshot_diff {
+        let solo_isolated = check_snapshot_diff_solo_isolated_check(
+            state,
+            event_idx,
+            effective_run_id,
+            effective_project_id,
+        )
+        if solo_isolated {
             attribution = .Linked
-        } else if ev.ids.run_id.is_some() || process_run_matches_any_run(state, ev.ids.process_run_id) {
+        } else if effective_run_id.is_some() || process_run_matches_any_run(state, ev.ids.process_run_id) {
             attribution = .ObservedDuringRun
         } else {
             attribution = .Unattributed

@@ -1900,3 +1900,441 @@ test "8. tx conflicts, cross-fork job origins, solo check snapshot_diff, gap clo
     assert producer_gaps_for(b_state, "prod_batch").len() == 0
     assert producer_gaps(b_state).len() == 0
 }
+
+test "9. caused_by links resolve unambiguous run context and reject disagreeing runs" {
+    let tid = "1234567890abcdef1234567890abcdef"
+    let upstream = make_http_event(
+        "evt_cb_upstream",
+        "prod_cb",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(tid), span_id: .Some("9100000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_cb"),
+            fork_id: .Some("fork-cb"),
+            run_id: .Some("run_cb_a"),
+            request_id: .Some("req_cb_1"),
+        },
+        .Post,
+        "/trigger",
+        .None,
+    )
+
+    // Event with no own run_id/trace/parent/tx, linked directly via CausedBy { run_id }.
+    let direct_run_link = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_cb_a") }],
+        ..make_http_event(
+            "evt_cb_direct_run",
+            "prod_cb",
+            2,
+            110,
+            bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { fork_id: .Some("fork-cb") },
+            .Post,
+            "/callback",
+            .None,
+        )
+    }
+
+    // Event with no own run_id, linked via CausedBy { event_id } to stored upstream event.
+    let target_event_link = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_cb_upstream") }],
+        ..make_http_event(
+            "evt_cb_target",
+            "prod_cb",
+            3,
+            120,
+            bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { fork_id: .Some("fork-cb") },
+            .Post,
+            "/downstream",
+            .None,
+        )
+    }
+
+    // Forkless event linked via CausedBy to fork-cb upstream: inherits run_id, NEVER fabricates fork_id.
+    let forkless_target_link = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_cb_upstream") }],
+        ..make_http_event(
+            "evt_cb_forkless",
+            "prod_cb",
+            4,
+            125,
+            bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {},
+            .Post,
+            "/ambient",
+            .None,
+        )
+    }
+
+    // Disagreeing CausedBy links (run_cb_a vs run_cb_b) -> Conflicting!
+    let disagreeing_runs = bdev.contract.ValidatedEvent {
+        links: [
+            bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_cb_a") },
+            bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_cb_b") },
+        ],
+        ..make_http_event(
+            "evt_cb_conflict_runs",
+            "prod_cb",
+            5,
+            130,
+            bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {},
+            .Post,
+            "/ambiguous",
+            .None,
+        )
+    }
+
+    // Single CausedBy link whose run_id disagrees with its stored target's run_id -> Conflicting!
+    let mismatched_target = bdev.contract.ValidatedEvent {
+        links: [
+            bdev.contract.EventLink {
+                kind: .CausedBy,
+                run_id: .Some("run_cb_b"),
+                event_id: .Some("evt_cb_upstream"),
+            },
+        ],
+        ..make_http_event(
+            "evt_cb_mismatch_target",
+            "prod_cb",
+            6,
+            135,
+            bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {},
+            .Post,
+            "/mismatch",
+            .None,
+        )
+    }
+
+    // Order 1: upstream first.
+    let s1 = State.new()
+    assert ingest_event(mut s1, upstream) is .Accepted { .. }
+    assert ingest_event(mut s1, direct_run_link) is .Accepted { .. }
+    assert ingest_event(mut s1, target_event_link) is .Accepted { .. }
+    assert ingest_event(mut s1, forkless_target_link) is .Accepted { .. }
+    assert ingest_event(mut s1, disagreeing_runs) is .Accepted { .. }
+    assert ingest_event(mut s1, mismatched_target) is .Accepted { .. }
+
+    // Order 2: linked events arrive BEFORE upstream.
+    let s2 = State.new()
+    assert ingest_event(mut s2, mismatched_target) is .Accepted { .. }
+    assert ingest_event(mut s2, disagreeing_runs) is .Accepted { .. }
+    assert ingest_event(mut s2, forkless_target_link) is .Accepted { .. }
+    assert ingest_event(mut s2, target_event_link) is .Accepted { .. }
+    assert ingest_event(mut s2, direct_run_link) is .Accepted { .. }
+    assert ingest_event(mut s2, upstream) is .Accepted { .. }
+
+    let .Some(r_direct) = resolve_event(s1, "evt_cb_direct_run") else { return }
+    assert r_direct.attribution == .Linked
+    assert r_direct.effective_run_id == .Some("run_cb_a")
+
+    let .Some(r_target_1) = resolve_event(s1, "evt_cb_target") else { return }
+    let .Some(r_target_2) = resolve_event(s2, "evt_cb_target") else { return }
+    assert r_target_1.attribution == .Linked
+    assert r_target_1.effective_run_id == .Some("run_cb_a")
+    assert r_target_1.effective_project_id == .Some("proj_cb")
+    assert ResolvedAttribution.semantic_eq(r_target_1, r_target_2)
+
+    let .Some(r_forkless) = resolve_event(s1, "evt_cb_forkless") else { return }
+    assert r_forkless.attribution == .Linked
+    assert r_forkless.effective_run_id == .Some("run_cb_a")
+    assert r_forkless.effective_fork_id.is_none()
+
+    let .Some(r_conflict) = resolve_event(s1, "evt_cb_conflict_runs") else { return }
+    assert r_conflict.attribution == .Conflicting
+    assert r_conflict.effective_run_id.is_none()
+
+    let .Some(r_mismatch) = resolve_event(s1, "evt_cb_mismatch_target") else { return }
+    assert r_mismatch.attribution == .Conflicting
+    assert r_mismatch.effective_run_id.is_none()
+
+    let view_all_1 = query_run(s1, "run_cb_a", .All)
+    let view_all_2 = query_run(s2, "run_cb_a", .All)
+    assert RunView.semantic_eq(view_all_1, view_all_2)
+    assert view_all_1.attributed_events.len() == 4
+    assert view_all_1.conflicting_events.len() == 2
+
+    // Strict fork isolation still keeps forkless event out of fork-cb's attributed view.
+    let view_fork = query_run(s1, "run_cb_a", .OnlyFork("fork-cb"))
+    assert view_fork.attributed_events.len() == 3
+    for ev in view_fork.attributed_events {
+        assert ev.event_id != "evt_cb_forkless"
+    }
+}
+
+test "10. transaction anchor with cross-project link conflict cannot attribute tx_journal partner" {
+    let tid_a = "2234567890abcdef1234567890abcdef"
+    let tid_b = "3234567890abcdef1234567890abcdef"
+
+    let other_proj_event = make_http_event(
+        "evt_other_proj",
+        "prod_txl",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(tid_b), span_id: .Some("a100000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_beta"),
+            run_id: .Some("run_beta"),
+        },
+        .Post,
+        "/beta",
+        .None,
+    )
+
+    // Instrumented DB query with a cross-project CausedBy link (must be Conflicting and disqualified as anchor).
+    let bad_anchor_query = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_other_proj") }],
+        ..make_db_query_event(
+            "evt_bad_tx_anchor",
+            "prod_txl",
+            2,
+            110,
+            bdev.contract.TraceContext { trace_id: .Some(tid_a), span_id: .Some("a200000000000001") },
+            bdev.contract.CorrelationIds {
+                project_id: .Some("proj_alpha"),
+                run_id: .Some("run_alpha"),
+                request_id: .Some("req_alpha"),
+                connection_id: .Some("pg_conn_bad"),
+                tx_id: .Some("pg_tx_bad"),
+            },
+            "orders",
+        )
+    }
+
+    // Journal change sharing (pg_conn_bad, pg_tx_bad) with no own trace/request/run/project IDs.
+    let journal_partner = make_db_change_event(
+        "evt_tx_journal_partner",
+        "prod_wal",
+        1,
+        115,
+        .TxJournal,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("pg_conn_bad"),
+            tx_id: .Some("pg_tx_bad"),
+        },
+        "orders",
+    )
+
+    // Order 1: other_proj -> bad_anchor -> journal_partner.
+    let s1 = State.new()
+    assert ingest_event(mut s1, other_proj_event) is .Accepted { .. }
+    assert ingest_event(mut s1, bad_anchor_query) is .Accepted { .. }
+    assert ingest_event(mut s1, journal_partner) is .Accepted { .. }
+
+    // Order 2: journal_partner -> bad_anchor -> other_proj.
+    let s2 = State.new()
+    assert ingest_event(mut s2, journal_partner) is .Accepted { .. }
+    assert ingest_event(mut s2, bad_anchor_query) is .Accepted { .. }
+    assert ingest_event(mut s2, other_proj_event) is .Accepted { .. }
+
+    let .Some(r_anchor_1) = resolve_event(s1, "evt_bad_tx_anchor") else { return }
+    let .Some(r_partner_1) = resolve_event(s1, "evt_tx_journal_partner") else { return }
+    let .Some(r_partner_2) = resolve_event(s2, "evt_tx_journal_partner") else { return }
+
+    assert r_anchor_1.attribution == .Conflicting
+    assert !r_anchor_1.writer_known
+
+    assert r_partner_1.attribution == .Conflicting
+    assert !r_partner_1.writer_known
+    assert r_partner_1.tx_anchor_event_id.is_none()
+    assert r_partner_1.effective_run_id.is_none()
+    assert r_partner_1.effective_project_id.is_none()
+    assert ResolvedAttribution.semantic_eq(r_partner_1, r_partner_2)
+
+    let .Some(tx_sum) = query_transaction(s1, "pg_conn_bad", "pg_tx_bad") else {
+        std.test.fail_msg("expected transaction summary")
+        return
+    }
+    assert tx_sum.has_conflict
+    assert !tx_sum.writer_known
+    assert tx_sum.anchor_event_id.is_none()
+
+    let alpha_view = query_run(s1, "run_alpha", .All)
+    assert alpha_view.attributed_events.len() == 0
+    assert alpha_view.causal_trees.len() == 0
+}
+
+test "11. runless concurrent writers prevent solo snapshot_diff promotion to Linked" {
+    let tid = "4234567890abcdef1234567890abcdef"
+    let iso_req = make_http_event(
+        "evt_iso_req",
+        "prod_snap_iso",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(tid), span_id: .Some("b100000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_iso"),
+            fork_id: .Some("fork-iso"),
+            run_id: .Some("run_snap_iso"),
+            process_run_id: .Some("proc_iso_1"),
+            request_id: .Some("req_iso_1"),
+        },
+        .Post,
+        "/iso",
+        .None,
+    )
+    let iso_chk = make_check_invariant_event(
+        "evt_iso_chk",
+        "prod_snap_iso",
+        2,
+        110,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_iso"),
+            fork_id: .Some("fork-iso"),
+            verification_id: .Some("verif_iso"),
+            run_id: .Some("run_snap_iso"),
+            process_run_id: .Some("proc_iso_1"),
+        },
+        "orders:iso",
+        .Passed,
+        true,
+        true,
+    )
+    let iso_snap = make_snapshot_diff_event(
+        "evt_iso_snap",
+        "prod_snap_iso",
+        3,
+        115,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_iso"),
+            fork_id: .Some("fork-iso"),
+            verification_id: .Some("verif_iso"),
+            run_id: .Some("run_snap_iso"),
+        },
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_iso_chk") }],
+        "orders",
+    )
+
+    // A runless writer explicitly in a DIFFERENT fork does not break fork-iso isolation.
+    let other_fork_writer = make_db_change_event(
+        "evt_other_fork_writer",
+        "prod_sqlite_iso",
+        1,
+        112,
+        .SqliteChangeset,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_iso"),
+            fork_id: .Some("fork-other"),
+            process_run_id: .Some("proc_iso_1"),
+            connection_id: .Some("conn_other_fork"),
+            tx_id: .Some("tx_other_fork"),
+        },
+        "orders",
+    )
+
+    // Runless concurrent writer sharing process_run_id and fork_id (test 5 shape).
+    let runless_same_fork = make_db_change_event(
+        "evt_runless_same_fork",
+        "prod_sqlite_iso",
+        2,
+        112,
+        .SqliteChangeset,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_iso"),
+            fork_id: .Some("fork-iso"),
+            process_run_id: .Some("proc_iso_1"),
+            connection_id: .Some("conn_bg_1"),
+            tx_id: .Some("tx_bg_1"),
+        },
+        "orders",
+    )
+
+    // Runless, forkless concurrent writer sharing process_run_id.
+    let runless_forkless_same_proc = make_db_change_event(
+        "evt_runless_forkless_proc",
+        "prod_sqlite_iso",
+        3,
+        113,
+        .SqliteChangeset,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_iso"),
+            process_run_id: .Some("proc_iso_1"),
+            connection_id: .Some("conn_bg_2"),
+            tx_id: .Some("tx_bg_2"),
+        },
+        "orders",
+    )
+
+    // Completely unscoped (runless + processless + forkless) unlinked writer.
+    let completely_unscoped_writer = make_db_change_event(
+        "evt_unscoped_writer",
+        "prod_sqlite_iso",
+        4,
+        114,
+        .SqliteChangeset,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_bg_3"),
+            tx_id: .Some("tx_bg_3"),
+        },
+        "orders",
+    )
+
+    // Baseline: only isolated check + snapshot + different-fork writer -> Linked (still writer_known == false).
+    let s_clean = State.new()
+    assert ingest_event(mut s_clean, iso_req) is .Accepted { .. }
+    assert ingest_event(mut s_clean, iso_chk) is .Accepted { .. }
+    assert ingest_event(mut s_clean, iso_snap) is .Accepted { .. }
+    assert ingest_event(mut s_clean, other_fork_writer) is .Accepted { .. }
+    let .Some(r_clean) = resolve_event(s_clean, "evt_iso_snap") else { return }
+    assert r_clean.attribution == .Linked
+    assert !r_clean.writer_known
+
+    // Case A: runless writer sharing process_run_id + fork_id -> ObservedDuringRun in both arrival orders.
+    let s_a1 = State.new()
+    assert ingest_event(mut s_a1, iso_req) is .Accepted { .. }
+    assert ingest_event(mut s_a1, iso_chk) is .Accepted { .. }
+    assert ingest_event(mut s_a1, iso_snap) is .Accepted { .. }
+    assert ingest_event(mut s_a1, runless_same_fork) is .Accepted { .. }
+
+    let s_a2 = State.new()
+    assert ingest_event(mut s_a2, runless_same_fork) is .Accepted { .. }
+    assert ingest_event(mut s_a2, iso_snap) is .Accepted { .. }
+    assert ingest_event(mut s_a2, iso_chk) is .Accepted { .. }
+    assert ingest_event(mut s_a2, iso_req) is .Accepted { .. }
+
+    let .Some(r_a1) = resolve_event(s_a1, "evt_iso_snap") else { return }
+    let .Some(r_a2) = resolve_event(s_a2, "evt_iso_snap") else { return }
+    assert r_a1.attribution == .ObservedDuringRun
+    assert !r_a1.writer_known
+    assert ResolvedAttribution.semantic_eq(r_a1, r_a2)
+
+    let view_a = query_run(s_a1, "run_snap_iso", .OnlyFork("fork-iso"))
+    for ev in view_a.attributed_events {
+        assert ev.event_id != "evt_iso_snap"
+    }
+    let saw_snap_in_observed = false
+    for ev in view_a.observed_during_run {
+        if ev.event_id == "evt_iso_snap" {
+            saw_snap_in_observed = true
+        }
+    }
+    assert saw_snap_in_observed
+
+    // Case B: runless, forkless writer on same process_run_id -> ObservedDuringRun (never Linked).
+    let s_b = State.new()
+    assert ingest_event(mut s_b, iso_req) is .Accepted { .. }
+    assert ingest_event(mut s_b, iso_chk) is .Accepted { .. }
+    assert ingest_event(mut s_b, iso_snap) is .Accepted { .. }
+    assert ingest_event(mut s_b, runless_forkless_same_proc) is .Accepted { .. }
+    let .Some(r_b) = resolve_event(s_b, "evt_iso_snap") else { return }
+    assert r_b.attribution == .ObservedDuringRun
+    assert !r_b.writer_known
+
+    // Case C: completely unscoped runless + processless writer -> ObservedDuringRun (never Linked).
+    let s_c = State.new()
+    assert ingest_event(mut s_c, iso_req) is .Accepted { .. }
+    assert ingest_event(mut s_c, iso_chk) is .Accepted { .. }
+    assert ingest_event(mut s_c, iso_snap) is .Accepted { .. }
+    assert ingest_event(mut s_c, completely_unscoped_writer) is .Accepted { .. }
+    let .Some(r_c) = resolve_event(s_c, "evt_iso_snap") else { return }
+    assert r_c.attribution == .ObservedDuringRun
+    assert !r_c.writer_known
+}
