@@ -1793,6 +1793,8 @@ test("recordError redacts PostgreSQL primary error values, SQLite/MySQL double-q
     "synthetic-private-row-value",
     "singlewordsqlitesecret",
     "mysql_escaped_secret_value",
+    "synthetic private row canary",
+    "unclosed_long_tag_canary",
   ];
 
   const collector = await startMockCollector();
@@ -1837,6 +1839,15 @@ test("recordError redacts PostgreSQL primary error values, SQLite/MySQL double-q
     client.recordDbQuery({
       engine: "postgres",
       sql: 'SELECT "user_id" FROM users WHERE body = "synthetic-private-row-value"',
+    });
+    const longTag = "tag_" + "a".repeat(44); // 48-char PostgreSQL dollar-quote tag
+    client.recordDbQuery({
+      engine: "postgres",
+      sql: `INSERT INTO notes(body) VALUES ($${longTag}$synthetic private row canary$${longTag}$)`,
+    });
+    client.recordDbQuery({
+      engine: "postgres",
+      sql: `INSERT INTO notes(body) VALUES ($${"b".repeat(80)}$unclosed_long_tag_canary)`,
     });
 
     // 3. Caller-supplied traceparent and tracestate stripped for non-allowlisted third-party hosts
@@ -1927,6 +1938,8 @@ test("recordError redacts PostgreSQL primary error values, SQLite/MySQL double-q
       dbQueries[3].payload.statement_fingerprint,
       'SELECT "user_id" FROM users WHERE body = ?',
     );
+    assert.equal(dbQueries[4].payload.statement_fingerprint, "INSERT INTO notes(body) VALUES (?)");
+    assert.equal(dbQueries[5].payload.statement_fingerprint, "INSERT INTO notes(body) VALUES (?");
 
     await client.shutdown(500);
   } finally {

@@ -1823,18 +1823,31 @@ function findClosedSingleQuote(sql, quotePos, allowBackslash) {
   return -1;
 }
 
+function isDollarTagStartChar(code) {
+  return isAsciiAlpha(code) || code === 95 || code >= 0x80;
+}
+
+function isDollarTagContChar(code) {
+  return isAsciiAlnum(code) || code === 95 || code >= 0x80;
+}
+
 function scanDollarQuotedSqlLiteral(sql, start) {
   const n = sql.length;
   let p = start + 1;
-  if (p < n && isAsciiDigit(sql.charCodeAt(p))) {
+  if (p >= n) {
     return -1;
   }
-  while (p < n && sql.charCodeAt(p) !== 36) {
-    const c = sql.charCodeAt(p);
-    if (!(isAsciiAlnum(c) || c === 95) || p - start > 32) {
+  if (sql.charCodeAt(p) !== 36) {
+    if (!isDollarTagStartChar(sql.charCodeAt(p))) {
       return -1;
     }
     p += 1;
+    while (p < n && sql.charCodeAt(p) !== 36) {
+      if (!isDollarTagContChar(sql.charCodeAt(p))) {
+        return -1;
+      }
+      p += 1;
+    }
   }
   if (p >= n || sql.charCodeAt(p) !== 36) {
     return -1;
