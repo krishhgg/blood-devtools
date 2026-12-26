@@ -368,3 +368,273 @@ test("redaction helpers handle malformed URLs, SQL literals, Redis keys, and Ret
   assert.equal(parseRetryAfterMs("999", 2000), 2000);
   assert.equal(parseRetryAfterMs("invalid", 2000), null);
 });
+
+test("public client.emitEvent() enforces default-deny redaction across all event kinds", async () => {
+  const canaries = [
+    "EMIT_SQL_SECRET_111",
+    "EMIT_QUERY_SECRET_222",
+    "EMIT_HOST_PASS_333",
+    "EMIT_BEARER_444",
+    "EMIT_COOKIE_555",
+    "EMIT_REDIS_TOK_666",
+    "EMIT_REDIS_VAL_777",
+    "EMIT_AI_PROMPT_888",
+    "EMIT_AI_OUTPUT_999",
+    "EMIT_PG_DETAIL_000",
+    "emitsecretdev",
+    "EMIT_REPLAY_QUERY_123",
+  ];
+
+  const collector = await startMockCollector();
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+    });
+
+    client.emitEvent({
+      kind: "db.query",
+      durability: "committed",
+      payload: {
+        engine: "postgres",
+        operation: "select",
+        statement_fingerprint:
+          "SELECT * FROM secrets WHERE token = 'EMIT_SQL_SECRET_111' AND id = 999",
+        params_omitted: false,
+        sql_params: ["EMIT_SQL_SECRET_111"],
+      },
+    });
+
+    client.emitEvent({
+      kind: "http.request",
+      payload: {
+        method: "POST",
+        route: "/api/v1/login?token=EMIT_QUERY_SECRET_222",
+        status_code: 200,
+        body_omitted: false,
+        synthetic_payload_allowed: true,
+        target_host: "admin:EMIT_HOST_PASS_333@127.0.0.1:4000",
+        headers: {
+          Authorization: "Bearer EMIT_BEARER_444",
+          Cookie: "sid=EMIT_COOKIE_555",
+        },
+        request_body: "EMIT_BEARER_444",
+      },
+    });
+
+    client.emitEvent({
+      kind: "redis.command",
+      payload: {
+        command: "set",
+        value_omitted: false,
+        key_pattern: "session:EMIT_REDIS_TOK_666",
+        value: "EMIT_REDIS_VAL_777",
+      },
+    });
+
+    client.emitEvent({
+      kind: "ai.call",
+      payload: {
+        provider: "openai",
+        model: "gpt-test",
+        price_source: "unknown",
+        prompt_omitted: false,
+        output_omitted: false,
+        prompt: "EMIT_AI_PROMPT_888",
+        output: "EMIT_AI_OUTPUT_999",
+      },
+    });
+
+    client.emitEvent({
+      kind: "error.exception",
+      payload: {
+        error_type: "DatabaseError",
+        fingerprint: "fp_emit_01",
+        handled: true,
+        message_redacted:
+          "constraint failed\nDETAIL: Key (secret)=(EMIT_PG_DETAIL_000) already exists.",
+        top_frame: "at run (/Users/emitsecretdev/app/index.mjs:12:3)",
+      },
+    });
+
+    client.emitEvent({
+      kind: "replay.execution",
+      evidence_source: "replay_engine",
+      replay_id: "rep_emit_01",
+      run_id: "run_emit_replay_02",
+      trace_id: "deadbeefcafebabe0123456789abcdef",
+      replay_of_run_id: "run_emit_orig_01",
+      payload: {
+        replay_mode: "synthetic_session",
+        status: "succeeded",
+        auth_token_class: "single_use_replay_token",
+        synthetic_session_used: true,
+        target_route: "/api/v1/replay?secret=EMIT_REPLAY_QUERY_123",
+        http_status_code: 200,
+      },
+    });
+
+    await client.flush(2000);
+    assert.equal(collector.batches.length, 1);
+    assertValidBatch(collector.batches[0]);
+
+    const serialized = JSON.stringify(collector.batches[0]);
+    for (const canary of canaries) {
+      assert.ok(!serialized.includes(canary), `emitEvent() leaked canary: ${canary}`);
+    }
+
+    const events = collector.batches[0].events;
+    assert.equal(events[0].payload.params_omitted, true);
+    assert.ok(!events[0].payload.statement_fingerprint.includes("EMIT_SQL_SECRET_111"));
+    assert.ok(!events[0].payload.statement_fingerprint.includes("999"));
+    assert.ok(events[0].payload.statement_fingerprint.includes("AND id = ?"));
+    assert.equal(events[1].payload.body_omitted, true);
+    assert.equal(events[1].payload.synthetic_payload_allowed, false);
+    assert.equal(events[1].payload.route, "/api/v1/login");
+    assert.equal(events[1].payload.target_host, "127.0.0.1:4000");
+    assert.deepEqual(events[1].payload.redacted_header_names, ["authorization", "cookie"]);
+    assert.equal(events[2].payload.value_omitted, true);
+    assert.equal(events[2].payload.key_pattern, "session:<redacted>");
+    assert.equal(events[3].payload.prompt_omitted, true);
+    assert.equal(events[3].payload.output_omitted, true);
+    assert.ok(events[4].payload.message_redacted.includes("DETAIL: [REDACTED]"));
+    assert.ok(events[4].payload.top_frame.includes("<local-path>"));
+    assert.equal(events[5].payload.target_route, "/api/v1/replay");
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("instrumentedFetch rechecks x-bdev-* forwarding allowlist on every HTTP redirect hop and preserves redirect modes", async () => {
+  const collector = await startMockCollector();
+  const hop1HeadersLog = [];
+  const hop2HeadersLog = [];
+  const hop2MethodsLog = [];
+
+  // Hop 2 listens locally, reached via `localhost` which we intentionally exclude from allowedForwardHosts.
+  const hop2Server = await startHttpServer((req, res) => {
+    hop2HeadersLog.push({ ...req.headers });
+    hop2MethodsLog.push(req.method);
+    res.statusCode = 200;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true, url: req.url }));
+  });
+
+  // Hop 1 is allowlisted (`127.0.0.1`) and issues redirects.
+  const hop1Server = await startHttpServer((req, res) => {
+    hop1HeadersLog.push({ url: req.url, headers: { ...req.headers } });
+    if (req.url === "/redirect-external") {
+      res.statusCode = 302;
+      res.setHeader("location", `http://localhost:${hop2Server.port}/landed?token=RED_QUERY_SECRET`);
+      res.end();
+      return;
+    }
+    if (req.url === "/redirect-303") {
+      res.statusCode = 303;
+      res.setHeader("location", `http://localhost:${hop2Server.port}/after-post`);
+      res.end();
+      return;
+    }
+    if (req.url === "/redirect-relative") {
+      res.statusCode = 302;
+      res.setHeader("location", "/same-origin-final");
+      res.end();
+      return;
+    }
+    res.statusCode = 200;
+    res.end("same-origin-ok");
+  });
+
+  try {
+    // Allowlist ONLY 127.0.0.1 so redirecting to `localhost` exercises real TCP cross-host stripping!
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      allowedForwardHosts: ["127.0.0.1"],
+      flushIntervalMs: 0,
+    });
+
+    await client.withContext(
+      {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        run_id: "run_redirect_01",
+        fork_id: "fk_redirect_01",
+      },
+      async () => {
+        // 1. Real server redirect from allowlisted 127.0.0.1 -> non-allowlisted localhost.
+        const r1 = await client.instrumentedFetch(`${hop1Server.url}/redirect-external`, {
+          headers: {
+            Authorization: "Bearer hop1_secret",
+            baggage: "tenant=secret",
+          },
+        });
+        assert.equal(r1.status, 200);
+        await r1.json();
+
+        assert.equal(hop1HeadersLog[0].headers["x-bdev-run-id"], "run_redirect_01");
+        assert.equal(hop1HeadersLog[0].headers["x-bdev-fork-id"], "fk_redirect_01");
+        assert.ok(hop1HeadersLog[0].headers.traceparent.startsWith("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+
+        assert.equal(hop2HeadersLog[0]["x-bdev-run-id"], undefined, "x-bdev-run-id must be stripped after redirect to non-allowlisted host");
+        assert.equal(hop2HeadersLog[0]["x-bdev-fork-id"], undefined, "x-bdev-fork-id must be stripped after redirect to non-allowlisted host");
+        assert.equal(hop2HeadersLog[0].traceparent, undefined, "traceparent must not leak to non-allowlisted redirect host");
+        assert.equal(hop2HeadersLog[0].baggage, undefined, "baggage must be stripped on non-allowlisted redirect host");
+        assert.equal(hop2HeadersLog[0].authorization, undefined, "authorization must be stripped on cross-origin redirect");
+
+        // 2. Relative redirect on the same allowlisted host preserves x-bdev-* headers.
+        const rRel = await client.instrumentedFetch(`${hop1Server.url}/redirect-relative`);
+        assert.equal(rRel.status, 200);
+        assert.equal(await rRel.text(), "same-origin-ok");
+        const finalSameOriginReq = hop1HeadersLog.find((entry) => entry.url === "/same-origin-final");
+        assert.ok(finalSameOriginReq);
+        assert.equal(finalSameOriginReq.headers["x-bdev-run-id"], "run_redirect_01");
+
+        // 3. 303 redirect converts POST to GET and strips x-bdev-* on non-allowlisted target.
+        const r303 = await client.instrumentedFetch(`${hop1Server.url}/redirect-303`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ hello: "world" }),
+        });
+        assert.equal(r303.status, 200);
+        await r303.json();
+        assert.equal(hop2MethodsLog[1], "GET");
+        assert.equal(hop2HeadersLog[1]["x-bdev-run-id"], undefined);
+        assert.equal(hop2HeadersLog[1]["content-type"], undefined);
+
+        // 4. redirect: "manual" returns 302 directly without following.
+        const rManual = await client.instrumentedFetch(`${hop1Server.url}/redirect-external`, {
+          redirect: "manual",
+        });
+        assert.equal(rManual.status, 302);
+
+        // 5. redirect: "error" rejects with TypeError.
+        await assert.rejects(
+          () =>
+            client.instrumentedFetch(`${hop1Server.url}/redirect-external`, {
+              redirect: "error",
+            }),
+          TypeError,
+        );
+      },
+    );
+
+    await client.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    assert.ok(
+      !JSON.stringify(collector.batches).includes("RED_QUERY_SECRET"),
+      "redirect destination query string must be redacted in telemetry",
+    );
+
+    await client.shutdown(500);
+  } finally {
+    await hop1Server.close();
+    await hop2Server.close();
+    await collector.close();
+  }
+});

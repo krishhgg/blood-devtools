@@ -9,7 +9,8 @@ const gzipAsync = promisify(gzipCallback);
 
 const WALL_BASE_NS = BigInt(Date.now()) * 1_000_000n;
 const MONO_BASE_NS = process.hrtime.bigint();
-const BATCH_WRAPPER_OVERHEAD_BYTES = 256;
+const MAX_U64_DECIMAL_STR = "18446744073709551615";
+const SAMPLE_BATCH_ID = "batch_000000000000000000000000";
 
 const DEFINITE_NON_DELIVERY_CODES = new Set([
   "ECONNREFUSED",
@@ -26,6 +27,26 @@ export function nowUnixNs() {
 
 export function nowMonoNs() {
   return process.hrtime.bigint();
+}
+
+export function measureBatchWrapperBytes(
+  producerId,
+  {
+    batchId = SAMPLE_BATCH_ID,
+    sentUnixNs = MAX_U64_DECIMAL_STR,
+    droppedBeforeBatch = MAX_U64_DECIMAL_STR,
+  } = {},
+) {
+  const skeleton = {
+    contract_id: CONTRACT_ID,
+    schema_version: SCHEMA_VERSION,
+    batch_id: batchId,
+    producer_id: producerId,
+    sent_unix_ns: sentUnixNs,
+    dropped_before_batch: droppedBeforeBatch,
+    events: [],
+  };
+  return Buffer.byteLength(JSON.stringify(skeleton), "utf8");
 }
 
 export function parseRetryAfterMs(headerValue, maxRetryDelayMs) {
@@ -52,27 +73,32 @@ export function parseRetryAfterMs(headerValue, maxRetryDelayMs) {
   return null;
 }
 
-function sleepAbortable(ms, signal) {
+function sleepAbortable(ms, signal, handleControl) {
   if (ms <= 0 || signal?.aborted) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
     const onAbort = () => {
       clearTimeout(timer);
+      handleControl?.unregisterTimer(timer);
       resolve();
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
+      handleControl?.unregisterTimer(timer);
       resolve();
     }, ms);
-    timer.unref();
+    handleControl?.registerTimer(timer);
+    if (!handleControl?.shouldRef()) {
+      timer.unref();
+    }
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
     }
   });
 }
 
-function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
+function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal, handleControl) {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve({
@@ -100,6 +126,20 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
 
     let settled = false;
     let req;
+    let reqTimer = null;
+    let attachedSocket = null;
+
+    const cleanupHandles = () => {
+      if (reqTimer !== null) {
+        clearTimeout(reqTimer);
+        handleControl?.unregisterTimer(reqTimer);
+        reqTimer = null;
+      }
+      if (attachedSocket !== null) {
+        handleControl?.unregisterSocket(attachedSocket);
+        attachedSocket = null;
+      }
+    };
 
     const finish = (result) => {
       if (settled) {
@@ -107,6 +147,7 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
       }
       settled = true;
       signal?.removeEventListener("abort", onAbort);
+      cleanupHandles();
       resolve(result);
     };
 
@@ -133,7 +174,6 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
           method: "POST",
           headers,
           agent: false,
-          timeout: Math.max(1, Math.floor(timeoutMs)),
         },
         (res) => {
           const statusCode = res.statusCode ?? 0;
@@ -154,7 +194,12 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
               });
               return;
             }
-            if (statusCode === 408 || statusCode === 500 || statusCode === 502 || statusCode === 504) {
+            if (
+              statusCode === 408 ||
+              statusCode === 500 ||
+              statusCode === 502 ||
+              statusCode === 504
+            ) {
               finish({
                 ok: false,
                 retryable: true,
@@ -182,8 +227,29 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
         },
       );
 
-      req.once("timeout", () => {
-        if (!req.destroyed) {
+      // Unreference background transport sockets so short-lived processes never hang
+      // waiting on a slow collector, while still ref'ing them during explicit flush/shutdown.
+      req.on("socket", (socket) => {
+        attachedSocket = socket;
+        handleControl?.registerSocket(socket);
+        if (!handleControl?.shouldRef() && typeof socket.unref === "function") {
+          socket.unref();
+        }
+        socket.once("connect", () => {
+          if (!handleControl?.shouldRef() && typeof socket.unref === "function") {
+            socket.unref();
+          }
+        });
+        socket.once("close", () => {
+          if (attachedSocket === socket) {
+            attachedSocket = null;
+          }
+          handleControl?.unregisterSocket(socket);
+        });
+      });
+
+      reqTimer = setTimeout(() => {
+        if (req && !req.destroyed) {
           req.destroy();
         }
         finish({
@@ -192,7 +258,11 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
           definiteNonDelivery: false,
           errorCode: "ETIMEDOUT",
         });
-      });
+      }, Math.max(1, Math.floor(timeoutMs)));
+      handleControl?.registerTimer(reqTimer);
+      if (!handleControl?.shouldRef()) {
+        reqTimer.unref();
+      }
 
       req.once("error", (err) => {
         const code = err?.code || "NET_ERROR";
@@ -268,6 +338,8 @@ export function createTransport({ config, producerId }) {
     };
   }
 
+  const maxBatchWrapperBytes = measureBatchWrapperBytes(producerId);
+
   let nextProducerSeq = 1n;
   let pendingDrops = 0n;
   const queue = [];
@@ -280,6 +352,62 @@ export function createTransport({ config, producerId }) {
   let closed = false;
   let shutdownPromise = null;
   const abortController = new AbortController();
+
+  // Reference-counting for explicit flush()/shutdown() callers so background sockets
+  // and retry/request timers stay unref'd unless explicitly awaited.
+  let explicitWaiters = 0;
+  const activeSockets = new Set();
+  const activeTimers = new Set();
+
+  const handleControl = {
+    shouldRef() {
+      return explicitWaiters > 0;
+    },
+    registerSocket(socket) {
+      activeSockets.add(socket);
+    },
+    unregisterSocket(socket) {
+      activeSockets.delete(socket);
+    },
+    registerTimer(timer) {
+      activeTimers.add(timer);
+    },
+    unregisterTimer(timer) {
+      activeTimers.delete(timer);
+    },
+  };
+
+  function acquireExplicitWait() {
+    explicitWaiters += 1;
+    if (explicitWaiters === 1) {
+      for (const socket of activeSockets) {
+        if (typeof socket.ref === "function") {
+          socket.ref();
+        }
+      }
+      for (const timer of activeTimers) {
+        if (typeof timer.ref === "function") {
+          timer.ref();
+        }
+      }
+    }
+  }
+
+  function releaseExplicitWait() {
+    explicitWaiters = Math.max(0, explicitWaiters - 1);
+    if (explicitWaiters === 0) {
+      for (const socket of activeSockets) {
+        if (typeof socket.unref === "function") {
+          socket.unref();
+        }
+      }
+      for (const timer of activeTimers) {
+        if (typeof timer.unref === "function") {
+          timer.unref();
+        }
+      }
+    }
+  }
 
   const counters = {
     offered: 0,
@@ -348,8 +476,9 @@ export function createTransport({ config, producerId }) {
       };
     }
 
+    // Check against the verified serialized batch wrapper upper bound for this producerId.
     if (
-      byteLength + BATCH_WRAPPER_OVERHEAD_BYTES > config.maxBatchBytes ||
+      byteLength + maxBatchWrapperBytes > config.maxBatchBytes ||
       byteLength > config.maxQueueBytes
     ) {
       pendingDrops += 1n;
@@ -410,7 +539,10 @@ export function createTransport({ config, producerId }) {
       counters.enqueued += 1;
     }
 
-    if (queue.length >= config.maxBatchEvents || queueBytes >= config.maxBatchBytes) {
+    if (
+      queue.length >= config.maxBatchEvents ||
+      queueBytes + maxBatchWrapperBytes >= config.maxBatchBytes
+    ) {
       clearFlushTimer();
       queueMicrotask(() => {
         void kickDrain(null);
@@ -426,8 +558,19 @@ export function createTransport({ config, producerId }) {
     if (queue.length === 0) {
       return null;
     }
+
+    const batchId = generateOpaqueId("batch", 12);
+    const sentUnixNs = nowUnixNs().toString();
+    const droppedBeforeBatch = queue[0].droppedBefore;
+    const droppedBeforeStr = droppedBeforeBatch.toString();
+
+    let batchBytes = measureBatchWrapperBytes(producerId, {
+      batchId,
+      sentUnixNs,
+      droppedBeforeBatch: droppedBeforeStr,
+    });
+
     const items = [];
-    let batchBytes = BATCH_WRAPPER_OVERHEAD_BYTES;
     const maxItems = Math.min(config.maxBatchEvents, MAX_CONTRACT_BATCH_EVENTS);
 
     while (queue.length > 0 && items.length < maxItems) {
@@ -450,14 +593,13 @@ export function createTransport({ config, producerId }) {
       return null;
     }
 
-    const droppedBeforeBatch = items[0].droppedBefore;
     const batch = {
       contract_id: CONTRACT_ID,
       schema_version: SCHEMA_VERSION,
-      batch_id: generateOpaqueId("batch", 12),
+      batch_id: batchId,
       producer_id: producerId,
-      sent_unix_ns: nowUnixNs().toString(),
-      dropped_before_batch: droppedBeforeBatch.toString(),
+      sent_unix_ns: sentUnixNs,
+      dropped_before_batch: droppedBeforeStr,
       events: items.map((item) => item.envelope),
     };
 
@@ -512,12 +654,13 @@ export function createTransport({ config, producerId }) {
     }
 
     const producerToken = config.getProducerToken();
-    let lastOutcome = null;
+    let hadDefiniteNonDelivery = false;
+    let hadAmbiguousAttempt = false;
 
     for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
       if (abortController.signal.aborted) {
         shutdownDeadlineExceeded = true;
-        lastOutcome = { ok: false, aborted: true, definiteNonDelivery: false };
+        hadAmbiguousAttempt = true;
         break;
       }
 
@@ -526,7 +669,7 @@ export function createTransport({ config, producerId }) {
         const remaining = activeDeadlineMs - Date.now();
         if (remaining <= 0) {
           shutdownDeadlineExceeded = true;
-          lastOutcome = { ok: false, aborted: true, definiteNonDelivery: false };
+          hadAmbiguousAttempt = true;
           break;
         }
         timeoutMs = Math.min(timeoutMs, remaining);
@@ -538,8 +681,8 @@ export function createTransport({ config, producerId }) {
         producerToken,
         timeoutMs,
         abortController.signal,
+        handleControl,
       );
-      lastOutcome = outcome;
 
       if (outcome.ok) {
         counters.batchesSent += 1;
@@ -548,6 +691,12 @@ export function createTransport({ config, producerId }) {
       }
 
       counters.transportErrors += 1;
+
+      if (outcome.definiteNonDelivery) {
+        hadDefiniteNonDelivery = true;
+      } else {
+        hadAmbiguousAttempt = true;
+      }
 
       if (outcome.aborted) {
         shutdownDeadlineExceeded = true;
@@ -590,12 +739,13 @@ export function createTransport({ config, producerId }) {
       }
 
       counters.batchesRetried += 1;
-      await sleepAbortable(delayMs, abortController.signal);
+      await sleepAbortable(delayMs, abortController.signal, handleControl);
     }
 
     counters.batchesFailed += 1;
     counters.droppedTransport += batch.events.length;
-    if (lastOutcome?.definiteNonDelivery) {
+    // Restore dropped_before_batch ONLY when every attempt proved definite non-delivery.
+    if (hadDefiniteNonDelivery && !hadAmbiguousAttempt) {
       restoreUndeliveredDrops(droppedBeforeBatch, batch.events.length);
     }
   }
@@ -649,6 +799,7 @@ export function createTransport({ config, producerId }) {
       return { ok: true, timedOut: false, remainingQueueLength: 0 };
     }
 
+    acquireExplicitWait();
     const work = kickDrain(null);
     let timedOut = false;
     let timer = null;
@@ -669,6 +820,7 @@ export function createTransport({ config, producerId }) {
       if (timer !== null) {
         clearTimeout(timer);
       }
+      releaseExplicitWait();
     }
 
     return {
@@ -691,9 +843,11 @@ export function createTransport({ config, producerId }) {
     shutdownPromise = (async () => {
       let timedOut = false;
       let timer = null;
+      acquireExplicitWait();
 
       try {
-        const work = queue.length > 0 || drainPromise !== null ? kickDrain(deadlineMs) : Promise.resolve();
+        const work =
+          queue.length > 0 || drainPromise !== null ? kickDrain(deadlineMs) : Promise.resolve();
         await Promise.race([
           work,
           new Promise((resolve) => {
@@ -710,11 +864,14 @@ export function createTransport({ config, producerId }) {
         if (timer !== null) {
           clearTimeout(timer);
         }
+        releaseExplicitWait();
       }
 
       if (queue.length > 0) {
         counters.droppedShutdown += queue.length;
-        pendingDrops += BigInt(queue.length);
+        for (const item of queue) {
+          pendingDrops += item.droppedBefore + 1n;
+        }
         queue.length = 0;
         queueBytes = 0;
       }

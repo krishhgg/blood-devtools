@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import http from "node:http";
 import { promisify } from "node:util";
 import test from "node:test";
+import { gunzipSync } from "node:zlib";
 import {
   CONTRACT_ID,
   SCHEMA_VERSION,
   createDevToolsClient,
   resolveConfig,
+  validateCollectorUrl,
 } from "../src/index.mjs";
 import {
   REPO_ROOT,
@@ -507,4 +510,107 @@ test("unreferenced SDK flush timers never hang Node process exit", async () => {
   });
   const elapsedMs = Date.now() - start;
   assert.ok(elapsedMs < 3000, `process should exit naturally despite 30s timer (took ${elapsedMs}ms)`);
+});
+
+test("full mode delivers valid IngestBatch to an IPv6 loopback collector (http://[::1]:port)", async (t) => {
+  const parsed = validateCollectorUrl("http://[::1]:4318");
+  assert.equal(parsed.hostname, "::1", "transport hostname must strip IPv6 brackets");
+  assert.equal(parsed.ingestUrl, "http://[::1]:4318/v1/bdev/events", "URL must preserve IPv6 brackets");
+
+  const receivedBatches = [];
+  const openSockets = new Set();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks);
+      const isGzip = String(req.headers["content-encoding"] || "").toLowerCase() === "gzip";
+      const decoded = isGzip ? gunzipSync(raw) : raw;
+      receivedBatches.push(JSON.parse(decoded.toString("utf8")));
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  server.on("connection", (s) => {
+    openSockets.add(s);
+    s.on("close", () => openSockets.delete(s));
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "::1", resolve);
+    });
+  } catch (err) {
+    if (err?.code === "EADDRNOTAVAIL" || err?.code === "EAFNOSUPPORT") {
+      t.skip(`IPv6 loopback ::1 unavailable on host (${err.code})`);
+      return;
+    }
+    throw err;
+  }
+
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: `http://[::1]:${port}`,
+      flushIntervalMs: 0,
+    });
+    client.recordHttpRequest({ method: "GET", route: "/ipv6-check", status_code: 200 });
+    const flushRes = await client.flush(2000);
+    assert.equal(flushRes.ok, true);
+    assert.equal(receivedBatches.length, 1);
+    assertValidBatch(receivedBatches[0]);
+    assert.equal(receivedBatches[0].events[0].payload.route, "/ipv6-check");
+    await client.shutdown(500);
+  } finally {
+    for (const s of openSockets) {
+      s.destroy();
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("full mode unreferences background delivery sockets so short-lived processes exit despite a hanging collector", async () => {
+  let connectionOpenedResolve;
+  const connectionOpened = new Promise((resolve) => {
+    connectionOpenedResolve = resolve;
+  });
+
+  const hung = await startHttpServer((_req, _res) => {
+    connectionOpenedResolve();
+    // Intentionally never reply.
+  });
+
+  try {
+    const script = `
+      import { createDevToolsClient } from "./sdk/node/src/index.mjs";
+      const client = createDevToolsClient({
+        mode: "full",
+        collectorUrl: ${JSON.stringify(hung.url)},
+        maxBatchEvents: 1,
+        flushIntervalMs: 0,
+        requestTimeoutMs: 10000,
+        maxRetries: 3,
+      });
+      client.recordHttpRequest({ method: "POST", route: "/bg-socket-unref", status_code: 200 });
+      // Wait briefly so the background TCP socket connects to the hanging collector before script end.
+      setTimeout(() => {}, 60);
+    `;
+    const start = Date.now();
+    await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: REPO_ROOT,
+      timeout: 4000,
+    });
+    const elapsedMs = Date.now() - start;
+    await Promise.race([connectionOpened, new Promise((r) => setTimeout(r, 200))]);
+    assert.ok(
+      elapsedMs < 2000,
+      `full-mode process should exit promptly despite hanging collector socket (took ${elapsedMs}ms)`,
+    );
+  } finally {
+    await hung.close();
+  }
 });

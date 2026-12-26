@@ -8,12 +8,9 @@ import {
   isValidTraceId,
 } from "./context.mjs";
 import {
-  allowsCategoryForProject,
   isSafeHeader,
   normalizeContractHeaderName,
   redactHeaders,
-  redactUrl,
-  sanitizeHost,
 } from "./redact.mjs";
 import { nowMonoNs, nowUnixNs } from "./transport.mjs";
 
@@ -28,6 +25,17 @@ const VALID_HTTP_METHODS = new Set([
   "TRACE",
   "CONNECT",
 ]);
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const DEFAULT_MAX_REDIRECTS = 20;
+const CROSS_ORIGIN_STRIP_HEADERS = ["authorization", "proxy-authorization", "cookie", "host"];
+const BODY_HEADER_NAMES = [
+  "content-length",
+  "content-type",
+  "content-encoding",
+  "content-language",
+  "content-location",
+];
 
 function normalizeHttpMethod(method) {
   const upper = typeof method === "string" ? method.trim().toUpperCase() : "GET";
@@ -87,12 +95,13 @@ export function wrapHttpHandler(client, handler, options = {}) {
   }
 
   return function bdevWrappedHttpHandler(req, res) {
+    const receiver = this;
     let requestCtx;
     let startUnixNs;
     let startMonoNs;
     let method;
-    let routeResult;
-    let targetHost;
+    let rawRoute;
+    let rawHost;
     let reqRedactedNames;
 
     try {
@@ -139,10 +148,9 @@ export function wrapHttpHandler(client, handler, options = {}) {
       }
 
       method = normalizeHttpMethod(req?.method);
-      const rawRoute =
+      rawRoute =
         typeof options.routeResolver === "function" ? options.routeResolver(req) : req?.url || "/";
-      routeResult = redactUrl(rawRoute, { maxFieldBytes: client.config.maxFieldBytes });
-      targetHost = sanitizeHost(req?.headers?.host);
+      rawHost = req?.headers?.host;
       reqRedactedNames = redactHeaders(req?.headers, {
         maxFieldBytes: client.config.maxFieldBytes,
       }).redactedHeaderNames;
@@ -168,27 +176,16 @@ export function wrapHttpHandler(client, handler, options = {}) {
               : 499
             : clampStatusCode(res?.statusCode, 200);
 
-          const completeness = aborted
-            ? "partial"
-            : routeResult.truncated
-              ? "truncated"
-              : "complete";
-
-          const syntheticAllowed = allowsCategoryForProject(
-            client.config.syntheticOptIn,
-            "http_body",
-            requestCtx.project_id ?? null,
-          );
+          const completeness = aborted ? "partial" : "complete";
 
           client.withContext(requestCtx, () => {
             client.recordHttpRequest({
               method,
-              route: routeResult.route,
+              route: rawRoute,
               status_code: statusCode,
               body_omitted: true,
-              target_host: targetHost,
+              target_host: rawHost,
               redacted_header_names: redactedHeaderNames,
-              synthetic_payload_allowed: syntheticAllowed,
               time_unix_ns: startUnixNs,
               end_unix_ns: endUnixNs,
               duration_ns: durationNs,
@@ -221,11 +218,11 @@ export function wrapHttpHandler(client, handler, options = {}) {
         });
       }
     } catch {
-      // Fail-open: execute user handler cleanly even if instrumentation setup fails.
-      return handler(req, res);
+      // Fail-open: preserve receiver and execute user handler cleanly.
+      return handler.call(receiver, req, res);
     }
 
-    return client.withContext(requestCtx, () => handler(req, res));
+    return client.withContext(requestCtx, () => handler.call(receiver, req, res));
   };
 }
 
@@ -252,6 +249,19 @@ function resolveFetchMethod(input, init) {
   return "GET";
 }
 
+function resolveRedirectMode(input, init) {
+  const mode =
+    init && typeof init.redirect === "string"
+      ? init.redirect
+      : input && typeof input === "object" && typeof input.redirect === "string"
+        ? input.redirect
+        : "follow";
+  if (mode === "manual" || mode === "error" || mode === "follow") {
+    return mode;
+  }
+  return "follow";
+}
+
 function cloneHeaders(input, init) {
   const merged = new Headers();
   if (input && typeof input === "object" && input.headers) {
@@ -269,32 +279,11 @@ function cloneHeaders(input, init) {
   return merged;
 }
 
-export async function instrumentedFetch(client, input, init = {}, options = {}) {
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    throw new TypeError("instrumentedFetch requires global fetch or options.fetchImpl");
-  }
-
-  // Zero-allocation fast path when capture is off.
-  if (client.mode === "off") {
-    return fetchImpl(input, init);
-  }
-
-  const startUnixNs = nowUnixNs();
-  const startMonoNs = nowMonoNs();
-  const rawUrl = resolveFetchUrl(input);
-  const method = resolveFetchMethod(input, init);
-  const parentCtx = client.getContext();
-
-  let childSpanId = generateSpanId();
-  if (parentCtx?.span_id && childSpanId === parentCtx.span_id) {
-    childSpanId = generateSpanId();
-  }
-
-  const headers = cloneHeaders(input, init);
-  const prop = buildOutboundPropagationHeaders(parentCtx, rawUrl, {
-    allowedForwardHosts: client.config.allowedForwardHosts,
-    spanId: childSpanId,
+function applyHopPropagationHeaders(baseHeaders, parentCtx, targetUrl, allowedForwardHosts, spanId) {
+  const headers = new Headers(baseHeaders);
+  const prop = buildOutboundPropagationHeaders(parentCtx, targetUrl, {
+    allowedForwardHosts,
+    spanId,
   });
 
   if (prop.allowed) {
@@ -314,17 +303,64 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     }
   }
 
-  const urlRedacted = redactUrl(rawUrl, { maxFieldBytes: client.config.maxFieldBytes });
-  const reqRedactedNames = redactHeaders(headers, {
-    maxFieldBytes: client.config.maxFieldBytes,
-  }).redactedHeaderNames;
+  return headers;
+}
+
+function safeOrigin(urlStr) {
+  try {
+    return new URL(urlStr).origin;
+  } catch {
+    return null;
+  }
+}
+
+export async function instrumentedFetch(client, input, init = {}, options = {}) {
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    throw new TypeError("instrumentedFetch requires global fetch or options.fetchImpl");
+  }
+
+  // Zero-allocation fast path when capture is off.
+  if (client.mode === "off") {
+    return fetchImpl(input, init);
+  }
+
+  const safeInit = init && typeof init === "object" ? init : {};
+  const startUnixNs = nowUnixNs();
+  const startMonoNs = nowMonoNs();
+  const initialUrl = resolveFetchUrl(input);
+  const callerRedirectMode = resolveRedirectMode(input, safeInit);
+  const maxRedirects =
+    Number.isInteger(options.maxRedirects) && options.maxRedirects >= 0
+      ? options.maxRedirects
+      : DEFAULT_MAX_REDIRECTS;
+  const parentCtx = client.getContext();
+
+  let childSpanId = generateSpanId();
+  if (parentCtx?.span_id && childSpanId === parentCtx.span_id) {
+    childSpanId = generateSpanId();
+  }
 
   const parentSpanId =
     parentCtx?.span_id && isValidSpanId(parentCtx.span_id) && parentCtx.span_id !== childSpanId
       ? parentCtx.span_id
       : null;
 
-  const emitFetchEvent = (statusCode, resHeaders, aborted) => {
+  // Preserve caller's base headers without SDK-injected propagation headers so every
+  // redirect hop re-evaluates the forwarding allowlist from scratch.
+  const baseHeaders = cloneHeaders(input, safeInit);
+  const collectedReqRedacted = new Set();
+
+  let currentUrl = initialUrl;
+  let currentMethod = resolveFetchMethod(input, safeInit);
+  let currentBody =
+    Object.prototype.hasOwnProperty.call(safeInit, "body")
+      ? safeInit.body
+      : input && typeof input === "object" && "body" in input
+        ? input.body
+        : undefined;
+
+  const emitFetchEvent = (finalUrl, finalMethod, statusCode, resHeaders, aborted) => {
     try {
       const endMonoNs = nowMonoNs();
       const durationNs = endMonoNs >= startMonoNs ? endMonoNs - startMonoNs : 0n;
@@ -334,29 +370,24 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         ? redactHeaders(resHeaders, { maxFieldBytes: client.config.maxFieldBytes })
             .redactedHeaderNames
         : [];
-      const redactedHeaderNames = mergeRedactedHeaderNames(reqRedactedNames, resRedacted);
-
-      const syntheticAllowed = allowsCategoryForProject(
-        client.config.syntheticOptIn,
-        "http_body",
-        parentCtx?.project_id ?? client.config.defaultProjectId ?? null,
+      const redactedHeaderNames = mergeRedactedHeaderNames(
+        Array.from(collectedReqRedacted),
+        resRedacted,
       );
 
       client.recordHttpRequest({
-        method,
-        route: urlRedacted.route,
+        method: finalMethod,
+        route: finalUrl,
         status_code: clampStatusCode(statusCode, 599),
         body_omitted: true,
-        target_host: urlRedacted.targetHost,
         redacted_header_names: redactedHeaderNames,
-        synthetic_payload_allowed: syntheticAllowed,
         span_id: childSpanId,
         parent_span_id: parentSpanId,
         time_unix_ns: startUnixNs,
         end_unix_ns: endUnixNs,
         duration_ns: durationNs,
         mono_ns: startMonoNs,
-        completeness: aborted ? "partial" : urlRedacted.truncated ? "truncated" : "complete",
+        completeness: aborted ? "partial" : "complete",
         evidence_source: options.evidenceSource ?? "instrumented_span",
       });
     } catch {
@@ -365,12 +396,101 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   };
 
   try {
-    const nextInit = { ...init, headers };
-    const response = await fetchImpl(input, nextInit);
-    emitFetchEvent(response?.status ?? 200, response?.headers, false);
+    let response;
+    for (let hop = 0; ; hop += 1) {
+      const hopHeaders = applyHopPropagationHeaders(
+        baseHeaders,
+        parentCtx,
+        currentUrl,
+        client.config.allowedForwardHosts,
+        childSpanId,
+      );
+
+      for (const name of redactHeaders(hopHeaders, { maxFieldBytes: client.config.maxFieldBytes })
+        .redactedHeaderNames) {
+        collectedReqRedacted.add(name);
+      }
+
+      const hopInit = {
+        ...safeInit,
+        method: currentMethod,
+        headers: hopHeaders,
+        redirect: "manual",
+      };
+      if (currentBody !== undefined && currentBody !== null) {
+        hopInit.body = currentBody;
+      } else {
+        delete hopInit.body;
+      }
+
+      const hopInput = hop === 0 ? input : currentUrl;
+      response = await fetchImpl(hopInput, hopInit);
+
+      const status = response?.status ?? 200;
+      const location =
+        response?.headers && typeof response.headers.get === "function"
+          ? response.headers.get("location")
+          : null;
+
+      if (!REDIRECT_STATUSES.has(status) || !location) {
+        break;
+      }
+
+      if (callerRedirectMode === "manual") {
+        break;
+      }
+
+      if (callerRedirectMode === "error") {
+        response?.body?.cancel?.().catch(() => {});
+        throw new TypeError("fetch failed: unexpected redirect");
+      }
+
+      if (hop >= maxRedirects) {
+        response?.body?.cancel?.().catch(() => {});
+        throw new TypeError("fetch failed: redirect count exceeded");
+      }
+
+      let nextUrlObj;
+      try {
+        nextUrlObj = new URL(location, currentUrl);
+      } catch {
+        response?.body?.cancel?.().catch(() => {});
+        throw new TypeError("fetch failed: invalid redirect Location header");
+      }
+
+      if (nextUrlObj.protocol !== "http:" && nextUrlObj.protocol !== "https:") {
+        response?.body?.cancel?.().catch(() => {});
+        throw new TypeError(`fetch failed: unsupported redirect protocol ${nextUrlObj.protocol}`);
+      }
+
+      // Apply Fetch spec cross-origin sensitive header stripping.
+      const prevOrigin = safeOrigin(currentUrl);
+      if (prevOrigin && nextUrlObj.origin !== prevOrigin) {
+        for (const h of CROSS_ORIGIN_STRIP_HEADERS) {
+          baseHeaders.delete(h);
+        }
+      }
+
+      // Apply Fetch spec method/body conversion for 301/302/303 redirects.
+      if (
+        ((status === 301 || status === 302) && currentMethod === "POST") ||
+        (status === 303 && currentMethod !== "GET" && currentMethod !== "HEAD")
+      ) {
+        currentMethod = "GET";
+        currentBody = undefined;
+        for (const h of BODY_HEADER_NAMES) {
+          baseHeaders.delete(h);
+        }
+      }
+
+      response?.body?.cancel?.().catch(() => {});
+      currentUrl = nextUrlObj.toString();
+    }
+
+    emitFetchEvent(currentUrl, currentMethod, response?.status ?? 200, response?.headers, false);
     return response;
   } catch (err) {
-    emitFetchEvent(599, null, true);
+    emitFetchEvent(currentUrl, currentMethod, 599, null, true);
     throw err;
   }
 }

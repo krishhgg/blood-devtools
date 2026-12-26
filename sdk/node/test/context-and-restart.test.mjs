@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import test from "node:test";
 import {
   CANONICAL_BDEV_HEADERS,
@@ -325,6 +326,77 @@ test("worker restart mints fresh producer_id, restarts producer_seq at 1, and se
       ["1"],
     );
     assert.equal(w3Events[0].producer_id, worker3.producerId);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("wrapHttpHandler preserves the HTTP server `this` receiver across off, null_sink, full, and setup-fallback paths", async () => {
+  const collector = await startMockCollector();
+  try {
+    for (const mode of ["off", "null_sink", "full"]) {
+      const client = createDevToolsClient({
+        mode,
+        collectorUrl: collector.url,
+        flushIntervalMs: 0,
+      });
+
+      let observedThis = null;
+      const server = http.createServer();
+      const listener = client.wrapHttpHandler(function regularListener(_req, res) {
+        observedThis = this;
+        res.statusCode = 200;
+        res.end("ok");
+      });
+      server.on("request", listener);
+
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address();
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/receiver-${mode}`);
+        assert.equal(res.status, 200);
+        await res.text();
+        assert.equal(observedThis, server, `handler receiver must equal http.Server in ${mode} mode`);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+      await client.flush(1000);
+      await client.shutdown(500);
+    }
+
+    // Also verify instrumentation-setup fallback catch path preserves `this`.
+    const fallbackClient = createDevToolsClient({
+      mode: "null_sink",
+      flushIntervalMs: 0,
+    });
+    let fallbackThis = null;
+    const fallbackServer = http.createServer();
+    fallbackServer.on(
+      "request",
+      fallbackClient.wrapHttpHandler(
+        function fallbackListener(_req, res) {
+          fallbackThis = this;
+          res.statusCode = 200;
+          res.end("fallback-ok");
+        },
+        {
+          routeResolver() {
+            throw new Error("simulated setup failure");
+          },
+        },
+      ),
+    );
+    await new Promise((resolve) => fallbackServer.listen(0, "127.0.0.1", resolve));
+    const { port: fbPort } = fallbackServer.address();
+    try {
+      const res = await fetch(`http://127.0.0.1:${fbPort}/fallback`);
+      assert.equal(res.status, 200);
+      await res.text();
+      assert.equal(fallbackThis, fallbackServer, "fallback catch path must preserve http.Server receiver");
+    } finally {
+      await new Promise((resolve) => fallbackServer.close(resolve));
+    }
+    await fallbackClient.shutdown(500);
   } finally {
     await collector.close();
   }

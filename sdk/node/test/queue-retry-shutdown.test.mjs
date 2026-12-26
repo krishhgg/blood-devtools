@@ -478,3 +478,121 @@ test("maxQueueBytes bound and oversized event rejection increment producer_seq b
     await collector.close();
   }
 });
+
+test("ambiguous commit-then-reset followed by 503 retry does NOT falsely inflate dropped_before_batch", async () => {
+  const storedEvents = [];
+  let attempt = 0;
+
+  const collector = await startMockCollector({
+    onRequest: async (req, res, rec) => {
+      attempt += 1;
+      if (attempt === 1) {
+        // Collector commits batch 1, then TCP connection resets before response ack (ambiguous!).
+        storedEvents.push(...rec.batch.events);
+        req.socket.destroy();
+        return;
+      }
+      if (attempt === 2) {
+        // Retry of batch 1 hits 503 and exhausts maxRetries: 1.
+        res.statusCode = 503;
+        res.setHeader("Retry-After", "0");
+        res.end(JSON.stringify({ error: "busy" }));
+        return;
+      }
+      // Subsequent batch 2 succeeds.
+      storedEvents.push(...rec.batch.events);
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true }));
+    },
+  });
+
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      maxBatchEvents: 1,
+      flushIntervalMs: 0,
+      maxRetries: 1,
+      retryBaseDelayMs: 5,
+    });
+
+    client.recordHttpRequest({ method: "GET", route: "/ambiguous-1", status_code: 200 });
+    await client.flush(2000);
+
+    client.recordHttpRequest({ method: "GET", route: "/after-ambiguous-2", status_code: 200 });
+    await client.flush(2000);
+
+    assert.equal(collector.requests.length, 3);
+    const batch2 = collector.requests[2].batch;
+    assertValidBatch(batch2);
+    assert.deepEqual(
+      storedEvents.map((e) => e.producer_seq),
+      ["1", "2"],
+    );
+    assert.equal(
+      batch2.dropped_before_batch,
+      "0",
+      "ambiguity from attempt 1 must prevent falsely reporting delivered seq 1 as dropped",
+    );
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("actual serialized batch wrapper size enforces maxBatchBytes even with a 128-character producerId", async () => {
+  const collector = await startMockCollector();
+  try {
+    const longProducerId = "p".repeat(128);
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerId: longProducerId,
+      maxBatchBytes: 1000,
+      maxQueueBytes: 4000,
+      maxBatchEvents: 10,
+      flushIntervalMs: 0,
+      gzip: false,
+    });
+
+    // Oversized event with 128-char producerId + long route that previously exceeded 1000 bytes.
+    const bigRes = client.recordHttpRequest({
+      method: "GET",
+      route: `/${"r".repeat(120)}`,
+      status_code: 200,
+    });
+    assert.equal(bigRes.producer_seq, "1");
+    assert.equal(bigRes.accepted, false);
+    assert.equal(bigRes.droppedReason, "oversized");
+
+    // Two small events that each fit individually, verifying serialized wire body NEVER exceeds maxBatchBytes.
+    const small1 = client.recordHttpRequest({ method: "GET", route: "/ok1", status_code: 200 });
+    const small2 = client.recordHttpRequest({ method: "GET", route: "/ok2", status_code: 200 });
+    assert.equal(small1.accepted, true);
+    assert.equal(small1.producer_seq, "2");
+    assert.equal(small2.accepted, true);
+    assert.equal(small2.producer_seq, "3");
+
+    await client.flush(2000);
+    assert.ok(collector.requests.length >= 1);
+
+    for (const rec of collector.requests) {
+      assertValidBatch(rec.batch);
+      assert.ok(
+        rec.rawByteLength <= 1000,
+        `serialized batch body (${rec.rawByteLength} bytes) exceeded maxBatchBytes (1000)`,
+      );
+    }
+
+    assert.equal(collector.requests[0].batch.dropped_before_batch, "1");
+    assert.deepEqual(
+      collector.allEvents().map((e) => e.producer_seq),
+      ["2", "3"],
+    );
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});

@@ -75,11 +75,18 @@ export function validateCollectorUrl(rawUrl, options = {}) {
   const pathPart = parsed.pathname === "" || parsed.pathname === "/" ? DEFAULT_INGEST_PATH : parsed.pathname;
   normalized.pathname = pathPart;
 
+  const urlHostname = normalized.hostname;
+  const transportHostname =
+    urlHostname.startsWith("[") && urlHostname.endsWith("]")
+      ? urlHostname.slice(1, -1)
+      : urlHostname;
+
   return Object.freeze({
     origin: parsed.origin,
     ingestUrl: normalized.toString(),
     protocol: normalized.protocol,
-    hostname: normalized.hostname,
+    hostname: transportHostname,
+    urlHostname,
     port: normalized.port ? Number(normalized.port) : normalized.protocol === "https:" ? 443 : 80,
     path: normalized.pathname,
   });

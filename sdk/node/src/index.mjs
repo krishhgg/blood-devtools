@@ -62,6 +62,7 @@ export {
 
 export {
   createTransport,
+  measureBatchWrapperBytes,
   nowMonoNs,
   nowUnixNs,
   parseRetryAfterMs,

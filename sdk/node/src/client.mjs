@@ -30,7 +30,7 @@ import {
   scrubLocalPaths,
   truncateUtf8Bytes,
 } from "./redact.mjs";
-import { createTransport, nowMonoNs, nowUnixNs } from "./transport.mjs";
+import { createTransport, nowUnixNs } from "./transport.mjs";
 
 const DB_KINDS = new Set(["db.query", "db.change", "db.snapshot_diff"]);
 const VALID_EVENT_KINDS = new Set([
@@ -96,6 +96,8 @@ const VALID_CHECK_OUTCOMES = new Set([
   "setup_failed",
   "obsolete",
 ]);
+const VALID_REPLAY_MODES = new Set(["dry_run", "synthetic_session", "isolated_fork"]);
+const VALID_REPLAY_STATUSES = new Set(["started", "succeeded", "failed", "blocked"]);
 const VALID_HTTP_METHODS = new Set([
   "GET",
   "HEAD",
@@ -184,7 +186,16 @@ function inferSqlOperation(sql) {
   return "other";
 }
 
-function sanitizeLinks(rawLinks) {
+function scrubTextField(raw, maxBytes, fallback = "") {
+  const scrubbed = scrubLocalPaths(scrubInlineSecrets(String(raw ?? "")).text).text;
+  const capped = truncateUtf8Bytes(scrubbed, maxBytes);
+  return {
+    text: capped.text.length > 0 ? capped.text : fallback,
+    truncated: capped.truncated,
+  };
+}
+
+function sanitizeLinks(rawLinks, envelopeSelf) {
   if (!Array.isArray(rawLinks) || rawLinks.length === 0) {
     return undefined;
   }
@@ -193,9 +204,13 @@ function sanitizeLinks(rawLinks) {
     if (!item || typeof item !== "object" || !VALID_LINK_KINDS.has(item.kind)) {
       continue;
     }
+    const isReplayOf = item.kind === "replay_of";
     const clean = { kind: item.kind };
     let hasTarget = false;
-    if (isValidTraceId(item.trace_id)) {
+    if (
+      isValidTraceId(item.trace_id) &&
+      (!isReplayOf || item.trace_id !== envelopeSelf?.trace_id)
+    ) {
       clean.trace_id = item.trace_id;
       hasTarget = true;
     }
@@ -214,13 +229,22 @@ function sanitizeLinks(rawLinks) {
       "scenario_id",
     ];
     for (const key of opaqueTargets) {
-      if (isValidOpaqueId(item[key])) {
-        clean[key] = item[key];
-        hasTarget = true;
+      if (!isValidOpaqueId(item[key])) {
+        continue;
       }
+      if (
+        isReplayOf &&
+        ((key === "run_id" && item[key] === envelopeSelf?.run_id) ||
+          (key === "request_id" && item[key] === envelopeSelf?.request_id) ||
+          (key === "event_id" && item[key] === envelopeSelf?.event_id))
+      ) {
+        continue;
+      }
+      clean[key] = item[key];
+      hasTarget = true;
     }
     if (typeof item.label === "string" && item.label.length > 0) {
-      const safeLabel = truncateUtf8Bytes(scrubInlineSecrets(item.label).text, 128).text;
+      const safeLabel = scrubTextField(item.label, 128).text;
       if (safeLabel.length > 0) {
         clean.label = safeLabel;
       }
@@ -252,8 +276,8 @@ function sanitizeCarrierConflicts(rawConflicts) {
       if (!c || typeof c !== "object") {
         continue;
       }
-      const carrier = truncateUtf8Bytes(String(c.carrier ?? ""), 64).text;
-      const value = truncateUtf8Bytes(String(c.value ?? ""), 256).text;
+      const carrier = scrubTextField(c.carrier ?? "", 64).text;
+      const value = scrubTextField(c.value ?? "", 256).text;
       if (carrier.length > 0 && value.length > 0) {
         claims.push({ carrier, value });
         if (claims.length >= 16) {
@@ -279,11 +303,494 @@ function extractTopFrame(stack) {
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.startsWith("at ")) {
-      const scrubbed = scrubLocalPaths(scrubInlineSecrets(trimmed).text).text;
-      return truncateUtf8Bytes(scrubbed, 512).text;
+      return scrubTextField(trimmed, 512).text;
     }
   }
   return null;
+}
+
+/**
+ * Shared default-deny payload sanitizer enforced at the emitEvent() boundary
+ * for ALL 11 event kinds. Strips non-schema fields and redacts credentials,
+ * URL query strings/userinfo, SQL literals, Redis values/tokens, AI content,
+ * Postgres DETAIL/STATEMENT clauses, inline secrets, and local paths.
+ */
+function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return null;
+  }
+
+  let truncated = false;
+
+  switch (kind) {
+    case "http.request": {
+      const methodRaw =
+        typeof rawPayload.method === "string" ? rawPayload.method.trim().toUpperCase() : "GET";
+      const method = VALID_HTTP_METHODS.has(methodRaw) ? methodRaw : "GET";
+      const urlRes = redactUrl(rawPayload.route ?? rawPayload.url ?? "/", {
+        maxFieldBytes: config.maxFieldBytes,
+      });
+      if (urlRes.truncated) {
+        truncated = true;
+      }
+      const rawStatus = rawPayload.status_code ?? rawPayload.statusCode;
+      const statusCode =
+        Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : 200;
+
+      const syntheticAllowed = allowsCategoryForProject(
+        config.syntheticOptIn,
+        "http_body",
+        eventProjectId,
+      );
+      const bodyOmitted = syntheticAllowed && rawPayload.body_omitted === false ? false : true;
+
+      const payload = {
+        method,
+        route: urlRes.route,
+        status_code: statusCode,
+        body_omitted: bodyOmitted,
+        synthetic_payload_allowed: syntheticAllowed,
+      };
+
+      const rawHost = rawPayload.target_host ?? rawPayload.targetHost ?? urlRes.targetHost;
+      const safeHost = sanitizeHost(rawHost);
+      if (safeHost !== null) {
+        payload.target_host = safeHost;
+      }
+
+      const rawNames = rawPayload.redacted_header_names ?? rawPayload.redactedHeaderNames;
+      const nameSet = new Set();
+      if (Array.isArray(rawNames)) {
+        for (const n of rawNames) {
+          nameSet.add(normalizeContractHeaderName(n));
+        }
+      }
+      if (rawPayload.headers) {
+        for (const n of redactHeaders(rawPayload.headers, { maxFieldBytes: config.maxFieldBytes })
+          .redactedHeaderNames) {
+          nameSet.add(n);
+        }
+      }
+      if (nameSet.size > 0) {
+        payload.redacted_header_names = Array.from(nameSet).sort().slice(0, 64);
+      }
+
+      return { payload, truncated };
+    }
+
+    case "db.query": {
+      const engine = VALID_DB_ENGINES.has(rawPayload.engine) ? rawPayload.engine : "postgres";
+      const rawSql = String(rawPayload.statement_fingerprint ?? rawPayload.sql ?? "SELECT 1");
+      const redSql = redactSqlLiteral(rawSql);
+      const pathClean = scrubLocalPaths(redSql.text).text;
+      const fpCapped = truncateUtf8Bytes(pathClean.length > 0 ? pathClean : "?", 512);
+      if (fpCapped.truncated) {
+        truncated = true;
+      }
+      const operation = VALID_DB_QUERY_OPS.has(rawPayload.operation)
+        ? rawPayload.operation
+        : inferSqlOperation(rawSql);
+
+      const allowSqlParams = allowsCategoryForProject(
+        config.syntheticOptIn,
+        "sql_params",
+        eventProjectId,
+      );
+      const paramsOmitted = allowSqlParams && rawPayload.params_omitted === false ? false : true;
+
+      const payload = {
+        engine,
+        operation,
+        statement_fingerprint: fpCapped.text,
+        params_omitted: paramsOmitted,
+      };
+
+      if (typeof rawPayload.table === "string" && rawPayload.table.trim().length > 0) {
+        const tbl = scrubTextField(rawPayload.table.trim(), 128);
+        if (tbl.text.length > 0) {
+          payload.table = tbl.text;
+        }
+      }
+      const rowCount = toSafeUint(rawPayload.row_count ?? rawPayload.rowCount, 0);
+      if (rowCount !== null) {
+        payload.row_count = rowCount;
+      }
+
+      return { payload, truncated };
+    }
+
+    case "db.change": {
+      const engine = VALID_DB_ENGINES.has(rawPayload.engine) ? rawPayload.engine : "postgres";
+      const table = scrubTextField(rawPayload.table ?? "unknown", 128, "unknown").text;
+      const operation = VALID_DB_CHANGE_OPS.has(rawPayload.operation)
+        ? rawPayload.operation
+        : "update";
+
+      let primaryKeyDigest;
+      if (
+        typeof rawPayload.primary_key_digest === "string" &&
+        SHA256_DIGEST_RE.test(rawPayload.primary_key_digest)
+      ) {
+        primaryKeyDigest = rawPayload.primary_key_digest;
+      } else if (
+        typeof rawPayload.primary_key_digest === "string" &&
+        rawPayload.primary_key_digest.length > 0
+      ) {
+        primaryKeyDigest = scrubTextField(
+          rawPayload.primary_key_digest,
+          128,
+          sha256Digest(`${table}:unknown`),
+        ).text;
+      } else {
+        primaryKeyDigest = sha256Digest(
+          rawPayload.primaryKey ?? rawPayload.primary_key ?? `${table}:unknown`,
+        );
+      }
+
+      const allowRowValues = allowsCategoryForProject(
+        config.syntheticOptIn,
+        "row_values",
+        eventProjectId,
+      );
+      const valuesOmitted = allowRowValues && rawPayload.values_omitted === false ? false : true;
+
+      const payload = {
+        engine,
+        table,
+        operation,
+        primary_key_digest: primaryKeyDigest,
+        values_omitted: valuesOmitted,
+      };
+
+      const cols = rawPayload.changed_columns ?? rawPayload.changedColumns;
+      if (Array.isArray(cols) && cols.length > 0) {
+        payload.changed_columns = cols
+          .filter((c) => typeof c === "string" && c.trim().length > 0)
+          .slice(0, 256)
+          .map((c) => scrubTextField(c.trim(), 128).text)
+          .filter((c) => c.length > 0);
+      }
+      const rowCount = toSafeUint(rawPayload.row_count ?? rawPayload.rowCount, 1);
+      if (rowCount !== null) {
+        payload.row_count = rowCount;
+      }
+
+      return { payload, truncated };
+    }
+
+    case "db.snapshot_diff": {
+      const engine = VALID_DB_ENGINES.has(rawPayload.engine) ? rawPayload.engine : "postgres";
+      const beforeRef = isValidOpaqueId(rawPayload.before_ref)
+        ? rawPayload.before_ref
+        : generateOpaqueId("cp", 8);
+      const afterRef = isValidOpaqueId(rawPayload.after_ref)
+        ? rawPayload.after_ref
+        : generateOpaqueId("cp", 8);
+      const table = scrubTextField(rawPayload.table ?? "unknown", 128, "unknown").text;
+      const allowRowValues = allowsCategoryForProject(
+        config.syntheticOptIn,
+        "row_values",
+        eventProjectId,
+      );
+      const valuesOmitted = allowRowValues && rawPayload.values_omitted === false ? false : true;
+
+      return {
+        payload: {
+          engine,
+          before_ref: beforeRef,
+          after_ref: afterRef,
+          table,
+          rows_added: toSafeUint(rawPayload.rows_added, 0) ?? 0,
+          rows_updated: toSafeUint(rawPayload.rows_updated, 0) ?? 0,
+          rows_deleted: toSafeUint(rawPayload.rows_deleted, 0) ?? 0,
+          values_omitted: valuesOmitted,
+        },
+        truncated,
+      };
+    }
+
+    case "redis.command": {
+      const rawCmd = String(rawPayload.command ?? "GET")
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9._-]/g, "_");
+      const command = truncateUtf8Bytes(rawCmd.length > 0 ? rawCmd : "GET", 64).text || "GET";
+
+      const allowRedisValue = allowsCategoryForProject(
+        config.syntheticOptIn,
+        "redis_value",
+        eventProjectId,
+      );
+      const valueOmitted = allowRedisValue && rawPayload.value_omitted === false ? false : true;
+
+      const payload = {
+        command,
+        value_omitted: valueOmitted,
+      };
+
+      const rawKey = rawPayload.key_pattern ?? rawPayload.key;
+      if (typeof rawKey === "string" && rawKey.length > 0) {
+        const normKey = normalizeRedisKeyPattern(rawKey);
+        payload.key_pattern = normKey.text;
+        if (normKey.truncated) {
+          truncated = true;
+        }
+      }
+
+      const dbIndex = rawPayload.db_index ?? rawPayload.dbIndex;
+      if (Number.isInteger(dbIndex) && dbIndex >= 0 && dbIndex <= 65535) {
+        payload.db_index = dbIndex;
+      }
+      if (typeof rawPayload.hit === "boolean") {
+        payload.hit = rawPayload.hit;
+      }
+      const pipeLen = toSafeUint(rawPayload.pipeline_length ?? rawPayload.pipelineLength, 1);
+      if (pipeLen !== null) {
+        payload.pipeline_length = pipeLen;
+      }
+
+      return { payload, truncated };
+    }
+
+    case "job.execution": {
+      const queue = scrubTextField(rawPayload.queue ?? "default", 128, "default").text;
+      const jobName = scrubTextField(
+        rawPayload.job_name ?? rawPayload.jobName ?? "anonymous_job",
+        256,
+        "anonymous_job",
+      ).text;
+      const status = VALID_JOB_STATUSES.has(rawPayload.status) ? rawPayload.status : "succeeded";
+      const attemptNumber =
+        toSafeUint(rawPayload.attempt_number ?? rawPayload.attemptNumber, 1) ?? 1;
+      const maxAttempts = toSafeUint(rawPayload.max_attempts ?? rawPayload.maxAttempts, 1);
+
+      const payload = {
+        queue,
+        job_name: jobName,
+        status,
+        attempt_number: attemptNumber,
+      };
+      if (maxAttempts !== null) {
+        payload.max_attempts = maxAttempts;
+      }
+
+      return { payload, truncated };
+    }
+
+    case "ai.call": {
+      const provider = scrubTextField(rawPayload.provider ?? "unknown", 64, "unknown").text;
+      const model = scrubTextField(rawPayload.model ?? "unknown", 128, "unknown").text;
+      const priceSource = VALID_PRICE_SOURCES.has(
+        rawPayload.price_source ?? rawPayload.priceSource,
+      )
+        ? (rawPayload.price_source ?? rawPayload.priceSource)
+        : "unknown";
+
+      const allowAiContent = allowsCategoryForProject(
+        config.syntheticOptIn,
+        "ai_content",
+        eventProjectId,
+      );
+      const promptOmitted = allowAiContent && rawPayload.prompt_omitted === false ? false : true;
+      const outputOmitted = allowAiContent && rawPayload.output_omitted === false ? false : true;
+
+      const payload = {
+        provider,
+        model,
+        price_source: priceSource,
+        prompt_omitted: promptOmitted,
+        output_omitted: outputOmitted,
+      };
+
+      const inputTokens = toSafeUint(rawPayload.input_tokens ?? rawPayload.inputTokens, 0);
+      if (inputTokens !== null) {
+        payload.input_tokens = inputTokens;
+      }
+      const outputTokens = toSafeUint(rawPayload.output_tokens ?? rawPayload.outputTokens, 0);
+      if (outputTokens !== null) {
+        payload.output_tokens = outputTokens;
+      }
+      const cachedTokens = toSafeUint(rawPayload.cached_tokens ?? rawPayload.cachedTokens, 0);
+      if (cachedTokens !== null) {
+        payload.cached_tokens = cachedTokens;
+      }
+      const costNanoUsd = toDecimalU64(rawPayload.cost_nano_usd ?? rawPayload.costNanoUsd);
+      if (costNanoUsd !== null) {
+        payload.cost_nano_usd = costNanoUsd;
+      }
+
+      return { payload, truncated };
+    }
+
+    case "error.exception": {
+      const errorType = scrubTextField(
+        rawPayload.error_type ?? rawPayload.errorType ?? "Error",
+        256,
+        "Error",
+      ).text;
+
+      const rawMessage = rawPayload.message_redacted ?? rawPayload.message;
+      const redactedMsg =
+        typeof rawMessage === "string"
+          ? redactErrorText(rawMessage, { maxBytes: 512 })
+          : null;
+      if (redactedMsg?.truncated) {
+        truncated = true;
+      }
+
+      const rawTopFrame = rawPayload.top_frame ?? rawPayload.topFrame;
+      const topFrame =
+        typeof rawTopFrame === "string" && rawTopFrame.length > 0
+          ? scrubTextField(rawTopFrame, 512).text
+          : null;
+
+      let fingerprint;
+      if (
+        typeof rawPayload.fingerprint === "string" &&
+        SHA256_DIGEST_RE.test(rawPayload.fingerprint)
+      ) {
+        fingerprint = rawPayload.fingerprint;
+      } else if (
+        typeof rawPayload.fingerprint === "string" &&
+        rawPayload.fingerprint.length > 0
+      ) {
+        fingerprint = scrubTextField(
+          rawPayload.fingerprint,
+          128,
+          sha256Digest(`${errorType}:${topFrame ?? ""}`),
+        ).text;
+      } else {
+        fingerprint = sha256Digest(`${errorType}:${topFrame ?? ""}`);
+      }
+
+      const payload = {
+        error_type: errorType,
+        fingerprint,
+        handled: typeof rawPayload.handled === "boolean" ? rawPayload.handled : true,
+      };
+      if (redactedMsg !== null) {
+        payload.message_redacted = redactedMsg.text;
+      }
+      if (topFrame !== null) {
+        payload.top_frame = topFrame;
+      }
+
+      return { payload, truncated };
+    }
+
+    case "profiler.span": {
+      const nameRes = scrubTextField(rawPayload.name ?? "span", 256, "span");
+      if (nameRes.truncated) {
+        truncated = true;
+      }
+      const category = scrubTextField(rawPayload.category ?? "app", 64, "app").text;
+      const selfTimeNs = toDecimalU64(rawPayload.self_time_ns) ?? "0";
+      const payload = {
+        name: nameRes.text,
+        category,
+        self_time_ns: selfTimeNs,
+      };
+      const allocBytes = toDecimalU64(rawPayload.alloc_bytes);
+      if (allocBytes !== null) {
+        payload.alloc_bytes = allocBytes;
+      }
+      return { payload, truncated };
+    }
+
+    case "check.invariant": {
+      const checkName = scrubTextField(
+        rawPayload.check_name ?? rawPayload.checkName ?? "unnamed_check",
+        128,
+        "unnamed_check",
+      ).text;
+      const checkKind = VALID_CHECK_KINDS.has(rawPayload.check_kind ?? rawPayload.checkKind)
+        ? (rawPayload.check_kind ?? rawPayload.checkKind)
+        : "generic";
+      const targetKey = scrubTextField(
+        rawPayload.target_key ?? rawPayload.targetKey ?? "unknown",
+        256,
+        "unknown",
+      ).text;
+      let outcome = VALID_CHECK_OUTCOMES.has(rawPayload.outcome)
+        ? rawPayload.outcome
+        : "inconclusive";
+
+      const beforeObserved = Boolean(rawPayload.before_observed ?? rawPayload.beforeObserved);
+      const afterObserved = Boolean(rawPayload.after_observed ?? rawPayload.afterObserved);
+
+      const rawBefore = rawPayload.before_digest ?? rawPayload.beforeDigest;
+      const rawAfter = rawPayload.after_digest ?? rawPayload.afterDigest;
+      const beforeDigest =
+        typeof rawBefore === "string" && SHA256_DIGEST_RE.test(rawBefore) ? rawBefore : null;
+      const afterDigest =
+        typeof rawAfter === "string" && SHA256_DIGEST_RE.test(rawAfter) ? rawAfter : null;
+
+      if (checkKind === "row_unchanged" && outcome === "passed") {
+        if (!beforeObserved || !afterObserved) {
+          outcome = "inconclusive";
+        } else if (beforeDigest && afterDigest && beforeDigest !== afterDigest) {
+          outcome = "failed";
+        }
+      }
+
+      const payload = {
+        check_name: checkName,
+        check_kind: checkKind,
+        target_key: targetKey,
+        outcome,
+        before_observed: beforeObserved,
+        after_observed: afterObserved,
+      };
+      if (beforeDigest !== null) {
+        payload.before_digest = beforeDigest;
+      }
+      if (afterDigest !== null) {
+        payload.after_digest = afterDigest;
+      }
+      if (typeof rawPayload.reason === "string") {
+        const redReason = redactErrorText(rawPayload.reason, { maxBytes: 512 });
+        payload.reason = redReason.text;
+        if (redReason.truncated) {
+          truncated = true;
+        }
+      }
+
+      return { payload, truncated };
+    }
+
+    case "replay.execution": {
+      const replayMode = VALID_REPLAY_MODES.has(rawPayload.replay_mode)
+        ? rawPayload.replay_mode
+        : "dry_run";
+      const status = VALID_REPLAY_STATUSES.has(rawPayload.status) ? rawPayload.status : "started";
+      const payload = {
+        replay_mode: replayMode,
+        status,
+        auth_token_class: "single_use_replay_token",
+        synthetic_session_used: Boolean(rawPayload.synthetic_session_used),
+      };
+      if (typeof rawPayload.target_route === "string" && rawPayload.target_route.length > 0) {
+        const routeRes = redactUrl(rawPayload.target_route, {
+          maxFieldBytes: config.maxFieldBytes,
+        });
+        payload.target_route = routeRes.route;
+        if (routeRes.truncated) {
+          truncated = true;
+        }
+      }
+      if (
+        Number.isInteger(rawPayload.http_status_code) &&
+        rawPayload.http_status_code >= 100 &&
+        rawPayload.http_status_code <= 599
+      ) {
+        payload.http_status_code = rawPayload.http_status_code;
+      }
+      return { payload, truncated };
+    }
+
+    default:
+      return null;
+  }
 }
 
 export function createDevToolsClient(opts = {}, env = process.env) {
@@ -343,12 +850,6 @@ export function createDevToolsClient(opts = {}, env = process.env) {
     return contextStore.get();
   }
 
-  function resolveEventProjectId(input) {
-    const ctx = contextStore.get();
-    const candidate = input?.project_id ?? ctx?.project_id ?? config.defaultProjectId ?? null;
-    return isValidOpaqueId(candidate) ? candidate : null;
-  }
-
   function buildEnvelope(input) {
     if (!input || typeof input !== "object" || !VALID_EVENT_KINDS.has(input.kind)) {
       return null;
@@ -358,13 +859,41 @@ export function createDevToolsClient(opts = {}, env = process.env) {
     const conflicts = sanitizeCarrierConflicts(input.carrier_conflicts ?? ctx?.carrier_conflicts);
     const conflictedFields = new Set(conflicts ? conflicts.map((c) => c.field) : []);
 
+    // Determine effective event project_id before sanitizing payload so project-scoped
+    // synthetic opt-in checks use the exact same resolved project_id as the envelope.
+    let resolvedProjectId = null;
+    if (!conflictedFields.has("project_id")) {
+      const candidateProj =
+        input.project_id !== undefined
+          ? input.project_id
+          : ctx?.project_id !== undefined
+            ? ctx.project_id
+            : config.defaultProjectId;
+      if (isValidOpaqueId(candidateProj)) {
+        resolvedProjectId = candidateProj;
+      }
+    }
+
+    const sanitizedPayloadResult = sanitizePayloadForKind(
+      input.kind,
+      input.payload,
+      resolvedProjectId,
+      config,
+    );
+    if (!sanitizedPayloadResult) {
+      return null;
+    }
+
     const eventId = isValidOpaqueId(input.event_id) ? input.event_id : generateOpaqueId("evt", 12);
     const evidenceSource = VALID_EVIDENCE_SOURCES.has(input.evidence_source)
       ? input.evidence_source
       : "instrumented_span";
-    const completeness = VALID_COMPLETENESS.has(input.completeness)
+    let completeness = VALID_COMPLETENESS.has(input.completeness)
       ? input.completeness
       : "complete";
+    if (sanitizedPayloadResult.truncated && completeness === "complete") {
+      completeness = "truncated";
+    }
 
     const startNsStr = toDecimalU64(input.time_unix_ns) ?? nowUnixNs().toString();
     const startNs = BigInt(startNsStr);
@@ -398,7 +927,7 @@ export function createDevToolsClient(opts = {}, env = process.env) {
       evidence_source: evidenceSource,
       completeness,
       time_unix_ns: startNsStr,
-      payload: input.payload,
+      payload: sanitizedPayloadResult.payload,
     };
 
     if (DB_KINDS.has(input.kind)) {
@@ -449,7 +978,7 @@ export function createDevToolsClient(opts = {}, env = process.env) {
 
     const tracestate = input.tracestate !== undefined ? input.tracestate : ctx?.tracestate;
     if (typeof tracestate === "string" && tracestate.length > 0) {
-      const safeTs = truncateUtf8Bytes(scrubInlineSecrets(tracestate).text, 512).text;
+      const safeTs = scrubTextField(tracestate, 512).text;
       if (safeTs.length > 0) {
         envelope.tracestate = safeTs;
       }
@@ -516,7 +1045,7 @@ export function createDevToolsClient(opts = {}, env = process.env) {
       envelope.replay_of_event_id = input.replay_of_event_id;
     }
 
-    const links = sanitizeLinks(input.links);
+    const links = sanitizeLinks(input.links, envelope);
     if (links) {
       envelope.links = links;
     }
@@ -555,507 +1084,193 @@ export function createDevToolsClient(opts = {}, env = process.env) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const eventProjectId = resolveEventProjectId(input);
-      const methodRaw = typeof input.method === "string" ? input.method.trim().toUpperCase() : "GET";
-      const method = VALID_HTTP_METHODS.has(methodRaw) ? methodRaw : "GET";
-      const urlRes = redactUrl(input.route ?? input.url ?? "/", {
-        maxFieldBytes: config.maxFieldBytes,
-      });
-      const statusCode =
-        Number.isInteger(input.status_code ?? input.statusCode) &&
-        (input.status_code ?? input.statusCode) >= 100 &&
-        (input.status_code ?? input.statusCode) <= 599
-          ? (input.status_code ?? input.statusCode)
-          : 200;
-
-      const syntheticAllowed = allowsCategoryForProject(
-        config.syntheticOptIn,
-        "http_body",
-        eventProjectId,
-      );
-      const bodyOmitted =
-        syntheticAllowed && input.body_omitted === false ? false : true;
-
-      const payload = {
-        method,
-        route: urlRes.route,
-        status_code: statusCode,
-        body_omitted: bodyOmitted,
-        synthetic_payload_allowed: syntheticAllowed,
-      };
-
-      const rawHost = input.target_host ?? input.targetHost ?? urlRes.targetHost;
-      const safeHost = sanitizeHost(rawHost);
-      if (safeHost !== null) {
-        payload.target_host = safeHost;
-      }
-
-      const rawRedactedNames = input.redacted_header_names ?? input.redactedHeaderNames;
-      const redactedNamesSet = new Set();
-      if (Array.isArray(rawRedactedNames)) {
-        for (const n of rawRedactedNames) {
-          redactedNamesSet.add(normalizeContractHeaderName(n));
-        }
-      }
-      if (input.headers) {
-        const hdrRes = redactHeaders(input.headers, { maxFieldBytes: config.maxFieldBytes });
-        for (const n of hdrRes.redactedHeaderNames) {
-          redactedNamesSet.add(n);
-        }
-      }
-      if (redactedNamesSet.size > 0) {
-        payload.redacted_header_names = Array.from(redactedNamesSet).sort().slice(0, 64);
-      }
-
-      return emitEvent({
-        ...input,
-        kind: "http.request",
-        completeness:
-          input.completeness ?? (urlRes.truncated ? "truncated" : "complete"),
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...input,
+      kind: "http.request",
+      payload: {
+        method: input.method,
+        route: input.route ?? input.url ?? "/",
+        status_code: input.status_code ?? input.statusCode,
+        body_omitted: input.body_omitted,
+        target_host: input.target_host ?? input.targetHost,
+        redacted_header_names: input.redacted_header_names ?? input.redactedHeaderNames,
+        headers: input.headers,
+      },
+    });
   }
 
   function recordDbQuery(input = {}) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const eventProjectId = resolveEventProjectId(input);
-      const engine = VALID_DB_ENGINES.has(input.engine) ? input.engine : "postgres";
-      const rawSql = String(input.statement_fingerprint ?? input.sql ?? "SELECT 1");
-      const redactedSql = redactSqlLiteral(rawSql);
-      const fpCapped = truncateUtf8Bytes(
-        redactedSql.text.length > 0 ? redactedSql.text : "?",
-        512,
-      );
-      const operation = VALID_DB_QUERY_OPS.has(input.operation)
-        ? input.operation
-        : inferSqlOperation(rawSql);
+    const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
+    const parentSpanId =
+      input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
 
-      const allowSqlParams = allowsCategoryForProject(
-        config.syntheticOptIn,
-        "sql_params",
-        eventProjectId,
-      );
-      const paramsOmitted = allowSqlParams && input.params_omitted === false ? false : true;
-
-      const payload = {
-        engine,
-        operation,
-        statement_fingerprint: fpCapped.text,
-        params_omitted: paramsOmitted,
-      };
-
-      if (typeof input.table === "string" && input.table.trim().length > 0) {
-        payload.table = truncateUtf8Bytes(
-          scrubInlineSecrets(input.table.trim()).text,
-          128,
-        ).text;
-      }
-      const rowCount = toSafeUint(input.row_count ?? input.rowCount, 0);
-      if (rowCount !== null) {
-        payload.row_count = rowCount;
-      }
-
-      const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
-      const parentSpanId =
-        input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
-
-      return emitEvent({
-        ...input,
-        span_id: spanId,
-        parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
-        kind: "db.query",
-        completeness: input.completeness ?? (fpCapped.truncated ? "truncated" : "complete"),
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...input,
+      span_id: spanId,
+      parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
+      kind: "db.query",
+      payload: {
+        engine: input.engine,
+        operation: input.operation,
+        statement_fingerprint: input.statement_fingerprint ?? input.sql ?? "SELECT 1",
+        params_omitted: input.params_omitted,
+        table: input.table,
+        row_count: input.row_count ?? input.rowCount,
+      },
+    });
   }
 
   function recordDbChange(input = {}) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const eventProjectId = resolveEventProjectId(input);
-      const engine = VALID_DB_ENGINES.has(input.engine) ? input.engine : "postgres";
-      const tableRaw = typeof input.table === "string" && input.table.trim().length > 0
-        ? input.table.trim()
-        : "unknown";
-      const table = truncateUtf8Bytes(scrubInlineSecrets(tableRaw).text, 128).text || "unknown";
-      const operation = VALID_DB_CHANGE_OPS.has(input.operation) ? input.operation : "update";
+    const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
+    const parentSpanId =
+      input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
 
-      let primaryKeyDigest;
-      if (
-        typeof input.primary_key_digest === "string" &&
-        input.primary_key_digest.length > 0 &&
-        input.primary_key_digest.length <= 128
-      ) {
-        primaryKeyDigest = input.primary_key_digest;
-      } else {
-        primaryKeyDigest = sha256Digest(input.primaryKey ?? input.primary_key ?? `${table}:unknown`);
-      }
-
-      const allowRowValues = allowsCategoryForProject(
-        config.syntheticOptIn,
-        "row_values",
-        eventProjectId,
-      );
-      const valuesOmitted = allowRowValues && input.values_omitted === false ? false : true;
-
-      const payload = {
-        engine,
-        table,
-        operation,
-        primary_key_digest: primaryKeyDigest,
-        values_omitted: valuesOmitted,
-      };
-
-      const cols = input.changed_columns ?? input.changedColumns;
-      if (Array.isArray(cols) && cols.length > 0) {
-        payload.changed_columns = cols
-          .filter((c) => typeof c === "string" && c.trim().length > 0)
-          .slice(0, 256)
-          .map((c) => truncateUtf8Bytes(scrubInlineSecrets(c.trim()).text, 128).text)
-          .filter((c) => c.length > 0);
-      }
-      const rowCount = toSafeUint(input.row_count ?? input.rowCount, 1);
-      if (rowCount !== null) {
-        payload.row_count = rowCount;
-      }
-
-      const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
-      const parentSpanId =
-        input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
-
-      return emitEvent({
-        ...input,
-        span_id: spanId,
-        parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
-        kind: "db.change",
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...input,
+      span_id: spanId,
+      parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
+      kind: "db.change",
+      payload: {
+        engine: input.engine,
+        table: input.table,
+        operation: input.operation,
+        primary_key_digest: input.primary_key_digest,
+        primaryKey: input.primaryKey ?? input.primary_key,
+        values_omitted: input.values_omitted,
+        changed_columns: input.changed_columns ?? input.changedColumns,
+        row_count: input.row_count ?? input.rowCount,
+      },
+    });
   }
 
   function recordRedisCommand(input = {}) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const eventProjectId = resolveEventProjectId(input);
-      const rawCmd = String(input.command ?? "GET")
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9._-]/g, "_");
-      const command = truncateUtf8Bytes(rawCmd.length > 0 ? rawCmd : "GET", 64).text || "GET";
+    const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
+    const parentSpanId =
+      input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
 
-      const allowRedisValue = allowsCategoryForProject(
-        config.syntheticOptIn,
-        "redis_value",
-        eventProjectId,
-      );
-      const valueOmitted = allowRedisValue && input.value_omitted === false ? false : true;
-
-      const payload = {
-        command,
-        value_omitted: valueOmitted,
-      };
-
-      const rawKey = input.key_pattern ?? input.key;
-      if (typeof rawKey === "string" && rawKey.length > 0) {
-        payload.key_pattern = normalizeRedisKeyPattern(rawKey).text;
-      }
-
-      const dbIndex = input.db_index ?? input.dbIndex;
-      if (Number.isInteger(dbIndex) && dbIndex >= 0 && dbIndex <= 65535) {
-        payload.db_index = dbIndex;
-      }
-      if (typeof input.hit === "boolean") {
-        payload.hit = input.hit;
-      }
-      const pipeLen = toSafeUint(input.pipeline_length ?? input.pipelineLength, 1);
-      if (pipeLen !== null) {
-        payload.pipeline_length = pipeLen;
-      }
-
-      const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
-      const parentSpanId =
-        input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
-
-      return emitEvent({
-        ...input,
-        span_id: spanId,
-        parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
-        kind: "redis.command",
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...input,
+      span_id: spanId,
+      parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
+      kind: "redis.command",
+      payload: {
+        command: input.command,
+        value_omitted: input.value_omitted,
+        key_pattern: input.key_pattern ?? input.key,
+        db_index: input.db_index ?? input.dbIndex,
+        hit: input.hit,
+        pipeline_length: input.pipeline_length ?? input.pipelineLength,
+      },
+    });
   }
 
   function recordJobExecution(input = {}) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const queueRaw = typeof input.queue === "string" && input.queue.trim().length > 0
-        ? input.queue.trim()
-        : "default";
-      const jobNameRaw =
-        typeof (input.job_name ?? input.jobName) === "string" &&
-        (input.job_name ?? input.jobName).trim().length > 0
-          ? (input.job_name ?? input.jobName).trim()
-          : "anonymous_job";
+    const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
+    const parentSpanId =
+      input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
 
-      const status = VALID_JOB_STATUSES.has(input.status) ? input.status : "succeeded";
-      const attemptNumber = toSafeUint(input.attempt_number ?? input.attemptNumber, 1) ?? 1;
-      const maxAttempts = toSafeUint(input.max_attempts ?? input.maxAttempts, 1);
-
-      const payload = {
-        queue: truncateUtf8Bytes(scrubInlineSecrets(queueRaw).text, 128).text || "default",
-        job_name: truncateUtf8Bytes(scrubInlineSecrets(jobNameRaw).text, 256).text || "job",
-        status,
-        attempt_number: attemptNumber,
-      };
-      if (maxAttempts !== null) {
-        payload.max_attempts = maxAttempts;
-      }
-
-      const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
-      const parentSpanId =
-        input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
-
-      return emitEvent({
-        ...input,
-        span_id: spanId,
-        parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
-        kind: "job.execution",
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...input,
+      span_id: spanId,
+      parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
+      kind: "job.execution",
+      payload: {
+        queue: input.queue,
+        job_name: input.job_name ?? input.jobName,
+        status: input.status,
+        attempt_number: input.attempt_number ?? input.attemptNumber,
+        max_attempts: input.max_attempts ?? input.maxAttempts,
+      },
+    });
   }
 
   function recordAiCall(input = {}) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const eventProjectId = resolveEventProjectId(input);
-      const providerRaw =
-        typeof input.provider === "string" && input.provider.trim().length > 0
-          ? input.provider.trim()
-          : "unknown";
-      const modelRaw =
-        typeof input.model === "string" && input.model.trim().length > 0
-          ? input.model.trim()
-          : "unknown";
-      const priceSource = VALID_PRICE_SOURCES.has(input.price_source ?? input.priceSource)
-        ? (input.price_source ?? input.priceSource)
-        : "unknown";
+    const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
+    const parentSpanId =
+      input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
 
-      const allowAiContent = allowsCategoryForProject(
-        config.syntheticOptIn,
-        "ai_content",
-        eventProjectId,
-      );
-      const promptOmitted = allowAiContent && input.prompt_omitted === false ? false : true;
-      const outputOmitted = allowAiContent && input.output_omitted === false ? false : true;
-
-      const payload = {
-        provider: truncateUtf8Bytes(scrubInlineSecrets(providerRaw).text, 64).text || "unknown",
-        model: truncateUtf8Bytes(scrubInlineSecrets(modelRaw).text, 128).text || "unknown",
-        price_source: priceSource,
-        prompt_omitted: promptOmitted,
-        output_omitted: outputOmitted,
-      };
-
-      const inputTokens = toSafeUint(input.input_tokens ?? input.inputTokens, 0);
-      if (inputTokens !== null) {
-        payload.input_tokens = inputTokens;
-      }
-      const outputTokens = toSafeUint(input.output_tokens ?? input.outputTokens, 0);
-      if (outputTokens !== null) {
-        payload.output_tokens = outputTokens;
-      }
-      const cachedTokens = toSafeUint(input.cached_tokens ?? input.cachedTokens, 0);
-      if (cachedTokens !== null) {
-        payload.cached_tokens = cachedTokens;
-      }
-      const costNanoUsd = toDecimalU64(input.cost_nano_usd ?? input.costNanoUsd);
-      if (costNanoUsd !== null) {
-        payload.cost_nano_usd = costNanoUsd;
-      }
-
-      const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
-      const parentSpanId =
-        input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
-
-      return emitEvent({
-        ...input,
-        span_id: spanId,
-        parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
-        kind: "ai.call",
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...input,
+      span_id: spanId,
+      parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
+      kind: "ai.call",
+      payload: {
+        provider: input.provider,
+        model: input.model,
+        price_source: input.price_source ?? input.priceSource,
+        prompt_omitted: input.prompt_omitted,
+        output_omitted: input.output_omitted,
+        input_tokens: input.input_tokens ?? input.inputTokens,
+        output_tokens: input.output_tokens ?? input.outputTokens,
+        cached_tokens: input.cached_tokens ?? input.cachedTokens,
+        cost_nano_usd: input.cost_nano_usd ?? input.costNanoUsd,
+      },
+    });
   }
 
   function recordError(input = {}) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const errObj = input instanceof Error ? input : input.error instanceof Error ? input.error : null;
-      const meta = input instanceof Error ? {} : input;
+    const errObj =
+      input instanceof Error ? input : input?.error instanceof Error ? input.error : null;
+    const meta = input instanceof Error ? {} : input && typeof input === "object" ? input : {};
 
-      const rawType = meta.error_type ?? meta.errorType ?? errObj?.name ?? "Error";
-      const errorType =
-        truncateUtf8Bytes(scrubInlineSecrets(String(rawType)).text, 256).text || "Error";
+    const spanId = isValidSpanId(meta.span_id) ? meta.span_id : generateSpanId();
+    const parentSpanId =
+      meta.parent_span_id !== undefined ? meta.parent_span_id : contextStore.get()?.span_id;
 
-      const rawMessage = meta.message ?? meta.message_redacted ?? errObj?.message ?? null;
-      const redactedMsg =
-        rawMessage !== null && rawMessage !== undefined
-          ? redactErrorText(String(rawMessage), { maxBytes: 512 })
-          : null;
-
-      const rawTopFrame = meta.top_frame ?? meta.topFrame ?? extractTopFrame(errObj?.stack ?? meta.stack);
-      const topFrame =
-        typeof rawTopFrame === "string" && rawTopFrame.length > 0
-          ? truncateUtf8Bytes(scrubLocalPaths(scrubInlineSecrets(rawTopFrame).text).text, 512).text
-          : null;
-
-      const fingerprintRaw = meta.fingerprint;
-      const fingerprint =
-        typeof fingerprintRaw === "string" && fingerprintRaw.length > 0
-          ? truncateUtf8Bytes(scrubInlineSecrets(fingerprintRaw).text, 128).text
-          : sha256Digest(`${errorType}:${topFrame ?? ""}`);
-
-      const payload = {
-        error_type: errorType,
-        fingerprint,
-        handled: typeof meta.handled === "boolean" ? meta.handled : true,
-      };
-      if (redactedMsg !== null) {
-        payload.message_redacted = redactedMsg.text;
-      }
-      if (topFrame !== null) {
-        payload.top_frame = topFrame;
-      }
-
-      const spanId = isValidSpanId(meta.span_id) ? meta.span_id : generateSpanId();
-      const parentSpanId =
-        meta.parent_span_id !== undefined ? meta.parent_span_id : contextStore.get()?.span_id;
-
-      return emitEvent({
-        ...meta,
-        span_id: spanId,
-        parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
-        kind: "error.exception",
-        completeness: meta.completeness ?? (redactedMsg?.truncated ? "truncated" : "complete"),
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...meta,
+      span_id: spanId,
+      parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
+      kind: "error.exception",
+      payload: {
+        error_type: meta.error_type ?? meta.errorType ?? errObj?.name ?? "Error",
+        fingerprint: meta.fingerprint,
+        handled: meta.handled,
+        message_redacted: meta.message ?? meta.message_redacted ?? errObj?.message ?? null,
+        top_frame:
+          meta.top_frame ?? meta.topFrame ?? extractTopFrame(errObj?.stack ?? meta.stack),
+      },
+    });
   }
 
   function recordCheckInvariant(input = {}) {
     if (config.mode === "off") {
       return null;
     }
-    try {
-      const checkNameRaw =
-        typeof (input.check_name ?? input.checkName) === "string" &&
-        (input.check_name ?? input.checkName).trim().length > 0
-          ? (input.check_name ?? input.checkName).trim()
-          : "unnamed_check";
-      const checkKind = VALID_CHECK_KINDS.has(input.check_kind ?? input.checkKind)
-        ? (input.check_kind ?? input.checkKind)
-        : "generic";
-      const targetKeyRaw =
-        typeof (input.target_key ?? input.targetKey) === "string" &&
-        (input.target_key ?? input.targetKey).trim().length > 0
-          ? (input.target_key ?? input.targetKey).trim()
-          : "unknown";
-      let outcome = VALID_CHECK_OUTCOMES.has(input.outcome) ? input.outcome : "inconclusive";
-
-      const beforeObserved = Boolean(input.before_observed ?? input.beforeObserved);
-      const afterObserved = Boolean(input.after_observed ?? input.afterObserved);
-
-      const rawBeforeDigest = input.before_digest ?? input.beforeDigest;
-      const rawAfterDigest = input.after_digest ?? input.afterDigest;
-      const beforeDigest =
-        typeof rawBeforeDigest === "string" && SHA256_DIGEST_RE.test(rawBeforeDigest)
-          ? rawBeforeDigest
-          : null;
-      const afterDigest =
-        typeof rawAfterDigest === "string" && SHA256_DIGEST_RE.test(rawAfterDigest)
-          ? rawAfterDigest
-          : null;
-
-      // Preserve semantic invariants: row_unchanged + passed requires both reads and matching digests.
-      if (checkKind === "row_unchanged" && outcome === "passed") {
-        if (!beforeObserved || !afterObserved) {
-          outcome = "inconclusive";
-        } else if (beforeDigest && afterDigest && beforeDigest !== afterDigest) {
-          outcome = "failed";
-        }
-      }
-
-      const payload = {
-        check_name: truncateUtf8Bytes(scrubInlineSecrets(checkNameRaw).text, 128).text || "check",
-        check_kind: checkKind,
-        target_key:
-          truncateUtf8Bytes(
-            scrubLocalPaths(scrubInlineSecrets(targetKeyRaw).text).text,
-            256,
-          ).text || "unknown",
-        outcome,
-        before_observed: beforeObserved,
-        after_observed: afterObserved,
-      };
-      if (beforeDigest !== null) {
-        payload.before_digest = beforeDigest;
-      }
-      if (afterDigest !== null) {
-        payload.after_digest = afterDigest;
-      }
-      if (typeof input.reason === "string") {
-        payload.reason = redactErrorText(input.reason, { maxBytes: 512 }).text;
-      }
-
-      return emitEvent({
-        ...input,
-        kind: "check.invariant",
-        evidence_source: input.evidence_source ?? "explicit_check",
-        payload,
-      });
-    } catch {
-      internalErrors += 1;
-      return null;
-    }
+    return emitEvent({
+      ...input,
+      kind: "check.invariant",
+      evidence_source: input.evidence_source ?? "explicit_check",
+      payload: {
+        check_name: input.check_name ?? input.checkName,
+        check_kind: input.check_kind ?? input.checkKind,
+        target_key: input.target_key ?? input.targetKey,
+        outcome: input.outcome,
+        before_observed: input.before_observed ?? input.beforeObserved,
+        after_observed: input.after_observed ?? input.afterObserved,
+        before_digest: input.before_digest ?? input.beforeDigest,
+        after_digest: input.after_digest ?? input.afterDigest,
+        reason: input.reason,
+      },
+    });
   }
 
   function stats() {
