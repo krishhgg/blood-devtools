@@ -638,3 +638,116 @@ test("instrumentedFetch rechecks x-bdev-* forwarding allowlist on every HTTP red
     await collector.close();
   }
 });
+
+test("instrumentedFetch preserves Request body/duplex semantics, Request.signal across redirects, and extension HTTP methods", async () => {
+  const collector = await startMockCollector();
+  const received = [];
+  let slowHopReachedResolve;
+  const slowHopReached = new Promise((resolve) => {
+    slowHopReachedResolve = resolve;
+  });
+
+  const server = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      received.push({ method: req.method, url: req.url, body: bodyText });
+
+      if (req.url === "/redirect-307") {
+        res.statusCode = 307;
+        res.setHeader("location", "/echo");
+        res.end();
+        return;
+      }
+      if (req.url === "/redirect-slow") {
+        res.statusCode = 302;
+        res.setHeader("location", "/slow-dest");
+        res.end();
+        return;
+      }
+      if (req.url === "/slow-dest") {
+        slowHopReachedResolve();
+        // Keep open until client aborts.
+        return;
+      }
+
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ method: req.method, body: bodyText }));
+    });
+  });
+
+  try {
+    // 1. Native Request with string body succeeds across off, null_sink, and full modes (no duplex error).
+    for (const mode of ["off", "null_sink", "full"]) {
+      const client = createDevToolsClient({
+        mode,
+        collectorUrl: collector.url,
+        flushIntervalMs: 0,
+      });
+
+      const postReq = new Request(`${server.url}/echo`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: `hello-${mode}`,
+      });
+      const postRes = await client.instrumentedFetch(postReq);
+      assert.equal(postRes.status, 200);
+      const postJson = await postRes.json();
+      assert.equal(postJson.method, "POST");
+      assert.equal(postJson.body, `hello-${mode}`);
+
+      // 2. Extension HTTP method (PROPFIND) is preserved on the wire in all 3 modes.
+      const propRes = await client.instrumentedFetch(`${server.url}/dav`, {
+        method: "PROPFIND",
+      });
+      assert.equal(propRes.status, 200);
+      const propJson = await propRes.json();
+      assert.equal(propJson.method, "PROPFIND", `wire method must remain PROPFIND in ${mode} mode`);
+
+      await client.flush(1000);
+      await client.shutdown(500);
+    }
+
+    // 3. Native Request with body survives a 307 redirect cleanly in full mode.
+    const fullClient = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+    });
+    const req307 = new Request(`${server.url}/redirect-307`, {
+      method: "POST",
+      body: "preserved-across-307",
+    });
+    const res307 = await fullClient.instrumentedFetch(req307);
+    assert.equal(res307.status, 200);
+    const json307 = await res307.json();
+    assert.equal(json307.method, "POST");
+    assert.equal(json307.body, "preserved-across-307");
+
+    // 4. Request.signal aborts a redirected slow endpoint cleanly.
+    const controller = new AbortController();
+    const slowReq = new Request(`${server.url}/redirect-slow`, {
+      signal: controller.signal,
+    });
+    const slowPromise = fullClient.instrumentedFetch(slowReq);
+    await slowHopReached;
+    controller.abort();
+    await assert.rejects(
+      () => slowPromise,
+      (err) => err?.name === "AbortError",
+    );
+
+    await fullClient.flush(2000);
+    assert.ok(collector.batches.length >= 1);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    await fullClient.shutdown(500);
+  } finally {
+    await server.close();
+    await collector.close();
+  }
+});

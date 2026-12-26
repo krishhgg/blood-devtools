@@ -457,9 +457,62 @@ export function isAllowedLocalTarget(targetUrl, allowedHosts = DEFAULT_ALLOWED_F
   return false;
 }
 
+function sanitizeOutboundTracestate(rawTracestate, conflictedFields) {
+  if (typeof rawTracestate !== "string" || rawTracestate.length === 0 || rawTracestate.length > 512) {
+    return null;
+  }
+  if (!conflictedFields || conflictedFields.size === 0) {
+    return rawTracestate;
+  }
+
+  const keptMembers = [];
+  for (const member of rawTracestate.split(",")) {
+    const trimmed = member.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) {
+      keptMembers.push(trimmed);
+      continue;
+    }
+    const vendor = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (vendor !== "bdev") {
+      keptMembers.push(trimmed);
+      continue;
+    }
+    const keptPairs = [];
+    for (const pair of val.split(";")) {
+      const p = pair.trim();
+      if (p.length === 0) {
+        continue;
+      }
+      const colon = p.indexOf(":");
+      if (colon <= 0) {
+        keptPairs.push(p);
+        continue;
+      }
+      const shortKey = p.slice(0, colon).trim();
+      const field = TRACESTATE_SHORT_KEYS[shortKey];
+      if (field && conflictedFields.has(field)) {
+        continue;
+      }
+      keptPairs.push(p);
+    }
+    if (keptPairs.length > 0) {
+      keptMembers.push(`bdev=${keptPairs.join(";")}`);
+    }
+  }
+
+  const result = keptMembers.join(",");
+  return result.length > 0 && result.length <= 512 ? result : null;
+}
+
 /**
  * Builds outbound propagation headers strictly gated by the local-target allowlist.
- * NEVER attaches x-bdev-* or baggage headers for non-allowlisted third-party hosts.
+ * NEVER attaches x-bdev-* or baggage headers for non-allowlisted third-party hosts,
+ * and strips disputed bdev claims from outbound tracestate.
  */
 export function buildOutboundPropagationHeaders(ctx, targetUrl, options = {}) {
   const allowedHosts = options.allowedForwardHosts ?? DEFAULT_ALLOWED_FORWARD_HOSTS;
@@ -500,8 +553,9 @@ export function buildOutboundPropagationHeaders(ctx, targetUrl, options = {}) {
     }
   }
 
-  if (typeof ctx.tracestate === "string" && ctx.tracestate.length > 0 && ctx.tracestate.length <= 512) {
-    headers.tracestate = ctx.tracestate;
+  const outboundTracestate = sanitizeOutboundTracestate(ctx.tracestate, conflictedFields);
+  if (outboundTracestate !== null) {
+    headers.tracestate = outboundTracestate;
   }
 
   for (const { header, field } of CANONICAL_BDEV_HEADERS) {

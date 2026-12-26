@@ -994,9 +994,9 @@ export function createDevToolsClient(opts = {}, env = process.env) {
         const val =
           input.process_run_id !== undefined
             ? input.process_run_id
-            : ctx?.process_run_id !== undefined
-              ? ctx.process_run_id
-              : processRunId;
+            : processRunId !== null
+              ? processRunId
+              : ctx?.process_run_id;
         if (isValidOpaqueId(val)) {
           envelope.process_run_id = val;
         }

@@ -401,3 +401,129 @@ test("wrapHttpHandler preserves the HTTP server `this` receiver across off, null
     await collector.close();
   }
 });
+
+test("wrapHttpHandler preserves local client.processRunId when inbound requests carry a different x-bdev-process-run-id", async () => {
+  const collector = await startMockCollector();
+  const client = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    processRunId: "proc_service_B",
+    flushIntervalMs: 0,
+  });
+
+  const app = await startHttpServer(
+    client.wrapHttpHandler((_req, res) => {
+      client.recordDbQuery({
+        engine: "sqlite",
+        sql: "SELECT 1",
+        durability: "committed",
+      });
+      res.statusCode = 200;
+      res.end("ok");
+    }),
+  );
+
+  try {
+    const res = await fetch(`${app.url}/inbound-proc`, {
+      headers: {
+        "x-bdev-run-id": "run_upstream_42",
+        "x-bdev-process-run-id": "proc_service_A",
+      },
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+
+    await client.flush(2000);
+    assert.equal(collector.batches.length, 1);
+    assertValidBatch(collector.batches[0]);
+
+    const events = collector.allEvents();
+    assert.equal(events.length, 2);
+    for (const ev of events) {
+      assert.equal(ev.run_id, "run_upstream_42");
+      assert.equal(
+        ev.process_run_id,
+        "proc_service_B",
+        "emitting service must preserve its own local processRunId over inbound x-bdev-process-run-id",
+      );
+    }
+
+    await client.shutdown(500);
+  } finally {
+    await app.close();
+    await collector.close();
+  }
+});
+
+test("outbound propagation excludes conflicted bdev claims from tracestate while preserving non-conflicted claims", async () => {
+  const collector = await startMockCollector();
+  const downstreamHeadersLog = [];
+  const downstream = await startHttpServer((req, res) => {
+    downstreamHeadersLog.push({ ...req.headers });
+    res.statusCode = 200;
+    res.end("ok");
+  });
+
+  const client = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    flushIntervalMs: 0,
+  });
+
+  const app = await startHttpServer(
+    client.wrapHttpHandler(async (_req, res) => {
+      await client.instrumentedFetch(`${downstream.url}/next`);
+      res.statusCode = 200;
+      res.end("ok");
+    }),
+  );
+
+  try {
+    // Case 1: tracestate has both a conflicted bdev run_id and a non-conflicted fork_id + vendor key.
+    const r1 = await fetch(`${app.url}/conflict-mixed`, {
+      headers: {
+        "x-bdev-run-id": "run_header_alpha",
+        "x-bdev-fork-id": "fk_agreed_01",
+        tracestate: "congo=t61rcWkgMzE,bdev=r:run_tracestate_beta;f:fk_agreed_01",
+      },
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+
+    // Case 2: tracestate has ONLY the conflicted bdev run_id.
+    const r2 = await fetch(`${app.url}/conflict-only`, {
+      headers: {
+        "x-bdev-run-id": "run_header_alpha",
+        tracestate: "bdev=r:run_tracestate_beta",
+      },
+    });
+    assert.equal(r2.status, 200);
+    await r2.text();
+
+    assert.equal(downstreamHeadersLog.length, 2);
+
+    // Downstream for case 1 must NOT receive disputed run_id in header OR tracestate.
+    assert.equal(downstreamHeadersLog[0]["x-bdev-run-id"], undefined);
+    assert.equal(downstreamHeadersLog[0]["x-bdev-fork-id"], "fk_agreed_01");
+    assert.equal(downstreamHeadersLog[0].tracestate, "congo=t61rcWkgMzE,bdev=f:fk_agreed_01");
+    const extractedDownstream1 = extractContextFromHeaders(downstreamHeadersLog[0]);
+    assert.equal(extractedDownstream1.run_id, undefined);
+    assert.equal(extractedDownstream1.fork_id, "fk_agreed_01");
+
+    // Downstream for case 2 must omit tracestate entirely rather than forwarding disputed r:run_tracestate_beta.
+    assert.equal(downstreamHeadersLog[1]["x-bdev-run-id"], undefined);
+    assert.equal(downstreamHeadersLog[1].tracestate, undefined);
+    const extractedDownstream2 = extractContextFromHeaders(downstreamHeadersLog[1]);
+    assert.equal(extractedDownstream2.run_id, undefined);
+
+    await client.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    await client.shutdown(500);
+  } finally {
+    await app.close();
+    await downstream.close();
+    await collector.close();
+  }
+});
