@@ -59,6 +59,7 @@ priv struct HydratedStoreMeta {
     pub duplicate_conflicts_bytes: u64,
     pub late_carrier_conflicts_count: u64,
     pub late_carrier_conflicts_bytes: u64,
+    pub producer_windows_count: u64,
 }
 
 /// Reads a single `store_meta` u64 value with default fallback when missing.
@@ -361,21 +362,25 @@ priv fn load_producer_persist_row(
     }
     ProducerPersistRow {
         producer_id: producer_id.clone(),
-        stored_seqs: decode_u64_vec_json(
+        stored_seqs: decode_u64_ranges_json(
             row_str(rs, 0u64, 0u64, "producer_windows.stored_seqs_json")?,
             "producer_windows.stored_seqs_json",
+            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
         )?,
-        evicted_seqs: decode_u64_vec_json(
+        evicted_seqs: decode_u64_ranges_json(
             row_str(rs, 0u64, 1u64, "producer_windows.evicted_seqs_json")?,
             "producer_windows.evicted_seqs_json",
+            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
         )?,
-        deleted_seqs: decode_u64_vec_json(
+        deleted_seqs: decode_u64_ranges_json(
             row_str(rs, 0u64, 2u64, "producer_windows.deleted_seqs_json")?,
             "producer_windows.deleted_seqs_json",
+            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
         )?,
-        rejected_seqs: decode_u64_vec_json(
+        rejected_seqs: decode_u64_ranges_json(
             row_str(rs, 0u64, 3u64, "producer_windows.rejected_seqs_json")?,
             "producer_windows.rejected_seqs_json",
+            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
         )?,
         highest_seq: row_u64_ord(rs, 0u64, 4u64, "producer_windows.highest_seq")?,
         has_any_seq: row_bool(rs, 0u64, 5u64, "producer_windows.has_any_seq")?,
@@ -389,9 +394,9 @@ priv fn load_producer_persist_row(
 }
 
 /// Writes one `producer_windows` row atomically inside an active transaction.
-/// Keeps `accepted_batches_json` strictly empty (`"[]"`) because durable batch-level
-/// deduplication lives in the bounded `accepted_batches` table and cumulative drop
-/// counts live in `producer_windows.reported_drops` and `loss_ledger.sdk_reported_drops`.
+/// Sequence arrays are encoded as compact inclusive ranges (`[["lo","hi"],...]`)
+/// and `accepted_batches_json` stays `"[]"` because batch idempotency lives in
+/// the bounded `accepted_batches` table.
 priv fn save_producer_persist_row(
     mut db: bsqlite.Database,
     row: ProducerPersistRow,
@@ -402,10 +407,10 @@ priv fn save_producer_persist_row(
             "INSERT OR REPLACE INTO producer_windows (producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 sql_text(row.producer_id),
-                sql_text(encode_u64_vec_json(row.stored_seqs)),
-                sql_text(encode_u64_vec_json(row.evicted_seqs)),
-                sql_text(encode_u64_vec_json(row.deleted_seqs)),
-                sql_text(encode_u64_vec_json(row.rejected_seqs)),
+                sql_text(encode_u64_ranges_json(row.stored_seqs)),
+                sql_text(encode_u64_ranges_json(row.evicted_seqs)),
+                sql_text(encode_u64_ranges_json(row.deleted_seqs)),
+                sql_text(encode_u64_ranges_json(row.rejected_seqs)),
                 sql_u64_ord(row.highest_seq),
                 sql_bool(row.has_any_seq),
                 sql_text(encode_producer_gaps_json(row.known_gaps)),
@@ -507,17 +512,20 @@ priv fn hydrate_store_state(
     let all_deleted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
     for i in 0..pw_rs.len() {
         let pid = row_str(pw_rs, i, 0u64, "producer_windows.producer_id")?
-        let ev_seqs = decode_u64_vec_json(
+        let ev_seqs = decode_u64_ranges_json(
             row_str(pw_rs, i, 1u64, "producer_windows.evicted_seqs_json")?,
             "producer_windows.evicted_seqs_json",
+            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
         )?
-        let del_seqs = decode_u64_vec_json(
+        let del_seqs = decode_u64_ranges_json(
             row_str(pw_rs, i, 2u64, "producer_windows.deleted_seqs_json")?,
             "producer_windows.deleted_seqs_json",
+            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
         )?
-        let rej_seqs = decode_u64_vec_json(
+        let rej_seqs = decode_u64_ranges_json(
             row_str(pw_rs, i, 3u64, "producer_windows.rejected_seqs_json")?,
             "producer_windows.rejected_seqs_json",
+            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
         )?
         for s in rej_seqs {
             let _ = bdev.store_api.apply_retention_action(
@@ -871,6 +879,7 @@ priv fn hydrate_store_state(
     let (ab_count, ab_bytes) = query_accepted_batches_stats(mut db)?
     let (dc_count, dc_bytes) = query_duplicate_conflicts_stats(mut db)?
     let (lc_count, lc_bytes) = query_late_carrier_conflicts_stats(mut db)?
+    let pw_count = query_producer_windows_count(mut db)?
 
     HydratedStoreMeta {
         db_generation,
@@ -894,6 +903,7 @@ priv fn hydrate_store_state(
         duplicate_conflicts_bytes: dc_bytes,
         late_carrier_conflicts_count: lc_count,
         late_carrier_conflicts_bytes: lc_bytes,
+        producer_windows_count: pw_count,
     }
 }
 
@@ -949,4 +959,71 @@ priv fn query_late_carrier_conflicts_stats(
     let cnt = if cnt_i > 0i64 { cnt_i.to_u64() } else { 0u64 }
     let bytes = if bytes_i > 0i64 { bytes_i.to_u64() } else { 0u64 }
     (cnt, bytes)
+}
+
+priv fn query_producer_windows_count(
+    mut db: bsqlite.Database,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query("SELECT COUNT(*) FROM producer_windows")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return 0u64
+    }
+    let cnt_i = row_i64(rs, 0u64, 0u64, "producer_windows.count")?
+    if cnt_i > 0i64 { cnt_i.to_u64() } else { 0u64 }
+}
+
+priv fn vec_contains_u64_val(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Bounds durable per-producer evicted+deleted history sequences by dropping
+/// the oldest (lowest) entries whenever combined length exceeds `max_history`.
+priv fn trim_producer_history_seqs(mut row: ProducerPersistRow, max_history: u64) {
+    let total = bdev.linkage.saturating_add_u64(row.evicted_seqs.len(), row.deleted_seqs.len())
+    if total <= max_history {
+        return
+    }
+    let drop_n = total - max_history
+    let ev_idx: u64 = 0u64
+    let del_idx: u64 = 0u64
+    let dropped: u64 = 0u64
+    while dropped < drop_n {
+        let has_ev = ev_idx < row.evicted_seqs.len()
+        let has_del = del_idx < row.deleted_seqs.len()
+        if has_ev && has_del {
+            if row.evicted_seqs[ev_idx] <= row.deleted_seqs[del_idx] {
+                ev_idx = ev_idx + 1u64
+            } else {
+                del_idx = del_idx + 1u64
+            }
+        } else if has_ev {
+            ev_idx = ev_idx + 1u64
+        } else if has_del {
+            del_idx = del_idx + 1u64
+        } else {
+            break
+        }
+        dropped = dropped + 1u64
+    }
+    if ev_idx > 0u64 {
+        let next_ev: Vec<u64> = []
+        for i in ev_idx..row.evicted_seqs.len() {
+            next_ev.push(row.evicted_seqs[i])
+        }
+        row.evicted_seqs = next_ev
+    }
+    if del_idx > 0u64 {
+        let next_del: Vec<u64> = []
+        for i in del_idx..row.deleted_seqs.len() {
+            next_del.push(row.deleted_seqs[i])
+        }
+        row.deleted_seqs = next_del
+    }
 }

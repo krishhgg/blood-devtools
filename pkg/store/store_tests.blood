@@ -5389,3 +5389,750 @@ test "late_carrier_conflicts deduplicates claims, enforces per-event and global 
         assert store2.late_carrier_conflict_bytes() == 0u64
     }
 }
+
+// ============================================================================
+// 36. Regression: Compact-range bounded durable producer sequence ledgers
+// ============================================================================
+
+test "producer sequence ledgers use compact ranges and bound unknown, rejected, and inactive rows" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("prodseq_cap")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "prodseq_cap.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: base_cfg.max_live_bytes,
+            max_age_ns: 100_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: 1_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+                max_producer_windows: 3u64,
+                max_rejected_seqs_per_producer: 4u64,
+                max_history_seqs_per_producer: 4u64,
+            })?
+            defer SqliteStore.close(move store)
+
+            // 1. Ingest 5 contiguous events for `prod_real` -> stored as single compact range [["1","5"]].
+            let init_recs: Vec<bdev.store_api.TelemetryRecord> = []
+            for seq in 1..6u64 {
+                let eid = if seq == 1u64 { "evt_seq_anchor" } else { "evt_seq_real_$seq" }
+                init_recs.push(.ContractEvent(make_contract_http_event(
+                    eid,
+                    "prod_real",
+                    seq,
+                    1_000u64 + seq,
+                    .Some("run_real"),
+                    .Some(TEST_TRACE_A),
+                    .Some(make_span_hex_for_index(seq)),
+                    .None,
+                    "/real/$seq",
+                )))
+            }
+            let w0 = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_real_init"),
+                    producer_id: .Some("prod_real"),
+                    sent_unix_ns: 1_100u64,
+                    received_unix_ns: 1_101u64,
+                    records: init_recs,
+                },
+            )?
+            assert w0.accepted_count == 5u64
+            assert store.producer_window_count() == 1u64
+
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let rs = try {
+                    snap.query_params(
+                        "SELECT stored_seqs_json FROM producer_windows WHERE producer_id = ?",
+                        [sql_text("prod_real")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                assert row_str(rs, 0u64, 0u64, "stored_seqs_json")? == "[[\"1\",\"5\"]]"
+            }
+
+            // 2. Flood 15 conflicting events reusing `evt_seq_anchor` with distinct unknown
+            //    `producer_id`s and omitted batch keys: MUST create ZERO new `producer_windows` rows!
+            for i in 0..15u64 {
+                let rogue = make_contract_http_event(
+                    "evt_seq_anchor",
+                    "prod_rogue_$i",
+                    100u64 + i,
+                    2_000u64 + i,
+                    .Some("run_rogue"),
+                    .Some(TEST_TRACE_B),
+                    .Some(TEST_SPAN_2),
+                    .None,
+                    "/rogue/$i",
+                )
+                let wr = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .None,
+                        producer_id: .None,
+                        sent_unix_ns: 2_000u64 + i,
+                        received_unix_ns: 2_001u64 + i,
+                        records: [.ContractEvent(rogue)],
+                    },
+                )?
+                assert wr.rejected_count == 1u64
+                assert store.producer_window_count() == 1u64
+            }
+
+            // 3. Flood 10 sparse non-contiguous conflicting seqs (10, 12, ..., 28) on `prod_real`:
+            //    `rejected_seqs_json` MUST stop at `max_rejected_seqs_per_producer == 4`!
+            for i in 0..10u64 {
+                let s = 10u64 + i * 2u64
+                let conf = make_contract_http_event(
+                    "evt_seq_anchor",
+                    "prod_real",
+                    s,
+                    3_000u64 + i,
+                    .Some("run_real"),
+                    .Some(TEST_TRACE_A),
+                    .Some(TEST_SPAN_1),
+                    .None,
+                    "/sparse/$s",
+                )
+                let wc = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .None,
+                        producer_id: .None,
+                        sent_unix_ns: 3_000u64 + i,
+                        received_unix_ns: 3_001u64 + i,
+                        records: [.ContractEvent(conf)],
+                    },
+                )?
+                assert wc.rejected_count == 1u64
+            }
+            assert store.loss_ledger().rejected_events == 25u64
+
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let rs = try {
+                    snap.query_params(
+                        "SELECT rejected_seqs_json FROM producer_windows WHERE producer_id = ?",
+                        [sql_text("prod_real")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                let rej = decode_u64_ranges_json(
+                    row_str(rs, 0u64, 0u64, "rejected_seqs_json")?,
+                    "rejected_seqs_json",
+                    64u64,
+                )?
+                assert rej.len() == 4u64
+            }
+
+            // 4. Delete `run_real`: `deleted_seqs_json` trims to `max_history_seqs_per_producer == 4`
+            //    and encodes compactly as `[["2","5"]]`.
+            let del_real = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_real"),
+                    requested_unix_ns: 4_000u64,
+                    force_unpin: true,
+                    compact_storage: false,
+                },
+            )?
+            assert del_real.deleted_records == 5u64
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let rs = try {
+                    snap.query_params(
+                        "SELECT stored_seqs_json, deleted_seqs_json FROM producer_windows WHERE producer_id = ?",
+                        [sql_text("prod_real")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                assert row_str(rs, 0u64, 0u64, "stored_seqs_json")? == "[]"
+                assert row_str(rs, 0u64, 1u64, "deleted_seqs_json")? == "[[\"2\",\"5\"]]"
+            }
+
+            // 5. Create and delete 5 more producers so they become inactive; global cap
+            //    `max_producer_windows == 3` prunes oldest inactive rows automatically.
+            for i in 0..5u64 {
+                let ev = make_contract_http_event(
+                    "evt_hist_$i",
+                    "prod_hist_$i",
+                    1u64,
+                    5_000u64 + i * 10u64,
+                    .Some("run_hist_$i"),
+                    .Some(make_trace_hex_for_index(40u64 + i)),
+                    .Some(make_span_hex_for_index(40u64 + i)),
+                    .None,
+                    "/hist/$i",
+                )
+                let wh = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_hist_$i"),
+                        producer_id: .Some("prod_hist_$i"),
+                        sent_unix_ns: 5_000u64 + i * 10u64,
+                        received_unix_ns: 5_001u64 + i * 10u64,
+                        records: [.ContractEvent(ev)],
+                    },
+                )?
+                assert wh.accepted_count == 1u64
+                let _ = delete_scope(
+                    mut store,
+                    bdev.store_api.DeletionRequest {
+                        scope: .ByRunId("run_hist_$i"),
+                        requested_unix_ns: 5_005u64 + i * 10u64,
+                        force_unpin: true,
+                        compact_storage: false,
+                    },
+                )?
+                assert store.producer_window_count() <= 3u64
+            }
+            assert store.producer_window_count() == 3u64
+        }
+
+        // 6. Reopen persists bounded count and rejected_events; age-cap clears aged inactive rows.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(6_000u64),
+            max_producer_windows: 3u64,
+            max_rejected_seqs_per_producer: 4u64,
+            max_history_seqs_per_producer: 4u64,
+        })?
+        defer SqliteStore.close(move store2)
+
+        assert store2.producer_window_count() == 3u64
+        assert store2.loss_ledger().rejected_events == 25u64
+
+        let _ = enforce_age_cap(mut store2, 200_000u64)?
+        assert store2.producer_window_count() == 0u64
+    }
+}
+
+// ============================================================================
+// 37. Regression: Redis/non-SQL db.statement must NOT be sanitized as SQL
+// ============================================================================
+
+test "redis and non-sql db.statement values are redacted by default instead of SQL-sanitized" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("redis_stmt")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "redis_stmt.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        let scratch_dir = store.scratch_dir()
+        defer SqliteStore.close(move store)
+
+        let sp_redis_str = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_1,
+            name: "redis.set",
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 1_100u64,
+            attributes: [
+                bdev.store_api.TelemetryAttribute { key: "db.system", value: .Str("redis") },
+                bdev.store_api.TelemetryAttribute { key: "db.statement", value: .Str("SET cart customerpayload_secret_val") },
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_redis"),
+                run_id: .Some("run_redis_stmt"),
+            }),
+        }
+        let sp_redis_arr = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_2,
+            name: "redis.mset",
+            start_unix_ns: 1_200u64,
+            end_unix_ns: 1_300u64,
+            attributes: [
+                bdev.store_api.TelemetryAttribute { key: "db.system", value: .Str("redis") },
+                bdev.store_api.TelemetryAttribute {
+                    key: "db.statement",
+                    value: .StrArray(["SET cart arr_redis_secret_val"]),
+                },
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_redis"),
+                run_id: .Some("run_redis_stmt"),
+            }),
+        }
+        let sp_nosys_set = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_3,
+            name: "kv.set",
+            start_unix_ns: 1_400u64,
+            end_unix_ns: 1_500u64,
+            attributes: [
+                bdev.store_api.TelemetryAttribute { key: "db.statement", value: .Str("SET cart nosys_redis_secret_val") },
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_redis"),
+                run_id: .Some("run_redis_stmt"),
+            }),
+        }
+        let sp_pg_sql = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_4,
+            name: "pg.select",
+            start_unix_ns: 1_600u64,
+            end_unix_ns: 1_700u64,
+            attributes: [
+                bdev.store_api.TelemetryAttribute { key: "db.system", value: .Str("postgresql") },
+                bdev.store_api.TelemetryAttribute {
+                    key: "db.statement",
+                    value: .Str("SELECT * FROM orders WHERE email = 'alice_pg_secret@example.com'"),
+                },
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_redis"),
+                run_id: .Some("run_redis_stmt"),
+            }),
+        }
+
+        let wr = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_redis_stmt"),
+                producer_id: .Some("prod_redis_stmt"),
+                sent_unix_ns: 1_800u64,
+                received_unix_ns: 1_801u64,
+                records: [
+                    .GenericSpan(sp_redis_str),
+                    .GenericSpan(sp_redis_arr),
+                    .GenericSpan(sp_nosys_set),
+                    .GenericSpan(sp_pg_sql),
+                ],
+            },
+        )?
+        assert wr.accepted_count == 4u64
+        let _ = checkpoint_wal_truncate(mut store)?
+
+        let pg = query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_redis_stmt") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        assert pg.items.len() == 4u64
+        match pg.items[0].record {
+            .GenericSpan(g) => assert g.attributes[1].value == .Redacted,
+            _ => assert false,
+        }
+        match pg.items[1].record {
+            .GenericSpan(g) => assert g.attributes[1].value == .Redacted,
+            _ => assert false,
+        }
+        match pg.items[2].record {
+            .GenericSpan(g) => assert g.attributes[0].value == .Redacted,
+            _ => assert false,
+        }
+        match pg.items[3].record {
+            .GenericSpan(g) => match g.attributes[1].value {
+                .Str(stmt) => {
+                    assert stmt.contains("SELECT * FROM orders")
+                    assert !stmt.contains("alice_pg_secret")
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+
+        let forbidden: Vec<str> = [
+            "customerpayload_secret_val",
+            "arr_redis_secret_val",
+            "nosys_redis_secret_val",
+            "alice_pg_secret",
+        ]
+        for secret in forbidden {
+            let needle = std.bytes.of_str(secret)
+            assert scan_store_files_for_bytes(db_path, scratch_dir, needle.view_of()).len() == 0u64
+        }
+
+        let exp = export_sanitized_json(
+            mut store,
+            bdev.store_api.ExportRequest {
+                scope: bdev.store_api.QueryScope { run_id: .Some("run_redis_stmt") },
+                format: .EvidenceBundleJson,
+            },
+        )?
+        for secret in forbidden {
+            assert !exp.payload.contains(secret)
+        }
+    }
+}
+
+// ============================================================================
+// 38. Regression: Prune causal refs on late-conflict prune & honor >64 limit
+// ============================================================================
+
+test "pruned late conflicts reclaim causal refs and query loader honors configured per-event limit" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("lcc_refs_lim")?
+        defer cleanup_test_temp_dir(dir)
+        let db_a = std.path.join(dir, "refs_prune.db")
+        let db_b = std.path.join(dir, "limit_80.db")
+        let cfg = new_runtime_store_config()?
+
+        // Reject unsupported per-event cap > MAX_SUPPORTED_LATE_CARRIER_CONFLICTS_PER_EVENT.
+        let bad_open = try SqliteStore.open(OpenOptions {
+            db_path: std.path.join(dir, "too_big.db"),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+            max_late_carrier_conflicts_per_event: 2_000u64,
+        })
+        match move bad_open {
+            .Ok(s) => {
+                SqliteStore.close(move s)
+                assert false
+            },
+            .Err(Error.InvalidQuery { .. }) => (),
+            .Err(_) => assert false,
+        }
+
+        // Part A: Pruned late conflicts MUST reclaim their `record_run_refs` rows while
+        // preserving the event's own run ref and surviving conflicts' run refs.
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_a,
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+                max_late_carrier_conflicts_per_event: 2u64,
+            })?
+            defer SqliteStore.close(move store)
+
+            let ev = make_contract_http_event(
+                "evt_lcc_prune_refs",
+                "prod_lcc_pr",
+                1u64,
+                1_000u64,
+                .Some("run_base_pr"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_1),
+                .None,
+                "/pr/1",
+            )
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_pr"),
+                    producer_id: .Some("prod_lcc_pr"),
+                    sent_unix_ns: 1_000u64,
+                    received_unix_ns: 1_001u64,
+                    records: [.ContractEvent(ev)],
+                },
+            )?
+            assert w.accepted_count == 1u64
+
+            for i in 1..5u64 {
+                record_late_carrier_conflict(
+                    mut store,
+                    "evt_lcc_prune_refs",
+                    .RunId,
+                    [bdev.contract.CarrierClaim { carrier: "tracestate", value: "run_late_$i" }],
+                    2_000u64 + i,
+                )?
+            }
+            assert store.late_carrier_conflict_count() == 2u64
+
+            // `run_late_1` and `run_late_2` were pruned -> zero refs left in `record_run_refs`!
+            let snap = store.open_snapshot_reader()?
+            defer bsqlite.Database.close(move snap)
+            let pruned_rs = try {
+                snap.query("SELECT COUNT(*) FROM record_run_refs WHERE ref_run_id IN ('run_late_1', 'run_late_2')")?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            assert row_i64(pruned_rs, 0u64, 0u64, "count")? == 0i64
+
+            let kept_rs = try {
+                snap.query("SELECT COUNT(*) FROM record_run_refs WHERE ref_run_id IN ('run_base_pr', 'run_late_3', 'run_late_4')")?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            assert row_i64(kept_rs, 0u64, 0u64, "count")? == 3i64
+
+            let rv_pruned = query_run_view(mut store, "run_late_1", .All, .All)?
+            assert rv_pruned.conflicting_events.len() == 0u64
+            let rv_kept = query_run_view(mut store, "run_late_3", .All, .All)?
+            assert rv_kept.conflicting_events.len() == 1u64
+            assert rv_kept.conflicting_events[0].event_id == "evt_lcc_prune_refs"
+        }
+
+        // Part B: Configured `max_late_carrier_conflicts_per_event = 80` (> 64) MUST be
+        // honored by `query_run_view` so conflict #1 isn't silently dropped past 64 newer rows!
+        let store_b = SqliteStore.open(OpenOptions {
+            db_path: db_b,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+            max_late_carrier_conflicts_per_event: 80u64,
+        })?
+        defer SqliteStore.close(move store_b)
+
+        let ev_b = make_contract_http_event(
+            "evt_lcc_80",
+            "prod_lcc_80",
+            1u64,
+            1_000u64,
+            .Some("run_orig_80"),
+            .Some(TEST_TRACE_B),
+            .Some(TEST_SPAN_2),
+            .None,
+            "/lim80",
+        )
+        let wb = write_batch(
+            mut store_b,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_80"),
+                producer_id: .Some("prod_lcc_80"),
+                sent_unix_ns: 1_000u64,
+                received_unix_ns: 1_001u64,
+                records: [.ContractEvent(ev_b)],
+            },
+        )?
+        assert wb.accepted_count == 1u64
+
+        record_late_carrier_conflict(
+            mut store_b,
+            "evt_lcc_80",
+            .RunId,
+            [bdev.contract.CarrierClaim { carrier: "tracestate", value: "run_target_80" }],
+            2_000u64,
+        )?
+        for i in 0..68u64 {
+            record_late_carrier_conflict(
+                mut store_b,
+                "evt_lcc_80",
+                .RequestId,
+                [bdev.contract.CarrierClaim { carrier: "header", value: "req_pad_$i" }],
+                3_000u64 + i,
+            )?
+        }
+        assert store_b.late_carrier_conflict_count() == 69u64
+
+        let rv_80 = query_run_view(mut store_b, "run_target_80", .All, .All)?
+        assert rv_80.conflicting_events.len() == 1u64
+        assert rv_80.conflicting_events[0].event_id == "evt_lcc_80"
+    }
+}
+
+// ============================================================================
+// 39. Regression: Oversized batches rejected before materializing records
+// ============================================================================
+
+test "oversized batches exceeding event or byte caps are rejected early with zero writes" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("oversized_pre")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "oversized_pre.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: base_cfg.max_live_bytes,
+            max_age_ns: base_cfg.max_age_ns,
+            max_batch_bytes: 512u64,
+            max_batch_events: 2u64,
+            max_queue_bytes: 2_048u64,
+            max_queue_events: 8u64,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: base_cfg.tombstone_ttl_ns,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let sp = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_1,
+            name: "small.span",
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 1_100u64,
+        }
+
+        // 1. Exceeds `max_batch_events` (5 > 2).
+        let r_ev = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_too_many"),
+                producer_id: .Some("prod_lim"),
+                sent_unix_ns: 1_000u64,
+                received_unix_ns: 1_001u64,
+                records: [
+                    .GenericSpan(sp.clone()),
+                    .GenericSpan(sp.clone()),
+                    .GenericSpan(sp.clone()),
+                    .GenericSpan(sp.clone()),
+                    .GenericSpan(sp.clone()),
+                ],
+            },
+        )?
+        match r_ev.status {
+            .RejectedInvalid { code, .. } => assert code == "batch_limit_exceeded",
+            _ => assert false,
+        }
+
+        // 2. Declared `estimated_bytes` exceeds `max_batch_bytes` (1000 > 512).
+        let r_est = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_est_big"),
+                producer_id: .Some("prod_lim"),
+                sent_unix_ns: 1_010u64,
+                received_unix_ns: 1_011u64,
+                estimated_bytes: 1_000u64,
+                records: [.GenericSpan(sp.clone())],
+            },
+        )?
+        match r_est.status {
+            .RejectedInvalid { code, .. } => assert code == "batch_limit_exceeded",
+            _ => assert false,
+        }
+
+        // 3. Actual sanitized byte size exceeds `max_batch_bytes` mid-batch.
+        let big_name_buf = std.bytes.Bytes.with_capacity(420u64)
+        for _ in 0..400u64 { big_name_buf.push_byte('n') }
+        let big_sp = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_2,
+            name: big_name_buf.into_str_lossy(),
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 1_100u64,
+        }
+        let r_mid = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_mid_big"),
+                producer_id: .Some("prod_lim"),
+                sent_unix_ns: 1_020u64,
+                received_unix_ns: 1_021u64,
+                records: [.GenericSpan(sp), .GenericSpan(big_sp)],
+            },
+        )?
+        match r_mid.status {
+            .RejectedInvalid { code, .. } => assert code == "batch_limit_exceeded",
+            _ => assert false,
+        }
+        assert store.retained_records() == 0u64
+        assert store.accepted_batch_count() == 0u64
+    }
+}
+
+// ============================================================================
+// 40. Regression: Generic scope ID validation and actual batch-ref byte cap
+// ============================================================================
+
+test "generic scope IDs are validated and batch_record_refs charge actual string and index bytes" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("batchref_bytes")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "batchref_bytes.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+            max_accepted_batches: 100u64,
+            max_accepted_batch_bytes: 2_500u64,
+        })?
+        defer SqliteStore.close(move store)
+
+        // 1. Oversized scope ID (> 256 bytes) on GenericSpan MUST be rejected cleanly.
+        let bad_buf = std.bytes.Bytes.with_capacity(320u64)
+        for _ in 0..300u64 { bad_buf.push_byte('r') }
+        let bad_span = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_1,
+            name: "bad.scope.span",
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 1_100u64,
+            ids: .Some(bdev.contract.CorrelationIds {
+                run_id: .Some(bad_buf.into_str_lossy()),
+            }),
+        }
+        let wbad = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_bad_scope"),
+                producer_id: .Some("prod_scope"),
+                sent_unix_ns: 1_000u64,
+                received_unix_ns: 1_001u64,
+                records: [.GenericSpan(bad_span)],
+            },
+        )?
+        assert wbad.accepted_count == 0u64
+        assert wbad.rejected_count == 1u64
+        match wbad.member_outcomes[0] {
+            .RejectedInvalid { code, .. } => assert code == "scope_id_too_long",
+            _ => assert false,
+        }
+
+        // 2. Valid 200-byte run/project/fork IDs replayed under 10 fresh batch keys:
+        //    actual reference + index bytes (~1,500+ bytes per batch) MUST trigger
+        //    byte-budget pruning well below `max_accepted_batches == 100`!
+        let bp = std.bytes.Bytes.with_capacity(200u64)
+        let bf = std.bytes.Bytes.with_capacity(200u64)
+        let br = std.bytes.Bytes.with_capacity(200u64)
+        for _ in 0..200u64 {
+            bp.push_byte('p')
+            bf.push_byte('f')
+            br.push_byte('r')
+        }
+        let wide_span = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_B,
+            span_id: TEST_SPAN_2,
+            name: "wide.scope.span",
+            start_unix_ns: 2_000u64,
+            end_unix_ns: 2_100u64,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some(bp.into_str_lossy()),
+                fork_id: .Some(bf.into_str_lossy()),
+                run_id: .Some(br.into_str_lossy()),
+            }),
+        }
+        for i in 0..10u64 {
+            let wr = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_wide_$i"),
+                    producer_id: .Some("prod_wide_$i"),
+                    sent_unix_ns: 2_000u64 + i,
+                    received_unix_ns: 2_001u64 + i,
+                    records: [.GenericSpan(wide_span.clone())],
+                },
+            )?
+            assert wr.status == .Committed
+            assert store.accepted_batch_bytes() <= 2_500u64
+        }
+        assert store.accepted_batch_count() <= 2u64
+        assert store.retained_records() == 1u64
+    }
+}

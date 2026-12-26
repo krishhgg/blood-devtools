@@ -45,6 +45,10 @@ pub linear struct SqliteStore {
     priv max_late_carrier_conflicts_per_event: u64,
     priv late_carrier_conflicts_count: u64,
     priv late_carrier_conflicts_bytes: u64,
+    priv max_producer_windows: u64,
+    priv max_rejected_seqs_per_producer: u64,
+    priv max_history_seqs_per_producer: u64,
+    priv producer_windows_count: u64,
     priv trusted_project_id: Option<str>,
     priv require_trusted_project_for_synthetic_opt_in: bool,
 }
@@ -74,8 +78,15 @@ pub fn SqliteStore.open(
     if options.max_late_carrier_conflicts == 0u64
         || options.max_late_carrier_conflict_bytes == 0u64
         || options.max_late_carrier_conflicts_per_event == 0u64
+        || options.max_late_carrier_conflicts_per_event > MAX_SUPPORTED_LATE_CARRIER_CONFLICTS_PER_EVENT
     {
-        fail Error.InvalidQuery { message: "max_late_carrier_conflicts limits must be > 0" }
+        fail Error.InvalidQuery { message: "max_late_carrier_conflicts limits must be > 0 and <= MAX_SUPPORTED_LATE_CARRIER_CONFLICTS_PER_EVENT" }
+    }
+    if options.max_producer_windows == 0u64
+        || options.max_rejected_seqs_per_producer == 0u64
+        || options.max_history_seqs_per_producer == 0u64
+    {
+        fail Error.InvalidQuery { message: "producer_windows limits must be > 0" }
     }
 
     let sip_key = options.config.sip_key()
@@ -178,6 +189,10 @@ pub fn SqliteStore.open(
         max_late_carrier_conflicts_per_event: options.max_late_carrier_conflicts_per_event,
         late_carrier_conflicts_count: hyd.late_carrier_conflicts_count,
         late_carrier_conflicts_bytes: hyd.late_carrier_conflicts_bytes,
+        max_producer_windows: options.max_producer_windows,
+        max_rejected_seqs_per_producer: options.max_rejected_seqs_per_producer,
+        max_history_seqs_per_producer: options.max_history_seqs_per_producer,
+        producer_windows_count: hyd.producer_windows_count,
         trusted_project_id: options.trusted_project_id.clone(),
         require_trusted_project_for_synthetic_opt_in: options.require_trusted_project_for_synthetic_opt_in,
     }
@@ -291,6 +306,11 @@ pub fn SqliteStore.late_carrier_conflict_count(store: SqliteStore) -> u64 {
 /// Returns the current tracked byte size of persisted `late_carrier_conflicts` rows.
 pub fn SqliteStore.late_carrier_conflict_bytes(store: SqliteStore) -> u64 {
     store.late_carrier_conflicts_bytes
+}
+
+/// Returns the current number of persisted `producer_windows` rows.
+pub fn SqliteStore.producer_window_count(store: SqliteStore) -> u64 {
+    store.producer_windows_count
 }
 
 /// Returns the combined authoritative `LossLedger` (matching durable SQLite).
@@ -489,8 +509,6 @@ pub fn write_batches_group_for_trusted_project(
             continue
         }
 
-        // Pre-sanitize to compute exact persisted byte footprint and run PrePersistence redaction.
-        let san_list: Vec<SanitizedTelemetryRecord> = []
         let id_overhead: u64 = 64u64
         if req.producer_id is .Some(pid) {
             id_overhead = bdev.linkage.saturating_add_u64(id_overhead, pid.len())
@@ -498,20 +516,14 @@ pub fn write_batches_group_for_trusted_project(
         if req.batch_id is .Some(bid) {
             id_overhead = bdev.linkage.saturating_add_u64(id_overhead, bid.len())
         }
-        let computed_bytes: u64 = id_overhead
-        for rec in req.records {
-            let san = sanitize_telemetry_record(rec, ingest_policy, .PrePersistence)
-            computed_bytes = bdev.linkage.saturating_add_u64(computed_bytes, san.byte_size)
-            san_list.push(move san)
-        }
-        let eff_bytes = if req.estimated_bytes > computed_bytes {
+
+        // Reject permanently oversized batches BEFORE sanitizing or allocating record payloads.
+        let est_floor = if req.estimated_bytes > id_overhead {
             req.estimated_bytes
         } else {
-            computed_bytes
+            id_overhead
         }
-
-        // Reject permanently oversized single batches.
-        if rec_count > store.config.max_batch_events || eff_bytes > store.config.max_batch_bytes {
+        if rec_count > store.config.max_batch_events || est_floor > store.config.max_batch_bytes {
             results.push(bdev.store_api.BatchWriteResult {
                 status: .RejectedInvalid {
                     code: "batch_limit_exceeded",
@@ -525,6 +537,57 @@ pub fn write_batches_group_for_trusted_project(
             sanitized_batches.push([])
             batch_digests.push("")
             continue
+        }
+
+        // Fast-path queue saturation check BEFORE sanitizing when queue cannot admit even the lower bound.
+        let pre_next_events = bdev.linkage.checked_add_u64(store.queued_events, rec_count)
+        let pre_next_bytes = bdev.linkage.checked_add_u64(store.queued_bytes, est_floor)
+        let pre_saturated = match (pre_next_events, pre_next_bytes) {
+            (.Some(ne), .Some(nb)) => ne > store.config.max_queue_events || nb > store.config.max_queue_bytes,
+            _ => true,
+        }
+        if pre_saturated {
+            results.push(bdev.store_api.BatchWriteResult {
+                status: .Saturated { retry_after_ms: DEFAULT_SATURATED_RETRY_AFTER_MS },
+                member_outcomes: [],
+                db_generation: store.db_generation,
+                committed_unix_ns: .None,
+            })
+            sanitized_batches.push([])
+            batch_digests.push("")
+            continue
+        }
+
+        // Pre-sanitize incrementally, aborting immediately if computed bytes exceed `max_batch_bytes`.
+        let san_list: Vec<SanitizedTelemetryRecord> = []
+        let computed_bytes: u64 = id_overhead
+        for rec in req.records {
+            let san = sanitize_telemetry_record(rec, ingest_policy, .PrePersistence)
+            computed_bytes = bdev.linkage.saturating_add_u64(computed_bytes, san.byte_size)
+            if computed_bytes > store.config.max_batch_bytes {
+                break
+            }
+            san_list.push(move san)
+        }
+        if computed_bytes > store.config.max_batch_bytes {
+            results.push(bdev.store_api.BatchWriteResult {
+                status: .RejectedInvalid {
+                    code: "batch_limit_exceeded",
+                    reason: "batch exceeds configured max_batch_events or max_batch_bytes",
+                },
+                member_outcomes: [],
+                db_generation: store.db_generation,
+                committed_unix_ns: .None,
+                rejected_count: rec_count,
+            })
+            sanitized_batches.push([])
+            batch_digests.push("")
+            continue
+        }
+        let eff_bytes = if req.estimated_bytes > computed_bytes {
+            req.estimated_bytes
+        } else {
+            computed_bytes
         }
 
         // Enforce bounded queue capacity (503/429 Saturated without dropping committed data).
@@ -611,9 +674,11 @@ pub fn write_batches_group_for_trusted_project(
         for pid in prod_keys {
             if touched_producers.get_cloned_str(pid) is .Some(prow) {
                 sync_producer_row_from_retention(store.retention, mut prow)
+                trim_producer_history_seqs(mut prow, store.max_history_seqs_per_producer)
                 save_producer_persist_row(mut tx, prow, commit_ts)?
             }
         }
+        prune_inactive_producer_windows_in_tx(mut tx, mut store, commit_ts)?
         flush_store_meta_and_ledger_in_tx(mut tx, store, commit_ts)?
         inner_results
     }
@@ -909,7 +974,25 @@ priv fn process_one_batch_in_tx(
         if req.producer_id is .Some(b_pid) {
             if req.batch_id is .Some(b_id) {
                 let outcomes_json = encode_record_outcomes_json(retry_outcomes)
-                let ref_bytes = bdev.linkage.saturating_add_u64(0u64, referenced_records.len() * 128u64)
+                // Account actual `batch_record_refs` string and secondary-index bytes
+                // (2x on indexed scope columns) so replayed references cannot bypass
+                // `max_accepted_batch_bytes`.
+                let ref_bytes: u64 = 0u64
+                for rref in referenced_records {
+                    let one_ref: u64 = 128u64
+                    one_ref = bdev.linkage.saturating_add_u64(one_ref, b_pid.len())
+                    one_ref = bdev.linkage.saturating_add_u64(one_ref, b_id.len())
+                    one_ref = bdev.linkage.saturating_add_u64(one_ref, rref.ref_key.len())
+                    let run_len = opt_str_len(rref.run_id)
+                    let proj_len = opt_str_len(rref.project_id)
+                    let fork_len = opt_str_len(rref.fork_id)
+                    let eid_len = opt_str_len(rref.event_id)
+                    one_ref = bdev.linkage.saturating_add_u64(one_ref, bdev.linkage.saturating_add_u64(run_len, run_len))
+                    one_ref = bdev.linkage.saturating_add_u64(one_ref, bdev.linkage.saturating_add_u64(proj_len, proj_len))
+                    one_ref = bdev.linkage.saturating_add_u64(one_ref, bdev.linkage.saturating_add_u64(fork_len, fork_len))
+                    one_ref = bdev.linkage.saturating_add_u64(one_ref, eid_len)
+                    ref_bytes = bdev.linkage.saturating_add_u64(ref_bytes, one_ref)
+                }
                 let row_bytes = bdev.linkage.saturating_add_u64(
                     bdev.linkage.saturating_add_u64(
                         bdev.linkage.saturating_add_u64(b_pid.len(), b_id.len()),
@@ -984,28 +1067,19 @@ priv fn ingest_one_record_in_tx(
     let content_digest = telemetry_record_content_digest(rec)
     let dedup_key = compute_record_dedup_key(rec, batch_identity, batch_record_index)
 
-    // 1. Validate contract events before dedupe or persistence.
+    // 1. Validate contract events and generic record scope/index ID bounds before dedupe or persistence.
     if rec is .ContractEvent(ev) {
         let valid_res = bdev.contract.validate_ingest_event_json(san.payload_json)
         if valid_res is .Err(ve) {
             let foreign_unseq = ev.evidence_source == .ExternalOtlp && ev.producer_seq == 0u64
             if !foreign_unseq {
-                let sres = bdev.store_api.apply_retention_action(
-                    mut store.retention,
-                    .RecordSeq {
-                        producer_id: ev.producer_id.clone(),
-                        producer_seq: ev.producer_seq,
-                        unit_id: .None,
-                        rejected: true,
-                    },
-                )
-                if sres is .SeqRecorded { .. } {
-                    let prow = ensure_touched_producer_row(mut tx, ev.producer_id, mut touched_producers)?
-                    add_unique_u64(mut prow.rejected_seqs, ev.producer_seq)
-                    touched_producers.insert(ev.producer_id.clone(), move prow)
-                } else {
-                    store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
-                }
+                record_rejected_seq_bounded_in_tx(
+                    mut tx,
+                    mut store,
+                    ev.producer_id,
+                    ev.producer_seq,
+                    mut touched_producers,
+                )?
             } else {
                 store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
             }
@@ -1013,6 +1087,12 @@ priv fn ingest_one_record_in_tx(
                 code: ve.code.as_str(),
                 reason: ve.message,
             }
+        }
+    } else if validate_generic_record_ids(rec) is .Some(reason) {
+        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+        return .RejectedInvalid {
+            code: "scope_id_too_long",
+            reason,
         }
     }
 
@@ -1127,22 +1207,13 @@ priv fn ingest_one_record_in_tx(
                     },
                 )?
                 if !foreign_unseq {
-                    let sres = bdev.store_api.apply_retention_action(
-                        mut store.retention,
-                        .RecordSeq {
-                            producer_id: ev.producer_id.clone(),
-                            producer_seq: ev.producer_seq,
-                            unit_id: .None,
-                            rejected: true,
-                        },
-                    )
-                    if sres is .SeqRecorded { .. } {
-                        let prow = ensure_touched_producer_row(mut tx, ev.producer_id, mut touched_producers)?
-                        add_unique_u64(mut prow.rejected_seqs, ev.producer_seq)
-                        touched_producers.insert(ev.producer_id.clone(), move prow)
-                    } else {
-                        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
-                    }
+                    record_rejected_seq_bounded_in_tx(
+                        mut tx,
+                        mut store,
+                        ev.producer_id,
+                        ev.producer_seq,
+                        mut touched_producers,
+                    )?
                 } else {
                     store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
                 }
@@ -1284,6 +1355,7 @@ priv fn ingest_one_record_in_tx(
         unit_id,
         san.byte_size,
         san.payload_json,
+        store.max_late_carrier_conflicts_per_event,
     )?
 
     if san.report.truncated_fields.len() > 0u64 {
@@ -1355,6 +1427,7 @@ priv fn insert_telemetry_record_row(
     unit_id: str,
     byte_size: u64,
     payload_json: str,
+    max_late_conflicts_per_event: u64,
 ) needs { std.sys.Fs } fails { Error } {
     let record_kind_str = rec.record_kind().as_str()
     let event_kind_opt: Option<str> = match rec {
@@ -1442,8 +1515,26 @@ priv fn insert_telemetry_record_row(
                 ],
             )?
         }
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
 
-        // Index secondary causal references for bounded indexed RunView retrieval.
+    index_record_causal_refs_in_tx(mut tx, seq_val, rec, max_late_conflicts_per_event)?
+}
+
+/// Inserts secondary causal references (`record_run_refs`, `record_trace_refs`,
+/// `record_event_refs`, `record_request_refs`) from the record itself and from
+/// all currently retained `late_carrier_conflicts` rows for that event.
+priv fn index_record_causal_refs_in_tx(
+    mut tx: bsqlite.Database,
+    seq_val: bsqlite.OwnedVal,
+    rec: bdev.store_api.TelemetryRecord,
+    max_late_conflicts_per_event: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let ids_opt = rec.correlation_ids()
+    let run_id: Option<str> = match ids_opt { .Some(i) => i.run_id.clone(), .None => .None }
+    let trace_id = rec.trace_id()
+    try {
         if run_id is .Some(rid) {
             let _ = tx.exec_params(
                 "INSERT OR IGNORE INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)",
@@ -1538,10 +1629,10 @@ priv fn insert_telemetry_record_row(
         e => fail Error.Sqlite(e)
     }
 
-    // Backfill secondary causal references for any late carrier conflicts recorded
-    // before this event arrived so `record_late_carrier_conflict` stays order-independent.
+    // Backfill secondary causal references for any retained late carrier conflicts
+    // honoring the store's configured `max_late_conflicts_per_event` limit.
     if rec is .ContractEvent(ev) {
-        let lc_limit_i64 = MAX_LATE_CARRIER_CONFLICTS_PER_EVENT.to_i64()
+        let lc_limit_i64 = max_late_conflicts_per_event.to_i64()
         let lc_rs = try {
             tx.query_params(
                 "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id DESC LIMIT ?",
@@ -1586,6 +1677,94 @@ priv fn insert_telemetry_record_row(
             }
         }
     }
+}
+
+/// Rebuilds causal index rows for `event_id` after pruning late carrier conflicts
+/// so references contributed exclusively by pruned conflicts are reclaimed while
+/// references from the event itself and surviving conflicts stay intact.
+priv fn rebuild_event_causal_refs_in_tx(
+    mut tx: bsqlite.Database,
+    event_id: str,
+    max_late_conflicts_per_event: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        tx.query_params(
+            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? LIMIT 1",
+            [sql_text(event_id)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return
+    }
+    let stored = decode_stored_record_row(rs, 0u64)?
+    let seq_val = sql_u64_ord(stored.ingest_seq)
+    try {
+        let _ = tx.exec_params("DELETE FROM record_run_refs WHERE ingest_seq = ?", [seq_val.clone()])?
+        let _ = tx.exec_params("DELETE FROM record_trace_refs WHERE ingest_seq = ?", [seq_val.clone()])?
+        let _ = tx.exec_params("DELETE FROM record_event_refs WHERE ingest_seq = ?", [seq_val.clone()])?
+        let _ = tx.exec_params("DELETE FROM record_request_refs WHERE ingest_seq = ?", [seq_val.clone()])?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    index_record_causal_refs_in_tx(mut tx, seq_val, stored.record, max_late_conflicts_per_event)?
+}
+
+priv fn opt_id_exceeds_max(v: Option<str>, max_len: u64) -> bool {
+    match v {
+        .Some(s) => s.len() > max_len,
+        .None => false,
+    }
+}
+
+/// Validates indexed scope/trace/event ID lengths on generic OTLP records so
+/// arbitrarily large scope strings cannot inflate `batch_record_refs` or indexes.
+priv fn validate_generic_record_ids(rec: bdev.store_api.TelemetryRecord) -> Option<str> {
+    if rec.correlation_ids() is .Some(ids) {
+        if opt_id_exceeds_max(ids.project_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.worktree_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.preview_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.group_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.service_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.scenario_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.checkpoint_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.fork_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.verification_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.run_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.process_run_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.action_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.request_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.connection_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.tx_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.statement_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.job_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.model_call_id, MAX_SCOPE_ID_BYTES)
+            || opt_id_exceeds_max(ids.attempt_id, MAX_SCOPE_ID_BYTES)
+        {
+            return .Some("correlation scope ID exceeds MAX_SCOPE_ID_BYTES (256)")
+        }
+    }
+    match rec {
+        .GenericSpan(sp) => {
+            if sp.trace_id.len() > MAX_SCOPE_ID_BYTES
+                || sp.span_id.len() > MAX_SCOPE_ID_BYTES
+                || opt_id_exceeds_max(sp.parent_span_id, MAX_SCOPE_ID_BYTES)
+                || sp.event_id.len() > MAX_EVENT_ID_BYTES
+            {
+                return .Some("generic span trace/span/event ID exceeds maximum length")
+            }
+        },
+        .GenericLog(lg) => {
+            if opt_id_exceeds_max(lg.trace_id, MAX_SCOPE_ID_BYTES)
+                || opt_id_exceeds_max(lg.span_id, MAX_SCOPE_ID_BYTES)
+            {
+                return .Some("generic log trace/span ID exceeds MAX_SCOPE_ID_BYTES (256)")
+            }
+        },
+        _ => (),
+    }
+    .None
 }
 
 priv struct DuplicateConflictInsert {
@@ -1955,6 +2134,7 @@ pub fn expire_tombstones(
         prune_expired_evicted_batches_in_tx(mut tx, mut store, now_unix_ns)?
         prune_duplicate_conflicts_in_tx(mut tx, mut store, now_unix_ns)?
         prune_late_carrier_conflicts_in_tx(mut tx, mut store, now_unix_ns)?
+        prune_inactive_producer_windows_in_tx(mut tx, mut store, now_unix_ns)?
         flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
         out_res
     }
@@ -2097,11 +2277,13 @@ priv fn run_eviction_cycle(
                 for pid in prod_keys {
                     if touched_producers.get_cloned_str(pid) is .Some(prow) {
                         sync_producer_row_from_retention(store.retention, mut prow)
+                        trim_producer_history_seqs(mut prow, store.max_history_seqs_per_producer)
                         save_producer_persist_row(mut tx, prow, now_unix_ns)?
                     }
                 }
                 refresh_duplicate_conflicts_stats_in_tx(mut tx, mut store)?
                 refresh_late_carrier_conflicts_stats_in_tx(mut tx, mut store)?
+                prune_inactive_producer_windows_in_tx(mut tx, mut store, now_unix_ns)?
                 flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
             }
         }
@@ -2109,6 +2291,7 @@ priv fn run_eviction_cycle(
             prune_accepted_batches_in_tx(mut tx, mut store, now_unix_ns)?
             prune_duplicate_conflicts_in_tx(mut tx, mut store, now_unix_ns)?
             prune_late_carrier_conflicts_in_tx(mut tx, mut store, now_unix_ns)?
+            prune_inactive_producer_windows_in_tx(mut tx, mut store, now_unix_ns)?
             flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
         }
         res
@@ -2419,6 +2602,7 @@ priv fn rehydrate_from_writer(mut store: SqliteStore) needs { std.sys.Fs } fails
     store.duplicate_conflicts_bytes = hyd.duplicate_conflicts_bytes
     store.late_carrier_conflicts_count = hyd.late_carrier_conflicts_count
     store.late_carrier_conflicts_bytes = hyd.late_carrier_conflicts_bytes
+    store.producer_windows_count = hyd.producer_windows_count
 }
 
 priv fn effective_ingest_redaction_policy(
@@ -2503,6 +2687,119 @@ priv fn producer_window_exists_in_tx(
     !rs.is_empty()
 }
 
+/// Records a rejected sequence for an already-tracked producer up to
+/// `max_rejected_seqs_per_producer`. Unknown producers that have never accepted
+/// an event (or producers at quota) increment `extra_rejected_events` in O(1)
+/// without creating or expanding `producer_windows` rows.
+priv fn record_rejected_seq_bounded_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    producer_id: str,
+    producer_seq: u64,
+    mut touched_producers: std.SecureMap<str, ProducerPersistRow>,
+) needs { std.sys.Fs } fails { Error } {
+    let has_pw = touched_producers.contains_str(producer_id)
+        || producer_window_exists_in_tx(mut tx, producer_id)?
+    if !has_pw {
+        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+        return
+    }
+    let prow = ensure_touched_producer_row(mut tx, producer_id, mut touched_producers)?
+    let already_seen = vec_contains_u64_val(prow.rejected_seqs, producer_seq)
+        || vec_contains_u64_val(prow.stored_seqs, producer_seq)
+        || vec_contains_u64_val(prow.evicted_seqs, producer_seq)
+        || vec_contains_u64_val(prow.deleted_seqs, producer_seq)
+    if already_seen || prow.rejected_seqs.len() >= store.max_rejected_seqs_per_producer {
+        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+        return
+    }
+    let sres = bdev.store_api.apply_retention_action(
+        mut store.retention,
+        .RecordSeq {
+            producer_id: producer_id.clone(),
+            producer_seq,
+            unit_id: .None,
+            rejected: true,
+        },
+    )
+    if sres is .SeqRecorded { .. } {
+        add_unique_u64(mut prow.rejected_seqs, producer_seq)
+        touched_producers.insert(producer_id.clone(), move prow)
+    } else {
+        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+    }
+}
+
+/// Prunes aged or over-quota inactive `producer_windows` rows (rows with zero
+/// live `stored_seqs_json = '[]'`) so historical producer ledgers stay bounded
+/// under `max_producer_windows` and `max_age_ns`.
+priv fn prune_inactive_producer_windows_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    if store.config.max_age_ns > 0u64 && now_unix_ns > store.config.max_age_ns {
+        let cutoff = now_unix_ns - store.config.max_age_ns
+        loop {
+            let aged_rs = try {
+                tx.query_params(
+                    "SELECT producer_id FROM producer_windows WHERE stored_seqs_json = '[]' AND updated_unix_ns < ? ORDER BY updated_unix_ns ASC, producer_id ASC LIMIT 64",
+                    [sql_u64_ord(cutoff)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if aged_rs.is_empty() {
+                break
+            }
+            for i in 0..aged_rs.len() {
+                let pid = row_str(aged_rs, i, 0u64, "producer_windows.producer_id")?
+                try {
+                    let _ = tx.exec_params(
+                        "DELETE FROM producer_windows WHERE producer_id = ?",
+                        [sql_text(pid)],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+            }
+            if aged_rs.len() < 64u64 {
+                break
+            }
+        }
+    }
+
+    let cur_count = query_producer_windows_count(mut tx)?
+    while cur_count > store.max_producer_windows {
+        let excess = cur_count - store.max_producer_windows
+        let limit_i64 = if excess > 64u64 { 64i64 } else { excess.to_i64() }
+        let old_rs = try {
+            tx.query_params(
+                "SELECT producer_id FROM producer_windows WHERE stored_seqs_json = '[]' ORDER BY updated_unix_ns ASC, producer_id ASC LIMIT ?",
+                [bsqlite.OwnedVal.Int(limit_i64)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        if old_rs.is_empty() {
+            break
+        }
+        for i in 0..old_rs.len() {
+            let pid = row_str(old_rs, i, 0u64, "producer_windows.producer_id")?
+            try {
+                let _ = tx.exec_params(
+                    "DELETE FROM producer_windows WHERE producer_id = ?",
+                    [sql_text(pid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            cur_count = bdev.linkage.saturating_sub_u64(cur_count, 1u64)
+        }
+    }
+    store.producer_windows_count = cur_count
+}
+
 priv fn prune_late_carrier_conflicts_for_event_in_tx(
     mut tx: bsqlite.Database,
     mut store: SqliteStore,
@@ -2550,21 +2847,27 @@ priv fn prune_late_carrier_conflicts_for_event_in_tx(
         store.late_carrier_conflicts_count = bdev.linkage.saturating_sub_u64(store.late_carrier_conflicts_count, 1u64)
         store.late_carrier_conflicts_bytes = bdev.linkage.saturating_sub_u64(store.late_carrier_conflicts_bytes, bs)
     }
+    if !old_rs.is_empty() {
+        rebuild_event_causal_refs_in_tx(mut tx, event_id, store.max_late_carrier_conflicts_per_event)?
+    }
 }
 
 /// Enforces age, row-count, and byte-budget caps on `late_carrier_conflicts` so
 /// repeated or un-ingested conflict calls can never exhaust SQLite disk or query memory.
+/// Rebuilds `record_*_refs` for any retained event whose conflicts were pruned.
 priv fn prune_late_carrier_conflicts_in_tx(
     mut tx: bsqlite.Database,
     mut store: SqliteStore,
     now_unix_ns: u64,
 ) needs { std.sys.Fs } fails { Error } {
+    let pruned_event_ids: Vec<str> = []
+
     if store.config.max_age_ns > 0u64 && now_unix_ns > store.config.max_age_ns {
         let cutoff = now_unix_ns - store.config.max_age_ns
         loop {
             let aged_rs = try {
                 tx.query_params(
-                    "SELECT id, byte_size FROM late_carrier_conflicts WHERE created_unix_ns < ? ORDER BY created_unix_ns ASC, id ASC LIMIT 64",
+                    "SELECT id, event_id, byte_size FROM late_carrier_conflicts WHERE created_unix_ns < ? ORDER BY created_unix_ns ASC, id ASC LIMIT 64",
                     [sql_u64_ord(cutoff)],
                 )?
             } catch {
@@ -2575,7 +2878,8 @@ priv fn prune_late_carrier_conflicts_in_tx(
             }
             for i in 0..aged_rs.len() {
                 let row_id = row_i64(aged_rs, i, 0u64, "late_carrier_conflicts.id")?
-                let bs_i = row_i64(aged_rs, i, 1u64, "late_carrier_conflicts.byte_size")?
+                let eid = row_str(aged_rs, i, 1u64, "late_carrier_conflicts.event_id")?
+                let bs_i = row_i64(aged_rs, i, 2u64, "late_carrier_conflicts.byte_size")?
                 let bs = if bs_i > 0i64 { bs_i.to_u64() } else { 0u64 }
                 try {
                     let _ = tx.exec_params(
@@ -2585,6 +2889,7 @@ priv fn prune_late_carrier_conflicts_in_tx(
                 } catch {
                     e => fail Error.Sqlite(e)
                 }
+                add_unique_str(mut pruned_event_ids, eid)
                 store.late_carrier_conflicts_count = bdev.linkage.saturating_sub_u64(store.late_carrier_conflicts_count, 1u64)
                 store.late_carrier_conflicts_bytes = bdev.linkage.saturating_sub_u64(store.late_carrier_conflicts_bytes, bs)
             }
@@ -2599,7 +2904,7 @@ priv fn prune_late_carrier_conflicts_in_tx(
     {
         let ev_rs = try {
             tx.query(
-                "SELECT id, byte_size FROM late_carrier_conflicts ORDER BY created_unix_ns ASC, id ASC LIMIT 64",
+                "SELECT id, event_id, byte_size FROM late_carrier_conflicts ORDER BY created_unix_ns ASC, id ASC LIMIT 64",
             )?
         } catch {
             e => fail Error.Sqlite(e)
@@ -2616,7 +2921,8 @@ priv fn prune_late_carrier_conflicts_in_tx(
                 break
             }
             let row_id = row_i64(ev_rs, i, 0u64, "late_carrier_conflicts.id")?
-            let bs_i = row_i64(ev_rs, i, 1u64, "late_carrier_conflicts.byte_size")?
+            let eid = row_str(ev_rs, i, 1u64, "late_carrier_conflicts.event_id")?
+            let bs_i = row_i64(ev_rs, i, 2u64, "late_carrier_conflicts.byte_size")?
             let bs = if bs_i > 0i64 { bs_i.to_u64() } else { 0u64 }
             try {
                 let _ = tx.exec_params(
@@ -2626,9 +2932,14 @@ priv fn prune_late_carrier_conflicts_in_tx(
             } catch {
                 e => fail Error.Sqlite(e)
             }
+            add_unique_str(mut pruned_event_ids, eid)
             store.late_carrier_conflicts_count = bdev.linkage.saturating_sub_u64(store.late_carrier_conflicts_count, 1u64)
             store.late_carrier_conflicts_bytes = bdev.linkage.saturating_sub_u64(store.late_carrier_conflicts_bytes, bs)
         }
+    }
+
+    for eid in pruned_event_ids {
+        rebuild_event_causal_refs_in_tx(mut tx, eid, store.max_late_carrier_conflicts_per_event)?
     }
 }
 
