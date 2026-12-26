@@ -1,0 +1,699 @@
+namespace bdev.app
+
+/// Fail-closed `http.HostLookup` layer for the CLI HTTP client.
+///
+/// Only resolves loopback addresses (`127.0.0.1`, `::1`, and `localhost` mapped
+/// strictly to `["127.0.0.1", "::1"]`) without querying external DNS, refusing
+/// any non-loopback host.
+pub layer LoopbackOnlyHostLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let norm = bdev.redact.to_ascii_lower(host.trim())
+        if norm == "127.0.0.1" {
+            return ["127.0.0.1"]
+        }
+        if norm == "::1" || norm == "[::1]" {
+            return ["::1"]
+        }
+        if norm == "localhost" {
+            return ["127.0.0.1", "::1"]
+        }
+        fail http.FetchError.PrivateAddress {
+            host: host.clone(),
+            addr: "",
+        }
+    }
+}
+
+/// Executes a single loopback-only HTTP request via Blood's `http.Client.Reactor`.
+///
+/// Cleartext HTTP and private-IP dialing are enabled strictly inside this helper
+/// ONLY after `validate_loopback_base_url` confirms the target is loopback AND
+/// `LoopbackOnlyHostLookup` enforces loopback-only resolution.
+pub fn cli_loopback_http(
+    method: http.Method,
+    raw_base_url: str,
+    path_and_query: str,
+    bearer_token: Option<str>,
+    json_body: Option<str>,
+) -> (u16, str) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let base = validate_loopback_base_url(raw_base_url)?
+    let full_url = "${base.origin}$path_and_query"
+    let req = http.ClientRequest.new(method, full_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 15_000u64,
+            total_ms: 30_000u64,
+            idle_ms: 15_000u64,
+        })
+        .with_max_response_bytes(33_554_432u64)
+
+    if bearer_token is .Some(tok) {
+        req = try {
+            req.with_bearer(tok)?
+        } catch {
+            _ => fail AppError.Auth { message: "invalid bearer token format" }
+        }
+    }
+    if json_body is .Some(body) {
+        req = req.with_json_body(body)
+    }
+
+    let reactor_cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_idle_per_host: 0u64,
+        idle_pool_timeout_ms: 0u64,
+    }
+
+    let resp = provide {
+        LoopbackOnlyHostLookup,
+        http.Client.Reactor(reactor_cfg),
+    } {
+        try {
+            http.Client.execute(req)?
+        } catch {
+            e => fail AppError.Http { message: format_safe_client_error(e) }
+        }
+    }
+
+    let text = try {
+        resp.text()?
+    } catch {
+        _ => fail AppError.Http { message: "collector response body was not valid UTF-8" }
+    }
+    (resp.status, text)
+}
+
+priv fn format_safe_client_error(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "invalid collector URL",
+            .InvalidHeader { .. } => "invalid HTTP request header",
+            .Insecure => "cleartext HTTP refused",
+            .Downgrade { .. } => "HTTPS downgrade refused",
+            .BadRedirect { .. } => "invalid HTTP redirect",
+            .TooManyRedirects { .. } => "too many redirects",
+            .Connect { .. } => "unable to connect to loopback collector",
+            .Dns { .. } => "loopback host lookup failed",
+            .Tls { .. } => "TLS handshake failed",
+            .Timeout { .. } => "collector request timed out",
+            .Cancelled => "collector request cancelled",
+            .Transport { .. } => "collector transport error",
+            .BodyRead { .. } => "collector response read error",
+        },
+        .Response { status, .. } => "collector returned unexpected HTTP status $status",
+    }
+}
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } fails { AppError } {
+    let payload = if text.ends_with("\n") { text.clone() } else { "$text\n" }
+    try {
+        std.sys.Stdio.write_out(payload)?
+    } catch {
+        e => fail AppError.Io { message: "failed to write to stdout: $e" }
+    }
+}
+
+priv fn check_http_ok(status: u16, body: str, op_name: str) fails { AppError } {
+    if status >= 200u16 && status < 300u16 {
+        return
+    }
+    let detail = extract_json_str_field(body, "message")
+    let msg = match detail {
+        .Some(m) => "$op_name failed (HTTP $status): $m",
+        .None => "$op_name failed with HTTP status $status",
+    }
+    if status == 401u16 || status == 403u16 {
+        fail AppError.Auth { message: msg }
+    }
+    if status == 404u16 {
+        fail AppError.NotFound { message: msg }
+    }
+    fail AppError.Http { message: msg }
+}
+
+priv fn extract_json_str_field(raw: str, field_name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let f = match (try c.get_field(field_name)) {
+        .Ok(.Some(fc)) => fc,
+        _ => return .None,
+    }
+    match (try f.as_str()) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn extract_json_u64_field(raw: str, field_name: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let f = match (try c.get_field(field_name)) {
+        .Ok(.Some(fc)) => fc,
+        _ => return .None,
+    }
+    let k = match (try f.kind()) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match k {
+        .Number => match (try f.as_u64()) {
+            .Ok(n) => .Some(n),
+            .Err(_) => .None,
+        },
+        .Str => match (try f.as_str()) {
+            .Ok(s) => match (try parse_u64_strict(s, field_name)) {
+                .Ok(n) => .Some(n),
+                .Err(_) => .None,
+            },
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn extract_json_bool_field(raw: str, field_name: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let f = match (try c.get_field(field_name)) {
+        .Ok(.Some(fc)) => fc,
+        _ => return .None,
+    }
+    match (try f.as_bool()) {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}
+
+priv fn extract_json_array_len(raw: str, field_name: str) -> u64 {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let f = match (try c.get_field(field_name)) {
+        .Ok(.Some(fc)) => fc,
+        _ => return 0u64,
+    }
+    let count: u64 = 0u64
+    while true {
+        match (try f.next_elem()) {
+            .Ok(.Some(_)) => count = bdev.linkage.saturating_add_u64(count, 1u64),
+            _ => break,
+        }
+    }
+    count
+}
+
+priv fn build_runs_query_path(
+    limit: u64,
+    cursor: Option<str>,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_str("/v1/admin/runs?limit=")
+    buf.push_u64(limit)
+    if cursor is .Some(c) {
+        buf.push_str("&cursor=")
+        buf.push_str(percent_encode_component(c))
+    }
+    if project_id is .Some(pid) {
+        buf.push_str("&project_id=")
+        buf.push_str(percent_encode_component(pid))
+    }
+    if fork_id is .Some(fid) {
+        buf.push_str("&fork_id=")
+        buf.push_str(percent_encode_component(fid))
+    }
+    buf.into_str_lossy()
+}
+
+priv fn build_run_detail_path(
+    run_id: str,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_str("/v1/admin/runs/")
+    buf.push_str(percent_encode_component(run_id))
+    let has_q = false
+    if project_id is .Some(pid) {
+        buf.push_str(if has_q { "&project_id=" } else { "?project_id=" })
+        buf.push_str(percent_encode_component(pid))
+        has_q = true
+    }
+    if fork_id is .Some(fid) {
+        buf.push_str(if has_q { "&fork_id=" } else { "?fork_id=" })
+        buf.push_str(percent_encode_component(fid))
+    }
+    buf.into_str_lossy()
+}
+
+priv fn encode_delete_body(scope: bdev.store_api.DeletionScope) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match scope {
+        .ByRunId(rid) => w.field_str("run_id", rid),
+        .ByProjectId(pid) => w.field_str("project_id", pid),
+        .ByForkId(fid) => w.field_str("fork_id", fid),
+        .All => w.field_bool("all", true),
+    }
+    w.field_bool("force_unpin", true)
+    w.field_bool("compact_storage", true)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_export_body(
+    scope: bdev.store_api.QueryScope,
+    format: bdev.store_api.ExportFormat,
+    max_records: u64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if scope.run_id is .Some(rid) {
+        w.field_str("run_id", rid)
+    }
+    if scope.project_filter is .OnlyProject(pid) {
+        w.field_str("project_id", pid)
+    }
+    if scope.fork_filter is .OnlyFork(fid) {
+        w.field_str("fork_id", fid)
+    }
+    if scope.trace_id is .Some(tid) {
+        w.field_str("trace_id", tid)
+    }
+    let fmt_str = match format {
+        .EvidenceBundleJson => "json",
+        .JsonLines => "jsonl",
+    }
+    w.field_str("format", fmt_str)
+    w.field_u64("max_records", max_records)
+    w.field_bool("include_loss_ledger", true)
+    w.end_object()
+    w.finish()
+}
+
+/// Dispatches any parsed `CliCommand`.
+pub fn execute_cli_command(
+    cmd: CliCommand,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    match cmd {
+        .Help => write_stdout_line(cli_usage_text())?,
+        .Version => write_stdout_line("$SERVICE_NAME $APP_VERSION (schema ${bdev.contract.SCHEMA_VERSION})")?,
+        .Serve(cfg) => run_serve(cfg)?,
+        .Doctor { url, token_file, json } => run_cli_doctor(url, token_file, json)?,
+        .Status { target, json } => run_cli_status(target, json)?,
+        .Runs { target, limit, cursor, project_id, fork_id, json } =>
+            run_cli_runs(target, limit, cursor, project_id, fork_id, json)?,
+        .Run { run_id, target, project_id, fork_id, json } =>
+            run_cli_run_detail(run_id, target, project_id, fork_id, json)?,
+        .Delete { scope, url, token_file, json } =>
+            run_cli_delete(scope, url, token_file, json)?,
+        .Export { scope, target, format, max_records, out_file, json } =>
+            run_cli_export(scope, target, format, max_records, out_file, json)?,
+        .Shutdown { url, token_file, json } => run_cli_shutdown(url, token_file, json)?,
+    }
+}
+
+priv fn run_cli_doctor(
+    url: str,
+    token_file: str,
+    json: bool,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let base = validate_loopback_base_url(url)?
+    let token = read_token_file(token_file)?
+
+    let (hz_status, hz_body) = cli_loopback_http(.Get, base.origin, "/healthz", .None, .None)?
+    check_http_ok(hz_status, hz_body, "healthz")?
+    if extract_json_bool_field(hz_body, "ok") != .Some(true) {
+        fail AppError.Http { message: "healthz endpoint reported unhealthy status" }
+    }
+
+    let (st_status, st_body) = cli_loopback_http(.Get, base.origin, "/v1/admin/status", .Some(token), .None)?
+    check_http_ok(st_status, st_body, "admin status")?
+    if extract_json_bool_field(st_body, "ok") != .Some(true) {
+        fail AppError.Http { message: "admin status endpoint reported unhealthy status" }
+    }
+
+    let svc = extract_json_str_field(hz_body, "service") ?? SERVICE_NAME
+    let schema = extract_json_str_field(hz_body, "schema_version") ?? bdev.contract.SCHEMA_VERSION
+    let ver = extract_json_str_field(st_body, "version") ?? APP_VERSION
+    let gen = extract_json_str_field(st_body, "db_generation") ?? "0"
+    let recs = extract_json_u64_field(st_body, "retained_records") ?? 0u64
+    let live = extract_json_u64_field(st_body, "live_bytes") ?? 0u64
+    let wal = extract_json_u64_field(st_body, "wal_frames") ?? 0u64
+    let mode = extract_json_str_field(st_body, "redaction_mode") ?? "default_deny"
+
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("url", base.origin)
+        w.field_bool("healthz_ok", true)
+        w.field_bool("admin_auth_ok", true)
+        w.field_bool("store_ready", true)
+        w.field_str("service", svc)
+        w.field_str("version", ver)
+        w.field_str("schema_version", schema)
+        w.field_str("db_generation", gen)
+        w.field_u64("retained_records", recs)
+        w.field_u64("live_bytes", live)
+        w.field_u64("wal_frames", wal)
+        w.field_str("redaction_mode", mode)
+        w.end_object()
+        write_stdout_line(w.finish())?
+    } else {
+        write_stdout_line(
+            "doctor: ok url=${base.origin} service=$svc version=$ver schema=$schema db_generation=$gen retained_records=$recs live_bytes=$live wal_frames=$wal redaction=$mode",
+        )?
+    }
+}
+
+priv fn run_cli_status(
+    target: QueryTarget,
+    json: bool,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let raw_json = match target {
+        .Remote { url, token_file } => {
+            let token = read_token_file(token_file)?
+            let (st, body) = cli_loopback_http(.Get, url, "/v1/admin/status", .Some(token), .None)?
+            check_http_ok(st, body, "status")?
+            body
+        },
+        .Offline { data_dir } => {
+            let (store, _) = open_offline_store(data_dir)?
+            let res = try store_status_summary(mut store, .None, false)
+            bdev.store.SqliteStore.close(move store)
+            match res {
+                .Ok(summary) => encode_status_json(summary),
+                .Err(e) => fail e,
+            }
+        },
+    }
+
+    if json {
+        write_stdout_line(raw_json)?
+    } else {
+        let gen = extract_json_str_field(raw_json, "db_generation") ?? "0"
+        let recs = extract_json_u64_field(raw_json, "retained_records") ?? 0u64
+        let live = extract_json_u64_field(raw_json, "live_bytes") ?? 0u64
+        let wal = extract_json_u64_field(raw_json, "wal_frames") ?? 0u64
+        let mode = extract_json_str_field(raw_json, "redaction_mode") ?? "default_deny"
+        write_stdout_line(
+            "status: ok db_generation=$gen retained_records=$recs live_bytes=$live wal_frames=$wal redaction=$mode",
+        )?
+    }
+}
+
+priv fn run_cli_runs(
+    target: QueryTarget,
+    limit: u64,
+    cursor: Option<str>,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+    json: bool,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let raw_json = match target {
+        .Remote { url, token_file } => {
+            let token = read_token_file(token_file)?
+            let path = build_runs_query_path(limit, cursor, project_id, fork_id)
+            let (st, body) = cli_loopback_http(.Get, url, path, .Some(token), .None)?
+            check_http_ok(st, body, "runs")?
+            body
+        },
+        .Offline { data_dir } => {
+            let pf: bdev.linkage.ProjectFilter = match project_id {
+                .Some(pid) => .OnlyProject(pid.clone()),
+                .None => .All,
+            }
+            let ff: bdev.linkage.ForkFilter = match fork_id {
+                .Some(fid) => .OnlyFork(fid.clone()),
+                .None => .All,
+            }
+            let (store, _) = open_offline_store(data_dir)?
+            let res = try store_list_runs(mut store, limit, cursor, pf, ff)
+            bdev.store.SqliteStore.close(move store)
+            match res {
+                .Ok(page) => encode_runs_page_json(page),
+                .Err(e) => fail e,
+            }
+        },
+    }
+
+    if json {
+        write_stdout_line(raw_json)?
+    } else {
+        let gen = extract_json_str_field(raw_json, "db_generation") ?? "0"
+        let count = extract_json_u64_field(raw_json, "count") ?? 0u64
+        write_stdout_line("runs: count=$count db_generation=$gen")?
+        let bytes = std.bytes.of_str(raw_json)
+        let c = std.json.Cursor.new(bytes.view_of())
+        if (try c.get_field("runs")) is .Ok(.Some(arr_ro)) {
+            let arr = arr_ro
+            while true {
+                let .Ok(.Some(elem)) = try arr.next_elem() else { break }
+                let rid = match (try elem.get_field("run_id")) {
+                    .Ok(.Some(v)) => match (try v.as_str()) { .Ok(s) => s, .Err(_) => "" },
+                    _ => "",
+                }
+                let rc = match (try elem.get_field("record_count")) {
+                    .Ok(.Some(v)) => match (try v.as_u64()) { .Ok(n) => n, .Err(_) => 0u64 },
+                    _ => 0u64,
+                }
+                let tc = match (try elem.get_field("trace_count")) {
+                    .Ok(.Some(v)) => match (try v.as_u64()) { .Ok(n) => n, .Err(_) => 0u64 },
+                    _ => 0u64,
+                }
+                if !rid.is_empty() {
+                    write_stdout_line("  $rid records=$rc traces=$tc")?
+                }
+            }
+        }
+    }
+}
+
+priv fn run_cli_run_detail(
+    run_id: str,
+    target: QueryTarget,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+    json: bool,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let raw_json = match target {
+        .Remote { url, token_file } => {
+            let token = read_token_file(token_file)?
+            let path = build_run_detail_path(run_id, project_id, fork_id)
+            let (st, body) = cli_loopback_http(.Get, url, path, .Some(token), .None)?
+            check_http_ok(st, body, "run")?
+            body
+        },
+        .Offline { data_dir } => {
+            let pf: bdev.linkage.ProjectFilter = match project_id {
+                .Some(pid) => .OnlyProject(pid.clone()),
+                .None => .All,
+            }
+            let ff: bdev.linkage.ForkFilter = match fork_id {
+                .Some(fid) => .OnlyFork(fid.clone()),
+                .None => .All,
+            }
+            let (store, _) = open_offline_store(data_dir)?
+            let res = try store_run_view_json(mut store, run_id, ff, pf)
+            bdev.store.SqliteStore.close(move store)
+            match res {
+                .Ok(js) => js,
+                .Err(e) => fail e,
+            }
+        },
+    }
+
+    if json {
+        write_stdout_line(raw_json)?
+    } else {
+        let gen = extract_json_str_field(raw_json, "db_generation") ?? "0"
+        let attr_n = extract_json_array_len(raw_json, "attributed_events")
+        let obs_n = extract_json_array_len(raw_json, "observed_during_run")
+        let conf_n = extract_json_array_len(raw_json, "conflicting_events")
+        let miss_n = extract_json_array_len(raw_json, "missing_parents")
+        let evict_n = extract_json_array_len(raw_json, "evicted_parents")
+        let trunc = extract_json_bool_field(raw_json, "truncated_by_slice_limit") ?? false
+        write_stdout_line(
+            "run: id=$run_id db_generation=$gen attributed=$attr_n observed_during_run=$obs_n conflicts=$conf_n missing_parents=$miss_n evicted_parents=$evict_n truncated=$trunc",
+        )?
+    }
+}
+
+priv fn run_cli_delete(
+    scope: bdev.store_api.DeletionScope,
+    url: str,
+    token_file: str,
+    json: bool,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let token = read_token_file(token_file)?
+    let req_body = encode_delete_body(scope)
+    let (st, body) = cli_loopback_http(.Post, url, "/v1/admin/delete", .Some(token), .Some(req_body))?
+    check_http_ok(st, body, "delete")?
+
+    if json {
+        write_stdout_line(body)?
+    } else {
+        let status = extract_json_str_field(body, "status") ?? "completed"
+        let deleted = extract_json_u64_field(body, "deleted_records") ?? 0u64
+        let units = extract_json_u64_field(body, "deleted_units") ?? 0u64
+        let gen = extract_json_str_field(body, "db_generation") ?? "0"
+        write_stdout_line(
+            "delete: status=$status deleted_records=$deleted deleted_units=$units db_generation=$gen",
+        )?
+    }
+}
+
+priv fn run_cli_export(
+    scope: bdev.store_api.QueryScope,
+    target: QueryTarget,
+    format: bdev.store_api.ExportFormat,
+    max_records: u64,
+    out_file: Option<str>,
+    json: bool,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let payload = match target {
+        .Remote { url, token_file } => {
+            let token = read_token_file(token_file)?
+            let req_body = encode_export_body(scope, format, max_records)
+            let (st, body) = cli_loopback_http(.Post, url, "/v1/admin/export", .Some(token), .Some(req_body))?
+            check_http_ok(st, body, "export")?
+            body
+        },
+        .Offline { data_dir } => {
+            let (store, _) = open_offline_store(data_dir)?
+            let input = ExportInput {
+                scope: scope.clone(),
+                format,
+                max_records,
+                include_loss_ledger: true,
+            }
+            let res = try store_export_payload(mut store, input)
+            bdev.store.SqliteStore.close(move store)
+            match res {
+                .Ok((_, data)) => data,
+                .Err(e) => fail e,
+            }
+        },
+    }
+
+    match out_file {
+        .Some(path) => {
+            ensure_parent_dir(path)?
+            try {
+                std.sys.Fs.write(path, std.bytes.of_str(payload))?
+            } catch {
+                e => fail AppError.Io { message: "failed to write export file: $e" }
+            }
+            if json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("out_file", path)
+                w.field_u64("bytes_written", payload.len())
+                w.end_object()
+                write_stdout_line(w.finish())?
+            } else {
+                write_stdout_line("export: wrote ${payload.len()} bytes to $path")?
+            }
+        },
+        .None => write_stdout_line(payload)?,
+    }
+}
+
+priv fn run_cli_shutdown(
+    url: str,
+    token_file: str,
+    json: bool,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { AppError } {
+    let token = read_token_file(token_file)?
+    let (st, body) = cli_loopback_http(.Post, url, "/v1/admin/shutdown", .Some(token), .None)?
+    check_http_ok(st, body, "shutdown")?
+    if json {
+        write_stdout_line(body)?
+    } else {
+        let gen = extract_json_str_field(body, "db_generation") ?? "0"
+        write_stdout_line("shutdown: ok db_generation=$gen")?
+    }
+}

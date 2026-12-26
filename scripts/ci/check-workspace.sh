@@ -18,8 +18,9 @@ usage: scripts/ci/check-workspace.sh [all|lock|check|test|lint] [--db DIR]
 Runs the Blood DevTools workspace verification gate:
   lock   Verifies package.lock with zero drift (fails if package.lock is missing while any
          workspace package.blood declares non-empty deps or test_deps).
-  check  Runs `blood check --json`, verifies `bdev.contract` and every `pkg/*/package.blood`
-         manifest are discovered by the workspace, and asserts zero diagnostics.
+  check  Runs `blood check --json`, verifies `bdev.contract`, `bdev.app`, and every
+         `pkg/*/package.blood` and `apps/*/package.blood` manifest are discovered by the
+         workspace, and asserts zero diagnostics.
   test   Runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json` and asserts uncached execution
          (`ok=true`, `exit_code=0`, `executed > 0`, `cached=0`, `failed=0`, `refused=0`).
   lint   Runs `blood lint --json` and asserts zero findings.
@@ -249,7 +250,7 @@ run_lock() {
     local manifests=()
     local manifest has_deps
     shopt -s nullglob
-    manifests=(pkg/*/package.blood)
+    manifests=(pkg/*/package.blood apps/*/package.blood)
     shopt -u nullglob
 
     for manifest in "${manifests[@]+${manifests[@]}}"; do
@@ -291,13 +292,20 @@ run_check() {
   local check_err="$tmp_dir/check.err"
   local rc=0
 
+  local pkg_manifests=()
+  local app_manifests=()
   local manifests=()
   shopt -s nullglob
-  manifests=(pkg/*/package.blood)
+  pkg_manifests=(pkg/*/package.blood)
+  app_manifests=(apps/*/package.blood)
+  manifests=("${pkg_manifests[@]+${pkg_manifests[@]}}" "${app_manifests[@]+${app_manifests[@]}}")
   shopt -u nullglob
 
-  if [ "${#manifests[@]}" -eq 0 ]; then
+  if [ "${#pkg_manifests[@]}" -eq 0 ]; then
     die "no pkg/*/package.blood manifests found in workspace"
+  fi
+  if [ "${#app_manifests[@]}" -eq 0 ]; then
+    die "no apps/*/package.blood manifests found in workspace"
   fi
 
   local expected_names=()
@@ -343,6 +351,9 @@ run_check() {
   if ! jq -e --arg pkg "bdev.contract" '(.packages // []) | index($pkg) != null' "$check_out" >/dev/null; then
     die "required workspace package 'bdev.contract' was not discovered by blood check"
   fi
+  if ! jq -e --arg pkg "bdev.app" '(.packages // []) | index($pkg) != null' "$check_out" >/dev/null; then
+    die "required workspace application 'bdev.app' was not discovered by blood check"
+  fi
 
   local missing=0
   for ((i = 0; i < ${#expected_names[@]}; i++)); do
@@ -362,7 +373,7 @@ run_check() {
 
   local discovered_summary
   discovered_summary="$(jq -r '(.packages // []) | join(", ")' "$check_out")"
-  printf 'check: ok (expected_pkg_manifests=%d discovered=[%s])\n' "${#expected_names[@]}" "$discovered_summary"
+  printf 'check: ok (expected_manifests=%d pkg=%d apps=%d discovered=[%s])\n' "${#expected_names[@]}" "${#pkg_manifests[@]}" "${#app_manifests[@]}" "$discovered_summary"
 }
 
 run_test() {

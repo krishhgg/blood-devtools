@@ -1,0 +1,1189 @@
+namespace bdev.app
+
+pub const ROUTE_HEALTHZ: u32 = 1u32
+pub const ROUTE_NATIVE_EVENTS: u32 = 2u32
+pub const ROUTE_OTLP_TRACES: u32 = 3u32
+pub const ROUTE_OTLP_LOGS: u32 = 4u32
+pub const ROUTE_OTLP_METRICS: u32 = 5u32
+pub const ROUTE_ADMIN_STATUS: u32 = 6u32
+pub const ROUTE_ADMIN_RUNS: u32 = 7u32
+pub const ROUTE_ADMIN_RUN_DETAIL: u32 = 8u32
+pub const ROUTE_ADMIN_EVENTS: u32 = 9u32
+pub const ROUTE_ADMIN_CONFLICTS: u32 = 10u32
+pub const ROUTE_ADMIN_DELETE: u32 = 11u32
+pub const ROUTE_ADMIN_EXPORT: u32 = 12u32
+pub const ROUTE_ADMIN_SHUTDOWN: u32 = 13u32
+
+pub const MAX_ADMIN_POST_BYTES: u64 = 1_048_576u64
+
+/// Immutable request-handling configuration shared safely across reactor and worker threads.
+pub struct CollectorRuntimeConfig {
+    pub bound_port: u16,
+    pub tokens: TokenPair,
+    pub codec_limits: bdev.store_api.CodecLimits,
+    pub redaction_policy: bdev.redact.RedactionPolicy,
+    pub trusted_project_id: Option<str>,
+}
+
+pub fn CollectorRuntimeConfig.clone_cfg(c: CollectorRuntimeConfig) -> CollectorRuntimeConfig {
+    CollectorRuntimeConfig {
+        bound_port: c.bound_port,
+        tokens: c.tokens.clone(),
+        codec_limits: c.codec_limits,
+        redaction_policy: c.redaction_policy.clone(),
+        trusted_project_id: c.trusted_project_id.clone(),
+    }
+}
+
+/// Optional shutdown handle wrapper (`None` in unit tests without a bound socket).
+pub struct ShutdownTrigger {
+    priv handle: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+}
+
+pub fn ShutdownTrigger.none() -> ShutdownTrigger {
+    ShutdownTrigger {
+        handle: std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.None),
+    }
+}
+
+pub fn ShutdownTrigger.from_server_handle(move h: http.ServerHandle) -> ShutdownTrigger {
+    ShutdownTrigger {
+        handle: std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.Some(move h)),
+    }
+}
+
+pub fn ShutdownTrigger.share(t: ShutdownTrigger) -> ShutdownTrigger {
+    ShutdownTrigger {
+        handle: std.sync.Shared.share<std.sync.Mutex<Option<http.ServerHandle>>>(t.handle),
+    }
+}
+
+pub fn ShutdownTrigger.trigger(t: ShutdownTrigger) {
+    std.sync.Shared.with_mutex(t.handle) { slot =>
+        if slot is .Some(h) {
+            h.shutdown()
+        }
+    }
+}
+
+pub fn ShutdownTrigger.release(move t: ShutdownTrigger) {
+    let ShutdownTrigger { handle } = move t
+    std.sync.Shared.release_with<std.sync.Mutex<Option<http.ServerHandle>>>(
+        move handle,
+        |move m: std.sync.Mutex<Option<http.ServerHandle>>| {
+            let opt = std.sync.Mutex.into_inner<Option<http.ServerHandle>>(move m)
+            match move opt {
+                .Some(h) => h.release(),
+                .None => (),
+            }
+        },
+    )
+}
+
+pub fn register_collector_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add_with_plan(.Get, "/healthz", ROUTE_HEALTHZ, .Buffer {})?
+    b.add_with_plan(.Post, "/v1/bdev/events", ROUTE_NATIVE_EVENTS, .Worker {})?
+    b.add_with_plan(.Post, "/v1/traces", ROUTE_OTLP_TRACES, .Worker {})?
+    b.add_with_plan(.Post, "/v1/logs", ROUTE_OTLP_LOGS, .Worker {})?
+    b.add_with_plan(.Post, "/v1/metrics", ROUTE_OTLP_METRICS, .Worker {})?
+    b.add_with_plan(.Get, "/v1/admin/status", ROUTE_ADMIN_STATUS, .Worker {})?
+    b.add_with_plan(.Get, "/v1/admin/runs", ROUTE_ADMIN_RUNS, .Worker {})?
+    b.add_with_plan(.Get, "/v1/admin/runs/{run_id}", ROUTE_ADMIN_RUN_DETAIL, .Worker {})?
+    b.add_with_plan(.Get, "/v1/admin/events", ROUTE_ADMIN_EVENTS, .Worker {})?
+    b.add_with_plan(.Post, "/v1/admin/conflicts", ROUTE_ADMIN_CONFLICTS, .Worker {})?
+    b.add_with_plan(.Post, "/v1/admin/delete", ROUTE_ADMIN_DELETE, .Worker {})?
+    b.add_with_plan(.Post, "/v1/admin/export", ROUTE_ADMIN_EXPORT, .Worker {})?
+    b.add_with_plan(.Post, "/v1/admin/shutdown", ROUTE_ADMIN_SHUTDOWN, .Worker {})?
+}
+
+pub fn route_auth_role(route_id: u32) -> AuthRole {
+    if route_id == ROUTE_HEALTHZ {
+        return .Public
+    }
+    if route_id == ROUTE_NATIVE_EVENTS
+        || route_id == ROUTE_OTLP_TRACES
+        || route_id == ROUTE_OTLP_LOGS
+        || route_id == ROUTE_OTLP_METRICS
+    {
+        return .ProducerOnly
+    }
+    .AdminOnly
+}
+
+pub fn route_max_body_bytes(route_id: u32, max_compressed_bytes: u64) -> u64 {
+    if route_id == ROUTE_NATIVE_EVENTS
+        || route_id == ROUTE_OTLP_TRACES
+        || route_id == ROUTE_OTLP_LOGS
+        || route_id == ROUTE_OTLP_METRICS
+    {
+        return max_compressed_bytes
+    }
+    if route_id == ROUTE_ADMIN_CONFLICTS
+        || route_id == ROUTE_ADMIN_DELETE
+        || route_id == ROUTE_ADMIN_EXPORT
+        || route_id == ROUTE_ADMIN_SHUTDOWN
+    {
+        return if max_compressed_bytes < MAX_ADMIN_POST_BYTES {
+            max_compressed_bytes
+        } else {
+            MAX_ADMIN_POST_BYTES
+        }
+    }
+    0u64
+}
+
+pub fn json_response(status: u16, body: str, extra_headers: str = "") -> http.Response {
+    let headers = if extra_headers.is_empty() {
+        "Cache-Control: no-store\r\n"
+    } else {
+        "${extra_headers}Cache-Control: no-store\r\n"
+    }
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers,
+        body: .Text(body.clone()),
+    }
+}
+
+priv struct ErrorPayload {
+    pub kind: str,
+    pub code: str,
+    pub message: str,
+}
+
+priv fn json_error_resp(
+    status: u16,
+    error_kind: str,
+    code: str,
+    message: str,
+) -> http.Response {
+    let ep = ErrorPayload { kind: error_kind.clone(), code: code.clone(), message: message.clone() }
+    json_response(status, encode_error_json(ep.kind, ep.code, ep.message))
+}
+
+priv fn json_error_resp_with_headers(
+    status: u16,
+    ep: ErrorPayload,
+    extra_headers: str,
+) -> http.Response {
+    json_response(status, encode_error_json(ep.kind, ep.code, ep.message), extra_headers)
+}
+
+priv fn json_413_resp(code: str, message: str, limit_bytes: u64, actual_bytes: u64) -> http.Response {
+    json_response(
+        413u16,
+        encode_error_json("payload_too_large", code, message, .Some(limit_bytes), .Some(actual_bytes)),
+    )
+}
+
+priv fn json_503_resp(retry_after_ms: u64, reason: str) -> http.Response {
+    let secs = if retry_after_ms == 0u64 {
+        1u64
+    } else {
+        let rounded = bdev.linkage.saturating_add_u64(retry_after_ms, 999u64) / 1_000u64
+        if rounded == 0u64 { 1u64 } else { rounded }
+    }
+    json_error_resp_with_headers(
+        503u16,
+        ErrorPayload {
+            kind: "service_unavailable",
+            code: "queue_saturated",
+            message: reason.clone(),
+        },
+        "Retry-After: $secs\r\n",
+    )
+}
+
+/// Pre-body security & sizing gate executed on EVERY request before buffering body
+/// or touching `SqliteStore`.
+pub fn check_collector_head(
+    cfg: CollectorRuntimeConfig,
+    req: http.Request,
+) -> http.ExchangeHeadVerdict {
+    let scan = scan_request_headers(req)
+
+    if validate_host_header(scan, req.head, req.rx.view_of(), cfg.bound_port) is .Err(msg) {
+        return .Reply(json_error_resp(403u16, "forbidden", "invalid_host", msg))
+    }
+    if validate_origin_header(scan, cfg.bound_port) is .Err(msg) {
+        return .Reply(json_error_resp(403u16, "forbidden", "invalid_origin", msg))
+    }
+
+    if req.match_status == 405u16 {
+        let allow_hdr = if !req.allow.is_empty() {
+            "Allow: ${req.allow}\r\n"
+        } else {
+            ""
+        }
+        return .Reply(json_error_resp_with_headers(
+            405u16,
+            ErrorPayload {
+                kind: "method_not_allowed",
+                code: "method_not_allowed",
+                message: "HTTP method not allowed for this route",
+            },
+            allow_hdr,
+        ))
+    }
+    if req.match_status == 404u16 || req.route_id == http.NO_ROUTE {
+        return .Reply(json_error_resp(
+            404u16,
+            "not_found",
+            "route_not_found",
+            "endpoint not found",
+        ))
+    }
+
+    match authenticate_bearer(scan, cfg.tokens, route_auth_role(req.route_id)) {
+        .Allowed => (),
+        .Unauthorized { reason } => {
+            return .Reply(json_error_resp_with_headers(
+                401u16,
+                ErrorPayload {
+                    kind: "unauthorized",
+                    code: "unauthorized",
+                    message: reason.clone(),
+                },
+                "WWW-Authenticate: Bearer\r\n",
+            ))
+        },
+        .Forbidden { reason } => {
+            return .Reply(json_error_resp(
+                403u16,
+                "forbidden",
+                "wrong_token_role",
+                reason,
+            ))
+        },
+    }
+
+    if scan.content_type_count > 1u64 {
+        return .Reply(json_error_resp(
+            400u16,
+            "bad_request",
+            "duplicate_content_type",
+            "duplicate Content-Type header rejected",
+        ))
+    }
+    if scan.content_encoding_count > 1u64 {
+        return .Reply(json_error_resp(
+            400u16,
+            "bad_request",
+            "duplicate_content_encoding",
+            "duplicate Content-Encoding header rejected",
+        ))
+    }
+
+    if req.route_id == ROUTE_ADMIN_CONFLICTS
+        || req.route_id == ROUTE_ADMIN_DELETE
+        || req.route_id == ROUTE_ADMIN_EXPORT
+        || req.route_id == ROUTE_ADMIN_SHUTDOWN
+    {
+        if scan.content_encoding is .Some(ce) {
+            let norm_ce = bdev.redact.to_ascii_lower(ce.trim())
+            if !norm_ce.is_empty() && norm_ce != "identity" {
+                return .Reply(json_error_resp(
+                    415u16,
+                    "unsupported_media_type",
+                    "unsupported_content_encoding",
+                    "admin endpoints only accept identity Content-Encoding",
+                ))
+            }
+        }
+    }
+
+    let cap = route_max_body_bytes(req.route_id, cfg.codec_limits.max_compressed_bytes)
+    if !req.head.chunked && req.head.content_length > cap {
+        return .Reply(json_413_resp(
+            "compressed_payload_too_large",
+            "request body exceeds configured max_compressed_bytes",
+            cap,
+            req.head.content_length,
+        ))
+    }
+
+    .Proceed
+}
+
+/// Core request dispatcher shared between `WorkerHandler` (production server)
+/// and `Exchange.handle` (inline `/healthz` and `WorkerLane.None` tests).
+pub fn dispatch_collector_request(
+    cfg: CollectorRuntimeConfig,
+    store_client: StoreClient,
+    shutdown_trigger: ShutdownTrigger,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    // Re-enforce Host/Origin/Auth defensively in case a test dispatches without check_head.
+    if check_collector_head(cfg, req) is .Reply(early) {
+        return early
+    }
+
+    if req.route_id == ROUTE_HEALTHZ {
+        return json_response(200u16, encode_healthz_json())
+    }
+
+    let body: [u8] = req.body_bytes()
+    let cap = route_max_body_bytes(req.route_id, cfg.codec_limits.max_compressed_bytes)
+    if body.len() > cap {
+        return json_413_resp(
+            "compressed_payload_too_large",
+            "request body exceeds configured max_compressed_bytes",
+            cap,
+            body.len(),
+        )
+    }
+
+    let scan = scan_request_headers(req)
+
+    if req.route_id == ROUTE_NATIVE_EVENTS {
+        return handle_native_ingest(cfg, store_client, scan, body)
+    }
+    if req.route_id == ROUTE_OTLP_TRACES {
+        return handle_otlp_ingest(cfg, store_client, scan, body, .Traces)
+    }
+    if req.route_id == ROUTE_OTLP_LOGS {
+        return handle_otlp_ingest(cfg, store_client, scan, body, .Logs)
+    }
+    if req.route_id == ROUTE_OTLP_METRICS {
+        return handle_otlp_ingest(cfg, store_client, scan, body, .Metrics)
+    }
+    if req.route_id == ROUTE_ADMIN_STATUS {
+        return match store_client.status_json() {
+            .Ok(js) => json_response(200u16, js),
+            .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+        }
+    }
+    if req.route_id == ROUTE_ADMIN_RUNS {
+        return handle_admin_runs(store_client, req.query())
+    }
+    if req.route_id == ROUTE_ADMIN_RUN_DETAIL {
+        return handle_admin_run_detail(store_client, req)
+    }
+    if req.route_id == ROUTE_ADMIN_EVENTS {
+        return handle_admin_events(store_client, req.query())
+    }
+    if req.route_id == ROUTE_ADMIN_CONFLICTS {
+        return handle_admin_conflicts(store_client, body)
+    }
+    if req.route_id == ROUTE_ADMIN_DELETE {
+        return handle_admin_delete(store_client, body)
+    }
+    if req.route_id == ROUTE_ADMIN_EXPORT {
+        return handle_admin_export(store_client, body)
+    }
+    if req.route_id == ROUTE_ADMIN_SHUTDOWN {
+        let gen = store_client.db_generation()
+        shutdown_trigger.trigger()
+        return json_response(200u16, encode_shutdown_json(gen))
+    }
+
+    json_error_resp(404u16, "not_found", "route_not_found", "endpoint not found")
+}
+
+priv fn decode_error_response(
+    outcome: bdev.otlp.DecodeOutcome,
+    policy: bdev.redact.RedactionPolicy,
+) -> http.Response {
+    let status: u16 = if outcome.http_status_code >= 100u64 && outcome.http_status_code <= 599u64 {
+        outcome.http_status_code.to_u16()
+    } else {
+        400u16
+    }
+    let code = match outcome.error_code {
+        .Some(c) => c,
+        .None => "decode_error",
+    }
+    let msg = match outcome.error_message {
+        .Some(m) => scrub_diagnostic(m, policy),
+        .None => "request decoding failed",
+    }
+    if status == 413u16 {
+        let lim = match outcome.limit_bytes {
+            .Some(v) => v,
+            .None => outcome.compressed_bytes,
+        }
+        let act = if code == "compressed_payload_too_large" {
+            outcome.compressed_bytes
+        } else {
+            outcome.expanded_bytes
+        }
+        return json_413_resp(code, msg, lim, act)
+    }
+    if status == 503u16 {
+        return json_503_resp(bdev.store.DEFAULT_SATURATED_RETRY_AFTER_MS, msg)
+    }
+    let kind = if status == 415u16 {
+        "unsupported_media_type"
+    } else {
+        "bad_request"
+    }
+    json_error_resp(status, kind, code, msg)
+}
+
+priv fn build_decode_options(cfg: CollectorRuntimeConfig, scan: HeaderScan) -> bdev.otlp.DecodeOptions {
+    bdev.otlp.DecodeOptions {
+        limits: cfg.codec_limits,
+        policy: cfg.redaction_policy.clone(),
+        correlation_headers: scan.correlation_headers.clone(),
+        log_batch_identity: .None,
+        trusted_project_id: cfg.trusted_project_id.clone(),
+    }
+}
+
+priv fn handle_native_ingest(
+    cfg: CollectorRuntimeConfig,
+    store_client: StoreClient,
+    scan: HeaderScan,
+    body: [u8],
+) -> http.Response needs { std.sys.Clock } {
+    let reserve_bytes = if body.len() > 0u64 { body.len() } else { 1u64 }
+    let reserve_events: u64 = 1u64
+    if !store_client.try_reserve_budget(reserve_bytes, reserve_events) {
+        return json_503_resp(
+            bdev.store.DEFAULT_SATURATED_RETRY_AFTER_MS,
+            "collector ingest queue is saturated",
+        )
+    }
+    let still_reserved = true
+    defer {
+        if still_reserved {
+            store_client.release_budget(reserve_bytes, reserve_events)
+        }
+    }
+
+    let ct = match scan.content_type {
+        .Some(v) => v,
+        .None => "",
+    }
+    let opts = build_decode_options(cfg, scan)
+    let outcome = bdev.otlp.decode_native_events_http(ct, scan.content_encoding, body, opts)
+
+    if !outcome.is_ok() && !outcome.is_partial_success() {
+        return decode_error_response(outcome, cfg.redaction_policy)
+    }
+
+    let records = outcome.telemetry_records()
+    let now_ns = bdev.store.current_wall_unix_ns()
+    if records.len() == 0u64 {
+        return json_error_resp(400u16, "bad_request", "empty_batch", "batch contains zero accepted events")
+    }
+
+    let req = match outcome.native_batch {
+        .Some(meta) => bdev.store_api.BatchWriteRequest {
+            batch_id: .Some(meta.batch_id),
+            producer_id: .Some(meta.producer_id),
+            sent_unix_ns: meta.sent_unix_ns,
+            received_unix_ns: now_ns,
+            dropped_before_batch: meta.dropped_before_batch,
+            records,
+            estimated_bytes: outcome.expanded_bytes,
+        },
+        .None => bdev.store_api.BatchWriteRequest {
+            batch_id: .None,
+            producer_id: .None,
+            sent_unix_ns: now_ns,
+            received_unix_ns: now_ns,
+            dropped_before_batch: .None,
+            records,
+            estimated_bytes: outcome.expanded_bytes,
+        },
+    }
+
+    still_reserved = false
+    let res = store_client.ingest_batch(req, reserve_bytes, reserve_events)
+    match res {
+        .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+        .Ok(bwr) => map_native_batch_write_result(bwr, outcome.rejected_count(), cfg.redaction_policy),
+    }
+}
+
+priv fn map_native_batch_write_result(
+    bwr: bdev.store_api.BatchWriteResult,
+    decode_rejected: u64,
+    policy: bdev.redact.RedactionPolicy,
+) -> http.Response {
+    let total_rej = bdev.linkage.saturating_add_u64(bwr.rejected_count, decode_rejected)
+    match bwr.status {
+        .Committed => json_response(
+            200u16,
+            encode_native_ingest_ok_json(
+                "committed",
+                bwr.accepted_count,
+                bwr.duplicate_count,
+                total_rej,
+                bwr.db_generation,
+                bwr.committed_unix_ns,
+            ),
+        ),
+        .DuplicateIdempotent => json_response(
+            200u16,
+            encode_native_ingest_ok_json(
+                "duplicate_idempotent",
+                bwr.accepted_count,
+                bwr.duplicate_count,
+                total_rej,
+                bwr.db_generation,
+                bwr.committed_unix_ns,
+            ),
+        ),
+        .ConflictBatchReuse { reason } => json_error_resp(
+            409u16,
+            "conflict",
+            "batch_reuse_conflict",
+            scrub_diagnostic(reason, policy),
+        ),
+        .RejectedProducerMismatch { .. } => json_error_resp(
+            400u16,
+            "bad_request",
+            "producer_mismatch",
+            "event producer_id does not match batch producer_id",
+        ),
+        .RejectedInvalid { code, reason } => json_error_resp(
+            400u16,
+            "bad_request",
+            code,
+            scrub_diagnostic(reason, policy),
+        ),
+        .Saturated { retry_after_ms } => json_503_resp(
+            retry_after_ms,
+            "collector ingest queue is saturated",
+        ),
+    }
+}
+
+priv fn handle_otlp_ingest(
+    cfg: CollectorRuntimeConfig,
+    store_client: StoreClient,
+    scan: HeaderScan,
+    body: [u8],
+    signal: bdev.otlp.Signal,
+) -> http.Response needs { std.sys.Clock } {
+    let reserve_bytes = if body.len() > 0u64 { body.len() } else { 1u64 }
+    let reserve_events: u64 = 1u64
+    if !store_client.try_reserve_budget(reserve_bytes, reserve_events) {
+        return json_503_resp(
+            bdev.store.DEFAULT_SATURATED_RETRY_AFTER_MS,
+            "collector ingest queue is saturated",
+        )
+    }
+    let still_reserved = true
+    defer {
+        if still_reserved {
+            store_client.release_budget(reserve_bytes, reserve_events)
+        }
+    }
+
+    let ct = match scan.content_type {
+        .Some(v) => v,
+        .None => "",
+    }
+    let opts = build_decode_options(cfg, scan)
+    let outcome = bdev.otlp.decode_otlp_http(signal, ct, scan.content_encoding, body, opts)
+
+    if !outcome.is_ok() && !outcome.is_partial_success() {
+        return decode_error_response(outcome, cfg.redaction_policy)
+    }
+
+    let records = outcome.telemetry_records()
+    let decode_rej = outcome.rejected_count()
+    let partial_msg: Option<str> = if decode_rej > 0u64 {
+        .Some("some OTLP records failed validation and were rejected")
+    } else {
+        .None
+    }
+
+    if records.len() == 0u64 {
+        let gen = store_client.db_generation()
+        return json_response(
+            200u16,
+            encode_otlp_ingest_ok_json(signal, 0u64, 0u64, decode_rej, gen, .None, partial_msg),
+        )
+    }
+
+    let now_ns = bdev.store.current_wall_unix_ns()
+    let req = bdev.store_api.BatchWriteRequest {
+        batch_id: .None,
+        producer_id: .None,
+        sent_unix_ns: now_ns,
+        received_unix_ns: now_ns,
+        dropped_before_batch: .None,
+        records,
+        estimated_bytes: outcome.expanded_bytes,
+    }
+
+    still_reserved = false
+    let res = store_client.ingest_batch(req, reserve_bytes, reserve_events)
+    match res {
+        .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+        .Ok(bwr) => {
+            let total_rej = bdev.linkage.saturating_add_u64(bwr.rejected_count, decode_rej)
+            match bwr.status {
+                .Committed | .DuplicateIdempotent => json_response(
+                    200u16,
+                    encode_otlp_ingest_ok_json(
+                        signal,
+                        bwr.accepted_count,
+                        bwr.duplicate_count,
+                        total_rej,
+                        bwr.db_generation,
+                        bwr.committed_unix_ns,
+                        if total_rej > 0u64 {
+                            .Some("some OTLP records were rejected")
+                        } else {
+                            .None
+                        },
+                    ),
+                ),
+                .Saturated { retry_after_ms } => json_503_resp(
+                    retry_after_ms,
+                    "collector ingest queue is saturated",
+                ),
+                .ConflictBatchReuse { reason } => json_error_resp(
+                    409u16,
+                    "conflict",
+                    "batch_reuse_conflict",
+                    scrub_diagnostic(reason, cfg.redaction_policy),
+                ),
+                .RejectedProducerMismatch { .. } => json_error_resp(
+                    400u16,
+                    "bad_request",
+                    "producer_mismatch",
+                    "producer mismatch",
+                ),
+                .RejectedInvalid { code, reason } => json_error_resp(
+                    400u16,
+                    "bad_request",
+                    code,
+                    scrub_diagnostic(reason, cfg.redaction_policy),
+                ),
+            }
+        },
+    }
+}
+
+priv fn parse_filter_params(
+    raw_query: [u8],
+) -> (bdev.linkage.ProjectFilter, bdev.linkage.ForkFilter, u64, Option<str>) fails { AppError } {
+    let params = parse_query_params(raw_query)?
+    let project_filter = bdev.linkage.ProjectFilter.All
+    let fork_filter = bdev.linkage.ForkFilter.All
+    let limit = bdev.store_api.DEFAULT_PAGE_LIMIT
+    let cursor: Option<str> = .None
+    for (k, v) in move params {
+        if k == "project_id" {
+            if (try bdev.contract.validate_opaque_id(v, "project_id")).is_err() {
+                fail AppError.Usage { message: "invalid project_id query parameter" }
+            }
+            project_filter = .OnlyProject(v)
+        } else if k == "projectless_only" && (v == "1" || v == "true") {
+            project_filter = .ProjectlessOnly
+        } else if k == "fork_id" {
+            if (try bdev.contract.validate_opaque_id(v, "fork_id")).is_err() {
+                fail AppError.Usage { message: "invalid fork_id query parameter" }
+            }
+            fork_filter = .OnlyFork(v)
+        } else if k == "forkless_only" && (v == "1" || v == "true") {
+            fork_filter = .ForklessOnly
+        } else if k == "limit" {
+            limit = parse_u64_strict(v, "limit")?
+        } else if k == "cursor" {
+            if !v.is_empty() {
+                cursor = .Some(v)
+            }
+        }
+    }
+    (project_filter, fork_filter, limit, cursor)
+}
+
+priv fn handle_admin_runs(store_client: StoreClient, raw_query: [u8]) -> http.Response {
+    let (project_filter, fork_filter, limit, cursor) = match (try parse_filter_params(raw_query)) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    match store_client.list_runs_json(limit, cursor, project_filter, fork_filter) {
+        .Ok(js) => json_response(200u16, js),
+        .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+    }
+}
+
+priv fn handle_admin_run_detail(store_client: StoreClient, req: http.Request) -> http.Response {
+    let .Some(raw_run_id) = req.param(0u64) else {
+        return json_error_resp(400u16, "bad_request", "missing_run_id", "missing run_id path parameter")
+    }
+    let run_id = match (try percent_decode_utf8(std.bytes.of_str(raw_run_id).view_of())) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    if (try bdev.contract.validate_opaque_id(run_id, "run_id")).is_err() {
+        return json_error_resp(400u16, "bad_request", "invalid_run_id", "run_id must be a valid opaque identifier")
+    }
+    let (project_filter, fork_filter, _, _) = match (try parse_filter_params(req.query())) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    match store_client.run_view_json(run_id, fork_filter, project_filter) {
+        .Ok(js) => json_response(200u16, js),
+        .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+    }
+}
+
+priv fn parse_events_query(
+    raw_query: [u8],
+) -> (bdev.store_api.QueryScope, bdev.store_api.PageRequest) fails { AppError } {
+    let params = parse_query_params(raw_query)?
+    let scope = bdev.store_api.QueryScope {}
+    let page = bdev.store_api.PageRequest {}
+    for (k, v) in move params {
+        if k == "project_id" {
+            if (try bdev.contract.validate_opaque_id(v, "project_id")).is_err() {
+                fail AppError.Usage { message: "invalid project_id query parameter" }
+            }
+            scope.project_filter = .OnlyProject(v)
+        } else if k == "fork_id" {
+            if (try bdev.contract.validate_opaque_id(v, "fork_id")).is_err() {
+                fail AppError.Usage { message: "invalid fork_id query parameter" }
+            }
+            scope.fork_filter = .OnlyFork(v)
+        } else if k == "run_id" {
+            if (try bdev.contract.validate_opaque_id(v, "run_id")).is_err() {
+                fail AppError.Usage { message: "invalid run_id query parameter" }
+            }
+            scope.run_id = .Some(v)
+        } else if k == "trace_id" {
+            if (try bdev.contract.validate_w3c_trace_id(v, "trace_id")).is_err() {
+                fail AppError.Usage { message: "invalid trace_id query parameter" }
+            }
+            scope.trace_id = .Some(v)
+        } else if k == "record_kind" {
+            let .Some(rk) = parse_record_kind_str(v) else {
+                fail AppError.Usage { message: "invalid record_kind query parameter" }
+            }
+            scope.record_kind_filter = .Some(rk)
+        } else if k == "kind" {
+            let .Some(ek) = bdev.contract.EventKind.from_str(v) else {
+                fail AppError.Usage { message: "invalid kind query parameter" }
+            }
+            scope.kind_filter = .Some(ek)
+        } else if k == "evidence_source" {
+            let .Some(es) = bdev.contract.EvidenceSource.from_str(v) else {
+                fail AppError.Usage { message: "invalid evidence_source query parameter" }
+            }
+            scope.evidence_source_filter = .Some(es)
+        } else if k == "time_min_ns" {
+            scope.time_min_ns = .Some(parse_u64_strict(v, "time_min_ns")?)
+        } else if k == "time_max_ns" {
+            scope.time_max_ns = .Some(parse_u64_strict(v, "time_max_ns")?)
+        } else if k == "limit" {
+            page.limit = parse_u64_strict(v, "limit")?
+        } else if k == "cursor" {
+            if !v.is_empty() {
+                page.cursor = .Some(v)
+            }
+        }
+    }
+    if !scope.has_valid_time_bounds() {
+        fail AppError.Usage { message: "time_min_ns exceeds time_max_ns" }
+    }
+    (scope, page)
+}
+
+priv fn handle_admin_events(store_client: StoreClient, raw_query: [u8]) -> http.Response {
+    let (scope, page) = match (try parse_events_query(raw_query)) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    match store_client.query_events_json(scope, page) {
+        .Ok(js) => json_response(200u16, js),
+        .Err(msg) => json_error_resp(400u16, "bad_request", "query_error", msg),
+    }
+}
+
+priv fn handle_admin_conflicts(
+    store_client: StoreClient,
+    body: [u8],
+) -> http.Response needs { std.sys.Clock } {
+    let input = match (try decode_late_conflict_json(body)) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    let now_ns = bdev.store.current_wall_unix_ns()
+    match store_client.record_conflict_json(input, now_ns) {
+        .Ok(js) => json_response(200u16, js),
+        .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+    }
+}
+
+priv fn handle_admin_delete(
+    store_client: StoreClient,
+    body: [u8],
+) -> http.Response needs { std.sys.Clock } {
+    let input = match (try decode_delete_request_json(body)) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    let now_ns = bdev.store.current_wall_unix_ns()
+    match store_client.delete_scope_json(input, now_ns) {
+        .Ok(js) => json_response(200u16, js),
+        .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+    }
+}
+
+priv fn handle_admin_export(store_client: StoreClient, body: [u8]) -> http.Response {
+    let input = match (try decode_export_request_json(body)) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    match store_client.export_payload(input) {
+        .Ok((ct, payload)) => http.Response {
+            status: 200u16,
+            content_type: ct,
+            headers: "Cache-Control: no-store\r\n",
+            body: .Text(payload),
+        },
+        .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+    }
+}
+
+/// Reactor-thread `http.Exchange` layer enforcing pre-body `Host`/`Origin`/auth/size gates
+/// and answering `/healthz` (and fallback inline requests when `WorkerLane.None`).
+pub layer CollectorExchange(
+    cfg: CollectorRuntimeConfig,
+    store_client: StoreClient,
+    shutdown_trigger: ShutdownTrigger,
+): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_collector_routes(mut b)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        check_collector_head(cfg, req)
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(dispatch_collector_request(cfg, store_client, shutdown_trigger, req))
+    }
+}
+
+/// Shareable worker-pool handler running ingest decoding, redaction, and store commands
+/// off the poll reactor thread so concurrent requests pipeline and group-commit cleanly.
+pub layer CollectorWorker(
+    cfg: CollectorRuntimeConfig,
+    store_client: StoreClient,
+    shutdown_trigger: ShutdownTrigger,
+): http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(dispatch_collector_request(cfg, store_client, shutdown_trigger, req))
+    }
+}
+
+priv fn bind_loopback_server(
+    cfg: ServeConfig,
+) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { AppError } {
+    // Allow slightly more than max_compressed_bytes at transport framing so modest oversized
+    // chunked requests reach the handler and receive structured JSON 413 with `limit_bytes`,
+    // while still killing multi-MB chunked DoS streams fail-closed at the reactor.
+    let reactor_max_body = bdev.linkage.saturating_add_u64(cfg.max_compressed_bytes, 65_536u64)
+    let server_cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: cfg.port,
+        config: http.Config {
+            max_body: reactor_max_body,
+            idle_ms: 30_000u64,
+            write_ms: 30_000u64,
+            linger_ms: 2_000u64,
+        },
+        drain_ms: 3_000u64,
+    }
+    if cfg.host.is_ipv6() {
+        let fd = try {
+            std.sys.Net.listen(
+                std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, cfg.port),
+                std.sys.ListenOptions { backlog: 128i32 },
+            )?
+        } catch {
+            e => fail AppError.Http { message: "failed to bind [::1]:${cfg.port}: $e" }
+        }
+        let prep_res = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            if cfg.port == 0u16 {
+                std.sys.Net.local_port(fd)?
+            } else {
+                cfg.port
+            }
+        }
+        let bound_port = match prep_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail AppError.Http { message: "failed to configure IPv6 loopback listener: $e" }
+            },
+        }
+        return http.BoundServer.from_listener(
+            move fd,
+            http.BoundAddr.Tcp { addr: http.LOOPBACK, port: bound_port },
+            move server_cfg,
+        )
+    }
+
+    try {
+        http.BoundServer.bind(move server_cfg)?
+    } catch {
+        e => fail AppError.Http { message: "failed to bind 127.0.0.1:${cfg.port}: $e" }
+    }
+}
+
+priv fn write_ready_file_atomic(
+    path: str,
+    json_line: str,
+) needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    ensure_parent_dir(path)?
+    let rand_bytes = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        e => fail AppError.Io { message: "failed to generate ready temp suffix: $e" }
+    }
+    let suffix = bdev.otlp.bytes_to_lower_hex(rand_bytes.view_of())
+    let tmp_path = "$path.tmp.$suffix"
+    let content = "$json_line\n"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .ReadWriteCreateNew, 0o600u32)?
+    } catch {
+        e => fail AppError.Io { message: "failed to create ready temp file: $e" }
+    }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            match (try std.sys.Fs.remove(tmp_path)) { .Ok(_) | .Err(_) => () }
+            fail AppError.Io { message: "failed to write ready temp file: $e" }
+        },
+    }
+    match close_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            match (try std.sys.Fs.remove(tmp_path)) { .Ok(_) | .Err(_) => () }
+            fail AppError.Io { message: "failed to close ready temp file: $e" }
+        },
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => {
+            match (try std.sys.Fs.remove(tmp_path)) { .Ok(_) | .Err(_) => () }
+            fail AppError.Io { message: "failed to rename ready file: $e" }
+        }
+    }
+}
+
+priv linear struct StoreActorBoot {
+    priv store: bdev.store.SqliteStore,
+    priv ch: std.sync.Channel<StoreMsg>,
+}
+
+priv fn cleanup_store_handoff(move m: std.sync.Mutex<Option<StoreActorBoot>>) needs { std.sys.Fs } {
+    let rem = std.sync.Mutex.into_inner<Option<StoreActorBoot>>(move m)
+    match move rem {
+        .Some(boot) => {
+            let StoreActorBoot { store: s, ch: c } = move boot
+            std.sync.Channel.close_drain(move c) { move msg => drop_store_msg(move msg) }
+            bdev.store.SqliteStore.close(move s)
+        },
+        .None => (),
+    }
+}
+
+/// Runs the authenticated loopback collector server until graceful shutdown
+/// (`POST /v1/admin/shutdown`, `SIGINT`, or `SIGTERM`).
+pub fn run_serve(
+    cfg: ServeConfig,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { AppError } {
+    cfg.validate()?
+    let tokens = load_or_create_tokens(
+        cfg.data_dir,
+        cfg.producer_token_file,
+        cfg.admin_token_file,
+    )?
+    let (store, policy) = open_collector_store(cfg)?
+    let initial_gen = store.db_generation()
+    let db_path = store.db_path()
+
+    let (bound_server, server_handle) = try {
+        bind_loopback_server(cfg)?
+    } catch {
+        e => {
+            bdev.store.SqliteStore.close(move store)
+            fail e
+        }
+    }
+    defer server_handle.release()
+
+    let bound_port = server_handle.port()
+    let listen_addr = cfg.host.listen_addr(bound_port)
+
+    let rt_cfg = CollectorRuntimeConfig {
+        bound_port,
+        tokens,
+        codec_limits: cfg.codec_limits(),
+        redaction_policy: policy,
+        trusted_project_id: cfg.synthetic_opt_in_project.clone(),
+    }
+
+    let store_ch = std.sync.Channel.new<StoreMsg>(256u64)
+    let store_sink = store_ch.sink()
+    let store_client = StoreClient.new(move store_sink)
+    defer store_client.release()
+
+    let shutdown_trigger = ShutdownTrigger.from_server_handle(server_handle.share())
+    defer shutdown_trigger.release()
+
+    let max_w = http.WorkerPool.max_workers()
+    let worker_count = if max_w == 0u64 {
+        1u64
+    } else if max_w < 4u64 {
+        max_w
+    } else {
+        4u64
+    }
+    let pool = match (try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions {
+            max_in_flight: 128u64,
+            retry_after_secs: .Some(1u64),
+        },
+        workers: worker_count,
+        max_response_bytes: 33_554_432u64,
+    })) {
+        .Ok(p) => p,
+        .Err(e) => {
+            bound_server.close()
+            std.sync.Channel.close_drain(move store_ch) { move m => drop_store_msg(move m) }
+            bdev.store.SqliteStore.close(move store)
+            fail AppError.Http { message: "failed to create HTTP worker pool: $e" }
+        },
+    }
+    defer pool.release()
+
+    let signals = match (try std.sys.Signals.open([.Int, .Term])) {
+        .Ok(s) => s,
+        .Err(e) => {
+            bound_server.close()
+            std.sync.Channel.close_drain(move store_ch) { move m => drop_store_msg(move m) }
+            bdev.store.SqliteStore.close(move store)
+            fail AppError.Io { message: "failed to install signal watcher: $e" }
+        },
+    }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+
+    // Emit ONE structured JSON readiness line now that SqliteStore is hydrated
+    // and the loopback listener is bound (never emits bearer tokens).
+    let ready_json = encode_ready_json(listen_addr, db_path, initial_gen)
+    if cfg.ready_file is .Some(rf) {
+        let rf_res = try write_ready_file_atomic(rf, ready_json)
+        if rf_res is .Err(e) {
+            bound_server.close()
+            std.sync.Channel.close_drain(move store_ch) { move m => drop_store_msg(move m) }
+            bdev.store.SqliteStore.close(move store)
+            fail e
+        }
+    }
+    match (try std.sys.Stdio.write_out("$ready_json\n")) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+
+    let synth_active = cfg.synthetic_opt_in.is_active()
+    let trusted_proj = cfg.synthetic_opt_in_project.clone()
+    let close_store_sink = store_client.share()
+    defer close_store_sink.release()
+
+    let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
+        .Some(StoreActorBoot { store: move store, ch: move store_ch }),
+    )
+    defer cleanup_store_handoff(move store_handoff)
+
+    let serve_err: Option<AppError> = provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        scope {
+            let t_store = fork {
+                let boot_opt = std.sync.Mutex.with<Option<StoreActorBoot>, Option<StoreActorBoot>>(store_handoff) { mut slot =>
+                    std.mem.replace<Option<StoreActorBoot>>(mut slot, .None)
+                }
+                match move boot_opt {
+                    .Some(boot) => {
+                        let StoreActorBoot { store: s, ch: c } = move boot
+                        run_store_actor(move s, move c, trusted_proj.clone(), synth_active)
+                    },
+                    .None => (),
+                }
+            }
+            let t_pool = fork {
+                let w_client = store_client.share()
+                defer w_client.release()
+                let w_trig = shutdown_trigger.share()
+                defer w_trig.release()
+                let w_cfg = rt_cfg.clone_cfg()
+                provide { CollectorWorker(w_cfg, w_client, w_trig) } {
+                    pool.run()
+                }
+            }
+            defer {
+                // Stop HTTP workers first so no new StoreMsg is submitted, then close store channel.
+                pool.close()
+                close_store_client_sink(close_store_sink)
+            }
+
+            let res: Option<AppError> = provide {
+                http.WorkerLane.FromPool(pool),
+                CollectorExchange(rt_cfg, store_client, shutdown_trigger),
+            } {
+                try {
+                    bound_server.run_on_signals(signals)?
+                    Option<AppError>.None
+                } catch {
+                    std.sys.IoError { kind, .. } => Option<AppError>.Some(AppError.Http {
+                        message: "collector server IO error ($kind)",
+                    }),
+                    _ => Option<AppError>.Some(AppError.Http {
+                        message: "collector route table conflict",
+                    }),
+                }
+            }
+            // Drain workers cleanly before closing the store actor channel so no
+            // in-flight worker is cut off mid-commit.
+            pool.close()
+            let _ = std.tasks.Task.join(move t_pool)
+            close_store_client_sink(close_store_sink)
+            let _ = std.tasks.Task.join(move t_store)
+            res
+        }
+    }
+
+    if serve_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn close_store_client_sink(c: StoreClient) {
+    let opt = std.sync.Shared.with_mutex(c.sink) { mut slot =>
+        std.mem.replace<Option<std.sync.Sink<StoreMsg>>>(mut slot, .None)
+    }
+    match move opt {
+        .Some(s) => {
+            std.sync.Sink.close(s)
+            std.sync.Sink.release(move s)
+        },
+        .None => (),
+    }
+}

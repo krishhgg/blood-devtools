@@ -1,0 +1,677 @@
+namespace bdev.app
+
+@derive(Eq, Show)
+pub struct TokenPair {
+    pub producer: str,
+    pub admin: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthRole {
+    Public,
+    ProducerOnly,
+    AdminOnly,
+}
+
+@derive(Eq, Show)
+pub enum AuthOutcome {
+    Allowed,
+    Unauthorized { reason: str },
+    Forbidden { reason: str },
+}
+
+/// Constant-time comparison of an untrusted bearer token against a secret token.
+///
+/// Bounds untrusted input length first and hashes both inputs to fixed 32-byte
+/// SHA-256 digests before invoking `std.crypto.ct_eq`, preventing timing and
+/// length-oracle leaks.
+pub fn constant_time_token_eq(provided: str, expected: str) -> bool {
+    if provided.is_empty() || expected.is_empty() || provided.len() > MAX_BEARER_HEADER_BYTES {
+        return false
+    }
+    let hp = std.crypto.sha256(std.bytes.of_str(provided))
+    let he = std.crypto.sha256(std.bytes.of_str(expected))
+    std.crypto.ct_eq(hp, he)
+}
+
+/// Generates a 32-byte (64 lowercase hex characters) cryptographically random token.
+pub fn generate_random_hex_token() -> str needs { std.sys.Random } fails { AppError } {
+    let raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        e => fail AppError.Io { message: "random token generation failed: $e" }
+    }
+    if raw.len() != 32u64 {
+        fail AppError.Io { message: "short random read while generating bearer token" }
+    }
+    bdev.otlp.bytes_to_lower_hex(raw.view_of())
+}
+
+pub fn validate_token_syntax(token: str) -> bool {
+    let n = token.len()
+    if n < MIN_TOKEN_HEX_LEN || n > MAX_BEARER_HEADER_BYTES {
+        return false
+    }
+    for i in 0..n {
+        let b = token.byte(i)
+        if b <= ' ' || b >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads a bearer token from disk (refusing symlinks and oversized/malformed files).
+pub fn read_token_file(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        e => fail AppError.Io { message: "failed to open token file: $e" }
+    }
+    defer {
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail AppError.Io { message: "failed to stat token file: $e" }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail AppError.Auth { message: "token path must be a regular file" }
+    }
+    if st.len > MAX_TOKEN_FILE_BYTES {
+        fail AppError.Auth { message: "token file exceeds maximum allowed size" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(if st.len > 0u64 { st.len } else { 128u64 })
+    while true {
+        let n = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            e => fail AppError.Io { message: "failed to read token file: $e" }
+        }
+        if n == 0u64 {
+            break
+        }
+        if buf.len() > MAX_TOKEN_FILE_BYTES {
+            fail AppError.Auth { message: "token file exceeds maximum allowed size" }
+        }
+    }
+    let raw_text = try {
+        buf.to_str()?
+    } catch {
+        _ => fail AppError.Auth { message: "token file is not valid UTF-8" }
+    }
+    let trimmed = raw_text.trim()
+    if !validate_token_syntax(trimmed) {
+        fail AppError.Auth { message: "token file does not contain a valid bearer token" }
+    }
+    trimmed
+}
+
+/// Atomically creates a `0o600` token file on disk (refusing to follow existing symlinks).
+pub fn write_token_file_0600(path: str, token: str) needs { std.sys.Fs } fails { AppError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNew, 0o600u32)?
+    } catch {
+        e => fail AppError.Io { message: "failed to create 0600 token file: $e" }
+    }
+    let payload = "$token\n"
+    let write_res = try {
+        std.sys.Fs.write_all(fd, payload)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => fail AppError.Io { message: "failed to write token file: $e" },
+    }
+    match close_res {
+        .Ok(_) => (),
+        .Err(e) => fail AppError.Io { message: "failed to close token file: $e" },
+    }
+}
+
+priv fn ensure_data_dir_exists(data_dir: str) needs { std.sys.Fs } fails { AppError } {
+    let exists = try {
+        std.sys.Fs.exists(data_dir)?
+    } catch {
+        e => fail AppError.Io { message: "failed to inspect data dir: $e" }
+    }
+    if exists {
+        return
+    }
+    if (try std.sys.Fs.create_dir_mode(data_dir, 0o700u32)).is_ok() {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        e => fail AppError.Io { message: "failed to create data dir: $e" }
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { AppError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail AppError.Io { message: "failed to create parent directory: $e" }
+            }
+        }
+    }
+}
+
+/// Loads existing producer/admin token files or creates two distinct 32-byte
+/// cryptographically random hex tokens with `0o600` permissions.
+pub fn load_or_create_tokens(
+    data_dir: str,
+    producer_override: Option<str>,
+    admin_override: Option<str>,
+) -> TokenPair needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    ensure_data_dir_exists(data_dir)?
+    let prod_path = match producer_override {
+        .Some(p) => p.clone(),
+        .None => std.path.join(data_dir, DEFAULT_PRODUCER_TOKEN_FILENAME),
+    }
+    let admin_path = match admin_override {
+        .Some(p) => p.clone(),
+        .None => std.path.join(data_dir, DEFAULT_ADMIN_TOKEN_FILENAME),
+    }
+    if prod_path == admin_path {
+        fail AppError.Config { message: "producer and admin token files must be distinct paths" }
+    }
+
+    ensure_parent_dir(prod_path)?
+    ensure_parent_dir(admin_path)?
+
+    let prod_exists = try {
+        std.sys.Fs.exists(prod_path)?
+    } catch {
+        e => fail AppError.Io { message: "failed to stat producer token path: $e" }
+    }
+    let producer = if prod_exists {
+        read_token_file(prod_path)?
+    } else {
+        let tok = generate_random_hex_token()?
+        write_token_file_0600(prod_path, tok)?
+        tok
+    }
+
+    let admin_exists = try {
+        std.sys.Fs.exists(admin_path)?
+    } catch {
+        e => fail AppError.Io { message: "failed to stat admin token path: $e" }
+    }
+    let admin = if admin_exists {
+        read_token_file(admin_path)?
+    } else {
+        let tok = generate_random_hex_token()?
+        let tries: u64 = 0u64
+        while constant_time_token_eq(tok, producer) && tries < 8u64 {
+            tok = generate_random_hex_token()?
+            tries = tries + 1u64
+        }
+        if constant_time_token_eq(tok, producer) {
+            fail AppError.Io { message: "random generator produced duplicate producer and admin tokens" }
+        }
+        write_token_file_0600(admin_path, tok)?
+        tok
+    }
+
+    if constant_time_token_eq(producer, admin) {
+        fail AppError.Config { message: "producer token and admin token must be distinct" }
+    }
+
+    TokenPair { producer, admin }
+}
+
+/// Complete scan of raw HTTP request headers for strict Host, Origin, Auth,
+/// Content-Type, Content-Encoding, and `x-bdev-*` correlation extraction.
+@derive(Eq, Show)
+pub struct HeaderScan {
+    pub host_count: u64 = 0u64,
+    pub first_host: Option<str> = .None,
+    pub origin_count: u64 = 0u64,
+    pub first_origin: Option<str> = .None,
+    pub auth_count: u64 = 0u64,
+    pub first_auth: Option<str> = .None,
+    pub content_type_count: u64 = 0u64,
+    pub content_type: Option<str> = .None,
+    pub content_encoding_count: u64 = 0u64,
+    pub content_encoding: Option<str> = .None,
+    pub correlation_headers: Vec<bdev.redact.HeaderEntry> = [],
+    pub bad_host_utf8: bool = false,
+    pub bad_origin_utf8: bool = false,
+    pub bad_auth_utf8: bool = false,
+}
+
+priv fn trim_ows_range(raw: [u8], start_in: u64, end_in: u64) -> (u64, u64) {
+    let start: u64 = start_in
+    let end: u64 = end_in
+    while start < end && (raw[start] == ' ' || raw[start] == '\t') {
+        start = start + 1u64
+    }
+    while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t') {
+        end = end - 1u64
+    }
+    (start, end)
+}
+
+pub fn scan_request_headers(req: http.Request) -> HeaderScan {
+    let out = HeaderScan {}
+    let rx: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let len: u64 = req.head.headers.len.to_u64()
+    let end: u64 = bdev.linkage.saturating_add_u64(start, len)
+    if end > rx.len() {
+        return out
+    }
+
+    let pos: u64 = start
+    while pos < end {
+        let line_end: u64 = pos
+        while line_end + 1u64 < end {
+            if rx[line_end] == '\r' && rx[line_end + 1u64] == '\n' {
+                break
+            }
+            line_end = line_end + 1u64
+        }
+        if line_end + 1u64 >= end || rx[line_end] != '\r' || rx[line_end + 1u64] != '\n' {
+            line_end = end
+        }
+        if line_end > pos {
+            let colon: u64 = pos
+            while colon < line_end && rx[colon] != ':' {
+                colon = colon + 1u64
+            }
+            if colon > pos && colon < line_end {
+                let name_res = try std.text.from_utf8_slice(rx[pos..colon])
+                if name_res is .Ok(raw_name) {
+                    let lname = bdev.redact.to_ascii_lower(raw_name)
+                    let (vs, ve) = trim_ows_range(rx, colon + 1u64, line_end)
+                    let val_res = try std.text.from_utf8_slice(rx[vs..ve])
+                    if lname == "host" {
+                        out.host_count = bdev.linkage.saturating_add_u64(out.host_count, 1u64)
+                        match val_res {
+                            .Ok(v) => if out.first_host.is_none() { out.first_host = .Some(v) },
+                            .Err(_) => out.bad_host_utf8 = true,
+                        }
+                    } else if lname == "origin" {
+                        out.origin_count = bdev.linkage.saturating_add_u64(out.origin_count, 1u64)
+                        match val_res {
+                            .Ok(v) => if out.first_origin.is_none() { out.first_origin = .Some(v) },
+                            .Err(_) => out.bad_origin_utf8 = true,
+                        }
+                    } else if lname == "authorization" {
+                        out.auth_count = bdev.linkage.saturating_add_u64(out.auth_count, 1u64)
+                        match val_res {
+                            .Ok(v) => if out.first_auth.is_none() { out.first_auth = .Some(v) },
+                            .Err(_) => out.bad_auth_utf8 = true,
+                        }
+                    } else if lname == "content-type" {
+                        out.content_type_count = bdev.linkage.saturating_add_u64(out.content_type_count, 1u64)
+                        if out.content_type.is_none() {
+                            if val_res is .Ok(v) {
+                                out.content_type = .Some(v)
+                            }
+                        }
+                    } else if lname == "content-encoding" {
+                        out.content_encoding_count = bdev.linkage.saturating_add_u64(out.content_encoding_count, 1u64)
+                        if out.content_encoding.is_none() {
+                            if val_res is .Ok(v) {
+                                out.content_encoding = .Some(v)
+                            }
+                        }
+                    } else if lname.starts_with("x-bdev-") {
+                        if out.correlation_headers.len() < MAX_CORRELATION_HEADERS {
+                            if val_res is .Ok(v) {
+                                out.correlation_headers.push(bdev.redact.HeaderEntry {
+                                    name: lname,
+                                    value: v,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if line_end + 2u64 <= end {
+            pos = line_end + 2u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Validates exact `Host` header (and absolute-form request-target authority if present)
+/// against bound loopback host+port (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`,
+/// case-insensitive host, exact port).
+pub fn validate_host_header(
+    scan: HeaderScan,
+    req_head: http.RequestHead,
+    rx: [u8],
+    bound_port: u16,
+) -> Result<(), str> {
+    if scan.bad_host_utf8 {
+        return .Err("Host header is not valid UTF-8")
+    }
+    if scan.host_count == 0u64 {
+        return .Err("missing Host header")
+    }
+    if scan.host_count > 1u64 {
+        return .Err("duplicate Host header rejected")
+    }
+    let .Some(raw_host) = scan.first_host else {
+        return .Err("missing Host header")
+    }
+    let norm = bdev.redact.to_ascii_lower(raw_host.trim())
+    let p = bound_port.to_u64()
+    let host_ok = norm == "127.0.0.1:$p" || norm == "localhost:$p" || norm == "[::1]:$p"
+    if !host_ok {
+        return .Err("Host header does not match bound loopback address and port")
+    }
+    if req_head.authority.len > 0u32 {
+        let a_start = req_head.authority.off.to_u64()
+        let a_end = bdev.linkage.saturating_add_u64(a_start, req_head.authority.len.to_u64())
+        if a_end > rx.len() {
+            return .Err("invalid request-target authority span")
+        }
+        let auth_raw = match (try std.text.from_utf8_slice(rx[a_start..a_end])) {
+            .Ok(s) => s,
+            .Err(_) => return .Err("request-target authority is not valid UTF-8"),
+        }
+        let norm_auth = bdev.redact.to_ascii_lower(auth_raw.trim())
+        let auth_ok = norm_auth == "127.0.0.1:$p"
+            || norm_auth == "localhost:$p"
+            || norm_auth == "[::1]:$p"
+        if !auth_ok || norm_auth != norm {
+            return .Err("request-target authority does not match Host loopback address and port")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates optional `Origin` header on EVERY request (including `GET /healthz`).
+/// Absent `Origin` is permitted; present `Origin` MUST exactly match one of
+/// `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>`.
+pub fn validate_origin_header(scan: HeaderScan, bound_port: u16) -> Result<(), str> {
+    if scan.bad_origin_utf8 {
+        return .Err("Origin header is not valid UTF-8")
+    }
+    if scan.origin_count == 0u64 {
+        return .Ok(())
+    }
+    if scan.origin_count > 1u64 {
+        return .Err("duplicate Origin header rejected")
+    }
+    let .Some(raw_origin) = scan.first_origin else {
+        return .Err("missing Origin value")
+    }
+    let norm = bdev.redact.to_ascii_lower(raw_origin.trim())
+    let p = bound_port.to_u64()
+    if norm == "http://127.0.0.1:$p"
+        || norm == "http://localhost:$p"
+        || norm == "http://[::1]:$p"
+    {
+        return .Ok(())
+    }
+    .Err("cross-site or mismatched Origin header rejected")
+}
+
+priv fn extract_bearer_from_auth(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n < 8u64 || n > MAX_BEARER_HEADER_BYTES + 16u64 {
+        return .None
+    }
+    let prefix = std.bytes.Bytes.with_capacity(6u64)
+    prefix.push_str_range(trimmed, 0u64, 6u64)
+    if bdev.redact.to_ascii_lower(prefix.into_str_lossy()) != "bearer" {
+        return .None
+    }
+    if trimmed.byte(6u64) != ' ' {
+        return .None
+    }
+    let start: u64 = 7u64
+    while start < n && trimmed.byte(start) == ' ' {
+        start = start + 1u64
+    }
+    if start >= n {
+        return .None
+    }
+    let tok_len = n - start
+    if tok_len > MAX_BEARER_HEADER_BYTES {
+        return .None
+    }
+    for i in start..n {
+        let b = trimmed.byte(i)
+        if b <= ' ' || b >= 127u8 {
+            return .None
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(tok_len)
+    buf.push_str_range(trimmed, start, tok_len)
+    .Some(buf.into_str_lossy())
+}
+
+/// Enforces strict Producer vs Admin bearer token separation using constant-time comparison.
+pub fn authenticate_bearer(
+    scan: HeaderScan,
+    tokens: TokenPair,
+    role: AuthRole,
+) -> AuthOutcome {
+    if role is .Public {
+        return .Allowed
+    }
+    if scan.bad_auth_utf8 || scan.auth_count == 0u64 {
+        return .Unauthorized { reason: "missing Authorization Bearer token" }
+    }
+    if scan.auth_count > 1u64 {
+        return .Unauthorized { reason: "duplicate Authorization header rejected" }
+    }
+    let .Some(auth_val) = scan.first_auth else {
+        return .Unauthorized { reason: "missing Authorization Bearer token" }
+    }
+    let .Some(token) = extract_bearer_from_auth(auth_val) else {
+        return .Unauthorized { reason: "malformed Authorization Bearer header" }
+    }
+
+    // Evaluate both token comparisons unconditionally in constant time.
+    let matches_producer = constant_time_token_eq(token, tokens.producer)
+    let matches_admin = constant_time_token_eq(token, tokens.admin)
+
+    match role {
+        .Public => .Allowed,
+        .ProducerOnly => {
+            if matches_producer {
+                .Allowed
+            } else if matches_admin {
+                .Forbidden { reason: "admin bearer token is not permitted on producer endpoints" }
+            } else {
+                .Unauthorized { reason: "invalid bearer token" }
+            }
+        },
+        .AdminOnly => {
+            if matches_admin {
+                .Allowed
+            } else if matches_producer {
+                .Forbidden { reason: "producer bearer token is not permitted on admin endpoints" }
+            } else {
+                .Unauthorized { reason: "invalid bearer token" }
+            }
+        },
+    }
+}
+
+/// Scrubs error/diagnostic messages through `bdev.redact` at `PreDiagnosticLogging`
+/// so local paths, credentials, and raw payloads never leak in API or CLI errors.
+pub fn scrub_diagnostic(raw: str, policy: bdev.redact.RedactionPolicy) -> str {
+    let eff = policy.for_boundary(.PreDiagnosticLogging)
+    bdev.redact.redact_error_text_at(raw, eff, .PreDiagnosticLogging).text
+}
+
+/// Validated loopback base URL for the CLI HTTP client.
+@derive(Eq, Show)
+pub struct ValidatedLoopbackUrl {
+    pub origin: str,
+    pub host: str,
+    pub port: u16,
+    pub is_https: bool,
+}
+
+pub fn validate_loopback_base_url(raw: str) -> ValidatedLoopbackUrl fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail AppError.Config { message: "--url must not be empty" }
+    }
+    let parsed = try {
+        http.parse_url(trimmed)?
+    } catch {
+        _ => fail AppError.Config { message: "--url is not a valid HTTP(S) URL" }
+    }
+    let norm_host = bdev.redact.to_ascii_lower(parsed.host)
+    let is_loopback = norm_host == "127.0.0.1"
+        || norm_host == "localhost"
+        || norm_host == "[::1]"
+        || norm_host == "::1"
+    if !is_loopback {
+        fail AppError.Config {
+            message: "CLI refuses non-loopback collector URL; only 127.0.0.1, localhost, or [::1] are permitted",
+        }
+    }
+    if parsed.target != "/" {
+        fail AppError.Config {
+            message: "--url must be a collector origin without a path or query string (for example http://127.0.0.1:4318)",
+        }
+    }
+    let is_https = parsed.scheme is http.Scheme.Https
+    let scheme_str = if is_https { "https" } else { "http" }
+    let canonical_host = if norm_host == "::1" { "[::1]" } else { norm_host }
+    let origin = "$scheme_str://$canonical_host:${parsed.port}"
+    ValidatedLoopbackUrl {
+        origin,
+        host: canonical_host,
+        port: parsed.port,
+        is_https,
+    }
+}
+
+/// Parses URL query parameters (`a=1&b=2`) with strict percent-decoding and count cap.
+pub fn parse_query_params(raw: [u8]) -> Vec<(str, str)> fails { AppError } {
+    let out: Vec<(str, str)> = []
+    if raw.len() == 0u64 {
+        return out
+    }
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    while pos < n {
+        if out.len() >= MAX_QUERY_PARAMS {
+            fail AppError.Usage { message: "too many query parameters" }
+        }
+        let seg_end: u64 = pos
+        while seg_end < n && raw[seg_end] != '&' {
+            seg_end = seg_end + 1u64
+        }
+        if seg_end > pos {
+            let eq: u64 = pos
+            while eq < seg_end && raw[eq] != '=' {
+                eq = eq + 1u64
+            }
+            let key = percent_decode_utf8(raw[pos..eq])?
+            let val = if eq < seg_end {
+                percent_decode_utf8(raw[(eq + 1u64)..seg_end])?
+            } else {
+                ""
+            }
+            out.push((key, val))
+        }
+        if seg_end < n {
+            pos = seg_end + 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(10u8 + (b - 'a'))
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(10u8 + (b - 'A'))
+    }
+    .None
+}
+
+pub fn percent_decode_utf8(raw: [u8]) -> str fails { AppError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b == '%' {
+            if i + 2u64 >= n {
+                fail AppError.Usage { message: "truncated percent-encoding in URL" }
+            }
+            let .Some(hi) = hex_nibble(raw[i + 1u64]) else {
+                fail AppError.Usage { message: "invalid hex escape in URL" }
+            }
+            let .Some(lo) = hex_nibble(raw[i + 2u64]) else {
+                fail AppError.Usage { message: "invalid hex escape in URL" }
+            }
+            out.push_byte((hi << 4u8) | lo)
+            i = i + 3u64
+        } else if b == '+' {
+            out.push_byte(' ')
+            i = i + 1u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        _ => fail AppError.Usage { message: "invalid UTF-8 in URL parameter" }
+    }
+}
+
+/// Percent-encodes a single URL path segment or query value safely.
+pub fn percent_encode_component(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let v = bytes.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len() * 3u64)
+    for i in 0..v.len() {
+        let b = v[i]
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(upper_hex_digit((b >> 4u8) & 0x0fu8))
+            out.push_byte(upper_hex_digit(b & 0x0fu8))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn upper_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else {
+        'A' + (nibble - 10u8)
+    }
+}

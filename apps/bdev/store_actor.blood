@@ -1,0 +1,907 @@
+namespace bdev.app
+
+/// Maximum ready ingest batches drained opportunistically into one SQLite
+/// `BEGIN IMMEDIATE ... COMMIT` WAL transaction.
+pub const MAX_GROUP_COMMIT_BATCHES: u64 = 32u64
+
+/// Opens the collector's `SqliteStore` with runtime random SipHash keys,
+/// configured retention/queue bounds, and fail-closed project-scoped opt-in.
+pub fn open_collector_store(
+    cfg: ServeConfig,
+) -> (bdev.store.SqliteStore, bdev.redact.RedactionPolicy) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AppError } {
+    cfg.validate()?
+    let (lo, hi) = try {
+        bdev.store.random_sip_key_words()?
+    } catch {
+        e => fail AppError.Store { message: "failed to generate store SipHash key: $e" }
+    }
+    let store_cfg = cfg.build_store_config(lo, hi)
+    let policy = cfg.build_redaction_policy(lo, hi)
+    let opts = bdev.store.OpenOptions {
+        db_path: cfg.db_path(),
+        config: store_cfg,
+        redaction_policy: policy.clone(),
+        force_copy_compact_on_delete: cfg.force_copy_compact_on_delete,
+        trusted_project_id: cfg.synthetic_opt_in_project.clone(),
+        require_trusted_project_for_synthetic_opt_in: true,
+    }
+    let store = try {
+        bdev.store.SqliteStore.open(opts)?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("failed to open store: $e", policy) }
+    }
+    (move store, policy)
+}
+
+/// Opens an existing store offline from `--data-dir` (fails cleanly if DB does not exist).
+pub fn open_offline_store(
+    data_dir: str,
+) -> (bdev.store.SqliteStore, bdev.redact.RedactionPolicy) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AppError } {
+    let db_path = std.path.join(data_dir, DEFAULT_DB_FILENAME)
+    let exists = try {
+        std.sys.Fs.exists(db_path)?
+    } catch {
+        e => fail AppError.Io { message: "failed to check database file: $e" }
+    }
+    if !exists {
+        fail AppError.NotFound { message: "database not found in --data-dir" }
+    }
+    let base_opts = try {
+        bdev.store.OpenOptions.with_runtime_key(db_path)?
+    } catch {
+        e => fail AppError.Store { message: "failed to initialize offline store options: $e" }
+    }
+    let policy = base_opts.redaction_policy.clone()
+    let opts = bdev.store.OpenOptions {
+        require_trusted_project_for_synthetic_opt_in: true,
+        ..base_opts
+    }
+    let store = try {
+        bdev.store.SqliteStore.open(opts)?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("failed to open offline store: $e", policy) }
+    }
+    (move store, policy)
+}
+
+pub fn store_status_summary(
+    mut store: bdev.store.SqliteStore,
+    synthetic_project: Option<str>,
+    synthetic_active: bool,
+) -> StatusSummary needs { std.sys.Fs } fails { AppError } {
+    let policy = store.redaction_policy()
+    let health = try {
+        store.health_snapshot()?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("status query failed: $e", policy) }
+    }
+    let redaction_mode = if synthetic_active && synthetic_project.is_some() {
+        "synthetic_opt_in"
+    } else {
+        "default_deny"
+    }
+    StatusSummary {
+        health,
+        accepted_batch_count: store.accepted_batch_count(),
+        accepted_batch_bytes: store.accepted_batch_bytes(),
+        duplicate_conflict_count: store.duplicate_conflict_count(),
+        duplicate_conflict_bytes: store.duplicate_conflict_bytes(),
+        redaction_mode,
+        synthetic_opt_in_project: if synthetic_active { synthetic_project.clone() } else { .None },
+    }
+}
+
+priv struct RunAccum {
+    pub run_id: str,
+    pub project_id: Option<str>,
+    pub fork_id: Option<str>,
+    pub record_count: u64,
+    pub first_time_unix_ns: u64,
+    pub last_time_unix_ns: u64,
+    pub traces: Vec<str>,
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Bounded paginated listing of known runs derived from indexed `query_records`.
+pub fn store_list_runs(
+    mut store: bdev.store.SqliteStore,
+    limit_in: u64,
+    cursor: Option<str>,
+    project_filter: bdev.linkage.ProjectFilter,
+    fork_filter: bdev.linkage.ForkFilter,
+) -> RunsPage needs { std.sys.Fs } fails { AppError } {
+    let policy = store.redaction_policy()
+    let limit = if limit_in == 0u64 {
+        bdev.store_api.DEFAULT_PAGE_LIMIT
+    } else if limit_in > bdev.store_api.MAX_PAGE_LIMIT {
+        bdev.store_api.MAX_PAGE_LIMIT
+    } else {
+        limit_in
+    }
+
+    let sip_key = store.config().sip_key()
+    let runs_map: std.SecureMap<str, RunAccum> = std.SecureMap.with_key(sip_key)
+    let scope = bdev.store_api.QueryScope {
+        project_filter: project_filter.clone(),
+        fork_filter: fork_filter.clone(),
+    }
+    let page_cursor: Option<str> = .None
+    let scanned: u64 = 0u64
+    let scan_truncated = false
+
+    while scanned < MAX_RUN_LIST_SCAN_RECORDS {
+        let remaining = MAX_RUN_LIST_SCAN_RECORDS - scanned
+        let batch_lim = if remaining > bdev.store_api.MAX_PAGE_LIMIT {
+            bdev.store_api.MAX_PAGE_LIMIT
+        } else {
+            remaining
+        }
+        let page = try {
+            bdev.store.query_records(
+                mut store,
+                scope,
+                bdev.store_api.PageRequest { limit: batch_lim, cursor: page_cursor.clone() },
+            )?
+        } catch {
+            e => fail AppError.Store { message: scrub_diagnostic("runs scan failed: $e", policy) }
+        }
+
+        for item in page.items {
+            scanned = bdev.linkage.saturating_add_u64(scanned, 1u64)
+            let rec = item.record
+            let .Some(rid) = rec.run_id() else { continue }
+            let ts = rec.time_unix_ns()
+            let pid = rec.project_id()
+            let fid = rec.fork_id()
+            let tid = rec.trace_id()
+            match runs_map.get_cloned(rid) {
+                .Some(existing) => {
+                    let next_first = if ts < existing.first_time_unix_ns { ts } else { existing.first_time_unix_ns }
+                    let next_last = if ts > existing.last_time_unix_ns { ts } else { existing.last_time_unix_ns }
+                    let next_pid = match existing.project_id {
+                        .Some(_) => existing.project_id,
+                        .None => pid,
+                    }
+                    let next_fid = match existing.fork_id {
+                        .Some(_) => existing.fork_id,
+                        .None => fid,
+                    }
+                    let next_traces = existing.traces
+                    if tid is .Some(t) {
+                        if next_traces.len() < 128u64 && !vec_contains_str(next_traces, t) {
+                            next_traces.push(t)
+                        }
+                    }
+                    runs_map.insert(
+                        rid.clone(),
+                        RunAccum {
+                            run_id: existing.run_id,
+                            project_id: next_pid,
+                            fork_id: next_fid,
+                            record_count: bdev.linkage.saturating_add_u64(existing.record_count, 1u64),
+                            first_time_unix_ns: next_first,
+                            last_time_unix_ns: next_last,
+                            traces: next_traces,
+                        },
+                    )
+                },
+                .None => {
+                    let traces: Vec<str> = []
+                    if tid is .Some(t) {
+                        traces.push(t)
+                    }
+                    runs_map.insert(
+                        rid.clone(),
+                        RunAccum {
+                            run_id: rid.clone(),
+                            project_id: pid,
+                            fork_id: fid,
+                            record_count: 1u64,
+                            first_time_unix_ns: ts,
+                            last_time_unix_ns: ts,
+                            traces,
+                        },
+                    )
+                },
+            }
+        }
+
+        if !page.truncated_by_limit || page.next_cursor.is_none() {
+            break
+        }
+        if scanned >= MAX_RUN_LIST_SCAN_RECORDS {
+            scan_truncated = true
+            break
+        }
+        page_cursor = page.next_cursor
+    }
+
+    let all_runs: Vec<RunSummary> = []
+    let keys = runs_map.keys_view()
+    for k in keys {
+        if runs_map.get_cloned(k) is .Some(acc) {
+            all_runs.push(RunSummary {
+                run_id: acc.run_id,
+                project_id: acc.project_id,
+                fork_id: acc.fork_id,
+                record_count: acc.record_count,
+                first_time_unix_ns: acc.first_time_unix_ns,
+                last_time_unix_ns: acc.last_time_unix_ns,
+                trace_count: acc.traces.len(),
+            })
+        }
+    }
+
+    // Sort deterministically by run_id ascending so cursor pagination is stable.
+    all_runs.sort_by { (a: RunSummary, b: RunSummary) -> Ordering =>
+        std.text.cmp(a.run_id, b.run_id)
+    }
+
+    let filtered: Vec<RunSummary> = []
+    for r in all_runs {
+        if cursor is .Some(cur) {
+            if !(std.text.cmp(r.run_id, cur) is .Greater) {
+                continue
+            }
+        }
+        filtered.push(r.clone())
+    }
+
+    let has_more_runs = filtered.len() > limit
+    let take_n = if has_more_runs { limit } else { filtered.len() }
+    let page_runs: Vec<RunSummary> = []
+    for i in 0..take_n {
+        page_runs.push(filtered[i].clone())
+    }
+    let next_cursor: Option<str> = if has_more_runs && take_n > 0u64 {
+        .Some(page_runs[take_n - 1u64].run_id.clone())
+    } else {
+        .None
+    }
+
+    RunsPage {
+        runs: page_runs,
+        next_cursor,
+        db_generation: store.db_generation(),
+        loss_ledger: store.loss_ledger(),
+        truncated_by_limit: has_more_runs || scan_truncated,
+        scanned_records: scanned,
+    }
+}
+
+pub fn store_run_view_json(
+    mut store: bdev.store.SqliteStore,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+) -> str needs { std.sys.Fs } fails { AppError } {
+    let policy = store.redaction_policy()
+    let detailed = try {
+        bdev.store.query_run_view_detailed(mut store, run_id, fork_filter, project_filter)?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("run view query failed: $e", policy) }
+    }
+    let ledger = store.loss_ledger()
+    encode_run_view_json(detailed, ledger)
+}
+
+pub fn store_query_events_json(
+    mut store: bdev.store.SqliteStore,
+    scope: bdev.store_api.QueryScope,
+    page: bdev.store_api.PageRequest,
+) -> str needs { std.sys.Fs } fails { AppError } {
+    let policy = store.redaction_policy()
+    let res = try {
+        bdev.store.query_records(mut store, scope, page)?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("events query failed: $e", policy) }
+    }
+    encode_events_page_json(res)
+}
+
+pub fn store_export_payload(
+    mut store: bdev.store.SqliteStore,
+    input: ExportInput,
+) -> (str, str) needs { std.sys.Fs } fails { AppError } {
+    let policy = store.redaction_policy()
+    let exp = try {
+        bdev.store.export_sanitized_json(
+            mut store,
+            bdev.store_api.ExportRequest {
+                scope: input.scope.clone(),
+                format: input.format,
+                max_records: input.max_records,
+                include_loss_ledger: input.include_loss_ledger,
+            },
+        )?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("export failed: $e", policy) }
+    }
+    let ct = match input.format {
+        .EvidenceBundleJson => "application/json",
+        .JsonLines => "application/x-ndjson",
+    }
+    (ct, exp.payload)
+}
+
+/// Runs bounded post-write retention caps and proactive WAL truncation.
+pub fn store_maintenance_after_write(
+    mut store: bdev.store.SqliteStore,
+    now_ns: u64,
+    mut writes_since_ckpt: u64,
+) needs { std.sys.Fs } {
+    let cfg = store.config()
+    if store.live_bytes() > cfg.max_live_bytes {
+        match (try bdev.store.enforce_size_cap(mut store, now_ns)) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    if cfg.max_age_ns > 0u64 {
+        match (try bdev.store.enforce_age_cap(mut store, now_ns)) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    match (try bdev.store.expire_tombstones(mut store, now_ns)) {
+        .Ok(_) | .Err(_) => (),
+    }
+
+    writes_since_ckpt = bdev.linkage.saturating_add_u64(writes_since_ckpt, 1u64)
+    let wal_frames = bdev.store.measure_wal_frames_on_disk(store.db_path(), 4096u64)
+    if wal_frames >= cfg.wal_checkpoint_frames || writes_since_ckpt >= 32u64 {
+        if wal_frames > 0u64 {
+            match (try bdev.store.checkpoint_wal_truncate(mut store)) {
+                .Ok(_) | .Err(_) => (),
+            }
+        }
+        writes_since_ckpt = 0u64
+    }
+}
+
+// --- Single-writer StoreActor & Shareable StoreClient ---
+
+pub enum StoreReply {
+    Budget(bool),
+    Ack,
+    Ingest(Result<bdev.store_api.BatchWriteResult, str>),
+    Json(Result<str, str>),
+    Export(Result<(str, str), str>),
+    Generation(u64),
+}
+
+pub linear struct IngestJob {
+    pub req: bdev.store_api.BatchWriteRequest,
+    pub pre_reserved_bytes: u64,
+    pub pre_reserved_events: u64,
+    pub reply: std.sync.Sink<StoreReply>,
+}
+
+pub linear enum StoreMsg {
+    ReserveBudget {
+        bytes: u64,
+        events: u64,
+        reply: std.sync.Sink<StoreReply>,
+    },
+    ReleaseBudget {
+        bytes: u64,
+        events: u64,
+    },
+    Ingest(IngestJob),
+    Status {
+        reply: std.sync.Sink<StoreReply>,
+    },
+    ListRuns {
+        limit: u64,
+        cursor: Option<str>,
+        project_filter: bdev.linkage.ProjectFilter,
+        fork_filter: bdev.linkage.ForkFilter,
+        reply: std.sync.Sink<StoreReply>,
+    },
+    RunView {
+        run_id: str,
+        fork_filter: bdev.linkage.ForkFilter,
+        project_filter: bdev.linkage.ProjectFilter,
+        reply: std.sync.Sink<StoreReply>,
+    },
+    QueryEvents {
+        scope: bdev.store_api.QueryScope,
+        page: bdev.store_api.PageRequest,
+        reply: std.sync.Sink<StoreReply>,
+    },
+    RecordConflict {
+        input: LateConflictInput,
+        now_ns: u64,
+        reply: std.sync.Sink<StoreReply>,
+    },
+    DeleteScope {
+        input: DeleteInput,
+        now_ns: u64,
+        reply: std.sync.Sink<StoreReply>,
+    },
+    Export {
+        input: ExportInput,
+        reply: std.sync.Sink<StoreReply>,
+    },
+    DbGeneration {
+        reply: std.sync.Sink<StoreReply>,
+    },
+}
+
+priv fn send_reply(move sink: std.sync.Sink<StoreReply>, move resp: StoreReply) {
+    let _ = sink.send(move resp)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn drop_store_msg(move msg: StoreMsg) {
+    match move msg {
+        .ReserveBudget { reply, .. } => send_reply(move reply, .Budget(false)),
+        .ReleaseBudget { .. } => (),
+        .Ingest(job) => {
+            let IngestJob { reply, .. } = move job
+            send_reply(move reply, .Ingest(.Err("collector store is shutting down")))
+        },
+        .Status { reply } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
+        .ListRuns { reply, .. } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
+        .RunView { reply, .. } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
+        .QueryEvents { reply, .. } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
+        .RecordConflict { reply, .. } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
+        .DeleteScope { reply, .. } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
+        .Export { reply, .. } => send_reply(move reply, .Export(.Err("collector store is shutting down"))),
+        .DbGeneration { reply } => send_reply(move reply, .Generation(0u64)),
+    }
+}
+
+/// Shareable handle for worker threads to communicate with the single-writer `StoreActor`.
+pub struct StoreClient {
+    priv sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>>,
+}
+
+pub fn StoreClient.new(move sink: std.sync.Sink<StoreMsg>) -> StoreClient {
+    StoreClient {
+        sink: std.sync.Shared.new_mutex<Option<std.sync.Sink<StoreMsg>>>(.Some(move sink)),
+    }
+}
+
+pub fn StoreClient.share(c: StoreClient) -> StoreClient {
+    StoreClient {
+        sink: std.sync.Shared.share<std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>>(c.sink),
+    }
+}
+
+pub fn StoreClient.release(move c: StoreClient) {
+    let StoreClient { sink } = move c
+    std.sync.Shared.release_with<std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>>(
+        move sink,
+        |move m: std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>| {
+            let opt = std.sync.Mutex.into_inner<Option<std.sync.Sink<StoreMsg>>>(move m)
+            match move opt {
+                .Some(s) => std.sync.Sink.release(move s),
+                .None => (),
+            }
+        },
+    )
+}
+
+priv fn StoreClient.send_msg(c: StoreClient, move msg: StoreMsg) -> bool {
+    let cloned_sink: Option<std.sync.Sink<StoreMsg>> = std.sync.Shared.with_mutex(c.sink) { slot =>
+        match slot {
+            .Some(s) => .Some(std.sync.Sink.share(s)),
+            .None => .None,
+        }
+    }
+    let .Some(s) = move cloned_sink else {
+        drop_store_msg(move msg)
+        return false
+    }
+    defer std.sync.Sink.release(move s)
+    match s.send(move msg) {
+        .Ok(_) => true,
+        .Err(err) => {
+            match move err {
+                .Full { item } | .Closed { item } => drop_store_msg(move item),
+            }
+            false
+        },
+    }
+}
+
+pub fn StoreClient.try_reserve_budget(c: StoreClient, bytes: u64, events: u64) -> bool {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.ReserveBudget { bytes, events, reply: move reply }) {
+        return false
+    }
+    match (try ch.recv()) {
+        .Ok(.Budget(ok)) => ok,
+        _ => false,
+    }
+}
+
+pub fn StoreClient.release_budget(c: StoreClient, bytes: u64, events: u64) {
+    let _ = c.send_msg(.ReleaseBudget { bytes, events })
+}
+
+pub fn StoreClient.ingest_batch(
+    c: StoreClient,
+    req: bdev.store_api.BatchWriteRequest,
+    pre_reserved_bytes: u64,
+    pre_reserved_events: u64,
+) -> Result<bdev.store_api.BatchWriteResult, str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    let job = IngestJob {
+        req: req.clone(),
+        pre_reserved_bytes,
+        pre_reserved_events,
+        reply: move reply,
+    }
+    if !c.send_msg(.Ingest(move job)) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Ingest(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.status_json(c: StoreClient) -> Result<str, str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.Status { reply: move reply }) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Json(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.list_runs_json(
+    c: StoreClient,
+    limit: u64,
+    cursor: Option<str>,
+    project_filter: bdev.linkage.ProjectFilter,
+    fork_filter: bdev.linkage.ForkFilter,
+) -> Result<str, str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.ListRuns {
+        limit,
+        cursor: cursor.clone(),
+        project_filter: project_filter.clone(),
+        fork_filter: fork_filter.clone(),
+        reply: move reply,
+    }) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Json(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.run_view_json(
+    c: StoreClient,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+) -> Result<str, str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.RunView {
+        run_id: run_id.clone(),
+        fork_filter: fork_filter.clone(),
+        project_filter: project_filter.clone(),
+        reply: move reply,
+    }) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Json(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.query_events_json(
+    c: StoreClient,
+    scope: bdev.store_api.QueryScope,
+    page: bdev.store_api.PageRequest,
+) -> Result<str, str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.QueryEvents { scope: scope.clone(), page: page.clone(), reply: move reply }) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Json(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.record_conflict_json(
+    c: StoreClient,
+    input: LateConflictInput,
+    now_ns: u64,
+) -> Result<str, str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.RecordConflict { input: input.clone(), now_ns, reply: move reply }) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Json(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.delete_scope_json(
+    c: StoreClient,
+    input: DeleteInput,
+    now_ns: u64,
+) -> Result<str, str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.DeleteScope { input: input.clone(), now_ns, reply: move reply }) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Json(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.export_payload(
+    c: StoreClient,
+    input: ExportInput,
+) -> Result<(str, str), str> {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.Export { input: input.clone(), reply: move reply }) {
+        return .Err("collector store is shutting down")
+    }
+    match (try ch.recv()) {
+        .Ok(.Export(r)) => r,
+        _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.db_generation(c: StoreClient) -> u64 {
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.DbGeneration { reply: move reply }) {
+        return 0u64
+    }
+    match (try ch.recv()) {
+        .Ok(.Generation(g)) => g,
+        _ => 0u64,
+    }
+}
+
+priv fn execute_ingest_group(
+    mut store: bdev.store.SqliteStore,
+    move jobs: Vec<IngestJob>,
+    trusted_project: Option<str>,
+    mut writes_since_ckpt: u64,
+) needs { std.sys.Clock, std.sys.Fs } {
+    let reqs: Vec<bdev.store_api.BatchWriteRequest> = []
+    let replies = Vec.new_linear<std.sync.Sink<StoreReply>>()
+    for job in move jobs {
+        let IngestJob { req, pre_reserved_bytes, pre_reserved_events, reply } = move job
+        store.release_queue_budget(pre_reserved_bytes, pre_reserved_events)
+        reqs.push(move req)
+        replies.push_linear(move reply)
+    }
+
+    let policy = store.redaction_policy()
+    let write_res = try bdev.store.write_batches_group_for_trusted_project(
+        mut store,
+        reqs,
+        trusted_project,
+    )
+    match move write_res {
+        .Ok(group) => {
+            let now_ns = bdev.store.current_wall_unix_ns()
+            store_maintenance_after_write(mut store, now_ns, mut writes_since_ckpt)
+            let count = replies.len()
+            let i: u64 = 0u64
+            for sink in move replies {
+                if i < group.results.len() {
+                    send_reply(move sink, .Ingest(.Ok(group.results[i].clone())))
+                } else {
+                    send_reply(move sink, .Ingest(.Err("missing batch write outcome")))
+                }
+                i = i + 1u64
+            }
+            let _ = count
+        },
+        .Err(e) => {
+            let scrubbed = scrub_diagnostic("store write failed: $e", policy)
+            for sink in move replies {
+                send_reply(move sink, .Ingest(.Err(scrubbed.clone())))
+            }
+        },
+    }
+}
+
+priv fn execute_single_store_msg(
+    mut store: bdev.store.SqliteStore,
+    move msg: StoreMsg,
+    trusted_project: Option<str>,
+    synthetic_active: bool,
+    mut writes_since_ckpt: u64,
+) needs { std.sys.Clock, std.sys.Fs } {
+    let policy = store.redaction_policy()
+    match move msg {
+        .ReserveBudget { bytes, events, reply } => {
+            let ok = store.try_reserve_queue_budget(bytes, events)
+            send_reply(move reply, .Budget(ok))
+        },
+        .ReleaseBudget { bytes, events } => {
+            store.release_queue_budget(bytes, events)
+        },
+        .Ingest(job) => {
+            let jobs = Vec.new_linear<IngestJob>()
+            jobs.push_linear(move job)
+            execute_ingest_group(mut store, move jobs, trusted_project, mut writes_since_ckpt)
+        },
+        .Status { reply } => {
+            let res = try store_status_summary(mut store, trusted_project, synthetic_active)
+            match res {
+                .Ok(st) => send_reply(move reply, .Json(.Ok(encode_status_json(st)))),
+                .Err(e) => send_reply(move reply, .Json(.Err(e.message()))),
+            }
+        },
+        .ListRuns { limit, cursor, project_filter, fork_filter, reply } => {
+            let res = try store_list_runs(mut store, limit, cursor, project_filter, fork_filter)
+            match res {
+                .Ok(pg) => send_reply(move reply, .Json(.Ok(encode_runs_page_json(pg)))),
+                .Err(e) => send_reply(move reply, .Json(.Err(e.message()))),
+            }
+        },
+        .RunView { run_id, fork_filter, project_filter, reply } => {
+            let res = try store_run_view_json(mut store, run_id, fork_filter, project_filter)
+            match res {
+                .Ok(js) => send_reply(move reply, .Json(.Ok(js))),
+                .Err(e) => send_reply(move reply, .Json(.Err(e.message()))),
+            }
+        },
+        .QueryEvents { scope, page, reply } => {
+            let res = try store_query_events_json(mut store, scope, page)
+            match res {
+                .Ok(js) => send_reply(move reply, .Json(.Ok(js))),
+                .Err(e) => send_reply(move reply, .Json(.Err(e.message()))),
+            }
+        },
+        .RecordConflict { input, now_ns, reply } => {
+            let claim_count = input.claims.len()
+            let res = try bdev.store.record_late_carrier_conflict(
+                mut store,
+                input.event_id,
+                input.field,
+                input.claims,
+                now_ns,
+            )
+            match res {
+                .Ok(_) => {
+                    let js = encode_conflict_recorded_json(
+                        input.event_id,
+                        input.field,
+                        claim_count,
+                        store.db_generation(),
+                    )
+                    send_reply(move reply, .Json(.Ok(js)))
+                },
+                .Err(e) => send_reply(move reply, .Json(.Err(scrub_diagnostic("conflict record failed: $e", policy)))),
+            }
+        },
+        .DeleteScope { input, now_ns, reply } => {
+            let res = try bdev.store.delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: input.scope,
+                    requested_unix_ns: now_ns,
+                    force_unpin: input.force_unpin,
+                    compact_storage: input.compact_storage,
+                },
+            )
+            match res {
+                .Ok(out) => send_reply(move reply, .Json(.Ok(encode_delete_outcome_json(out)))),
+                .Err(e) => send_reply(move reply, .Json(.Err(scrub_diagnostic("delete failed: $e", policy)))),
+            }
+        },
+        .Export { input, reply } => {
+            let res = try store_export_payload(mut store, input)
+            match res {
+                .Ok(pair) => send_reply(move reply, .Export(.Ok(pair))),
+                .Err(e) => send_reply(move reply, .Export(.Err(e.message()))),
+            }
+        },
+        .DbGeneration { reply } => {
+            send_reply(move reply, .Generation(store.db_generation()))
+        },
+    }
+}
+
+/// Runs the single-writer store actor loop until `ch` is closed and drained,
+/// opportunistically grouping concurrent ready `Ingest` batches into a single
+/// immediate SQLite WAL transaction, then checkpoints/truncates WAL and closes
+/// `SqliteStore` cleanly.
+pub fn run_store_actor(
+    move store: bdev.store.SqliteStore,
+    move ch: std.sync.Channel<StoreMsg>,
+    trusted_project: Option<str>,
+    synthetic_active: bool,
+) needs { std.sys.Clock, std.sys.Fs } {
+    let writes_since_ckpt: u64 = 0u64
+    while true {
+        let first = match (try ch.recv()) {
+            .Ok(m) => m,
+            .Err(_) => break,
+        }
+        match move first {
+            .Ingest(first_job) => {
+                let batch_jobs = Vec.new_linear<IngestJob>()
+                batch_jobs.push_linear(move first_job)
+                let deferred = Vec.new_linear<StoreMsg>()
+                while batch_jobs.len() < MAX_GROUP_COMMIT_BATCHES {
+                    let try_res = ch.try_recv()
+                    match move try_res {
+                        .Ok(next_msg) => match move next_msg {
+                            .Ingest(next_job) => batch_jobs.push_linear(move next_job),
+                            other => {
+                                deferred.push_linear(move other)
+                                break
+                            },
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                execute_ingest_group(mut store, move batch_jobs, trusted_project, mut writes_since_ckpt)
+                for d in move deferred {
+                    execute_single_store_msg(
+                        mut store,
+                        move d,
+                        trusted_project,
+                        synthetic_active,
+                        mut writes_since_ckpt,
+                    )
+                }
+            },
+            other => {
+                execute_single_store_msg(
+                    mut store,
+                    move other,
+                    trusted_project,
+                    synthetic_active,
+                    mut writes_since_ckpt,
+                )
+            },
+        }
+    }
+
+    // Drain any residual messages if closed concurrently, then checkpoint WAL and close cleanly.
+    std.sync.Channel.close_drain(move ch) { move m =>
+        drop_store_msg(move m)
+    }
+    match (try bdev.store.checkpoint_wal_truncate(mut store)) {
+        .Ok(_) | .Err(_) => (),
+    }
+    bdev.store.SqliteStore.close(move store)
+}
