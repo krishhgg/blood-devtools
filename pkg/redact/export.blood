@@ -1,0 +1,316 @@
+namespace bdev.redact
+
+@derive(Eq, Show)
+pub struct SanitizedEvent {
+    pub event: bdev.contract.ValidatedEvent,
+    pub report: RedactionReport,
+}
+
+/// Export boundary scrubber for JSON payloads and evidence bundles.
+///
+/// Unconditionally enforces strict default-deny redaction (ignoring any
+/// `synthetic_opt_in` flags on `policy`) and scrubs local filesystem paths
+/// (`/Users/<name>/...`, `/home/<name>/...`, `C:\Users\<name>\...`) into
+/// `<local-path>/...`.
+pub fn sanitize_for_export(raw_json: str, policy: RedactionPolicy) -> RedactedJson {
+    redact_json_payload_at(raw_json, policy, .PreExport)
+}
+
+/// Export boundary scrubber for plain text, logs, and stack traces.
+pub fn sanitize_text_for_export(raw_text: str, policy: RedactionPolicy) -> RedactedText {
+    redact_error_text_at(raw_text, policy, .PreExport)
+}
+
+/// Sanitizes a typed `bdev.contract.ValidatedEvent` unconditionally for export.
+pub fn sanitize_event_for_export(
+    event: bdev.contract.ValidatedEvent,
+    policy: RedactionPolicy,
+) -> SanitizedEvent {
+    sanitize_event_at(event, policy, .PreExport)
+}
+
+/// Sanitizes a typed `bdev.contract.ValidatedEvent` at a specified boundary.
+pub fn sanitize_event_at(
+    event: bdev.contract.ValidatedEvent,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> SanitizedEvent {
+    let eff = policy.for_boundary(boundary)
+    let report = RedactionReport.new(0u64)
+
+    let clean_trace = bdev.contract.TraceContext {
+        trace_id: event.trace.trace_id.clone(),
+        span_id: event.trace.span_id.clone(),
+        parent_span_id: event.trace.parent_span_id.clone(),
+        trace_flags: event.trace.trace_flags.clone(),
+        tracestate: sanitize_opt_text(
+            event.trace.tracestate,
+            "trace.tracestate",
+            eff,
+            boundary,
+            mut report,
+        ),
+    }
+
+    let clean_links: Vec<bdev.contract.EventLink> = []
+    for link in event.links {
+        clean_links.push(bdev.contract.EventLink {
+            kind: link.kind,
+            trace_id: link.trace_id.clone(),
+            span_id: link.span_id.clone(),
+            run_id: link.run_id.clone(),
+            request_id: link.request_id.clone(),
+            event_id: link.event_id.clone(),
+            job_id: link.job_id.clone(),
+            checkpoint_id: link.checkpoint_id.clone(),
+            fork_id: link.fork_id.clone(),
+            label: sanitize_opt_text(link.label, "links.label", eff, boundary, mut report),
+        })
+    }
+
+    let clean_payload = sanitize_event_payload(event.payload, eff, boundary, mut report)
+
+    let clean_completeness = if report.truncated {
+        bdev.contract.Completeness.Truncated
+    } else {
+        event.completeness
+    }
+
+    let clean_event = bdev.contract.ValidatedEvent {
+        contract_id: event.contract_id.clone(),
+        schema_version: event.schema_version.clone(),
+        event_id: event.event_id.clone(),
+        producer_id: event.producer_id.clone(),
+        producer_seq: event.producer_seq,
+        kind: event.kind,
+        evidence_source: event.evidence_source,
+        completeness: clean_completeness,
+        durability: event.durability,
+        time_unix_ns: event.time_unix_ns,
+        end_unix_ns: event.end_unix_ns,
+        duration_ns: event.duration_ns,
+        mono_ns: event.mono_ns,
+        trace: clean_trace,
+        ids: event.ids.clone(),
+        replay: event.replay.clone(),
+        links: move clean_links,
+        carrier_conflicts: event.carrier_conflicts.clone(),
+        payload: clean_payload,
+    }
+
+    SanitizedEvent {
+        event: clean_event,
+        report,
+    }
+}
+
+priv fn sanitize_event_payload(
+    payload: bdev.contract.EventPayload,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> bdev.contract.EventPayload {
+    match payload {
+        .HttpRequest(h) => {
+            let red_u = redact_url_at(h.route, policy, boundary)
+            report.merge(red_u.report)
+            let clean_host = sanitize_opt_text(
+                h.target_host,
+                "payload.target_host",
+                policy,
+                boundary,
+                mut report,
+            )
+            let body_omitted = if policy.allows_category(.HttpBody) {
+                h.body_omitted
+            } else {
+                true
+            }
+            let synth_flag: Option<bool> = if policy.allows_category(.HttpBody) {
+                h.synthetic_payload_allowed
+            } else {
+                .Some(false)
+            }
+            .HttpRequest(bdev.contract.HttpRequestPayload {
+                method: h.method,
+                route: red_u.route,
+                status_code: h.status_code,
+                body_omitted,
+                target_host: clean_host,
+                redacted_header_names: h.redacted_header_names.clone(),
+                synthetic_payload_allowed: synth_flag,
+            })
+        },
+        .DbQuery(q) => {
+            let red_sql = redact_sql_literal(q.statement_fingerprint)
+            report.merge(red_sql.report)
+            let clean_fp = sanitize_text_field(
+                red_sql.text,
+                "payload.statement_fingerprint",
+                policy,
+                boundary,
+                mut report,
+            )
+            let params_omitted = if policy.allows_category(.SqlParams) {
+                q.params_omitted
+            } else {
+                true
+            }
+            .DbQuery(bdev.contract.DbQueryPayload {
+                engine: q.engine,
+                operation: q.operation,
+                statement_fingerprint: clean_fp,
+                params_omitted,
+                table: q.table.clone(),
+                row_count: q.row_count,
+            })
+        },
+        .DbChange(c) => .DbChange(bdev.contract.DbChangePayload {
+            engine: c.engine,
+            table: c.table.clone(),
+            operation: c.operation,
+            primary_key_digest: c.primary_key_digest.clone(),
+            values_omitted: if policy.allows_category(.RowValues) { c.values_omitted } else { true },
+            changed_columns: c.changed_columns.clone(),
+            row_count: c.row_count,
+        }),
+        .DbSnapshotDiff(d) => .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
+            engine: d.engine,
+            before_ref: d.before_ref.clone(),
+            after_ref: d.after_ref.clone(),
+            table: d.table.clone(),
+            rows_added: d.rows_added,
+            rows_updated: d.rows_updated,
+            rows_deleted: d.rows_deleted,
+            values_omitted: if policy.allows_category(.RowValues) { d.values_omitted } else { true },
+        }),
+        .RedisCommand(r) => {
+            let clean_kp = sanitize_opt_text(
+                r.key_pattern,
+                "payload.key_pattern",
+                policy,
+                boundary,
+                mut report,
+            )
+            .RedisCommand(bdev.contract.RedisCommandPayload {
+                command: r.command.clone(),
+                value_omitted: if policy.allows_category(.RedisValue) { r.value_omitted } else { true },
+                key_pattern: clean_kp,
+                db_index: r.db_index,
+                hit: r.hit,
+                pipeline_length: r.pipeline_length,
+            })
+        },
+        .JobExecution(j) => .JobExecution(j.clone()),
+        .AiCall(a) => .AiCall(bdev.contract.AiCallPayload {
+            provider: a.provider.clone(),
+            model: a.model.clone(),
+            price_source: a.price_source,
+            prompt_omitted: if policy.allows_category(.AiContent) { a.prompt_omitted } else { true },
+            output_omitted: if policy.allows_category(.AiContent) { a.output_omitted } else { true },
+            input_tokens: a.input_tokens,
+            output_tokens: a.output_tokens,
+            cached_tokens: a.cached_tokens,
+            cost_nano_usd: a.cost_nano_usd,
+        }),
+        .ErrorException(e) => {
+            let clean_msg = sanitize_opt_text(
+                e.message_redacted,
+                "payload.message_redacted",
+                policy,
+                boundary,
+                mut report,
+            )
+            let clean_frame = sanitize_opt_text(
+                e.top_frame,
+                "payload.top_frame",
+                policy,
+                boundary,
+                mut report,
+            )
+            .ErrorException(bdev.contract.ErrorExceptionPayload {
+                error_type: e.error_type.clone(),
+                fingerprint: e.fingerprint.clone(),
+                handled: e.handled,
+                message_redacted: clean_msg,
+                top_frame: clean_frame,
+            })
+        },
+        .ProfilerSpan(p) => .ProfilerSpan(bdev.contract.ProfilerSpanPayload {
+            name: sanitize_text_field(p.name, "payload.name", policy, boundary, mut report),
+            category: p.category.clone(),
+            self_time_ns: p.self_time_ns,
+            alloc_bytes: p.alloc_bytes,
+        }),
+        .CheckInvariant(ci) => .CheckInvariant(bdev.contract.CheckInvariantPayload {
+            check_name: ci.check_name.clone(),
+            target_key: sanitize_text_field(
+                ci.target_key,
+                "payload.target_key",
+                policy,
+                boundary,
+                mut report,
+            ),
+            outcome: ci.outcome,
+            before_observed: ci.before_observed,
+            after_observed: ci.after_observed,
+            before_digest: ci.before_digest.clone(),
+            after_digest: ci.after_digest.clone(),
+            reason: sanitize_opt_text(
+                ci.reason,
+                "payload.reason",
+                policy,
+                boundary,
+                mut report,
+            ),
+        }),
+        .ReplayExecution(re) => {
+            let clean_route: Option<str> = if re.target_route is .Some(rt) {
+                let ru = redact_url_at(rt, policy, boundary)
+                report.merge(ru.report)
+                .Some(ru.route)
+            } else {
+                .None
+            }
+            .ReplayExecution(bdev.contract.ReplayExecutionPayload {
+                replay_mode: re.replay_mode,
+                status: re.status,
+                auth_token_class: re.auth_token_class.clone(),
+                synthetic_session_used: re.synthetic_session_used,
+                target_route: clean_route,
+                http_status_code: re.http_status_code,
+            })
+        },
+    }
+}
+
+priv fn sanitize_text_field(
+    raw: str,
+    field: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> str {
+    let red = redact_error_text_at(raw, policy, boundary)
+    if red.report.has_redactions() {
+        report.record_redacted(field)
+    }
+    if red.report.truncated {
+        report.record_truncated(field)
+    }
+    red.text
+}
+
+priv fn sanitize_opt_text(
+    opt: Option<str>,
+    field: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> Option<str> {
+    if opt is .Some(s) {
+        Option.Some(sanitize_text_field(s, field, policy, boundary, mut report))
+    } else {
+        Option.None
+    }
+}

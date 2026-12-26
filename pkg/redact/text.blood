@@ -1,0 +1,499 @@
+namespace bdev.redact
+
+@derive(Eq, Show)
+pub struct RedactedText {
+    pub text: str,
+    pub report: RedactionReport,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticCode {
+    MalformedJson,
+    MalformedUrl,
+    InvalidUtf8,
+    DepthExceeded,
+    PayloadTooLarge,
+    ValidationFailed,
+    ParseError,
+}
+
+pub fn DiagnosticCode.as_str(c: DiagnosticCode) -> str {
+    match c {
+        .MalformedJson => "malformed_json",
+        .MalformedUrl => "malformed_url",
+        .InvalidUtf8 => "invalid_utf8",
+        .DepthExceeded => "depth_exceeded",
+        .PayloadTooLarge => "payload_too_large",
+        .ValidationFailed => "validation_failed",
+        .ParseError => "parse_error",
+    }
+}
+
+/// Safe diagnostic summary guaranteed to leak zero raw payload bytes.
+@derive(Eq, Show)
+pub struct SafeDiagnostic {
+    pub boundary: RedactionBoundary,
+    pub code: DiagnosticCode,
+    pub input_byte_len: u64,
+    pub error_offset: Option<u64>,
+    pub summary: str,
+}
+
+/// Sanitizes exception messages, logs, stack traces, and Postgres error strings:
+/// - Strips Postgres `DETAIL:` clauses (which leak row values).
+/// - Normalizes `STATEMENT:` SQL literals when present in Postgres errors.
+/// - Scrubs inline credentials, connection strings, JWTs, and API keys.
+/// - Enforces `policy.max_field_bytes` cleanly on a UTF-8 boundary.
+pub fn redact_error_text(raw: str, policy: RedactionPolicy) -> RedactedText {
+    redact_error_text_at(raw, policy, .PrePersistence)
+}
+
+pub fn redact_error_text_at(
+    raw: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> RedactedText {
+    let eff = policy.for_boundary(boundary)
+    let report = RedactionReport.new(raw.len())
+
+    // Step 1: Strip Postgres `DETAIL:` clauses and redact inline `STATEMENT:` literals.
+    let pg = strip_postgres_detail_and_statement(raw)
+    let current = pg.text
+    if pg.stripped_detail {
+        report.record_redacted("error.pg_detail")
+    }
+    if pg.redacted_statement {
+        report.record_redacted("error.pg_statement")
+    }
+
+    // Step 2: Scrub inline credentials, connection strings, Bearer/Basic, JWTs, API keys.
+    let scrubbed = scrub_inline_secrets(current)
+    current = scrubbed.text
+    if scrubbed.redacted {
+        report.record_redacted("error.inline_secret")
+    }
+
+    // Step 3: Scrub local filesystem paths on export and diagnostic boundaries.
+    if boundary is .PreExport | .PreDiagnosticLogging {
+        let path_scrubbed = scrub_local_paths(current)
+        current = path_scrubbed.text
+        if path_scrubbed.redacted {
+            report.record_redacted("error.local_path")
+        }
+    }
+
+    // Step 4: Enforce byte cap on UTF-8 boundary.
+    let capped = truncate_utf8_bytes(current, eff.max_field_bytes)
+    if capped.truncated {
+        report.record_truncated("error.text")
+    }
+
+    RedactedText {
+        text: capped.text,
+        report,
+    }
+}
+
+priv struct PgStripResult {
+    pub text: str,
+    pub stripped_detail: bool,
+    pub redacted_statement: bool,
+}
+
+priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let stripped_detail = false
+    let redacted_statement = false
+    let i: u64 = 0
+
+    while i < n {
+        let at_clause_boundary = i == 0 || is_pg_clause_boundary(raw.byte(i - 1u64))
+
+        if at_clause_boundary && matches_ascii_icase_at(raw, i, "detail:") {
+            out.push_str("DETAIL: ")
+            out.push_str(REDACTED_MARKER)
+            stripped_detail = true
+            let scan = i + 7u64
+            while scan < n && raw.byte(scan) != '\n' && raw.byte(scan) != '\r' {
+                scan = scan + 1u64
+            }
+            i = scan
+            continue
+        }
+
+        if at_clause_boundary && matches_ascii_icase_at(raw, i, "statement:") {
+            out.push_str("STATEMENT: ")
+            let scan = i + 10u64
+            while scan < n && (raw.byte(scan) == ' ' || raw.byte(scan) == '\t') {
+                scan = scan + 1u64
+            }
+            let line_end = scan
+            while line_end < n && raw.byte(line_end) != '\n' && raw.byte(line_end) != '\r' {
+                line_end = line_end + 1u64
+            }
+            let stmt_buf = std.bytes.Bytes.with_capacity(line_end - scan)
+            stmt_buf.push_str_range(raw, scan, line_end - scan)
+            let red_stmt = redact_sql_literal(stmt_buf.into_str_lossy())
+            out.push_str(red_stmt.text)
+            if red_stmt.report.has_redactions() {
+                redacted_statement = true
+            }
+            i = line_end
+            continue
+        }
+
+        out.push_byte(raw.byte(i))
+        i = i + 1u64
+    }
+
+    PgStripResult {
+        text: out.into_str_lossy(),
+        stripped_detail,
+        redacted_statement,
+    }
+}
+
+priv fn is_pg_clause_boundary(b: u8) -> bool {
+    b == '\n' || b == '\r' || b == ' ' || b == '\t' || b == ';' || b == ',' || b == '|' || b == '('
+}
+
+/// Normalizes SQL string, dollar-quoted, hex/bit, and numeric literals into `?`
+/// while preserving SQL identifiers, keywords, and bind placeholders (`$1`, `?`).
+pub fn redact_sql_literal(sql: str) -> RedactedText {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let report = RedactionReport.new(n)
+    let i: u64 = 0
+
+    while i < n {
+        let b = sql.byte(i)
+
+        // Single-line SQL comment `-- ...`: scrub inline secrets inside comment.
+        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            let line_end = i + 2u64
+            while line_end < n && sql.byte(line_end) != '\n' && sql.byte(line_end) != '\r' {
+                line_end = line_end + 1u64
+            }
+            let cbuf = std.bytes.Bytes.with_capacity(line_end - i)
+            cbuf.push_str_range(sql, i, line_end - i)
+            let cscrub = scrub_inline_secrets(cbuf.into_str_lossy())
+            out.push_str(cscrub.text)
+            if cscrub.redacted {
+                report.record_redacted("sql.comment")
+            }
+            i = line_end
+            continue
+        }
+
+        // Block SQL comment: scrub inline secrets inside comment.
+        if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            let end_pos = i + 2u64
+            let closed = false
+            while end_pos + 1u64 < n {
+                if sql.byte(end_pos) == '*' && sql.byte(end_pos + 1u64) == '/' {
+                    end_pos = end_pos + 2u64
+                    closed = true
+                    break
+                }
+                end_pos = end_pos + 1u64
+            }
+            if !closed {
+                end_pos = n
+            }
+            let cbuf = std.bytes.Bytes.with_capacity(end_pos - i)
+            cbuf.push_str_range(sql, i, end_pos - i)
+            let cscrub = scrub_inline_secrets(cbuf.into_str_lossy())
+            out.push_str(cscrub.text)
+            if cscrub.redacted {
+                report.record_redacted("sql.comment")
+            }
+            i = end_pos
+            continue
+        }
+
+        // Quoted identifier `"col"` or `` `col` ``: preserve identifier as-is.
+        if b == '"' || b == '`' {
+            let q = b
+            out.push_byte(q)
+            i = i + 1u64
+            while i < n {
+                let cb = sql.byte(i)
+                out.push_byte(cb)
+                i = i + 1u64
+                if cb == q {
+                    if i < n && sql.byte(i) == q {
+                        out.push_byte(q)
+                        i = i + 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
+        // Postgres prefixed string literals: E'...', N'...', X'...', B'...'
+        if is_sql_str_prefix(b) && i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+            let prev_ok = i == 0 || !is_sql_ident_char(sql.byte(i - 1u64))
+            if prev_ok {
+                let end_lit = scan_single_quoted_sql_literal(sql, i + 1u64, b == 'E' || b == 'e')
+                out.push_byte('?')
+                report.record_redacted("sql.string_literal")
+                i = end_lit
+                continue
+            }
+        }
+
+        // Standard single-quoted string literal `'...'`.
+        if b == '\'' {
+            let end_lit = scan_single_quoted_sql_literal(sql, i, true)
+            out.push_byte('?')
+            report.record_redacted("sql.string_literal")
+            i = end_lit
+            continue
+        }
+
+        // Postgres dollar-quoted literal `$$...$$` or `$tag$...$tag$`.
+        if b == '$' {
+            let dq_end = scan_dollar_quoted_sql_literal(sql, i)
+            if dq_end is .Some(end_pos) {
+                out.push_byte('?')
+                report.record_redacted("sql.dollar_literal")
+                i = end_pos
+                continue
+            }
+            // Positional bind placeholder `$1` stays intact.
+            out.push_byte('$')
+            i = i + 1u64
+            while i < n && is_sql_digit(sql.byte(i)) {
+                out.push_byte(sql.byte(i))
+                i = i + 1u64
+            }
+            continue
+        }
+
+        // Numeric literal (only when not attached to an identifier like `col1` or `v2`).
+        if is_sql_digit(b) {
+            let prev_ok = i == 0 || !is_sql_ident_char(sql.byte(i - 1u64))
+            if prev_ok {
+                let end_num = scan_sql_number(sql, i)
+                out.push_byte('?')
+                report.record_redacted("sql.numeric_literal")
+                i = end_num
+                continue
+            }
+        }
+
+        out.push_byte(b)
+        i = i + 1u64
+    }
+
+    // Belt-and-suspenders inline secret scrub over the normalized SQL string.
+    let scrubbed = scrub_inline_secrets(out.into_str_lossy())
+    if scrubbed.redacted {
+        report.record_redacted("sql.inline_secret")
+    }
+
+    RedactedText {
+        text: scrubbed.text,
+        report,
+    }
+}
+
+priv fn is_sql_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_sql_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_sql_digit(b) || b == '_' || b == '$'
+}
+
+priv fn is_sql_str_prefix(b: u8) -> bool {
+    b == 'E' || b == 'e' || b == 'N' || b == 'n' || b == 'X' || b == 'x' || b == 'B' || b == 'b'
+}
+
+priv fn scan_single_quoted_sql_literal(sql: str, quote_pos: u64, allow_backslash: bool) -> u64 {
+    let n = sql.len()
+    let i = quote_pos + 1u64
+    while i < n {
+        let b = sql.byte(i)
+        if allow_backslash && b == '\\' && i + 1u64 < n {
+            i = i + 2u64
+            continue
+        }
+        if b == '\'' {
+            if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+                i = i + 2u64
+                continue
+            }
+            return i + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn scan_dollar_quoted_sql_literal(sql: str, start: u64) -> Option<u64> {
+    let n = sql.len()
+    let p = start + 1u64
+    // Positional parameter `$1` is NOT a dollar-quoted string.
+    if p < n && is_sql_digit(sql.byte(p)) {
+        return .None
+    }
+    while p < n && sql.byte(p) != '$' {
+        let b = sql.byte(p)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_sql_digit(b) || b == '_'
+        if !ok || (p - start) > 32u64 {
+            return .None
+        }
+        p = p + 1u64
+    }
+    if p >= n || sql.byte(p) != '$' {
+        return .None
+    }
+    let tag_len = (p - start) + 1u64
+    let tag_buf = std.bytes.Bytes.with_capacity(tag_len)
+    tag_buf.push_str_range(sql, start, tag_len)
+    let tag = tag_buf.into_str_lossy()
+
+    let scan = p + 1u64
+    while scan < n {
+        if matches_exact_at(sql, scan, tag) {
+            return .Some(scan + tag_len)
+        }
+        scan = scan + 1u64
+    }
+    // Unterminated dollar-quoted literal: redact through end of string.
+    .Some(n)
+}
+
+priv fn scan_sql_number(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start
+    // Hex literal 0x...
+    if sql.byte(i) == '0' && i + 1u64 < n && (sql.byte(i + 1u64) == 'x' || sql.byte(i + 1u64) == 'X') {
+        i = i + 2u64
+        while i < n {
+            let b = sql.byte(i)
+            let is_hex = is_sql_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !is_hex {
+                break
+            }
+            i = i + 1u64
+        }
+        return i
+    }
+    while i < n && is_sql_digit(sql.byte(i)) {
+        i = i + 1u64
+    }
+    if i < n && sql.byte(i) == '.' && i + 1u64 < n && is_sql_digit(sql.byte(i + 1u64)) {
+        i = i + 1u64
+        while i < n && is_sql_digit(sql.byte(i)) {
+            i = i + 1u64
+        }
+    }
+    if i < n && (sql.byte(i) == 'e' || sql.byte(i) == 'E') {
+        let exp = i + 1u64
+        if exp < n && (sql.byte(exp) == '+' || sql.byte(exp) == '-') {
+            exp = exp + 1u64
+        }
+        if exp < n && is_sql_digit(sql.byte(exp)) {
+            i = exp
+            while i < n && is_sql_digit(sql.byte(i)) {
+                i = i + 1u64
+            }
+        }
+    }
+    i
+}
+
+/// Formats a safe diagnostic error summary with zero leaked raw payload bytes.
+///
+/// Any caller-supplied `safe_context` is still scrubbed for Postgres `DETAIL:`,
+/// inline secrets, and local filesystem paths and capped to 256 bytes.
+pub fn redact_diagnostic(
+    boundary: RedactionBoundary,
+    code: DiagnosticCode,
+    input_byte_len: u64,
+    error_offset: Option<u64>,
+    safe_context: Option<str>,
+) -> SafeDiagnostic {
+    let diag_policy = RedactionPolicy.default().with_caps(256u64, 256u64)
+    let out = std.bytes.Bytes.new()
+    out.push_str("diagnostic[")
+    out.push_str(boundary.as_str())
+    out.push_str("] ")
+    out.push_str(code.as_str())
+    out.push_str(": input_bytes=")
+    out.push_u64(input_byte_len)
+    if error_offset is .Some(off) {
+        out.push_str(" offset=")
+        out.push_u64(off)
+    }
+    if safe_context is .Some(ctx) {
+        let scrubbed = redact_error_text_at(ctx, diag_policy, .PreDiagnosticLogging)
+        if !scrubbed.text.is_empty() {
+            out.push_str(" (")
+            out.push_str(scrubbed.text)
+            out.push_byte(')')
+        }
+    }
+    out.push_str("; raw payload omitted")
+
+    SafeDiagnostic {
+        boundary,
+        code,
+        input_byte_len,
+        error_offset,
+        summary: out.into_str_lossy(),
+    }
+}
+
+/// Formats a safe diagnostic directly from a raw malformed input without ever
+/// reading or echoing any byte of `raw_input`.
+pub fn redact_diagnostic_from_raw(
+    boundary: RedactionBoundary,
+    code: DiagnosticCode,
+    raw_input: str,
+    error_offset: Option<u64>,
+) -> SafeDiagnostic {
+    redact_diagnostic(boundary, code, raw_input.len(), error_offset, .None)
+}
+
+/// Formats a safe diagnostic from a `std.json.Bad` parse failure without
+/// echoing `err.field` or any raw input snippet.
+pub fn redact_json_diagnostic(
+    boundary: RedactionBoundary,
+    raw_input: str,
+    err: std.json.Bad,
+) -> SafeDiagnostic {
+    let token_desc = json_token_static_name(err.found)
+    let ctx = "unexpected token $token_desc"
+    redact_diagnostic(
+        boundary,
+        .MalformedJson,
+        raw_input.len(),
+        .Some(err.at),
+        .Some(ctx),
+    )
+}
+
+priv fn json_token_static_name(tok: std.json.Token) -> str {
+    match tok {
+        .Open => "object_open",
+        .Close => "object_close",
+        .OpenList => "array_open",
+        .CloseList => "array_close",
+        .Comma => "comma",
+        .Colon => "colon",
+        .Str => "string",
+        .Number => "number",
+        .True => "true",
+        .False => "false",
+        .Null => "null",
+        .End => "eof",
+        .Missing => "missing",
+        .Other => "invalid_token",
+    }
+}
