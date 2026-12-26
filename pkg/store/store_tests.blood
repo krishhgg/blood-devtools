@@ -5089,3 +5089,303 @@ test "duplicate_conflicts stays strictly bounded, deduplicates retries, and prun
         assert store2.duplicate_conflict_bytes() == 0u64
     }
 }
+
+// ============================================================================
+// 34. Regression: Bounded durable producer drop ledger across restarts
+// ============================================================================
+
+test "producer drop ledger stays O(1) without growing producer_windows across fresh batch replays" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("dropledger")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "dropledger.db")
+        let cfg = new_runtime_store_config()?
+
+        let base_ev = make_contract_http_event(
+            "evt_dl_1",
+            "prod_dl_real",
+            1u64,
+            1_000u64,
+            .Some("run_dl"),
+            .Some(TEST_TRACE_A),
+            .Some(TEST_SPAN_1),
+            .None,
+            "/dl/1",
+        )
+        let dup_span = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_B,
+            span_id: TEST_SPAN_2,
+            name: "dl.span",
+            start_unix_ns: 1_100u64,
+            end_unix_ns: 1_200u64,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_dl"),
+                run_id: .Some("run_dl"),
+            }),
+        }
+        let last_real_batch = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_dl_replay_19"),
+            producer_id: .Some("prod_dl_real"),
+            sent_unix_ns: 2_019u64,
+            received_unix_ns: 2_020u64,
+            dropped_before_batch: .Some(2u64),
+            records: [.ContractEvent(base_ev.clone())],
+        }
+
+        let expected_drops: u64 = 0u64
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+                max_accepted_batches: 3u64,
+            })?
+            defer SqliteStore.close(move store)
+
+            let w0 = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_dl_init"),
+                    producer_id: .Some("prod_dl_real"),
+                    sent_unix_ns: 1_000u64,
+                    received_unix_ns: 1_001u64,
+                    dropped_before_batch: .Some(5u64),
+                    records: [.ContractEvent(base_ev.clone()), .GenericSpan(dup_span.clone())],
+                },
+            )?
+            assert w0.accepted_count == 2u64
+            assert store.loss_ledger().sdk_reported_drops == 5u64
+
+            // Replay stored span under 20 distinct fake producer_ids with non-zero drops.
+            for i in 0..20u64 {
+                let wf = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_dl_fake_$i"),
+                        producer_id: .Some("prod_dl_fake_$i"),
+                        sent_unix_ns: 1_500u64 + i,
+                        received_unix_ns: 1_501u64 + i,
+                        dropped_before_batch: .Some(1u64),
+                        records: [.GenericSpan(dup_span.clone())],
+                    },
+                )?
+                assert wf.status == .Committed
+                assert store.accepted_batch_count() <= 3u64
+            }
+
+            // Replay stored contract event under 20 fresh batch_ids on the real producer.
+            for i in 0..20u64 {
+                let wr = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_dl_replay_$i"),
+                        producer_id: .Some("prod_dl_real"),
+                        sent_unix_ns: 2_000u64 + i,
+                        received_unix_ns: 2_001u64 + i,
+                        dropped_before_batch: .Some(2u64),
+                        records: [.ContractEvent(base_ev.clone())],
+                    },
+                )?
+                assert wr.status == .Committed
+                assert store.accepted_batch_count() <= 3u64
+            }
+
+            expected_drops = store.loss_ledger().sdk_reported_drops
+            assert expected_drops == 65u64
+
+            // Inspect SQLite directly: `producer_windows` must have ONLY the real
+            // producer row (0 rows for the 20 fake producers) and `accepted_batches_json == "[]"`.
+            let snap = store.open_snapshot_reader()?
+            defer bsqlite.Database.close(move snap)
+            let cnt_rs = try { snap.query("SELECT COUNT(*) FROM producer_windows")? } catch { e => fail Error.Sqlite(e) }
+            assert row_i64(cnt_rs, 0u64, 0u64, "count")? == 1i64
+            let ab_rs = try {
+                snap.query_params(
+                    "SELECT accepted_batches_json, reported_drops FROM producer_windows WHERE producer_id = ?",
+                    [sql_text("prod_dl_real")],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            assert row_str(ab_rs, 0u64, 0u64, "accepted_batches_json")? == "[]"
+            assert row_u64_ord(ab_rs, 0u64, 1u64, "reported_drops")? == 45u64
+        }
+
+        // Reopen: exact drop total persists, and retrying the retained batch does
+        // not double-count drops while conflicting drop counts are still rejected.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(3_000u64),
+            max_accepted_batches: 3u64,
+        })?
+        defer SqliteStore.close(move store2)
+
+        assert store2.loss_ledger().sdk_reported_drops == expected_drops
+        let retry_ok = write_batch(mut store2, last_real_batch)?
+        assert retry_ok.status == .DuplicateIdempotent
+        assert store2.loss_ledger().sdk_reported_drops == expected_drops
+
+        let conflict_drops = write_batch(
+            mut store2,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_dl_replay_19"),
+                producer_id: .Some("prod_dl_real"),
+                sent_unix_ns: 2_019u64,
+                received_unix_ns: 3_100u64,
+                dropped_before_batch: .Some(99u64),
+                records: [.ContractEvent(base_ev)],
+            },
+        )?
+        assert conflict_drops.status is .ConflictBatchReuse { .. }
+        assert store2.loss_ledger().sdk_reported_drops == expected_drops
+    }
+}
+
+// ============================================================================
+// 35. Regression: Bounded & deduplicated late_carrier_conflicts history
+// ============================================================================
+
+test "late_carrier_conflicts deduplicates claims, enforces per-event and global bounds, and ages out" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("lcc_cap")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "lcc_cap.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: base_cfg.max_live_bytes,
+            max_age_ns: 100_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: 1_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+                max_late_carrier_conflicts: 5u64,
+                max_late_carrier_conflicts_per_event: 3u64,
+                force_copy_compact_on_delete: true,
+            })?
+            defer SqliteStore.close(move store)
+
+            // 1. Oversized event_id (> 512 bytes) is rejected cleanly.
+            let long_buf = std.bytes.Bytes.with_capacity(560u64)
+            for _ in 0..530u64 { long_buf.push_byte('e') }
+            let long_eid = long_buf.into_str_lossy()
+            let bad_res = try record_late_carrier_conflict(
+                mut store,
+                long_eid,
+                .RunId,
+                [bdev.contract.CarrierClaim { carrier: "hdr", value: "run_x" }],
+                1_000u64,
+            )
+            assert bad_res is .Err(Error.InvalidQuery { .. })
+            assert store.late_carrier_conflict_count() == 0u64
+
+            // 2. Repeating semantically identical conflicts (even in reversed claim order)
+            //    deduplicates to a single persisted row.
+            let claims_ab: Vec<bdev.contract.CarrierClaim> = [
+                bdev.contract.CarrierClaim { carrier: "header", value: "run_a" },
+                bdev.contract.CarrierClaim { carrier: "tracestate", value: "run_b" },
+            ]
+            let claims_ba: Vec<bdev.contract.CarrierClaim> = [
+                bdev.contract.CarrierClaim { carrier: "tracestate", value: "run_b" },
+                bdev.contract.CarrierClaim { carrier: "header", value: "run_a" },
+            ]
+            for i in 0..5u64 {
+                record_late_carrier_conflict(mut store, "evt_lcc_1", .RunId, claims_ab, 1_100u64 + i)?
+                record_late_carrier_conflict(mut store, "evt_lcc_1", .RunId, claims_ba, 1_200u64 + i)?
+            }
+            assert store.late_carrier_conflict_count() == 1u64
+
+            // 3. Per-event cap (3) bounds distinct conflicts on one event_id.
+            for i in 0..8u64 {
+                record_late_carrier_conflict(
+                    mut store,
+                    "evt_lcc_1",
+                    .RunId,
+                    [
+                        bdev.contract.CarrierClaim { carrier: "header", value: "run_a" },
+                        bdev.contract.CarrierClaim { carrier: "tracestate", value: "run_ev_$i" },
+                    ],
+                    2_000u64 + i,
+                )?
+                assert store.late_carrier_conflict_count() <= 3u64
+            }
+            assert store.late_carrier_conflict_count() == 3u64
+
+            // 4. Global cap (5) bounds conflicts across many (including orphan) events.
+            for i in 0..10u64 {
+                record_late_carrier_conflict(
+                    mut store,
+                    "evt_lcc_orphan_$i",
+                    .RunId,
+                    [bdev.contract.CarrierClaim { carrier: "header", value: "run_orphan_$i" }],
+                    3_000u64 + i,
+                )?
+                assert store.late_carrier_conflict_count() <= 5u64
+            }
+            assert store.late_carrier_conflict_count() == 5u64
+            assert store.late_carrier_conflict_bytes() > 0u64
+
+            // 5. Copy-compaction preserves bounded `late_carrier_conflicts` (`byte_size`) cleanly.
+            let unrel = make_contract_http_event(
+                "evt_lcc_unrel",
+                "prod_lcc_unrel",
+                1u64,
+                3_500u64,
+                .Some("run_lcc_unrel"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_1),
+                .None,
+                "/lcc/unrel",
+            )
+            let wu = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_lcc_unrel"),
+                    producer_id: .Some("prod_lcc_unrel"),
+                    sent_unix_ns: 3_500u64,
+                    received_unix_ns: 3_501u64,
+                    records: [.ContractEvent(unrel)],
+                },
+            )?
+            assert wu.accepted_count == 1u64
+            let del = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_lcc_unrel"),
+                    requested_unix_ns: 3_600u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert del.copy_compacted
+            assert store.late_carrier_conflict_count() == 5u64
+        }
+
+        // 6. Reopen persists bounded stats, and age-cap prunes expired orphan conflicts.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(4_000u64),
+            max_late_carrier_conflicts: 5u64,
+            max_late_carrier_conflicts_per_event: 3u64,
+        })?
+        defer SqliteStore.close(move store2)
+
+        assert store2.late_carrier_conflict_count() == 5u64
+        let _ = enforce_age_cap(mut store2, 200_000u64)?
+        assert store2.late_carrier_conflict_count() == 0u64
+        assert store2.late_carrier_conflict_bytes() == 0u64
+    }
+}
