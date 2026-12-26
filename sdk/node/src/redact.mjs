@@ -1652,12 +1652,9 @@ function redactUrlPath(rawPath, options = {}) {
 
     if (afterShortPrefix) {
       afterShortPrefix = false;
-      // Preserve small numeric IDs under single-letter paths (e.g. `/e/1`),
-      // but fail closed on non-numeric capability/short-link payloads (e.g. `/c/mint-wolf`).
-      if (/^[0-9]{1,10}$/.test(seg)) {
-        out[i] = seg;
-        continue;
-      }
+      // Fail closed on all segments (including numeric OTP/reset codes like `/r/739104`)
+      // following single-letter short-link/capability prefixes unless matched as a
+      // trusted route template parameter above.
       out[i] = REDACTED_MARKER;
       redacted = true;
       continue;

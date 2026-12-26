@@ -33,6 +33,16 @@ const DEFAULT_MAX_REDIRECTS = 20;
 const DEFAULT_MAX_REDIRECT_BODY_BYTES = 256 * 1024;
 const KEEPALIVE_MAX_BODY_BYTES = 64 * 1024;
 const SRI_ALG_PRIORITY = { sha256: 1, sha384: 2, sha512: 3 };
+const VALID_REFERRER_POLICIES = new Set([
+  "no-referrer",
+  "no-referrer-when-downgrade",
+  "same-origin",
+  "origin",
+  "strict-origin",
+  "origin-when-cross-origin",
+  "strict-origin-when-cross-origin",
+  "unsafe-url",
+]);
 const CROSS_ORIGIN_STRIP_HEADERS = ["authorization", "proxy-authorization", "cookie", "host"];
 const BODY_HEADER_NAMES = [
   "content-length",
@@ -589,6 +599,20 @@ function applyHopPropagationHeaders(baseHeaders, parentCtx, targetUrl, allowedFo
   return headers;
 }
 
+function parseReferrerPolicyHeader(headerValue) {
+  if (typeof headerValue !== "string" || headerValue.trim().length === 0) {
+    return null;
+  }
+  let selected = null;
+  for (const token of headerValue.split(",")) {
+    const normalized = token.trim().toLowerCase();
+    if (VALID_REFERRER_POLICIES.has(normalized)) {
+      selected = normalized;
+    }
+  }
+  return selected;
+}
+
 function safeOrigin(urlStr) {
   try {
     return new URL(urlStr).origin;
@@ -642,6 +666,18 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   let currentUrl = initialUrl;
   let currentMethod = resolveWireFetchMethod(input, safeInit);
   let currentBody = hasInitBody ? safeInit.body : undefined;
+  let currentReferrer =
+    safeInit.referrer !== undefined
+      ? safeInit.referrer
+      : requestInput && requestInput.referrer !== undefined
+        ? requestInput.referrer
+        : undefined;
+  let currentReferrerPolicy =
+    typeof safeInit.referrerPolicy === "string"
+      ? safeInit.referrerPolicy
+      : requestInput && typeof requestInput.referrerPolicy === "string"
+        ? requestInput.referrerPolicy
+        : undefined;
   const maxRedirectBodyBytes =
     Number.isInteger(options.maxRedirectBodyBytes) && options.maxRedirectBodyBytes >= 0
       ? options.maxRedirectBodyBytes
@@ -790,6 +826,12 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         headers: hopHeaders,
         redirect: "manual",
       };
+      if (currentReferrer !== undefined) {
+        hopInit.referrer = currentReferrer;
+      }
+      if (currentReferrerPolicy !== undefined) {
+        hopInit.referrerPolicy = currentReferrerPolicy;
+      }
       if (verifySriManually) {
         // Apply SRI only to the terminal response, never intermediate redirect bodies.
         // Set empty string explicitly so Request.integrity is overridden when hopInput is a Request.
@@ -864,6 +906,22 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         throw new TypeError(`fetch failed: unsupported redirect protocol ${nextUrlObj.protocol}`);
       }
 
+      // Apply Fetch spec redirect Referrer-Policy update (W3C Referrer Policy §8.1).
+      const rawRedirectRp =
+        response?.headers && typeof response.headers.get === "function"
+          ? response.headers.get("referrer-policy")
+          : null;
+      const parsedRedirectRp = parseReferrerPolicyHeader(rawRedirectRp);
+      if (parsedRedirectRp !== null) {
+        currentReferrerPolicy = parsedRedirectRp;
+        if (parsedRedirectRp === "no-referrer") {
+          currentReferrer = "";
+          baseHeaders.delete("referer");
+        } else if (parsedRedirectRp !== "unsafe-url") {
+          baseHeaders.delete("referer");
+        }
+      }
+
       // Apply Fetch spec cross-origin mode enforcement and sensitive header stripping.
       const prevOrigin = safeOrigin(currentUrl);
       if (prevOrigin && nextUrlObj.origin !== prevOrigin) {
@@ -872,6 +930,9 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
           throw new TypeError("fetch failed", {
             cause: new Error('request mode cannot be "same-origin"'),
           });
+        }
+        if (currentReferrerPolicy === "same-origin") {
+          baseHeaders.delete("referer");
         }
         for (const h of CROSS_ORIGIN_STRIP_HEADERS) {
           baseHeaders.delete(h);

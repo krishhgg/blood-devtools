@@ -2000,6 +2000,7 @@ test("PostgreSQL nested block comments, embedded URLs in error messages, and sam
     "synthetic-pg-subscript-key-canary",
     "synthetic-cookie-credential-canary",
     "synthetic-set-cookie-credential-canary",
+    "739104",
   ];
 
   const collector = await startMockCollector();
@@ -2106,16 +2107,77 @@ test("PostgreSQL nested block comments, embedded URLs in error messages, and sam
         "/links/amber-cedar-river",
         "/links/coral_flint_maple_spark",
         "/links/MintWolfEchoFrog",
+        "/r/739104",
       ]) {
         const r = await fetch(`${capApp.url}${capPath}`);
         assert.equal(r.status, 200);
         await r.text();
       }
       assert.equal(redactUrl("/c/mint-wolf", { allowRouteTemplateParams: false }).route, "/c/[REDACTED]");
-      assert.equal(redactUrl("/e/1", { allowRouteTemplateParams: false }).route, "/e/1");
+      assert.equal(redactUrl("/r/739104", { allowRouteTemplateParams: false }).route, "/r/[REDACTED]");
+      assert.equal(redactUrl("/api/conversations/42", { allowRouteTemplateParams: false }).route, "/api/conversations/42");
       assert.equal(redactUrl("/c/:capability").route, "/c/:capability");
+      assert.equal(redactUrl("/r/:code").route, "/r/:code");
     } finally {
       await capApp.close();
+    }
+
+    // 2c. Redirect response Referrer-Policy (no-referrer, origin, same-origin) must be applied
+    //     to subsequent hops so reset URLs and session queries do not leak to redirected origins.
+    const refTargetReceived = [];
+    const refTarget = await startHttpServer((req, res) => {
+      refTargetReceived.push(req.headers.referer ?? null);
+      res.statusCode = 200;
+      res.end("ref-target");
+    });
+    const refOrigin = await startHttpServer((req, res) => {
+      const rp = new URL(req.url, "http://localhost").searchParams.get("rp");
+      res.statusCode = 302;
+      res.setHeader("location", `${refTarget.url}/landed`);
+      if (rp) {
+        res.setHeader("referrer-policy", rp);
+      }
+      res.end();
+    });
+    try {
+      const secretRef = `${refOrigin.url}/reset/secret-reset-tok?sid=secret-session-canary`;
+      await client.instrumentedFetch(`${refOrigin.url}/go?rp=no-referrer`, {
+        referrer: secretRef,
+        referrerPolicy: "unsafe-url",
+      });
+      await client.instrumentedFetch(`${refOrigin.url}/go?rp=origin`, {
+        referrer: secretRef,
+        referrerPolicy: "unsafe-url",
+      });
+      await client.instrumentedFetch(`${refOrigin.url}/go?rp=same-origin`, {
+        referrer: secretRef,
+        referrerPolicy: "unsafe-url",
+      });
+      assert.equal(refTargetReceived.length, 3);
+      assert.equal(
+        refTargetReceived[0],
+        null,
+        "redirect Referrer-Policy: no-referrer must send no Referer header",
+      );
+      assert.equal(
+        refTargetReceived[1],
+        `${refOrigin.url}/`,
+        "redirect Referrer-Policy: origin must strip path and query from Referer",
+      );
+      assert.equal(
+        refTargetReceived[2],
+        null,
+        "redirect Referrer-Policy: same-origin must omit Referer across origins",
+      );
+      for (const seenRef of refTargetReceived) {
+        if (seenRef) {
+          assert.ok(!seenRef.includes("secret-reset-tok"));
+          assert.ok(!seenRef.includes("secret-session-canary"));
+        }
+      }
+    } finally {
+      await refOrigin.close();
+      await refTarget.close();
     }
 
     // 3. mode: "same-origin" rejects cross-origin 307 redirect BEFORE contacting second origin
