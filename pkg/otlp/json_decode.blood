@@ -1,0 +1,3167 @@
+namespace bdev.otlp
+
+priv const MAX_SAFE_JS_INT_I64: i64 = 9_007_199_254_740_991i64
+priv const MIN_SAFE_JS_INT_I64: i64 = -9_007_199_254_740_991i64
+
+priv enum JsonAbort {
+    Malformed(str, str),
+    Budget(BudgetError),
+    Invalid(str, str),
+}
+
+priv enum JsonRecordReject {
+    Rejected(str, str),
+    Abort(JsonAbort),
+}
+
+priv fn json_abort_to_outcome(
+    abort: JsonAbort,
+    compressed_bytes: u64,
+    expanded_bytes: u64,
+    work_units_used: u64,
+) -> DecodeOutcome {
+    match abort {
+        .Malformed(code, msg) => error_outcome(
+            .PermanentInvalid,
+            code,
+            msg,
+            compressed_bytes,
+            expanded_bytes,
+            work_units_used,
+        ),
+        .Budget(b) => error_outcome(
+            .PermanentInvalid,
+            b.code,
+            b.message,
+            compressed_bytes,
+            expanded_bytes,
+            work_units_used,
+        ),
+        .Invalid(code, msg) => error_outcome(
+            .PermanentInvalid,
+            code,
+            msg,
+            compressed_bytes,
+            expanded_bytes,
+            work_units_used,
+        ),
+    }
+}
+
+/// Scans raw JSON bytes to enforce `max_depth` (and `std.json.MAX_DEPTH`)
+/// before invoking `std.json.Cursor`, so deeply nested hostile payloads fail
+/// cleanly with `depth_limit_exceeded`.
+pub fn json_bytes_exceed_depth(raw: [u8], max_depth: u64) -> bool {
+    let effective_cap = if max_depth < std.json.MAX_DEPTH {
+        max_depth
+    } else {
+        std.json.MAX_DEPTH
+    }
+    let depth: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    let n = raw.len
+    for i in 0..n {
+        let b = raw[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            depth = saturating_add_u64(depth, 1u64)
+            if depth > effective_cap {
+                return true
+            }
+        } else if b == '}' || b == ']' {
+            depth = saturating_sub_u64(depth, 1u64)
+        }
+    }
+    false
+}
+
+priv fn validate_root_json_object(raw: [u8], max_depth: u64) -> std.json.Cursor fails { JsonAbort } {
+    if !std.bytes.is_valid_utf8(raw) {
+        fail JsonAbort.Malformed("invalid_utf8", "OTLP JSON payload is not valid UTF-8")
+    }
+    if json_bytes_exceed_depth(raw, max_depth) {
+        fail JsonAbort.Budget(BudgetError {
+            code: "depth_limit_exceeded",
+            message: "JSON nesting depth exceeds max_nesting_depth",
+        })
+    }
+    let check_c = std.json.Cursor.new(raw)
+    let root_kind = try {
+        check_c.kind()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed OTLP JSON payload")
+    }
+    if !(root_kind is .Object) {
+        fail JsonAbort.Invalid("invalid_root_type", "OTLP JSON root must be a JSON object")
+    }
+    try {
+        check_c.skip_value()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed OTLP JSON payload")
+    }
+    if !check_c.at_end() {
+        fail JsonAbort.Malformed("trailing_tokens", "unexpected trailing tokens after OTLP JSON object")
+    }
+    std.json.Cursor.new(raw)
+}
+
+priv fn j_kind(c: std.json.Cursor) -> std.json.Kind fails { JsonAbort } {
+    try {
+        c.kind()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed JSON token")
+    }
+}
+
+priv fn j_next_field(
+    mut c: std.json.Cursor,
+    mut budget: WorkBudget,
+) -> Option<std.json.Field> fails { JsonAbort } {
+    let f_opt = try {
+        c.next_field()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed JSON object field")
+    }
+    if f_opt.is_some() {
+        try {
+            budget.charge(1u64)?
+        } catch {
+            b => fail JsonAbort.Budget(b)
+        }
+    }
+    f_opt
+}
+
+priv fn j_next_elem(
+    mut c: std.json.Cursor,
+    mut budget: WorkBudget,
+) -> Option<std.json.Cursor> fails { JsonAbort } {
+    let e_opt = try {
+        c.next_elem()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed JSON array element")
+    }
+    if e_opt.is_some() {
+        try {
+            budget.charge(1u64)?
+        } catch {
+            b => fail JsonAbort.Budget(b)
+        }
+    }
+    e_opt
+}
+
+priv fn j_field_key(f: std.json.Field) -> str fails { JsonAbort } {
+    try {
+        f.key_str()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed JSON field key")
+    }
+}
+
+priv fn j_as_str(c: std.json.Cursor) -> str fails { JsonAbort } {
+    try {
+        c.as_str()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "expected valid JSON string")
+    }
+}
+
+priv fn j_as_bool(c: std.json.Cursor) -> bool fails { JsonAbort } {
+    try {
+        c.as_bool()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "expected valid JSON boolean")
+    }
+}
+
+priv fn j_as_null(c: std.json.Cursor) -> () fails { JsonAbort } {
+    try {
+        c.as_null()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "expected JSON null")
+    }
+}
+
+priv fn j_raw_str(c: std.json.Cursor) -> str fails { JsonAbort } {
+    let raw = try {
+        c.raw()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed JSON value")
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw.len)
+    buf.push_bytes(raw)
+    buf.into_str_lossy()
+}
+
+priv fn j_copy_raw_bytes(c: std.json.Cursor) -> Vec<u8> fails { JsonAbort } {
+    let raw = try {
+        c.raw()?
+    } catch {
+        _ => fail JsonAbort.Malformed("malformed_json", "malformed JSON value")
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw.len)
+    buf.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Skips an unknown OTLP JSON value while still accounting for nesting depth
+/// and total work units.
+priv fn skip_json_unknown(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> () fails { JsonAbort } {
+    try {
+        budget.check_depth(depth)?
+        budget.charge(1u64)?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let k = j_kind(c)?
+    match k {
+        .Object => {
+            while true {
+                let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+                let val = f.value
+                skip_json_unknown(mut val, saturating_add_u64(depth, 1u64), mut budget)?
+            }
+        },
+        .Array => {
+            while true {
+                let .Some(elem) = j_next_elem(mut c, mut budget)? else { break }
+                skip_json_unknown(mut elem, saturating_add_u64(depth, 1u64), mut budget)?
+            }
+        },
+        _ => {
+            try {
+                c.skip_value()?
+            } catch {
+                _ => fail JsonAbort.Malformed("malformed_json", "malformed JSON value")
+            }
+        },
+    }
+}
+
+// --- OTLP JSON 64-bit integers, floats, base64, and enum parsers ---
+
+/// Parses a signed 64-bit canonical base-10 integer string covering the full
+/// `i64` range (`-9223372036854775808` .. `9223372036854775807`).
+pub fn parse_canonical_i64_str(s: str) -> Result<i64, (str, str)> {
+    let n = s.len()
+    if n == 0u64 || n > 20u64 {
+        return .Err(("invalid_integer", "signed decimal integer length out of range"))
+    }
+    let neg = s.byte(0) == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= n {
+        return .Err(("invalid_integer", "signed decimal integer missing digits"))
+    }
+    let digit_len = n - start
+    if digit_len > 19u64 {
+        return .Err(("integer_overflow", "signed decimal integer exceeds i64 bounds"))
+    }
+    if digit_len > 1u64 && s.byte(start) == '0' {
+        return .Err(("invalid_integer", "decimal integer must not have leading zeros"))
+    }
+    if neg && digit_len == 1u64 && s.byte(start) == '0' {
+        return .Ok(0i64)
+    }
+
+    let max_mag: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let max_div10 = max_mag / 10u64
+    let max_mod10 = max_mag % 10u64
+
+    let acc: u64 = 0u64
+    for i in start..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .Err(("invalid_integer", "decimal integer must contain only ASCII digits"))
+        }
+        let d = (b - '0').to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > max_mod10) {
+            return .Err(("integer_overflow", "signed decimal integer exceeds i64 bounds"))
+        }
+        acc = acc * 10u64 + d
+    }
+
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            return .Ok(std.i64.MIN)
+        }
+        .Ok(-(acc.to_i64()))
+    } else {
+        .Ok(acc.to_i64())
+    }
+}
+
+priv fn parse_otlp_json_u64(c: std.json.Cursor) -> Result<u64, (str, str)> {
+    let k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Err(("malformed_json", "malformed JSON token for u64 field")),
+    }
+    match k {
+        .Null => .Ok(0u64),
+        .Str => {
+            let s = match try c.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err(("malformed_json", "malformed string for u64 field")),
+            }
+            if s.is_empty() {
+                return .Ok(0u64)
+            }
+            match try bdev.contract.parse_decimal_u64(s, "otlp_u64") {
+                .Ok(v) => .Ok(v),
+                .Err(ve) => if ve.code == .U64Overflow {
+                    .Err(("integer_overflow", "decimal string exceeds u64::MAX"))
+                } else {
+                    .Err(("invalid_integer", "invalid decimal u64 string"))
+                },
+            }
+        },
+        .Number => {
+            let raw = match try j_raw_str(c) {
+                .Ok(s) => s,
+                .Err(_) => return .Err(("malformed_json", "malformed number for u64 field")),
+            }
+            if !is_strict_nonneg_int_token(raw) {
+                return .Err(("invalid_integer", "u64 JSON number must be a non-negative integer without fraction or exponent"))
+            }
+            match try bdev.contract.parse_decimal_u64(raw, "otlp_u64") {
+                .Ok(v) => {
+                    if v > bdev.contract.MAX_SAFE_JS_UINT {
+                        return .Err((
+                            "unsafe_json_integer",
+                            "unquoted JSON u64 exceeds MAX_SAFE_INTEGER (9007199254740991); encode as decimal string",
+                        ))
+                    }
+                    .Ok(v)
+                },
+                .Err(_) => .Err((
+                    "unsafe_json_integer",
+                    "unquoted JSON u64 exceeds MAX_SAFE_INTEGER (9007199254740991); encode as decimal string",
+                )),
+            }
+        },
+        _ => .Err(("invalid_type", "expected decimal string or safe integer number for u64 field")),
+    }
+}
+
+priv fn parse_otlp_json_i64(c: std.json.Cursor) -> Result<i64, (str, str)> {
+    let k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Err(("malformed_json", "malformed JSON token for i64 field")),
+    }
+    match k {
+        .Null => .Ok(0i64),
+        .Str => {
+            let s = match try c.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err(("malformed_json", "malformed string for i64 field")),
+            }
+            if s.is_empty() {
+                return .Ok(0i64)
+            }
+            parse_canonical_i64_str(s)
+        },
+        .Number => {
+            let raw = match try j_raw_str(c) {
+                .Ok(s) => s,
+                .Err(_) => return .Err(("malformed_json", "malformed number for i64 field")),
+            }
+            if !is_strict_signed_int_token(raw) {
+                return .Err(("invalid_integer", "i64 JSON number must be an integer without fraction or exponent"))
+            }
+            match parse_canonical_i64_str(raw) {
+                .Ok(v) => {
+                    if v < MIN_SAFE_JS_INT_I64 || v > MAX_SAFE_JS_INT_I64 {
+                        return .Err((
+                            "unsafe_json_integer",
+                            "unquoted JSON i64 outside safe JS integer range; encode as decimal string",
+                        ))
+                    }
+                    .Ok(v)
+                },
+                .Err(_) => .Err((
+                    "unsafe_json_integer",
+                    "unquoted JSON i64 outside safe JS integer range; encode as decimal string",
+                )),
+            }
+        },
+        _ => .Err(("invalid_type", "expected decimal string or safe integer number for i64 field")),
+    }
+}
+
+priv fn parse_otlp_json_u32(c: std.json.Cursor) -> Result<u32, (str, str)> {
+    match parse_otlp_json_u64(c) {
+        .Err(e) => .Err(e),
+        .Ok(v) => {
+            if v > 4_294_967_295u64 {
+                return .Err(("integer_overflow", "integer exceeds u32::MAX"))
+            }
+            .Ok(v.to_u32())
+        },
+    }
+}
+
+priv fn parse_otlp_json_f64_bits(c: std.json.Cursor) -> Result<u64, (str, str)> {
+    let k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Err(("malformed_json", "malformed JSON token for double field")),
+    }
+    match k {
+        .Null => .Ok(bdev.store_api.float64_to_bits(0.0)),
+        .Number => {
+            match try c.as_f64() {
+                .Ok(v) => .Ok(bdev.store_api.float64_to_bits(v)),
+                .Err(_) => .Err(("invalid_float", "invalid JSON floating-point number")),
+            }
+        },
+        .Str => {
+            let s = match try c.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err(("malformed_json", "malformed string for double field")),
+            }
+            if s == "NaN" {
+                return .Ok(bdev.store_api.float64_to_bits(std.f64.NAN))
+            }
+            if s == "Infinity" {
+                return .Ok(bdev.store_api.float64_to_bits(std.f64.INFINITY))
+            }
+            if s == "-Infinity" {
+                return .Ok(bdev.store_api.float64_to_bits(std.f64.NEG_INFINITY))
+            }
+            match try std.num.parse_f64(s) {
+                .Ok(v) => .Ok(bdev.store_api.float64_to_bits(v)),
+                .Err(_) => .Err(("invalid_float", "invalid string-encoded float")),
+            }
+        },
+        _ => .Err(("invalid_type", "expected JSON number or Proto3 float string")),
+    }
+}
+
+priv fn is_strict_nonneg_int_token(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    if n > 1u64 && s.byte(0) == '0' {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_strict_signed_int_token(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let start: u64 = if s.byte(0) == '-' { 1u64 } else { 0u64 }
+    if start >= n {
+        return false
+    }
+    if n - start > 1u64 && s.byte(start) == '0' {
+        return false
+    }
+    for i in start..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_json_base64(s: str) -> Result<Vec<u8>, (str, str)> {
+    if s.is_empty() {
+        return .Ok([])
+    }
+    let bytes = std.bytes.of_str(s)
+    let view_b = bytes.view_of()
+    let has_url_chars = false
+    let has_pad = false
+    for i in 0..view_b.len {
+        let b = view_b[i]
+        if b == '-' || b == '_' {
+            has_url_chars = true
+        }
+        if b == '=' {
+            has_pad = true
+        }
+    }
+    let alpha = if has_url_chars {
+        if has_pad { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }
+    } else if has_pad {
+        std.enc.Base64.Standard
+    } else {
+        std.enc.Base64.StandardNoPad
+    }
+    match try std.enc.base64_decode_vec(view_b, alpha) {
+        .Ok(v) => .Ok(move v),
+        .Err(_) => .Err(("invalid_base64", "bytesValue must be valid base64")),
+    }
+}
+
+priv fn parse_json_span_kind(c: std.json.Cursor) -> Result<bdev.store_api.OtlpSpanKind, (str, str)> {
+    let k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Err(("malformed_json", "malformed span kind")),
+    }
+    match k {
+        .Null => .Ok(.Unspecified),
+        .Number => match parse_otlp_json_i64(c) {
+            .Err(e) => .Err(e),
+            .Ok(v) => {
+                if v < 0i64 || v > 5i64 {
+                    return .Err(("invalid_span_kind", "span kind integer out of OTLP range 0..=5"))
+                }
+                match decode_span_kind_i32(v.to_i32()) {
+                    .Ok(sk) => .Ok(sk),
+                    .Err(msg) => .Err(("invalid_span_kind", msg)),
+                }
+            },
+        },
+        .Str => {
+            let s = match try c.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err(("malformed_json", "malformed span kind string")),
+            }
+            if s == "SPAN_KIND_UNSPECIFIED" { return .Ok(.Unspecified) }
+            if s == "SPAN_KIND_INTERNAL" { return .Ok(.Internal) }
+            if s == "SPAN_KIND_SERVER" { return .Ok(.Server) }
+            if s == "SPAN_KIND_CLIENT" { return .Ok(.Client) }
+            if s == "SPAN_KIND_PRODUCER" { return .Ok(.Producer) }
+            if s == "SPAN_KIND_CONSUMER" { return .Ok(.Consumer) }
+            .Err(("invalid_span_kind", "unknown OTLP SpanKind enum name"))
+        },
+        _ => .Err(("invalid_span_kind", "span kind must be OTLP integer or enum string")),
+    }
+}
+
+priv fn parse_json_status_code(c: std.json.Cursor) -> Result<bdev.store_api.OtlpSpanStatusCode, (str, str)> {
+    let k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Err(("malformed_json", "malformed status code")),
+    }
+    match k {
+        .Null => .Ok(.Unset),
+        .Number => match parse_otlp_json_i64(c) {
+            .Err(e) => .Err(e),
+            .Ok(v) => {
+                if v < 0i64 || v > 2i64 {
+                    return .Err(("invalid_status_code", "status code integer out of OTLP range 0..=2"))
+                }
+                match decode_status_code_i32(v.to_i32()) {
+                    .Ok(sc) => .Ok(sc),
+                    .Err(msg) => .Err(("invalid_status_code", msg)),
+                }
+            },
+        },
+        .Str => {
+            let s = match try c.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err(("malformed_json", "malformed status code string")),
+            }
+            if s == "STATUS_CODE_UNSET" { return .Ok(.Unset) }
+            if s == "STATUS_CODE_OK" { return .Ok(.Ok) }
+            if s == "STATUS_CODE_ERROR" { return .Ok(.Error) }
+            .Err(("invalid_status_code", "unknown OTLP StatusCode enum name"))
+        },
+        _ => .Err(("invalid_status_code", "status code must be OTLP integer or enum string")),
+    }
+}
+
+priv fn parse_json_severity_number(c: std.json.Cursor) -> Result<u32, (str, str)> {
+    let k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Err(("malformed_json", "malformed severityNumber")),
+    }
+    match k {
+        .Null => .Ok(0u32),
+        .Number => match parse_otlp_json_i64(c) {
+            .Err(e) => .Err(e),
+            .Ok(v) => {
+                if v < 0i64 || v > 24i64 {
+                    return .Err(("invalid_severity_number", "severityNumber integer out of OTLP range 0..=24"))
+                }
+                .Ok(v.to_u32())
+            },
+        },
+        .Str => {
+            let s = match try c.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err(("malformed_json", "malformed severityNumber string")),
+            }
+            if s == "SEVERITY_NUMBER_UNSPECIFIED" { return .Ok(0u32) }
+            if s == "SEVERITY_NUMBER_TRACE" { return .Ok(1u32) }
+            if s == "SEVERITY_NUMBER_TRACE2" { return .Ok(2u32) }
+            if s == "SEVERITY_NUMBER_TRACE3" { return .Ok(3u32) }
+            if s == "SEVERITY_NUMBER_TRACE4" { return .Ok(4u32) }
+            if s == "SEVERITY_NUMBER_DEBUG" { return .Ok(5u32) }
+            if s == "SEVERITY_NUMBER_DEBUG2" { return .Ok(6u32) }
+            if s == "SEVERITY_NUMBER_DEBUG3" { return .Ok(7u32) }
+            if s == "SEVERITY_NUMBER_DEBUG4" { return .Ok(8u32) }
+            if s == "SEVERITY_NUMBER_INFO" { return .Ok(9u32) }
+            if s == "SEVERITY_NUMBER_INFO2" { return .Ok(10u32) }
+            if s == "SEVERITY_NUMBER_INFO3" { return .Ok(11u32) }
+            if s == "SEVERITY_NUMBER_INFO4" { return .Ok(12u32) }
+            if s == "SEVERITY_NUMBER_WARN" { return .Ok(13u32) }
+            if s == "SEVERITY_NUMBER_WARN2" { return .Ok(14u32) }
+            if s == "SEVERITY_NUMBER_WARN3" { return .Ok(15u32) }
+            if s == "SEVERITY_NUMBER_WARN4" { return .Ok(16u32) }
+            if s == "SEVERITY_NUMBER_ERROR" { return .Ok(17u32) }
+            if s == "SEVERITY_NUMBER_ERROR2" { return .Ok(18u32) }
+            if s == "SEVERITY_NUMBER_ERROR3" { return .Ok(19u32) }
+            if s == "SEVERITY_NUMBER_ERROR4" { return .Ok(20u32) }
+            if s == "SEVERITY_NUMBER_FATAL" { return .Ok(21u32) }
+            if s == "SEVERITY_NUMBER_FATAL2" { return .Ok(22u32) }
+            if s == "SEVERITY_NUMBER_FATAL3" { return .Ok(23u32) }
+            if s == "SEVERITY_NUMBER_FATAL4" { return .Ok(24u32) }
+            .Err(("invalid_severity_number", "unknown OTLP SeverityNumber enum name"))
+        },
+        _ => .Err(("invalid_severity_number", "severityNumber must be OTLP integer or enum string")),
+    }
+}
+
+priv fn parse_json_temporality(c: std.json.Cursor) -> Result<bdev.store_api.AggregationTemporality, (str, str)> {
+    let k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Err(("malformed_json", "malformed aggregationTemporality")),
+    }
+    match k {
+        .Null => .Ok(.Unspecified),
+        .Number => match parse_otlp_json_i64(c) {
+            .Err(e) => .Err(e),
+            .Ok(v) => {
+                if v < 0i64 || v > 2i64 {
+                    return .Err(("invalid_aggregation_temporality", "aggregationTemporality integer out of range 0..=2"))
+                }
+                match decode_temporality_i32(v.to_i32()) {
+                    .Ok(t) => .Ok(t),
+                    .Err(msg) => .Err(("invalid_aggregation_temporality", msg)),
+                }
+            },
+        },
+        .Str => {
+            let s = match try c.as_str() {
+                .Ok(v) => v,
+                .Err(_) => return .Err(("malformed_json", "malformed aggregationTemporality string")),
+            }
+            if s == "AGGREGATION_TEMPORALITY_UNSPECIFIED" { return .Ok(.Unspecified) }
+            if s == "AGGREGATION_TEMPORALITY_DELTA" { return .Ok(.Delta) }
+            if s == "AGGREGATION_TEMPORALITY_CUMULATIVE" { return .Ok(.Cumulative) }
+            .Err(("invalid_aggregation_temporality", "unknown OTLP AggregationTemporality enum name"))
+        },
+        _ => .Err(("invalid_aggregation_temporality", "aggregationTemporality must be OTLP integer or enum string")),
+    }
+}
+
+// --- Common OTLP JSON decoders (AnyValue, KeyValue, Attributes, Resource, Scope) ---
+
+priv fn decode_json_any_value(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> WireAnyValue fails { JsonAbort } {
+    try {
+        budget.check_depth(depth)?
+        budget.charge(1u64)?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let k = j_kind(c)?
+    if k is .Null {
+        j_as_null(c)?
+        return .Empty
+    }
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_any_value", "OTLP AnyValue must be a JSON object")
+    }
+
+    let val = WireAnyValue.Empty
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        let vk = j_kind(vc)?
+        if vk is .Null {
+            j_as_null(vc)?
+            continue
+        }
+
+        if key == "stringValue" || key == "string_value" {
+            if !(vk is .Str) {
+                fail JsonAbort.Invalid("invalid_any_value", "stringValue must be a JSON string")
+            }
+            val = .Str(j_as_str(vc)?)
+        } else if key == "boolValue" || key == "bool_value" {
+            if !(vk is .Bool) {
+                fail JsonAbort.Invalid("invalid_any_value", "boolValue must be a JSON boolean")
+            }
+            val = .Bool(j_as_bool(vc)?)
+        } else if key == "intValue" || key == "int_value" {
+            match parse_otlp_json_i64(vc) {
+                .Ok(n) => val = .Int64(n),
+                .Err((code, msg)) => fail JsonAbort.Invalid(code, msg),
+            }
+        } else if key == "doubleValue" || key == "double_value" {
+            match parse_otlp_json_f64_bits(vc) {
+                .Ok(bits) => val = .Float64Bits(bits),
+                .Err((code, msg)) => fail JsonAbort.Invalid(code, msg),
+            }
+        } else if key == "bytesValue" || key == "bytes_value" {
+            if !(vk is .Str) {
+                fail JsonAbort.Invalid("invalid_base64", "bytesValue must be a base64 JSON string")
+            }
+            let raw_b64 = j_as_str(vc)?
+            match decode_json_base64(raw_b64) {
+                .Ok(bs) => val = .Bytes(move bs),
+                .Err((code, msg)) => fail JsonAbort.Invalid(code, msg),
+            }
+        } else if key == "arrayValue" || key == "array_value" {
+            let items = decode_json_array_value(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            val = .Array(move items)
+        } else if key == "kvlistValue" || key == "kvlist_value" {
+            let kvs = decode_json_kvlist_value(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            val = .KvList(move kvs)
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    val
+}
+
+priv fn decode_json_array_value(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> Vec<WireAnyValue> fails { JsonAbort } {
+    try {
+        budget.check_depth(depth)?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let k = j_kind(c)?
+    if k is .Null {
+        j_as_null(c)?
+        return []
+    }
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_any_value", "arrayValue must be a JSON object")
+    }
+    let items: Vec<WireAnyValue> = []
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "values" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+                continue
+            }
+            if !(vk is .Array) {
+                fail JsonAbort.Invalid("invalid_any_value", "arrayValue.values must be a JSON array")
+            }
+            while true {
+                let .Some(elem) = j_next_elem(mut vc, mut budget)? else { break }
+                let item = decode_json_any_value(mut elem, saturating_add_u64(depth, 1u64), mut budget)?
+                items.push(move item)
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    items
+}
+
+priv fn decode_json_kvlist_value(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> Vec<WireKeyValue> fails { JsonAbort } {
+    try {
+        budget.check_depth(depth)?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let k = j_kind(c)?
+    if k is .Null {
+        j_as_null(c)?
+        return []
+    }
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_any_value", "kvlistValue must be a JSON object")
+    }
+    let kvs: Vec<WireKeyValue> = []
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "values" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+                continue
+            }
+            if !(vk is .Array) {
+                fail JsonAbort.Invalid("invalid_any_value", "kvlistValue.values must be a JSON array")
+            }
+            while true {
+                let .Some(elem) = j_next_elem(mut vc, mut budget)? else { break }
+                let kv = decode_json_key_value(mut elem, saturating_add_u64(depth, 1u64), mut budget)?
+                kvs.push(move kv)
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    kvs
+}
+
+priv fn decode_json_key_value(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> WireKeyValue fails { JsonAbort } {
+    try {
+        budget.check_depth(depth)?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_attribute", "KeyValue must be a JSON object")
+    }
+    let attr_key: str = ""
+    let attr_val = WireAnyValue.Empty
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let fk = j_field_key(f)?
+        let vc = f.value
+        if fk == "key" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Str {
+                attr_key = j_as_str(vc)?
+            } else {
+                fail JsonAbort.Invalid("invalid_attribute", "KeyValue.key must be a JSON string")
+            }
+        } else if fk == "value" {
+            attr_val = decode_json_any_value(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    WireKeyValue { key: attr_key, value: attr_val }
+}
+
+priv fn decode_json_attributes_strict(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> Vec<WireKeyValue> fails { JsonAbort } {
+    let k = j_kind(c)?
+    if k is .Null {
+        j_as_null(c)?
+        return []
+    }
+    if !(k is .Array) {
+        fail JsonAbort.Invalid("invalid_attributes", "attributes must be a JSON array")
+    }
+    let out: Vec<WireKeyValue> = []
+    while true {
+        let .Some(elem) = j_next_elem(mut c, mut budget)? else { break }
+        if out.len() >= budget.max_attributes_per_record {
+            fail JsonAbort.Invalid(
+                "attribute_limit_exceeded",
+                "attributes exceed max_attributes_per_record",
+            )
+        }
+        let kv = decode_json_key_value(mut elem, saturating_add_u64(depth, 1u64), mut budget)?
+        out.push(move kv)
+    }
+    out
+}
+
+priv fn decode_json_attributes_record(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> Vec<WireKeyValue> fails { JsonRecordReject } {
+    let k = try {
+        j_kind(c)?
+    } catch {
+        a => fail JsonRecordReject.Abort(a)
+    }
+    if k is .Null {
+        try {
+            j_as_null(c)?
+        } catch {
+            a => fail JsonRecordReject.Abort(a)
+        }
+        return []
+    }
+    if !(k is .Array) {
+        fail JsonRecordReject.Rejected("invalid_attributes", "attributes must be a JSON array")
+    }
+    let out: Vec<WireKeyValue> = []
+    while true {
+        let .Some(elem) = (try {
+            j_next_elem(mut c, mut budget)?
+        } catch {
+            a => fail JsonRecordReject.Abort(a)
+        }) else { break }
+        if out.len() >= budget.max_attributes_per_record {
+            fail JsonRecordReject.Rejected(
+                "attribute_limit_exceeded",
+                "record attributes exceed max_attributes_per_record",
+            )
+        }
+        let kv = try {
+            decode_json_key_value(mut elem, saturating_add_u64(depth, 1u64), mut budget)?
+        } catch {
+            a => match a {
+                .Invalid(code, msg) => fail JsonRecordReject.Rejected(code, msg),
+                other => fail JsonRecordReject.Abort(other),
+            }
+        }
+        out.push(move kv)
+    }
+    out
+}
+
+priv fn decode_json_resource(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> WireResource fails { JsonAbort } {
+    let k = j_kind(c)?
+    if k is .Null {
+        j_as_null(c)?
+        return WireResource {}
+    }
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_resource", "resource must be a JSON object")
+    }
+    let attrs: Vec<WireKeyValue> = []
+    let dropped: u64 = 0u64
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "attributes" {
+            attrs = decode_json_attributes_strict(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "droppedAttributesCount" || key == "dropped_attributes_count" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(n) => dropped = n.to_u64(),
+                .Err((code, msg)) => fail JsonAbort.Invalid(code, msg),
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    WireResource {
+        attributes: move attrs,
+        dropped_attributes_count: dropped,
+    }
+}
+
+priv fn decode_json_scope(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> WireScope fails { JsonAbort } {
+    let k = j_kind(c)?
+    if k is .Null {
+        j_as_null(c)?
+        return WireScope {}
+    }
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_scope", "scope must be a JSON object")
+    }
+    let name: str = ""
+    let version: str = ""
+    let attrs: Vec<WireKeyValue> = []
+    let dropped: u64 = 0u64
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "name" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Str {
+                name = j_as_str(vc)?
+            } else {
+                fail JsonAbort.Invalid("invalid_scope", "scope.name must be a JSON string")
+            }
+        } else if key == "version" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Str {
+                version = j_as_str(vc)?
+            } else {
+                fail JsonAbort.Invalid("invalid_scope", "scope.version must be a JSON string")
+            }
+        } else if key == "attributes" {
+            attrs = decode_json_attributes_strict(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "droppedAttributesCount" || key == "dropped_attributes_count" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(n) => dropped = n.to_u64(),
+                .Err((code, msg)) => fail JsonAbort.Invalid(code, msg),
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    WireScope {
+        name,
+        version,
+        attributes: move attrs,
+        dropped_attributes_count: dropped,
+    }
+}
+
+priv fn read_opt_json_string(c: std.json.Cursor, err_code: str) -> str fails { JsonAbort } {
+    let k = j_kind(c)?
+    if k is .Null {
+        j_as_null(c)?
+        return ""
+    }
+    if !(k is .Str) {
+        fail JsonAbort.Invalid(err_code.clone(), "expected JSON string")
+    }
+    j_as_str(c)?
+}
+
+// --- OTLP JSON Traces (/v1/traces) ---
+
+/// Decodes an uncompressed OTLP JSON `ExportTraceServiceRequest` into
+/// redacted `TelemetryRecord.GenericSpan` records.
+pub fn decode_otlp_traces_json(raw: [u8], options: DecodeOptions) -> DecodeOutcome {
+    decode_otlp_traces_json_with_sizes(raw, raw.len, options)
+}
+
+pub fn decode_otlp_traces_json_with_sizes(
+    raw: [u8],
+    compressed_bytes: u64,
+    options: DecodeOptions,
+) -> DecodeOutcome {
+    if raw.len > options.limits.max_expanded_bytes {
+        return payload_too_large_outcome(
+            "expanded_payload_too_large",
+            "expanded OTLP JSON trace payload exceeds max_expanded_bytes",
+            compressed_bytes,
+            raw.len,
+            options.limits.max_expanded_bytes,
+            0u64,
+        )
+    }
+
+    let budget = WorkBudget.from_limits(options.limits)
+    let max_field_bytes = options.policy.for_boundary(.PrePersistence).max_field_bytes
+    let meta = WireMetaTable {}
+    let wire_spans: Vec<WireSpan> = []
+    let rejected: Vec<RejectedRecord> = []
+
+    let run = try {
+        let root = validate_root_json_object(raw, budget.max_nesting_depth)?
+        while true {
+            let .Some(f) = j_next_field(mut root, mut budget)? else { break }
+            let key = j_field_key(f)?
+            let vc = f.value
+            if key == "resourceSpans" || key == "resource_spans" {
+                let vk = j_kind(vc)?
+                if vk is .Null {
+                    j_as_null(vc)?
+                    continue
+                }
+                if !(vk is .Array) {
+                    fail JsonAbort.Invalid("invalid_type", "resourceSpans must be a JSON array")
+                }
+                while true {
+                    let .Some(rs) = j_next_elem(mut vc, mut budget)? else { break }
+                    decode_json_resource_spans(
+                        mut rs,
+                        2u64,
+                        max_field_bytes,
+                        mut meta,
+                        mut budget,
+                        mut wire_spans,
+                        mut rejected,
+                    )?
+                }
+            } else {
+                skip_json_unknown(mut vc, 2u64, mut budget)?
+            }
+        }
+    }
+
+    match run {
+        .Err(abort) => json_abort_to_outcome(abort, compressed_bytes, raw.len, budget.used_work_units),
+        .Ok(_) => finalize_span_batch(
+            wire_spans,
+            meta,
+            rejected,
+            options,
+            compressed_bytes,
+            raw.len,
+            budget.used_work_units,
+        ),
+    }
+}
+
+priv fn decode_json_resource_spans(
+    mut c: std.json.Cursor,
+    depth: u64,
+    max_field_bytes: u64,
+    mut meta: WireMetaTable,
+    mut budget: WorkBudget,
+    mut out: Vec<WireSpan>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "resourceSpans item must be a JSON object")
+    }
+    let resource = WireResource {}
+    let schema_url: str = ""
+    let scope_spans_raw: Option<Vec<u8>> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "resource" {
+            resource = decode_json_resource(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "schemaUrl" || key == "schema_url" {
+            schema_url = read_opt_json_string(vc, "invalid_schema_url")?
+        } else if key == "scopeSpans" || key == "scope_spans" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                scope_spans_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "scopeSpans must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    resource.schema_url = schema_url
+
+    let raw_res_bytes = wire_resource_raw_bytes(resource)
+    let cap_res_bytes = wire_resource_materialized_bytes(resource, max_field_bytes)
+    try {
+        budget.charge(metadata_work_units(raw_res_bytes))?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let resource_idx = meta.resources.len()
+    meta.resources.push(move resource)
+
+    if scope_spans_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(ss) = j_next_elem(mut arr_c, mut budget)? else { break }
+            decode_json_scope_spans(
+                mut ss,
+                saturating_add_u64(depth, 1u64),
+                resource_idx,
+                cap_res_bytes,
+                max_field_bytes,
+                mut meta,
+                mut budget,
+                mut out,
+                mut rejected,
+            )?
+        }
+    }
+}
+
+priv fn decode_json_scope_spans(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    cap_res_bytes: u64,
+    max_field_bytes: u64,
+    mut meta: WireMetaTable,
+    mut budget: WorkBudget,
+    mut out: Vec<WireSpan>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "scopeSpans item must be a JSON object")
+    }
+    let scope = WireScope {}
+    let schema_url: str = ""
+    let spans_raw: Option<Vec<u8>> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "scope" {
+            scope = decode_json_scope(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "schemaUrl" || key == "schema_url" {
+            schema_url = read_opt_json_string(vc, "invalid_schema_url")?
+        } else if key == "spans" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                spans_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "spans must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    scope.schema_url = schema_url
+
+    let raw_scope_bytes = wire_scope_raw_bytes(scope)
+    let cap_scope_bytes = wire_scope_materialized_bytes(scope, max_field_bytes)
+    try {
+        budget.charge(metadata_work_units(raw_scope_bytes))?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let scope_idx = meta.scopes.len()
+    meta.scopes.push(move scope)
+    let fanout_work = metadata_work_units(saturating_add_u64(cap_res_bytes, cap_scope_bytes))
+
+    if spans_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(sp_c) = j_next_elem(mut arr_c, mut budget)? else { break }
+            let rec_idx = try {
+                let idx = budget.claim_record()?
+                budget.charge(fanout_work)?
+                idx
+            } catch {
+                b => fail JsonAbort.Budget(b)
+            }
+            match try decode_json_span(
+                mut sp_c,
+                saturating_add_u64(depth, 1u64),
+                rec_idx,
+                resource_idx,
+                scope_idx,
+                mut budget,
+            ) {
+                .Ok(sp) => out.push(move sp),
+                .Err(.Abort(a)) => fail a,
+                .Err(.Rejected(code, reason)) => rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code,
+                    reason,
+                }),
+            }
+        }
+    }
+}
+
+priv fn decode_json_span(
+    mut c: std.json.Cursor,
+    depth: u64,
+    record_index: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    mut budget: WorkBudget,
+) -> WireSpan fails { JsonRecordReject } {
+    let k = try {
+        j_kind(c)?
+    } catch {
+        a => fail JsonRecordReject.Abort(a)
+    }
+    if !(k is .Object) {
+        fail JsonRecordReject.Rejected("invalid_span", "span entry must be a JSON object")
+    }
+
+    let trace_id_opt: Option<str> = .None
+    let span_id_opt: Option<str> = .None
+    let parent_span_id: Option<str> = .None
+    let tracestate: str = ""
+    let name: str = ""
+    let span_kind = bdev.store_api.OtlpSpanKind.Unspecified
+    let start_ns: u64 = 0u64
+    let end_ns: u64 = 0u64
+    let status_code = bdev.store_api.OtlpSpanStatusCode.Unset
+    let status_message: str = ""
+    let attrs: Vec<WireKeyValue> = []
+    let dropped_attrs: u64 = 0u64
+    let events: Vec<WireSpanEvent> = []
+    let dropped_events: u64 = 0u64
+    let links: Vec<WireSpanLink> = []
+    let dropped_links: u64 = 0u64
+    let trace_flags: Option<str> = .None
+    let bad_err: Option<(str, str)> = .None
+
+    while true {
+        let .Some(f) = (try {
+            j_next_field(mut c, mut budget)?
+        } catch {
+            a => fail JsonRecordReject.Abort(a)
+        }) else { break }
+        let key = try {
+            j_field_key(f)?
+        } catch {
+            a => fail JsonRecordReject.Abort(a)
+        }
+        let vc = f.value
+
+        if key == "traceId" || key == "trace_id" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Str {
+                let raw_tid = try { j_as_str(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                match validate_otlp_trace_id_hex(raw_tid) {
+                    .Ok(hex) => trace_id_opt = .Some(hex),
+                    .Err(msg) => if bad_err.is_none() { bad_err = .Some(("invalid_trace_id", msg)) },
+                }
+            } else {
+                if bad_err.is_none() {
+                    bad_err = .Some(("invalid_trace_id", "traceId must be a 32-character lowercase hex string"))
+                }
+            }
+        } else if key == "spanId" || key == "span_id" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Str {
+                let raw_sid = try { j_as_str(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                match validate_otlp_span_id_hex(raw_sid) {
+                    .Ok(hex) => span_id_opt = .Some(hex),
+                    .Err(msg) => if bad_err.is_none() { bad_err = .Some(("invalid_span_id", msg)) },
+                }
+            } else {
+                if bad_err.is_none() {
+                    bad_err = .Some(("invalid_span_id", "spanId must be a 16-character lowercase hex string"))
+                }
+            }
+        } else if key == "parentSpanId" || key == "parent_span_id" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Null {
+                try { j_as_null(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                parent_span_id = .None
+            } else if vk is .Str {
+                let raw_pid = try { j_as_str(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                match validate_otlp_parent_span_id_hex(raw_pid) {
+                    .Ok(opt_hex) => parent_span_id = opt_hex,
+                    .Err(msg) => if bad_err.is_none() { bad_err = .Some(("invalid_parent_span_id", msg)) },
+                }
+            } else {
+                if bad_err.is_none() {
+                    bad_err = .Some(("invalid_parent_span_id", "parentSpanId must be a 16-character lowercase hex string"))
+                }
+            }
+        } else if key == "traceState" || key == "trace_state" {
+            tracestate = try {
+                read_opt_json_string(vc, "invalid_trace_state")?
+            } catch {
+                a => match a {
+                    .Invalid(code, msg) => fail JsonRecordReject.Rejected(code, msg),
+                    other => fail JsonRecordReject.Abort(other),
+                }
+            }
+        } else if key == "name" {
+            name = try {
+                read_opt_json_string(vc, "invalid_span_name")?
+            } catch {
+                a => match a {
+                    .Invalid(code, msg) => fail JsonRecordReject.Rejected(code, msg),
+                    other => fail JsonRecordReject.Abort(other),
+                }
+            }
+        } else if key == "kind" {
+            match parse_json_span_kind(vc) {
+                .Ok(sk) => span_kind = sk,
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "startTimeUnixNano" || key == "start_time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => start_ns = ts,
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "endTimeUnixNano" || key == "end_time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => end_ns = ts,
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "attributes" {
+            attrs = decode_json_attributes_record(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "droppedAttributesCount" || key == "dropped_attributes_count" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(n) => dropped_attrs = n.to_u64(),
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "events" {
+            events = decode_json_span_events(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "droppedEventsCount" || key == "dropped_events_count" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(n) => dropped_events = n.to_u64(),
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "links" {
+            links = decode_json_span_links(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "droppedLinksCount" || key == "dropped_links_count" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(n) => dropped_links = n.to_u64(),
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "status" {
+            let (sc, sm) = decode_json_span_status(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            status_code = sc
+            status_message = sm
+        } else if key == "flags" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(fl) => trace_flags = format_trace_flags_u32(fl),
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else {
+            try {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } catch {
+                a => fail JsonRecordReject.Abort(a)
+            }
+        }
+    }
+
+    if bad_err is .Some((code, reason)) {
+        fail JsonRecordReject.Rejected(code, reason)
+    }
+    let .Some(trace_id) = trace_id_opt else {
+        fail JsonRecordReject.Rejected("invalid_trace_id", "missing required span traceId")
+    }
+    let .Some(span_id) = span_id_opt else {
+        fail JsonRecordReject.Rejected("invalid_span_id", "missing required span spanId")
+    }
+
+    WireSpan {
+        record_index,
+        resource_idx,
+        scope_idx,
+        trace_id,
+        span_id,
+        parent_span_id,
+        trace_flags,
+        tracestate,
+        name,
+        span_kind,
+        start_unix_ns: start_ns,
+        end_unix_ns: end_ns,
+        status_code,
+        status_message,
+        attributes: move attrs,
+        dropped_attributes_count: dropped_attrs,
+        events: move events,
+        dropped_events_count: dropped_events,
+        links: move links,
+        dropped_links_count: dropped_links,
+    }
+}
+
+priv fn decode_json_span_events(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> Vec<WireSpanEvent> fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if k is .Null {
+        try { j_as_null(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+        return []
+    }
+    if !(k is .Array) {
+        fail JsonRecordReject.Rejected("invalid_span_event", "events must be a JSON array")
+    }
+    let out: Vec<WireSpanEvent> = []
+    while true {
+        let .Some(elem) = (try { j_next_elem(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let ek = try { j_kind(elem)? } catch { a => fail JsonRecordReject.Abort(a) }
+        if !(ek is .Object) {
+            fail JsonRecordReject.Rejected("invalid_span_event", "span event must be a JSON object")
+        }
+        let ev_name: str = ""
+        let ev_time: u64 = 0u64
+        let ev_attrs: Vec<WireKeyValue> = []
+        let ev_dropped: u64 = 0u64
+        while true {
+            let .Some(f) = (try { j_next_field(mut elem, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+            let fk = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+            let vc = f.value
+            if fk == "name" {
+                ev_name = try {
+                    read_opt_json_string(vc, "invalid_span_event")?
+                } catch {
+                    a => match a {
+                        .Invalid(code, msg) => fail JsonRecordReject.Rejected(code, msg),
+                        other => fail JsonRecordReject.Abort(other),
+                    }
+                }
+            } else if fk == "timeUnixNano" || fk == "time_unix_nano" {
+                match parse_otlp_json_u64(vc) {
+                    .Ok(ts) => ev_time = ts,
+                    .Err((code, msg)) => fail JsonRecordReject.Rejected(code, msg),
+                }
+            } else if fk == "attributes" {
+                ev_attrs = decode_json_attributes_record(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } else if fk == "droppedAttributesCount" || fk == "dropped_attributes_count" {
+                match parse_otlp_json_u32(vc) {
+                    .Ok(n) => ev_dropped = n.to_u64(),
+                    .Err((code, msg)) => fail JsonRecordReject.Rejected(code, msg),
+                }
+            } else {
+                try {
+                    skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+                } catch {
+                    a => fail JsonRecordReject.Abort(a)
+                }
+            }
+        }
+        out.push(WireSpanEvent {
+            name: ev_name,
+            time_unix_ns: ev_time,
+            attributes: move ev_attrs,
+            dropped_attributes_count: ev_dropped,
+        })
+    }
+    out
+}
+
+priv fn decode_json_span_links(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> Vec<WireSpanLink> fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if k is .Null {
+        try { j_as_null(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+        return []
+    }
+    if !(k is .Array) {
+        fail JsonRecordReject.Rejected("invalid_span_link", "links must be a JSON array")
+    }
+    let out: Vec<WireSpanLink> = []
+    while true {
+        let .Some(elem) = (try { j_next_elem(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let lk = try { j_kind(elem)? } catch { a => fail JsonRecordReject.Abort(a) }
+        if !(lk is .Object) {
+            fail JsonRecordReject.Rejected("invalid_span_link", "span link must be a JSON object")
+        }
+        let tid_opt: Option<str> = .None
+        let sid_opt: Option<str> = .None
+        let ts: str = ""
+        let attrs: Vec<WireKeyValue> = []
+        let dropped: u64 = 0u64
+        let flags: Option<str> = .None
+        let bad_err: Option<(str, str)> = .None
+        while true {
+            let .Some(f) = (try { j_next_field(mut elem, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+            let fk = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+            let vc = f.value
+            if fk == "traceId" || fk == "trace_id" {
+                let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                if vk is .Str {
+                    let s = try { j_as_str(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                    match validate_otlp_trace_id_hex(s) {
+                        .Ok(hex) => tid_opt = .Some(hex),
+                        .Err(msg) => if bad_err.is_none() { bad_err = .Some(("invalid_link_trace_id", msg)) },
+                    }
+                } else if bad_err.is_none() {
+                    bad_err = .Some(("invalid_link_trace_id", "link traceId must be 32-char lowercase hex"))
+                }
+            } else if fk == "spanId" || fk == "span_id" {
+                let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                if vk is .Str {
+                    let s = try { j_as_str(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                    match validate_otlp_span_id_hex(s) {
+                        .Ok(hex) => sid_opt = .Some(hex),
+                        .Err(msg) => if bad_err.is_none() { bad_err = .Some(("invalid_link_span_id", msg)) },
+                    }
+                } else if bad_err.is_none() {
+                    bad_err = .Some(("invalid_link_span_id", "link spanId must be 16-char lowercase hex"))
+                }
+            } else if fk == "traceState" || fk == "trace_state" {
+                ts = try {
+                    read_opt_json_string(vc, "invalid_span_link")?
+                } catch {
+                    a => match a {
+                        .Invalid(code, msg) => fail JsonRecordReject.Rejected(code, msg),
+                        other => fail JsonRecordReject.Abort(other),
+                    }
+                }
+            } else if fk == "attributes" {
+                attrs = decode_json_attributes_record(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } else if fk == "droppedAttributesCount" || fk == "dropped_attributes_count" {
+                match parse_otlp_json_u32(vc) {
+                    .Ok(n) => dropped = n.to_u64(),
+                    .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+                }
+            } else if fk == "flags" {
+                match parse_otlp_json_u32(vc) {
+                    .Ok(fl) => flags = format_trace_flags_u32(fl),
+                    .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+                }
+            } else {
+                try {
+                    skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+                } catch {
+                    a => fail JsonRecordReject.Abort(a)
+                }
+            }
+        }
+        if bad_err is .Some((code, msg)) {
+            fail JsonRecordReject.Rejected(code, msg)
+        }
+        let .Some(tid) = tid_opt else {
+            fail JsonRecordReject.Rejected("invalid_link_trace_id", "missing required link traceId")
+        }
+        let .Some(sid) = sid_opt else {
+            fail JsonRecordReject.Rejected("invalid_link_span_id", "missing required link spanId")
+        }
+        out.push(WireSpanLink {
+            trace_id: tid,
+            span_id: sid,
+            trace_flags: flags,
+            tracestate: ts,
+            attributes: move attrs,
+            dropped_attributes_count: dropped,
+        })
+    }
+    out
+}
+
+priv fn decode_json_span_status(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> (bdev.store_api.OtlpSpanStatusCode, str) fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if k is .Null {
+        try { j_as_null(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+        return (.Unset, "")
+    }
+    if !(k is .Object) {
+        fail JsonRecordReject.Rejected("invalid_status", "span status must be a JSON object")
+    }
+    let code = bdev.store_api.OtlpSpanStatusCode.Unset
+    let msg: str = ""
+    while true {
+        let .Some(f) = (try { j_next_field(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let fk = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+        let vc = f.value
+        if fk == "code" {
+            match parse_json_status_code(vc) {
+                .Ok(sc) => code = sc,
+                .Err((ec, em)) => fail JsonRecordReject.Rejected(ec, em),
+            }
+        } else if fk == "message" {
+            msg = try {
+                read_opt_json_string(vc, "invalid_status")?
+            } catch {
+                a => match a {
+                    .Invalid(ec, em) => fail JsonRecordReject.Rejected(ec, em),
+                    other => fail JsonRecordReject.Abort(other),
+                }
+            }
+        } else {
+            try {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } catch {
+                a => fail JsonRecordReject.Abort(a)
+            }
+        }
+    }
+    (code, msg)
+}
+
+// --- OTLP JSON Logs (/v1/logs) ---
+
+/// Decodes an uncompressed OTLP JSON `ExportLogsServiceRequest` into
+/// redacted `TelemetryRecord.GenericLog` records.
+pub fn decode_otlp_logs_json(raw: [u8], options: DecodeOptions) -> DecodeOutcome {
+    decode_otlp_logs_json_with_sizes(raw, raw.len, options)
+}
+
+pub fn decode_otlp_logs_json_with_sizes(
+    raw: [u8],
+    compressed_bytes: u64,
+    options: DecodeOptions,
+) -> DecodeOutcome {
+    if raw.len > options.limits.max_expanded_bytes {
+        return payload_too_large_outcome(
+            "expanded_payload_too_large",
+            "expanded OTLP JSON logs payload exceeds max_expanded_bytes",
+            compressed_bytes,
+            raw.len,
+            options.limits.max_expanded_bytes,
+            0u64,
+        )
+    }
+
+    let budget = WorkBudget.from_limits(options.limits)
+    let max_field_bytes = options.policy.for_boundary(.PrePersistence).max_field_bytes
+    let meta = WireMetaTable {}
+    let wire_logs: Vec<WireLogRecord> = []
+    let rejected: Vec<RejectedRecord> = []
+
+    let run = try {
+        let root = validate_root_json_object(raw, budget.max_nesting_depth)?
+        while true {
+            let .Some(f) = j_next_field(mut root, mut budget)? else { break }
+            let key = j_field_key(f)?
+            let vc = f.value
+            if key == "resourceLogs" || key == "resource_logs" {
+                let vk = j_kind(vc)?
+                if vk is .Null {
+                    j_as_null(vc)?
+                    continue
+                }
+                if !(vk is .Array) {
+                    fail JsonAbort.Invalid("invalid_type", "resourceLogs must be a JSON array")
+                }
+                while true {
+                    let .Some(rl) = j_next_elem(mut vc, mut budget)? else { break }
+                    decode_json_resource_logs(
+                        mut rl,
+                        2u64,
+                        max_field_bytes,
+                        mut meta,
+                        mut budget,
+                        mut wire_logs,
+                        mut rejected,
+                    )?
+                }
+            } else {
+                skip_json_unknown(mut vc, 2u64, mut budget)?
+            }
+        }
+    }
+
+    match run {
+        .Err(abort) => json_abort_to_outcome(abort, compressed_bytes, raw.len, budget.used_work_units),
+        .Ok(_) => finalize_log_batch(
+            wire_logs,
+            meta,
+            rejected,
+            options,
+            compressed_bytes,
+            raw.len,
+            budget.used_work_units,
+        ),
+    }
+}
+
+priv fn decode_json_resource_logs(
+    mut c: std.json.Cursor,
+    depth: u64,
+    max_field_bytes: u64,
+    mut meta: WireMetaTable,
+    mut budget: WorkBudget,
+    mut out: Vec<WireLogRecord>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "resourceLogs item must be a JSON object")
+    }
+    let resource = WireResource {}
+    let schema_url: str = ""
+    let scope_logs_raw: Option<Vec<u8>> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "resource" {
+            resource = decode_json_resource(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "schemaUrl" || key == "schema_url" {
+            schema_url = read_opt_json_string(vc, "invalid_schema_url")?
+        } else if key == "scopeLogs" || key == "scope_logs" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                scope_logs_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "scopeLogs must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    resource.schema_url = schema_url
+
+    let raw_res_bytes = wire_resource_raw_bytes(resource)
+    let cap_res_bytes = wire_resource_materialized_bytes(resource, max_field_bytes)
+    try {
+        budget.charge(metadata_work_units(raw_res_bytes))?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let resource_idx = meta.resources.len()
+    meta.resources.push(move resource)
+
+    if scope_logs_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(sl) = j_next_elem(mut arr_c, mut budget)? else { break }
+            decode_json_scope_logs(
+                mut sl,
+                saturating_add_u64(depth, 1u64),
+                resource_idx,
+                cap_res_bytes,
+                max_field_bytes,
+                mut meta,
+                mut budget,
+                mut out,
+                mut rejected,
+            )?
+        }
+    }
+}
+
+priv fn decode_json_scope_logs(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    cap_res_bytes: u64,
+    max_field_bytes: u64,
+    mut meta: WireMetaTable,
+    mut budget: WorkBudget,
+    mut out: Vec<WireLogRecord>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "scopeLogs item must be a JSON object")
+    }
+    let scope = WireScope {}
+    let schema_url: str = ""
+    let logs_raw: Option<Vec<u8>> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "scope" {
+            scope = decode_json_scope(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "schemaUrl" || key == "schema_url" {
+            schema_url = read_opt_json_string(vc, "invalid_schema_url")?
+        } else if key == "logRecords" || key == "log_records" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                logs_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "logRecords must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    scope.schema_url = schema_url
+
+    let raw_scope_bytes = wire_scope_raw_bytes(scope)
+    let cap_scope_bytes = wire_scope_materialized_bytes(scope, max_field_bytes)
+    try {
+        budget.charge(metadata_work_units(raw_scope_bytes))?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let scope_idx = meta.scopes.len()
+    meta.scopes.push(move scope)
+    let fanout_work = metadata_work_units(saturating_add_u64(cap_res_bytes, cap_scope_bytes))
+
+    if logs_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(lg_c) = j_next_elem(mut arr_c, mut budget)? else { break }
+            let rec_idx = try {
+                let idx = budget.claim_record()?
+                budget.charge(fanout_work)?
+                idx
+            } catch {
+                b => fail JsonAbort.Budget(b)
+            }
+            match try decode_json_log_record(
+                mut lg_c,
+                saturating_add_u64(depth, 1u64),
+                rec_idx,
+                resource_idx,
+                scope_idx,
+                mut budget,
+            ) {
+                .Ok(lg) => out.push(move lg),
+                .Err(.Abort(a)) => fail a,
+                .Err(.Rejected(code, reason)) => rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code,
+                    reason,
+                }),
+            }
+        }
+    }
+}
+
+priv fn decode_json_log_record(
+    mut c: std.json.Cursor,
+    depth: u64,
+    record_index: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    mut budget: WorkBudget,
+) -> WireLogRecord fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if !(k is .Object) {
+        fail JsonRecordReject.Rejected("invalid_log", "log record entry must be a JSON object")
+    }
+
+    let time_ns: u64 = 0u64
+    let observed_ns: u64 = 0u64
+    let severity_number: u32 = 0u32
+    let severity_text: str = ""
+    let body: Option<WireAnyValue> = .None
+    let attrs: Vec<WireKeyValue> = []
+    let dropped_attrs: u64 = 0u64
+    let trace_flags: Option<str> = .None
+    let trace_id: Option<str> = .None
+    let span_id: Option<str> = .None
+    let bad_err: Option<(str, str)> = .None
+
+    while true {
+        let .Some(f) = (try { j_next_field(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let key = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+        let vc = f.value
+
+        if key == "timeUnixNano" || key == "time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => time_ns = ts,
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "observedTimeUnixNano" || key == "observed_time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => observed_ns = ts,
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "severityNumber" || key == "severity_number" {
+            match parse_json_severity_number(vc) {
+                .Ok(sev) => severity_number = sev,
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "severityText" || key == "severity_text" {
+            severity_text = try {
+                read_opt_json_string(vc, "invalid_severity_text")?
+            } catch {
+                a => match a {
+                    .Invalid(code, msg) => fail JsonRecordReject.Rejected(code, msg),
+                    other => fail JsonRecordReject.Abort(other),
+                }
+            }
+        } else if key == "body" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Null {
+                try { j_as_null(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                body = .None
+            } else {
+                let bval = try {
+                    decode_json_any_value(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+                } catch {
+                    a => match a {
+                        .Invalid(code, msg) => fail JsonRecordReject.Rejected(code, msg),
+                        other => fail JsonRecordReject.Abort(other),
+                    }
+                }
+                body = .Some(move bval)
+            }
+        } else if key == "attributes" {
+            attrs = decode_json_attributes_record(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "droppedAttributesCount" || key == "dropped_attributes_count" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(n) => dropped_attrs = n.to_u64(),
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "flags" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(fl) => trace_flags = format_trace_flags_u32(fl),
+                .Err((code, msg)) => if bad_err.is_none() { bad_err = .Some((code, msg)) },
+            }
+        } else if key == "traceId" || key == "trace_id" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Null {
+                try { j_as_null(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                trace_id = .None
+            } else if vk is .Str {
+                let s = try { j_as_str(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                if s.is_empty() {
+                    trace_id = .None
+                } else {
+                    match validate_otlp_trace_id_hex(s) {
+                        .Ok(hex) => trace_id = .Some(hex),
+                        .Err(msg) => if bad_err.is_none() { bad_err = .Some(("invalid_trace_id", msg)) },
+                    }
+                }
+            } else if bad_err.is_none() {
+                bad_err = .Some(("invalid_trace_id", "log traceId must be 32-char lowercase hex or empty"))
+            }
+        } else if key == "spanId" || key == "span_id" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Null {
+                try { j_as_null(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                span_id = .None
+            } else if vk is .Str {
+                let s = try { j_as_str(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+                if s.is_empty() {
+                    span_id = .None
+                } else {
+                    match validate_otlp_span_id_hex(s) {
+                        .Ok(hex) => span_id = .Some(hex),
+                        .Err(msg) => if bad_err.is_none() { bad_err = .Some(("invalid_span_id", msg)) },
+                    }
+                }
+            } else if bad_err.is_none() {
+                bad_err = .Some(("invalid_span_id", "log spanId must be 16-char lowercase hex or empty"))
+            }
+        } else {
+            try {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } catch {
+                a => fail JsonRecordReject.Abort(a)
+            }
+        }
+    }
+
+    if bad_err is .Some((code, reason)) {
+        fail JsonRecordReject.Rejected(code, reason)
+    }
+
+    WireLogRecord {
+        record_index,
+        resource_idx,
+        scope_idx,
+        time_unix_ns: time_ns,
+        observed_unix_ns: observed_ns,
+        severity_number,
+        severity_text,
+        body,
+        trace_id,
+        span_id,
+        trace_flags,
+        attributes: move attrs,
+        dropped_attributes_count: dropped_attrs,
+    }
+}
+
+// --- OTLP JSON Metrics (/v1/metrics) ---
+
+/// Decodes an uncompressed OTLP JSON `ExportMetricsServiceRequest` into
+/// redacted `TelemetryRecord.GenericMetric` records.
+pub fn decode_otlp_metrics_json(raw: [u8], options: DecodeOptions) -> DecodeOutcome {
+    decode_otlp_metrics_json_with_sizes(raw, raw.len, options)
+}
+
+pub fn decode_otlp_metrics_json_with_sizes(
+    raw: [u8],
+    compressed_bytes: u64,
+    options: DecodeOptions,
+) -> DecodeOutcome {
+    if raw.len > options.limits.max_expanded_bytes {
+        return payload_too_large_outcome(
+            "expanded_payload_too_large",
+            "expanded OTLP JSON metrics payload exceeds max_expanded_bytes",
+            compressed_bytes,
+            raw.len,
+            options.limits.max_expanded_bytes,
+            0u64,
+        )
+    }
+
+    let budget = WorkBudget.from_limits(options.limits)
+    let max_field_bytes = options.policy.for_boundary(.PrePersistence).max_field_bytes
+    let meta = WireMetaTable {}
+    let wire_points: Vec<WireMetricPoint> = []
+    let rejected: Vec<RejectedRecord> = []
+
+    let run = try {
+        let root = validate_root_json_object(raw, budget.max_nesting_depth)?
+        while true {
+            let .Some(f) = j_next_field(mut root, mut budget)? else { break }
+            let key = j_field_key(f)?
+            let vc = f.value
+            if key == "resourceMetrics" || key == "resource_metrics" {
+                let vk = j_kind(vc)?
+                if vk is .Null {
+                    j_as_null(vc)?
+                    continue
+                }
+                if !(vk is .Array) {
+                    fail JsonAbort.Invalid("invalid_type", "resourceMetrics must be a JSON array")
+                }
+                while true {
+                    let .Some(rm) = j_next_elem(mut vc, mut budget)? else { break }
+                    decode_json_resource_metrics(
+                        mut rm,
+                        2u64,
+                        max_field_bytes,
+                        mut meta,
+                        mut budget,
+                        mut wire_points,
+                        mut rejected,
+                    )?
+                }
+            } else {
+                skip_json_unknown(mut vc, 2u64, mut budget)?
+            }
+        }
+    }
+
+    match run {
+        .Err(abort) => json_abort_to_outcome(abort, compressed_bytes, raw.len, budget.used_work_units),
+        .Ok(_) => finalize_metric_batch(
+            wire_points,
+            meta,
+            rejected,
+            options,
+            compressed_bytes,
+            raw.len,
+            budget.used_work_units,
+        ),
+    }
+}
+
+priv fn decode_json_resource_metrics(
+    mut c: std.json.Cursor,
+    depth: u64,
+    max_field_bytes: u64,
+    mut meta: WireMetaTable,
+    mut budget: WorkBudget,
+    mut out: Vec<WireMetricPoint>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "resourceMetrics item must be a JSON object")
+    }
+    let resource = WireResource {}
+    let schema_url: str = ""
+    let scope_metrics_raw: Option<Vec<u8>> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "resource" {
+            resource = decode_json_resource(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "schemaUrl" || key == "schema_url" {
+            schema_url = read_opt_json_string(vc, "invalid_schema_url")?
+        } else if key == "scopeMetrics" || key == "scope_metrics" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                scope_metrics_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "scopeMetrics must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    resource.schema_url = schema_url
+
+    let raw_res_bytes = wire_resource_raw_bytes(resource)
+    let cap_res_bytes = wire_resource_materialized_bytes(resource, max_field_bytes)
+    try {
+        budget.charge(metadata_work_units(raw_res_bytes))?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let resource_idx = meta.resources.len()
+    meta.resources.push(move resource)
+
+    if scope_metrics_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(sm) = j_next_elem(mut arr_c, mut budget)? else { break }
+            decode_json_scope_metrics(
+                mut sm,
+                saturating_add_u64(depth, 1u64),
+                resource_idx,
+                cap_res_bytes,
+                max_field_bytes,
+                mut meta,
+                mut budget,
+                mut out,
+                mut rejected,
+            )?
+        }
+    }
+}
+
+priv fn decode_json_scope_metrics(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    cap_res_bytes: u64,
+    max_field_bytes: u64,
+    mut meta: WireMetaTable,
+    mut budget: WorkBudget,
+    mut out: Vec<WireMetricPoint>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "scopeMetrics item must be a JSON object")
+    }
+    let scope = WireScope {}
+    let schema_url: str = ""
+    let metrics_raw: Option<Vec<u8>> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "scope" {
+            scope = decode_json_scope(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "schemaUrl" || key == "schema_url" {
+            schema_url = read_opt_json_string(vc, "invalid_schema_url")?
+        } else if key == "metrics" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                metrics_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "metrics must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    scope.schema_url = schema_url
+
+    let raw_scope_bytes = wire_scope_raw_bytes(scope)
+    let cap_scope_bytes = wire_scope_materialized_bytes(scope, max_field_bytes)
+    try {
+        budget.charge(metadata_work_units(raw_scope_bytes))?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let scope_idx = meta.scopes.len()
+    meta.scopes.push(move scope)
+    let shared_cap_bytes = saturating_add_u64(cap_res_bytes, cap_scope_bytes)
+
+    if metrics_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(mc) = j_next_elem(mut arr_c, mut budget)? else { break }
+            decode_json_metric(
+                mut mc,
+                saturating_add_u64(depth, 1u64),
+                resource_idx,
+                scope_idx,
+                shared_cap_bytes,
+                max_field_bytes,
+                mut meta,
+                mut budget,
+                mut out,
+                mut rejected,
+            )?
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum JsonMetricDataKind {
+    None,
+    Gauge,
+    Sum,
+    Histogram,
+    ExponentialHistogram,
+    Summary,
+}
+
+priv fn decode_json_metric(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    shared_cap_bytes: u64,
+    max_field_bytes: u64,
+    mut meta: WireMetaTable,
+    mut budget: WorkBudget,
+    mut out: Vec<WireMetricPoint>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "metric item must be a JSON object")
+    }
+    let name: str = ""
+    let description: str = ""
+    let unit: str = ""
+    // Track Metric.data oneof in wire order (last non-null member wins),
+    // matching Protobuf wire semantics.
+    let active_kind = JsonMetricDataKind.None
+    let active_raw: Option<Vec<u8>> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        let vk = j_kind(vc)?
+        if vk is .Null {
+            j_as_null(vc)?
+            continue
+        }
+        if key == "name" {
+            name = read_opt_json_string(vc, "invalid_metric_name")?
+        } else if key == "description" {
+            description = read_opt_json_string(vc, "invalid_metric_description")?
+        } else if key == "unit" {
+            unit = read_opt_json_string(vc, "invalid_metric_unit")?
+        } else if key == "gauge" {
+            active_kind = .Gauge
+            active_raw = .Some(j_copy_raw_bytes(vc)?)
+        } else if key == "sum" {
+            active_kind = .Sum
+            active_raw = .Some(j_copy_raw_bytes(vc)?)
+        } else if key == "histogram" {
+            active_kind = .Histogram
+            active_raw = .Some(j_copy_raw_bytes(vc)?)
+        } else if key == "exponentialHistogram" || key == "exponential_histogram" {
+            active_kind = .ExponentialHistogram
+            active_raw = .Some(j_copy_raw_bytes(vc)?)
+        } else if key == "summary" {
+            active_kind = .Summary
+            active_raw = .Some(j_copy_raw_bytes(vc)?)
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+
+    let missing_name = name.is_empty()
+    let hdr = WireMetricHeader { name, description, unit }
+    let raw_hdr_bytes = wire_metric_header_raw_bytes(hdr)
+    let cap_hdr_bytes = wire_metric_header_materialized_bytes(hdr, max_field_bytes)
+    try {
+        budget.charge(metadata_work_units(raw_hdr_bytes))?
+    } catch {
+        b => fail JsonAbort.Budget(b)
+    }
+    let hdr_idx = meta.metric_headers.len()
+    meta.metric_headers.push(move hdr)
+    let fanout_work = metadata_work_units(saturating_add_u64(shared_cap_bytes, cap_hdr_bytes))
+
+    if active_raw is .Some(raw_bytes) {
+        let data_c = std.json.Cursor.new(raw_bytes.view_of())
+        let data_depth = saturating_add_u64(depth, 1u64)
+        match active_kind {
+            .Gauge => decode_json_gauge(mut data_c, data_depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+            .Sum => decode_json_sum(mut data_c, data_depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+            .Histogram => decode_json_histogram(mut data_c, data_depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+            .Summary => decode_json_summary(mut data_c, data_depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+            .ExponentialHistogram => reject_json_unsupported_points(mut data_c, data_depth, mut budget, mut rejected)?,
+            .None => (),
+        }
+    }
+}
+
+priv fn reject_json_unsupported_points(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "exponentialHistogram must be a JSON object")
+    }
+    let saw_any = false
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "dataPoints" || key == "data_points" {
+            let vk = j_kind(vc)?
+            if vk is .Array {
+                while true {
+                    let .Some(elem) = j_next_elem(mut vc, mut budget)? else { break }
+                    skip_json_unknown(mut elem, saturating_add_u64(depth, 1u64), mut budget)?
+                    let rec_idx = try { budget.claim_record()? } catch { b => fail JsonAbort.Budget(b) }
+                    saw_any = true
+                    rejected.push(RejectedRecord {
+                        record_index: rec_idx,
+                        code: "unsupported_metric_kind",
+                        reason: "exponential_histogram metrics are not supported in NormalizedMetricPoint",
+                    })
+                }
+            } else {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+    if !saw_any {
+        let rec_idx = try { budget.claim_record()? } catch { b => fail JsonAbort.Budget(b) }
+        rejected.push(RejectedRecord {
+            record_index: rec_idx,
+            code: "unsupported_metric_kind",
+            reason: "exponential_histogram metrics are not supported in NormalizedMetricPoint",
+        })
+    }
+}
+
+priv fn decode_json_gauge(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    metric_header_idx: u64,
+    missing_name: bool,
+    fanout_work: u64,
+    mut budget: WorkBudget,
+    mut out: Vec<WireMetricPoint>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "gauge must be a JSON object")
+    }
+    let dp_raw: Option<Vec<u8>> = .None
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "dataPoints" || key == "data_points" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                dp_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "gauge.dataPoints must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+
+    if dp_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(dp) = j_next_elem(mut arr_c, mut budget)? else { break }
+            let rec_idx = try {
+                let idx = budget.claim_record()?
+                budget.charge(fanout_work)?
+                idx
+            } catch {
+                b => fail JsonAbort.Budget(b)
+            }
+            if missing_name {
+                skip_json_unknown(mut dp, saturating_add_u64(depth, 1u64), mut budget)?
+                rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code: "missing_metric_name",
+                    reason: "metric name must not be empty",
+                })
+                continue
+            }
+            match try decode_json_number_data_point(
+                mut dp,
+                saturating_add_u64(depth, 1u64),
+                rec_idx,
+                resource_idx,
+                scope_idx,
+                metric_header_idx,
+                .Gauge,
+                .Unspecified,
+                .None,
+                mut budget,
+            ) {
+                .Ok(mp) => out.push(move mp),
+                .Err(.Abort(a)) => fail a,
+                .Err(.Rejected(code, reason)) => rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code,
+                    reason,
+                }),
+            }
+        }
+    }
+}
+
+priv fn decode_json_sum(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    metric_header_idx: u64,
+    missing_name: bool,
+    fanout_work: u64,
+    mut budget: WorkBudget,
+    mut out: Vec<WireMetricPoint>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "sum must be a JSON object")
+    }
+    let dp_raw: Option<Vec<u8>> = .None
+    let temporality = bdev.store_api.AggregationTemporality.Unspecified
+    let is_monotonic = false
+    let bad_err: Option<(str, str)> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "dataPoints" || key == "data_points" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                dp_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "sum.dataPoints must be a JSON array")
+            }
+        } else if key == "aggregationTemporality" || key == "aggregation_temporality" {
+            match parse_json_temporality(vc) {
+                .Ok(t) => temporality = t,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "isMonotonic" || key == "is_monotonic" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Bool {
+                is_monotonic = j_as_bool(vc)?
+            } else if bad_err.is_none() {
+                bad_err = .Some(("invalid_type", "sum.isMonotonic must be a JSON boolean"))
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+
+    if dp_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(dp) = j_next_elem(mut arr_c, mut budget)? else { break }
+            let rec_idx = try {
+                let idx = budget.claim_record()?
+                budget.charge(fanout_work)?
+                idx
+            } catch {
+                b => fail JsonAbort.Budget(b)
+            }
+            if bad_err is .Some((code, msg)) {
+                skip_json_unknown(mut dp, saturating_add_u64(depth, 1u64), mut budget)?
+                rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code: code.clone(),
+                    reason: msg.clone(),
+                })
+                continue
+            }
+            if missing_name {
+                skip_json_unknown(mut dp, saturating_add_u64(depth, 1u64), mut budget)?
+                rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code: "missing_metric_name",
+                    reason: "metric name must not be empty",
+                })
+                continue
+            }
+            match try decode_json_number_data_point(
+                mut dp,
+                saturating_add_u64(depth, 1u64),
+                rec_idx,
+                resource_idx,
+                scope_idx,
+                metric_header_idx,
+                .Sum,
+                temporality,
+                .Some(is_monotonic),
+                mut budget,
+            ) {
+                .Ok(mp) => out.push(move mp),
+                .Err(.Abort(a)) => fail a,
+                .Err(.Rejected(code, reason)) => rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code,
+                    reason,
+                }),
+            }
+        }
+    }
+}
+
+priv fn decode_json_number_data_point(
+    mut c: std.json.Cursor,
+    depth: u64,
+    record_index: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    metric_header_idx: u64,
+    metric_kind: bdev.store_api.MetricKind,
+    temporality: bdev.store_api.AggregationTemporality,
+    is_monotonic: Option<bool>,
+    mut budget: WorkBudget,
+) -> WireMetricPoint fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if !(k is .Object) {
+        fail JsonRecordReject.Rejected("invalid_metric_point", "number data point must be a JSON object")
+    }
+    let start_ns: u64 = 0u64
+    let time_ns: u64 = 0u64
+    let attrs: Vec<WireKeyValue> = []
+    let value_opt: Option<bdev.store_api.MetricValue> = .None
+    let flags: u32 = 0u32
+    let bad_err: Option<(str, str)> = .None
+
+    while true {
+        let .Some(f) = (try { j_next_field(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let key = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+        let vc = f.value
+
+        if key == "startTimeUnixNano" || key == "start_time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => start_ns = ts,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "timeUnixNano" || key == "time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => time_ns = ts,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "asInt" || key == "as_int" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if !(vk is .Null) {
+                match parse_otlp_json_i64(vc) {
+                    .Ok(n) => value_opt = .Some(.Int64(n)),
+                    .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+                }
+            }
+        } else if key == "asDouble" || key == "as_double" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if !(vk is .Null) {
+                match parse_otlp_json_f64_bits(vc) {
+                    .Ok(bits) => value_opt = .Some(.Float64Bits(bits)),
+                    .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+                }
+            }
+        } else if key == "attributes" {
+            attrs = decode_json_attributes_record(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "flags" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(fl) => flags = fl,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else {
+            try {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } catch {
+                a => fail JsonRecordReject.Abort(a)
+            }
+        }
+    }
+
+    if bad_err is .Some((code, msg)) {
+        fail JsonRecordReject.Rejected(code, msg)
+    }
+    if (flags & DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK) != 0u32 {
+        fail JsonRecordReject.Rejected(
+            "metric_point_no_recorded_value",
+            "number data point has DATA_POINT_FLAGS_NO_RECORDED_VALUE set",
+        )
+    }
+    let .Some(val) = value_opt else {
+        fail JsonRecordReject.Rejected("missing_metric_value", "number data point missing asInt or asDouble")
+    }
+
+    WireMetricPoint {
+        record_index,
+        resource_idx,
+        scope_idx,
+        metric_header_idx,
+        metric_kind,
+        temporality,
+        is_monotonic,
+        start_unix_ns: start_ns,
+        time_unix_ns: time_ns,
+        value: val,
+        attributes: move attrs,
+    }
+}
+
+priv fn decode_json_histogram(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    metric_header_idx: u64,
+    missing_name: bool,
+    fanout_work: u64,
+    mut budget: WorkBudget,
+    mut out: Vec<WireMetricPoint>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "histogram must be a JSON object")
+    }
+    let dp_raw: Option<Vec<u8>> = .None
+    let temporality = bdev.store_api.AggregationTemporality.Unspecified
+    let bad_err: Option<(str, str)> = .None
+
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "dataPoints" || key == "data_points" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                dp_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "histogram.dataPoints must be a JSON array")
+            }
+        } else if key == "aggregationTemporality" || key == "aggregation_temporality" {
+            match parse_json_temporality(vc) {
+                .Ok(t) => temporality = t,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+
+    if dp_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(dp) = j_next_elem(mut arr_c, mut budget)? else { break }
+            let rec_idx = try {
+                let idx = budget.claim_record()?
+                budget.charge(fanout_work)?
+                idx
+            } catch {
+                b => fail JsonAbort.Budget(b)
+            }
+            if bad_err is .Some((code, msg)) {
+                skip_json_unknown(mut dp, saturating_add_u64(depth, 1u64), mut budget)?
+                rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code: code.clone(),
+                    reason: msg.clone(),
+                })
+                continue
+            }
+            if missing_name {
+                skip_json_unknown(mut dp, saturating_add_u64(depth, 1u64), mut budget)?
+                rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code: "missing_metric_name",
+                    reason: "metric name must not be empty",
+                })
+                continue
+            }
+            match try decode_json_histogram_data_point(
+                mut dp,
+                saturating_add_u64(depth, 1u64),
+                rec_idx,
+                resource_idx,
+                scope_idx,
+                metric_header_idx,
+                temporality,
+                mut budget,
+            ) {
+                .Ok(mp) => out.push(move mp),
+                .Err(.Abort(a)) => fail a,
+                .Err(.Rejected(code, reason)) => rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code,
+                    reason,
+                }),
+            }
+        }
+    }
+}
+
+priv fn decode_json_histogram_data_point(
+    mut c: std.json.Cursor,
+    depth: u64,
+    record_index: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    metric_header_idx: u64,
+    temporality: bdev.store_api.AggregationTemporality,
+    mut budget: WorkBudget,
+) -> WireMetricPoint fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if !(k is .Object) {
+        fail JsonRecordReject.Rejected("invalid_metric_point", "histogram data point must be a JSON object")
+    }
+    let start_ns: u64 = 0u64
+    let time_ns: u64 = 0u64
+    let count: u64 = 0u64
+    let sum_bits: Option<u64> = .None
+    let bucket_counts: Vec<u64> = []
+    let explicit_bounds_bits: Vec<u64> = []
+    let attrs: Vec<WireKeyValue> = []
+    let flags: u32 = 0u32
+    let bad_err: Option<(str, str)> = .None
+
+    while true {
+        let .Some(f) = (try { j_next_field(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let key = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+        let vc = f.value
+
+        if key == "startTimeUnixNano" || key == "start_time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => start_ns = ts,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "timeUnixNano" || key == "time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => time_ns = ts,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "count" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(n) => count = n,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "sum" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if !(vk is .Null) {
+                match parse_otlp_json_f64_bits(vc) {
+                    .Ok(bits) => sum_bits = .Some(bits),
+                    .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+                }
+            }
+        } else if key == "bucketCounts" || key == "bucket_counts" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Null {
+                try { j_as_null(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            } else if vk is .Array {
+                while true {
+                    let .Some(elem) = (try { j_next_elem(mut vc, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+                    match parse_otlp_json_u64(elem) {
+                        .Ok(bc) => bucket_counts.push(bc),
+                        .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+                    }
+                }
+            } else if bad_err.is_none() {
+                bad_err = .Some(("invalid_type", "bucketCounts must be a JSON array"))
+            }
+        } else if key == "explicitBounds" || key == "explicit_bounds" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Null {
+                try { j_as_null(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            } else if vk is .Array {
+                while true {
+                    let .Some(elem) = (try { j_next_elem(mut vc, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+                    match parse_otlp_json_f64_bits(elem) {
+                        .Ok(bits) => explicit_bounds_bits.push(bits),
+                        .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+                    }
+                }
+            } else if bad_err.is_none() {
+                bad_err = .Some(("invalid_type", "explicitBounds must be a JSON array"))
+            }
+        } else if key == "attributes" {
+            attrs = decode_json_attributes_record(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "flags" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(fl) => flags = fl,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else {
+            try {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } catch {
+                a => fail JsonRecordReject.Abort(a)
+            }
+        }
+    }
+
+    if bad_err is .Some((code, msg)) {
+        fail JsonRecordReject.Rejected(code, msg)
+    }
+    if (flags & DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK) != 0u32 {
+        fail JsonRecordReject.Rejected(
+            "metric_point_no_recorded_value",
+            "histogram data point has DATA_POINT_FLAGS_NO_RECORDED_VALUE set",
+        )
+    }
+
+    WireMetricPoint {
+        record_index,
+        resource_idx,
+        scope_idx,
+        metric_header_idx,
+        metric_kind: .Histogram,
+        temporality,
+        is_monotonic: .None,
+        start_unix_ns: start_ns,
+        time_unix_ns: time_ns,
+        value: .Histogram {
+            count,
+            sum_bits,
+            bucket_counts: move bucket_counts,
+            explicit_bounds_bits: move explicit_bounds_bits,
+        },
+        attributes: move attrs,
+    }
+}
+
+priv fn decode_json_summary(
+    mut c: std.json.Cursor,
+    depth: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    metric_header_idx: u64,
+    missing_name: bool,
+    fanout_work: u64,
+    mut budget: WorkBudget,
+    mut out: Vec<WireMetricPoint>,
+    mut rejected: Vec<RejectedRecord>,
+) -> () fails { JsonAbort } {
+    let k = j_kind(c)?
+    if !(k is .Object) {
+        fail JsonAbort.Invalid("invalid_type", "summary must be a JSON object")
+    }
+    let dp_raw: Option<Vec<u8>> = .None
+    while true {
+        let .Some(f) = j_next_field(mut c, mut budget)? else { break }
+        let key = j_field_key(f)?
+        let vc = f.value
+        if key == "dataPoints" || key == "data_points" {
+            let vk = j_kind(vc)?
+            if vk is .Null {
+                j_as_null(vc)?
+            } else if vk is .Array {
+                dp_raw = .Some(j_copy_raw_bytes(vc)?)
+            } else {
+                fail JsonAbort.Invalid("invalid_type", "summary.dataPoints must be a JSON array")
+            }
+        } else {
+            skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        }
+    }
+
+    if dp_raw is .Some(arr_bytes) {
+        let arr_c = std.json.Cursor.new(arr_bytes.view_of())
+        while true {
+            let .Some(dp) = j_next_elem(mut arr_c, mut budget)? else { break }
+            let rec_idx = try {
+                let idx = budget.claim_record()?
+                budget.charge(fanout_work)?
+                idx
+            } catch {
+                b => fail JsonAbort.Budget(b)
+            }
+            if missing_name {
+                skip_json_unknown(mut dp, saturating_add_u64(depth, 1u64), mut budget)?
+                rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code: "missing_metric_name",
+                    reason: "metric name must not be empty",
+                })
+                continue
+            }
+            match try decode_json_summary_data_point(
+                mut dp,
+                saturating_add_u64(depth, 1u64),
+                rec_idx,
+                resource_idx,
+                scope_idx,
+                metric_header_idx,
+                mut budget,
+            ) {
+                .Ok(mp) => out.push(move mp),
+                .Err(.Abort(a)) => fail a,
+                .Err(.Rejected(code, reason)) => rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code,
+                    reason,
+                }),
+            }
+        }
+    }
+}
+
+priv fn decode_json_summary_data_point(
+    mut c: std.json.Cursor,
+    depth: u64,
+    record_index: u64,
+    resource_idx: u64,
+    scope_idx: u64,
+    metric_header_idx: u64,
+    mut budget: WorkBudget,
+) -> WireMetricPoint fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if !(k is .Object) {
+        fail JsonRecordReject.Rejected("invalid_metric_point", "summary data point must be a JSON object")
+    }
+    let start_ns: u64 = 0u64
+    let time_ns: u64 = 0u64
+    let count: u64 = 0u64
+    // Per OTLP metrics.proto, SummaryDataPoint.sum is a non-optional Proto3
+    // double whose omitted JSON/wire value equals 0.0 (unlike HistogramDataPoint.sum).
+    let sum_bits: Option<u64> = .Some(0u64)
+    let quantiles: Vec<bdev.store_api.SummaryQuantile> = []
+    let attrs: Vec<WireKeyValue> = []
+    let flags: u32 = 0u32
+    let bad_err: Option<(str, str)> = .None
+
+    while true {
+        let .Some(f) = (try { j_next_field(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let key = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+        let vc = f.value
+
+        if key == "startTimeUnixNano" || key == "start_time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => start_ns = ts,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "timeUnixNano" || key == "time_unix_nano" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(ts) => time_ns = ts,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "count" {
+            match parse_otlp_json_u64(vc) {
+                .Ok(n) => count = n,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else if key == "sum" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if !(vk is .Null) {
+                match parse_otlp_json_f64_bits(vc) {
+                    .Ok(bits) => sum_bits = .Some(bits),
+                    .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+                }
+            }
+        } else if key == "quantileValues" || key == "quantile_values" {
+            let vk = try { j_kind(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            if vk is .Null {
+                try { j_as_null(vc)? } catch { a => fail JsonRecordReject.Abort(a) }
+            } else if vk is .Array {
+                while true {
+                    let .Some(elem) = (try { j_next_elem(mut vc, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+                    let q = decode_json_summary_quantile(mut elem, saturating_add_u64(depth, 1u64), mut budget)?
+                    quantiles.push(q)
+                }
+            } else if bad_err.is_none() {
+                bad_err = .Some(("invalid_type", "quantileValues must be a JSON array"))
+            }
+        } else if key == "attributes" {
+            attrs = decode_json_attributes_record(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+        } else if key == "flags" {
+            match parse_otlp_json_u32(vc) {
+                .Ok(fl) => flags = fl,
+                .Err(e) => if bad_err.is_none() { bad_err = .Some(e) },
+            }
+        } else {
+            try {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } catch {
+                a => fail JsonRecordReject.Abort(a)
+            }
+        }
+    }
+
+    if bad_err is .Some((code, msg)) {
+        fail JsonRecordReject.Rejected(code, msg)
+    }
+    if (flags & DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK) != 0u32 {
+        fail JsonRecordReject.Rejected(
+            "metric_point_no_recorded_value",
+            "summary data point has DATA_POINT_FLAGS_NO_RECORDED_VALUE set",
+        )
+    }
+
+    WireMetricPoint {
+        record_index,
+        resource_idx,
+        scope_idx,
+        metric_header_idx,
+        metric_kind: .Summary,
+        temporality: .Unspecified,
+        is_monotonic: .None,
+        start_unix_ns: start_ns,
+        time_unix_ns: time_ns,
+        value: .Summary {
+            count,
+            sum_bits,
+            quantiles: move quantiles,
+        },
+        attributes: move attrs,
+    }
+}
+
+priv fn decode_json_summary_quantile(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut budget: WorkBudget,
+) -> bdev.store_api.SummaryQuantile fails { JsonRecordReject } {
+    let k = try { j_kind(c)? } catch { a => fail JsonRecordReject.Abort(a) }
+    if !(k is .Object) {
+        fail JsonRecordReject.Rejected("invalid_metric_point", "summary quantile must be a JSON object")
+    }
+    let q_bits: u64 = 0u64
+    let v_bits: u64 = 0u64
+    while true {
+        let .Some(f) = (try { j_next_field(mut c, mut budget)? } catch { a => fail JsonRecordReject.Abort(a) }) else { break }
+        let key = try { j_field_key(f)? } catch { a => fail JsonRecordReject.Abort(a) }
+        let vc = f.value
+        if key == "quantile" {
+            match parse_otlp_json_f64_bits(vc) {
+                .Ok(bits) => q_bits = bits,
+                .Err((code, msg)) => fail JsonRecordReject.Rejected(code, msg),
+            }
+        } else if key == "value" {
+            match parse_otlp_json_f64_bits(vc) {
+                .Ok(bits) => v_bits = bits,
+                .Err((code, msg)) => fail JsonRecordReject.Rejected(code, msg),
+            }
+        } else {
+            try {
+                skip_json_unknown(mut vc, saturating_add_u64(depth, 1u64), mut budget)?
+            } catch {
+                a => fail JsonRecordReject.Abort(a)
+            }
+        }
+    }
+    bdev.store_api.SummaryQuantile {
+        quantile_bits: q_bits,
+        value_bits: v_bits,
+    }
+}
