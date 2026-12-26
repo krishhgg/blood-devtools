@@ -254,7 +254,7 @@ function resolveWireFetchMethod(input, init) {
 }
 
 function resolveFetchSignal(input, init) {
-  if (init && Object.prototype.hasOwnProperty.call(init, "signal")) {
+  if (init && init.signal !== undefined) {
     return init.signal;
   }
   if (input && typeof input === "object" && "signal" in input) {
@@ -358,7 +358,8 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       : null;
 
   const requestInput = isRequestObject(input) ? input : null;
-  const hasInitBody = Object.prototype.hasOwnProperty.call(safeInit, "body");
+  // Per Fetch spec, both `body: undefined` and `body: null` inherit Request.body.
+  const hasInitBody = safeInit.body !== undefined && safeInit.body !== null;
   const effectiveSignal = resolveFetchSignal(input, safeInit);
 
   // Preserve caller's base headers without SDK-injected propagation headers so every

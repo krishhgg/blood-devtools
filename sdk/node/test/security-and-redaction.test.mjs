@@ -864,6 +864,18 @@ test("PostgreSQL multiline DETAIL clauses redact continuation lines and fail clo
         "HINT: verify input format",
     });
 
+    // 4. Multiline STATEMENT and QUERY clauses redact SQL literals across all continuation lines.
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        "syntax or constraint error\n" +
+        "STATEMENT: INSERT INTO notes (body, pin)\n" +
+        "VALUES ('MULTILINE_STMT_SECRET_CANARY', 987654)\n" +
+        "RETURNING id\n" +
+        "QUERY: SELECT * FROM accounts\n" +
+        "WHERE token = 'MULTILINE_QUERY_SECRET_CANARY'",
+    });
+
     await client.flush(2000);
     assert.equal(collector.batches.length, 1);
     assertValidBatch(collector.batches[0]);
@@ -875,8 +887,11 @@ test("PostgreSQL multiline DETAIL clauses redact continuation lines and fail clo
       "SQL_STMT_CANARY",
       "SECRET_AFTER_BLANK_LINE",
       "CRLF_SECRET_CANARY",
+      "MULTILINE_STMT_SECRET_CANARY",
+      "987654",
+      "MULTILINE_QUERY_SECRET_CANARY",
     ]) {
-      assert.ok(!serialized.includes(canary), `multiline DETAIL leaked canary: ${canary}`);
+      assert.ok(!serialized.includes(canary), `multiline PG clause leaked canary: ${canary}`);
     }
 
     const events = collector.batches[0].events;
@@ -888,6 +903,9 @@ test("PostgreSQL multiline DETAIL clauses redact continuation lines and fail clo
     );
     assert.ok(events[2].payload.message_redacted.includes("DETAIL: [REDACTED]"));
     assert.ok(events[2].payload.message_redacted.includes("HINT: verify input format"));
+    assert.ok(events[3].payload.message_redacted.includes("VALUES (?, ?)"));
+    assert.ok(events[3].payload.message_redacted.includes("RETURNING id"));
+    assert.ok(events[3].payload.message_redacted.includes("QUERY: SELECT * FROM accounts"));
 
     await client.shutdown(500);
   } finally {
@@ -968,6 +986,24 @@ test("instrumentedFetch replays Request bodies across consecutive 307/308 redire
     assert.equal(replaceJson.headers["x-fresh"], "2");
     assert.equal(replaceJson.headers["x-stale"], undefined, "init.headers must replace Request.headers, not merge");
     assert.equal(replaceJson.headers.authorization, undefined, "stale Request authorization header must not be sent");
+
+    // 3. Nullish init.body (`undefined` and `null`) inherits Request.body across 307/308 redirects.
+    for (const nullishBody of [undefined, null]) {
+      const reqNullish = new Request(`${server.url}/hop1`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: `inherited-${String(nullishBody)}`,
+      });
+      const resNullish = await client.instrumentedFetch(reqNullish, { body: nullishBody });
+      assert.equal(resNullish.status, 200);
+      const jsonNullish = await resNullish.json();
+      assert.equal(jsonNullish.method, "POST");
+      assert.equal(
+        jsonNullish.body,
+        `inherited-${String(nullishBody)}`,
+        `init { body: ${String(nullishBody)} } must inherit Request body across redirects`,
+      );
+    }
 
     await client.flush(2000);
     for (const batch of collector.batches) {

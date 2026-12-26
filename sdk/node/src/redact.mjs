@@ -1506,18 +1506,42 @@ const PG_NON_DETAIL_SECTIONS = [
   "hint:",
   "context:",
   "statement:",
+  "query:",
   "where:",
   "location:",
   "sqlstate:",
 ];
 
-function startsPgSectionAtLineStart(raw, pos) {
-  for (const prefix of PG_NON_DETAIL_SECTIONS) {
+const PG_ALL_SECTIONS = ["detail:", ...PG_NON_DETAIL_SECTIONS];
+
+function startsPgSectionAtLineStart(raw, pos, prefixes) {
+  for (const prefix of prefixes) {
     if (matchesIcaseAt(raw, pos, prefix)) {
       return true;
     }
   }
   return false;
+}
+
+function scanPgMultilineClauseEnd(raw, start, stopPrefixes) {
+  const n = raw.length;
+  let scan = start;
+  while (scan < n) {
+    const ch = raw.charCodeAt(scan);
+    if (ch === 10 || ch === 13) {
+      let nextLine = scan + 1;
+      if (ch === 13 && nextLine < n && raw.charCodeAt(nextLine) === 10) {
+        nextLine += 1;
+      }
+      if (nextLine < n && startsPgSectionAtLineStart(raw, nextLine, stopPrefixes)) {
+        break;
+      }
+      scan = nextLine;
+      continue;
+    }
+    scan += 1;
+  }
+  return scan;
 }
 
 function stripPostgresDetailAndStatement(raw) {
@@ -1534,23 +1558,7 @@ function stripPostgresDetailAndStatement(raw) {
       strippedDetail = true;
       // Fail closed across continuation lines until a recognized top-level
       // PostgreSQL diagnostic section starts at column 0, or end of string.
-      let scan = i + 7;
-      while (scan < n) {
-        const ch = raw.charCodeAt(scan);
-        if (ch === 10 || ch === 13) {
-          let nextLine = scan + 1;
-          if (ch === 13 && nextLine < n && raw.charCodeAt(nextLine) === 10) {
-            nextLine += 1;
-          }
-          if (nextLine < n && startsPgSectionAtLineStart(raw, nextLine)) {
-            break;
-          }
-          scan = nextLine;
-          continue;
-        }
-        scan += 1;
-      }
-      i = scan;
+      i = scanPgMultilineClauseEnd(raw, i + 7, PG_NON_DETAIL_SECTIONS);
       continue;
     }
 
@@ -1560,16 +1568,29 @@ function stripPostgresDetailAndStatement(raw) {
       while (scan < n && isHorizWs(raw.charCodeAt(scan))) {
         scan += 1;
       }
-      let lineEnd = scan;
-      while (lineEnd < n && raw.charCodeAt(lineEnd) !== 10 && raw.charCodeAt(lineEnd) !== 13) {
-        lineEnd += 1;
-      }
-      const redStmt = redactSqlLiteral(raw.slice(scan, lineEnd));
+      const clauseEnd = scanPgMultilineClauseEnd(raw, scan, PG_ALL_SECTIONS);
+      const redStmt = redactSqlLiteral(raw.slice(scan, clauseEnd));
       out += redStmt.text;
       if (redStmt.redacted) {
         redactedStatement = true;
       }
-      i = lineEnd;
+      i = clauseEnd;
+      continue;
+    }
+
+    if (atBoundary && matchesIcaseAt(raw, i, "query:")) {
+      out += "QUERY: ";
+      let scan = i + 6;
+      while (scan < n && isHorizWs(raw.charCodeAt(scan))) {
+        scan += 1;
+      }
+      const clauseEnd = scanPgMultilineClauseEnd(raw, scan, PG_ALL_SECTIONS);
+      const redStmt = redactSqlLiteral(raw.slice(scan, clauseEnd));
+      out += redStmt.text;
+      if (redStmt.redacted) {
+        redactedStatement = true;
+      }
+      i = clauseEnd;
       continue;
     }
 
