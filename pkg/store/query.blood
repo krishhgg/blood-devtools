@@ -184,11 +184,13 @@ pub fn query_run_view_with_limit(
         max_slice_records
     }
     ensure_fresh_reader(mut store)?
+    let open_ts = store.open_collector_unix_ns
     let r_db = pop_reader_db(mut store)?
     let res = try compute_bounded_run_view(
         mut r_db,
         store.sip_key,
         store.db_generation,
+        open_ts,
         run_id,
         fork_filter,
         project_filter,
@@ -203,6 +205,11 @@ pub fn query_run_view_with_limit(
 
 /// Evaluates row-invariant proof status (`bdev.linkage.query_row_invariant_proof_scoped`)
 /// over the bounded indexed causal slice for `run_id`.
+///
+/// Refuses to issue a definitive proof (`ProvenUnchanged`, `ProvenChanged`,
+/// `ProvenViolated`, `UnprovenNoExplicitCheck`) when the causal slice was
+/// truncated by `MAX_CAUSAL_SLICE_RECORDS`, downgrading incomplete slices to
+/// `RowProofStatus.Inconclusive`.
 pub fn query_row_invariant_proof(
     mut store: SqliteStore,
     run_id: str,
@@ -210,15 +217,47 @@ pub fn query_row_invariant_proof(
     project_filter: bdev.linkage.ProjectFilter,
     target_key: str,
 ) -> bdev.linkage.InvariantProof needs { std.sys.Fs } fails { Error } {
-    ensure_fresh_reader(mut store)?
-    let r_db = pop_reader_db(mut store)?
-    let res = try compute_bounded_row_proof(
-        mut r_db,
-        store.sip_key,
+    query_row_invariant_proof_with_limit(
+        mut store,
         run_id,
         fork_filter,
         project_filter,
         target_key,
+        MAX_CAUSAL_SLICE_RECORDS,
+    )?
+}
+
+/// Bounded variant of `query_row_invariant_proof` enforcing an explicit slice cap
+/// (never exceeding `MAX_CAUSAL_SLICE_RECORDS`) and refusing definitive proofs
+/// whenever the slice is truncated.
+pub fn query_row_invariant_proof_with_limit(
+    mut store: SqliteStore,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+    target_key: str,
+    max_slice_records: u64,
+) -> bdev.linkage.InvariantProof needs { std.sys.Fs } fails { Error } {
+    if max_slice_records == 0u64 {
+        fail Error.InvalidQuery { message: "max_slice_records must be greater than zero" }
+    }
+    let effective_limit = if max_slice_records > MAX_CAUSAL_SLICE_RECORDS {
+        MAX_CAUSAL_SLICE_RECORDS
+    } else {
+        max_slice_records
+    }
+    ensure_fresh_reader(mut store)?
+    let open_ts = store.open_collector_unix_ns
+    let r_db = pop_reader_db(mut store)?
+    let res = try compute_bounded_row_proof(
+        mut r_db,
+        store.sip_key,
+        open_ts,
+        run_id,
+        fork_filter,
+        project_filter,
+        target_key,
+        effective_limit,
     )
     store.reader.push_linear(move r_db)
     match move res {
@@ -239,32 +278,46 @@ priv struct BoundedSliceBundle {
 priv fn compute_bounded_row_proof(
     mut db: bsqlite.Database,
     sip_key: std.crypto.SipKey,
+    open_collector_unix_ns: u64,
     run_id: str,
     fork_filter: bdev.linkage.ForkFilter,
     project_filter: bdev.linkage.ProjectFilter,
     target_key: str,
+    max_slice_records: u64,
 ) -> bdev.linkage.InvariantProof needs { std.sys.Fs } fails { Error } {
     let bundle = build_bounded_linkage_slice(
         mut db,
         sip_key,
+        open_collector_unix_ns,
         run_id,
         fork_filter,
         project_filter,
-        MAX_CAUSAL_SLICE_RECORDS,
+        max_slice_records,
     )?
-    bdev.linkage.query_row_invariant_proof_scoped(
+    let proof = bdev.linkage.query_row_invariant_proof_scoped(
         bundle.lstate,
         run_id,
         fork_filter,
         project_filter,
         target_key,
     )
+    if bundle.truncated_by_slice_limit {
+        return bdev.linkage.InvariantProof {
+            target_key: proof.target_key,
+            status: .Inconclusive,
+            check_event_ids: proof.check_event_ids,
+            observed_db_change_count: proof.observed_db_change_count,
+            observed_snapshot_diff_count: proof.observed_snapshot_diff_count,
+        }
+    }
+    proof
 }
 
 priv fn compute_bounded_run_view(
     mut db: bsqlite.Database,
     sip_key: std.crypto.SipKey,
     db_generation: u64,
+    open_collector_unix_ns: u64,
     run_id: str,
     fork_filter: bdev.linkage.ForkFilter,
     project_filter: bdev.linkage.ProjectFilter,
@@ -273,6 +326,7 @@ priv fn compute_bounded_run_view(
     let bundle = build_bounded_linkage_slice(
         mut db,
         sip_key,
+        open_collector_unix_ns,
         run_id,
         fork_filter,
         project_filter,
@@ -414,30 +468,59 @@ priv fn compute_bounded_run_view(
     }
 }
 
+priv struct SliceBfsState {
+    pub loaded_seqs: std.SecureMap<str, bool>,
+    pub loaded_records: Vec<StoredTelemetryRecord>,
+    pub visited_runs: std.SecureMap<str, bool>,
+    pub visited_requests: std.SecureMap<str, bool>,
+    pub visited_traces: std.SecureMap<str, bool>,
+    pub visited_txs: std.SecureMap<str, bool>,
+    pub visited_jobs: std.SecureMap<str, bool>,
+    pub visited_events: std.SecureMap<str, bool>,
+    pub visited_procs: std.SecureMap<str, bool>,
+    pub next_runs: Vec<str>,
+    pub next_requests: Vec<str>,
+    pub next_traces: Vec<str>,
+    pub next_txs: Vec<str>,
+    pub next_jobs: Vec<str>,
+    pub next_events: Vec<str>,
+    pub next_procs: Vec<str>,
+    pub truncated_by_slice_limit: bool,
+    pub sql_rows_fetched: u64,
+}
+
 priv fn build_bounded_linkage_slice(
     mut db: bsqlite.Database,
     sip_key: std.crypto.SipKey,
+    open_collector_unix_ns: u64,
     run_id: str,
     fork_filter: bdev.linkage.ForkFilter,
     project_filter: bdev.linkage.ProjectFilter,
     max_slice_records: u64,
 ) -> BoundedSliceBundle needs { std.sys.Fs } fails { Error } {
-    let loaded_seqs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
-    let loaded_records: Vec<StoredTelemetryRecord> = []
-    let truncated_by_slice_limit = false
-    let sql_rows_fetched: u64 = 0u64
-
-    let visited_traces: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
-    let visited_txs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
-    let visited_jobs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
-    let visited_events: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
-    let visited_procs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
-
-    let next_traces: Vec<str> = []
-    let next_txs: Vec<str> = []
-    let next_jobs: Vec<str> = []
-    let next_events: Vec<str> = []
-    let next_procs: Vec<str> = []
+    let bfs = SliceBfsState {
+        loaded_seqs: std.SecureMap.with_key(sip_key),
+        loaded_records: [],
+        visited_runs: std.SecureMap.with_key(sip_key),
+        visited_requests: std.SecureMap.with_key(sip_key),
+        visited_traces: std.SecureMap.with_key(sip_key),
+        visited_txs: std.SecureMap.with_key(sip_key),
+        visited_jobs: std.SecureMap.with_key(sip_key),
+        visited_events: std.SecureMap.with_key(sip_key),
+        visited_procs: std.SecureMap.with_key(sip_key),
+        next_runs: [],
+        next_requests: [],
+        next_traces: [],
+        next_txs: [],
+        next_jobs: [],
+        next_events: [],
+        next_procs: [],
+        truncated_by_slice_limit: false,
+        sql_rows_fetched: 0u64,
+    }
+    // Seed 1 & Seed 2 cover `run_id` directly; mark it visited so replay expansion
+    // only fetches distinct referenced original runs.
+    bfs.visited_runs.insert(run_id.clone(), true)
 
     // Seed 1: Direct `run_id` index lookup (`idx_records_run_time_seq`), bounded at SQL LIMIT.
     fetch_and_ingest_slice_query(
@@ -449,24 +532,11 @@ priv fn build_bounded_linkage_slice(
         run_id,
         fork_filter,
         project_filter,
-        mut loaded_seqs,
-        mut loaded_records,
-        mut visited_traces,
-        mut visited_txs,
-        mut visited_jobs,
-        mut visited_events,
-        mut visited_procs,
-        mut next_traces,
-        mut next_txs,
-        mut next_jobs,
-        mut next_events,
-        mut next_procs,
-        mut truncated_by_slice_limit,
-        mut sql_rows_fetched,
+        mut bfs,
     )?
 
     // Seed 2: Secondary `record_run_refs` index lookup (links, replay_of_run_id, RunId carrier conflicts).
-    if !truncated_by_slice_limit {
+    if !bfs.truncated_by_slice_limit {
         fetch_and_ingest_slice_query(
             mut db,
             "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_run_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_run_id = ? AND t.record_kind = 'contract_event'",
@@ -476,49 +546,97 @@ priv fn build_bounded_linkage_slice(
             run_id,
             fork_filter,
             project_filter,
-            mut loaded_seqs,
-            mut loaded_records,
-            mut visited_traces,
-            mut visited_txs,
-            mut visited_jobs,
-            mut visited_events,
-            mut visited_procs,
-            mut next_traces,
-            mut next_txs,
-            mut next_jobs,
-            mut next_events,
-            mut next_procs,
-            mut truncated_by_slice_limit,
-            mut sql_rows_fetched,
+            mut bfs,
         )?
     }
 
-    // Bounded multi-hop indexed BFS expansion across trace_id, tx_id, job_id, event_id, process_run_id.
+    // Bounded multi-hop indexed BFS expansion across referenced runs, requests,
+    // traces, transactions, jobs, events, and process runs.
     for _ in 0..MAX_CAUSAL_SLICE_HOPS {
-        if truncated_by_slice_limit {
+        if bfs.truncated_by_slice_limit {
             break
         }
-        if next_traces.len() == 0u64
-            && next_txs.len() == 0u64
-            && next_jobs.len() == 0u64
-            && next_events.len() == 0u64
-            && next_procs.len() == 0u64
+        if bfs.next_runs.len() == 0u64
+            && bfs.next_requests.len() == 0u64
+            && bfs.next_traces.len() == 0u64
+            && bfs.next_txs.len() == 0u64
+            && bfs.next_jobs.len() == 0u64
+            && bfs.next_events.len() == 0u64
+            && bfs.next_procs.len() == 0u64
         {
             break
         }
-        let cur_traces = move next_traces
-        let cur_txs = move next_txs
-        let cur_jobs = move next_jobs
-        let cur_events = move next_events
-        let cur_procs = move next_procs
-        next_traces = []
-        next_txs = []
-        next_jobs = []
-        next_events = []
-        next_procs = []
+        let cur_runs = move bfs.next_runs
+        let cur_requests = move bfs.next_requests
+        let cur_traces = move bfs.next_traces
+        let cur_txs = move bfs.next_txs
+        let cur_jobs = move bfs.next_jobs
+        let cur_events = move bfs.next_events
+        let cur_procs = move bfs.next_procs
+        bfs.next_runs = []
+        bfs.next_requests = []
+        bfs.next_traces = []
+        bfs.next_txs = []
+        bfs.next_jobs = []
+        bfs.next_events = []
+        bfs.next_procs = []
+
+        for orid in cur_runs {
+            if bfs.truncated_by_slice_limit { break }
+            fetch_and_ingest_slice_query(
+                mut db,
+                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = 'contract_event'",
+                "ingest_seq",
+                sql_text(orid),
+                max_slice_records,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut bfs,
+            )?
+            if bfs.truncated_by_slice_limit { break }
+            fetch_and_ingest_slice_query(
+                mut db,
+                "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_run_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_run_id = ? AND t.record_kind = 'contract_event'",
+                "t.ingest_seq",
+                sql_text(orid),
+                max_slice_records,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut bfs,
+            )?
+        }
+
+        for rqid in cur_requests {
+            if bfs.truncated_by_slice_limit { break }
+            fetch_and_ingest_slice_query(
+                mut db,
+                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE request_id = ? AND record_kind = 'contract_event'",
+                "ingest_seq",
+                sql_text(rqid),
+                max_slice_records,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut bfs,
+            )?
+            if bfs.truncated_by_slice_limit { break }
+            fetch_and_ingest_slice_query(
+                mut db,
+                "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_request_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_request_id = ? AND t.record_kind = 'contract_event'",
+                "t.ingest_seq",
+                sql_text(rqid),
+                max_slice_records,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut bfs,
+            )?
+        }
 
         for tid in cur_traces {
-            if truncated_by_slice_limit { break }
+            if bfs.truncated_by_slice_limit { break }
             fetch_and_ingest_slice_query(
                 mut db,
                 "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event'",
@@ -528,22 +646,9 @@ priv fn build_bounded_linkage_slice(
                 run_id,
                 fork_filter,
                 project_filter,
-                mut loaded_seqs,
-                mut loaded_records,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
-                mut truncated_by_slice_limit,
-                mut sql_rows_fetched,
+                mut bfs,
             )?
-            if truncated_by_slice_limit { break }
+            if bfs.truncated_by_slice_limit { break }
             fetch_and_ingest_slice_query(
                 mut db,
                 "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_trace_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_trace_id = ? AND t.record_kind = 'contract_event'",
@@ -553,25 +658,12 @@ priv fn build_bounded_linkage_slice(
                 run_id,
                 fork_filter,
                 project_filter,
-                mut loaded_seqs,
-                mut loaded_records,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
-                mut truncated_by_slice_limit,
-                mut sql_rows_fetched,
+                mut bfs,
             )?
         }
 
         for txid in cur_txs {
-            if truncated_by_slice_limit { break }
+            if bfs.truncated_by_slice_limit { break }
             fetch_and_ingest_slice_query(
                 mut db,
                 "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE tx_id = ? AND record_kind = 'contract_event'",
@@ -581,25 +673,12 @@ priv fn build_bounded_linkage_slice(
                 run_id,
                 fork_filter,
                 project_filter,
-                mut loaded_seqs,
-                mut loaded_records,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
-                mut truncated_by_slice_limit,
-                mut sql_rows_fetched,
+                mut bfs,
             )?
         }
 
         for jid in cur_jobs {
-            if truncated_by_slice_limit { break }
+            if bfs.truncated_by_slice_limit { break }
             fetch_and_ingest_slice_query(
                 mut db,
                 "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE job_id = ? AND record_kind = 'contract_event'",
@@ -609,25 +688,12 @@ priv fn build_bounded_linkage_slice(
                 run_id,
                 fork_filter,
                 project_filter,
-                mut loaded_seqs,
-                mut loaded_records,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
-                mut truncated_by_slice_limit,
-                mut sql_rows_fetched,
+                mut bfs,
             )?
         }
 
         for eid in cur_events {
-            if truncated_by_slice_limit { break }
+            if bfs.truncated_by_slice_limit { break }
             fetch_and_ingest_slice_query(
                 mut db,
                 "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event'",
@@ -637,22 +703,9 @@ priv fn build_bounded_linkage_slice(
                 run_id,
                 fork_filter,
                 project_filter,
-                mut loaded_seqs,
-                mut loaded_records,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
-                mut truncated_by_slice_limit,
-                mut sql_rows_fetched,
+                mut bfs,
             )?
-            if truncated_by_slice_limit { break }
+            if bfs.truncated_by_slice_limit { break }
             fetch_and_ingest_slice_query(
                 mut db,
                 "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_event_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_event_id = ? AND t.record_kind = 'contract_event'",
@@ -662,25 +715,12 @@ priv fn build_bounded_linkage_slice(
                 run_id,
                 fork_filter,
                 project_filter,
-                mut loaded_seqs,
-                mut loaded_records,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
-                mut truncated_by_slice_limit,
-                mut sql_rows_fetched,
+                mut bfs,
             )?
         }
 
         for prid in cur_procs {
-            if truncated_by_slice_limit { break }
+            if bfs.truncated_by_slice_limit { break }
             fetch_and_ingest_slice_query(
                 mut db,
                 "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE process_run_id = ? AND run_id IS NULL AND record_kind = 'contract_event'",
@@ -690,26 +730,13 @@ priv fn build_bounded_linkage_slice(
                 run_id,
                 fork_filter,
                 project_filter,
-                mut loaded_seqs,
-                mut loaded_records,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
-                mut truncated_by_slice_limit,
-                mut sql_rows_fetched,
+                mut bfs,
             )?
         }
     }
 
     // Sort loaded records by durable `ingest_seq` and feed into `bdev.linkage.State`.
-    loaded_records.sort_by { (a: StoredTelemetryRecord, b: StoredTelemetryRecord) -> Ordering =>
+    bfs.loaded_records.sort_by { (a: StoredTelemetryRecord, b: StoredTelemetryRecord) -> Ordering =>
         if a.ingest_seq < b.ingest_seq { .Less }
         else if a.ingest_seq > b.ingest_seq { .Greater }
         else { .Equal }
@@ -720,7 +747,7 @@ priv fn build_bounded_linkage_slice(
     let parent_span_checks: Vec<(str, str)> = []
     let parent_span_seen: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
 
-    for rec in loaded_records {
+    for rec in bfs.loaded_records {
         if rec.record is .ContractEvent(ev) {
             let _ = bdev.linkage.ingest_event(mut lstate, ev)
             events_by_id.insert(ev.event_id.clone(), ev.clone())
@@ -755,27 +782,45 @@ priv fn build_bounded_linkage_slice(
         }
     }
 
-    // Load ONLY relevant eviction tombstones via `idx_tombstones_kind_target`.
+    // Load ONLY active (non-expired) eviction tombstones via `idx_tombstones_kind_target`,
+    // matching `bdev.store_api.RetentionState`'s collector-clock expiration semantics.
+    let persisted_collector_ns = read_meta_u64(mut db, "last_collector_unix_ns", 0u64)?
+    let effective_collector_ns = if open_collector_unix_ns > persisted_collector_ns {
+        open_collector_unix_ns
+    } else {
+        persisted_collector_ns
+    }
     let loaded_tombstones: u64 = 0u64
-    let run_tomb_rs = try {
+    let live_run_rs = try {
         db.query_params(
-            "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ?",
+            "SELECT COUNT(*) FROM retention_units WHERE run_id = ?",
             [sql_text(run_id)],
         )?
     } catch {
         e => fail Error.Sqlite(e)
     }
-    if !run_tomb_rs.is_empty() {
-        bdev.linkage.record_evicted_run(mut lstate, run_id)
-        loaded_tombstones = bdev.linkage.saturating_add_u64(loaded_tombstones, 1u64)
+    let has_live_run_unit = !live_run_rs.is_empty() && row_i64(live_run_rs, 0u64, 0u64, "count")? > 0i64
+    if !has_live_run_unit {
+        let run_tomb_rs = try {
+            db.query_params(
+                "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ? AND expires_at_unix_ns > ?",
+                [sql_text(run_id), sql_u64_ord(effective_collector_ns)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        if !run_tomb_rs.is_empty() {
+            bdev.linkage.record_evicted_run(mut lstate, run_id)
+            loaded_tombstones = bdev.linkage.saturating_add_u64(loaded_tombstones, 1u64)
+        }
     }
 
     for pair in parent_span_checks {
         let stid = bdev.store_api.span_target_id(pair.0, pair.1)
         let sp_tomb_rs = try {
             db.query_params(
-                "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ?",
-                [sql_text(stid)],
+                "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ? AND expires_at_unix_ns > ?",
+                [sql_text(stid), sql_u64_ord(effective_collector_ns)],
             )?
         } catch {
             e => fail Error.Sqlite(e)
@@ -788,10 +833,10 @@ priv fn build_bounded_linkage_slice(
 
     BoundedSliceBundle {
         lstate,
-        loaded_record_count: loaded_records.len(),
+        loaded_record_count: bfs.loaded_records.len(),
         loaded_tombstone_count: loaded_tombstones,
-        truncated_by_slice_limit,
-        sql_rows_fetched,
+        truncated_by_slice_limit: bfs.truncated_by_slice_limit,
+        sql_rows_fetched: bfs.sql_rows_fetched,
         events_by_id,
     }
 }
@@ -805,22 +850,9 @@ priv fn fetch_and_ingest_slice_query(
     target_run_id: str,
     fork_filter: bdev.linkage.ForkFilter,
     project_filter: bdev.linkage.ProjectFilter,
-    mut loaded_seqs: std.SecureMap<str, bool>,
-    mut loaded_records: Vec<StoredTelemetryRecord>,
-    mut visited_traces: std.SecureMap<str, bool>,
-    mut visited_txs: std.SecureMap<str, bool>,
-    mut visited_jobs: std.SecureMap<str, bool>,
-    mut visited_events: std.SecureMap<str, bool>,
-    mut visited_procs: std.SecureMap<str, bool>,
-    mut next_traces: Vec<str>,
-    mut next_txs: Vec<str>,
-    mut next_jobs: Vec<str>,
-    mut next_events: Vec<str>,
-    mut next_procs: Vec<str>,
-    mut truncated_by_slice_limit: bool,
-    mut sql_rows_fetched: u64,
+    mut bfs: SliceBfsState,
 ) needs { std.sys.Fs } fails { Error } {
-    if truncated_by_slice_limit {
+    if bfs.truncated_by_slice_limit {
         return
     }
     let after_seq: Option<str> = .None
@@ -831,7 +863,7 @@ priv fn fetch_and_ingest_slice_query(
     }
 
     loop {
-        let remaining = bdev.linkage.saturating_sub_u64(max_slice_records, loaded_records.len())
+        let remaining = bdev.linkage.saturating_sub_u64(max_slice_records, bfs.loaded_records.len())
         let chunk_limit = if remaining == 0u64 {
             probe_cap
         } else {
@@ -869,7 +901,7 @@ priv fn fetch_and_ingest_slice_query(
         }
 
         let row_cnt = rs.len()
-        sql_rows_fetched = bdev.linkage.saturating_add_u64(sql_rows_fetched, row_cnt)
+        bfs.sql_rows_fetched = bdev.linkage.saturating_add_u64(bfs.sql_rows_fetched, row_cnt)
         if row_cnt == 0u64 {
             return
         }
@@ -878,32 +910,23 @@ priv fn fetch_and_ingest_slice_query(
         for i in 0..row_cnt {
             let seq_s = row_str(rs, i, 0u64, "telemetry_records.ingest_seq")?
             last_seq_s = seq_s.clone()
-            if loaded_seqs.contains_str(seq_s) {
+            if bfs.loaded_seqs.contains_str(seq_s) {
                 continue
             }
-            if loaded_records.len() >= max_slice_records {
-                truncated_by_slice_limit = true
+            if bfs.loaded_records.len() >= max_slice_records {
+                bfs.truncated_by_slice_limit = true
                 return
             }
             let rec = decode_stored_record_row(rs, i)?
-            loaded_seqs.insert(seq_s, true)
+            bfs.loaded_seqs.insert(seq_s, true)
             enqueue_slice_record_links(
                 rec,
                 target_run_id,
                 fork_filter,
                 project_filter,
-                mut visited_traces,
-                mut visited_txs,
-                mut visited_jobs,
-                mut visited_events,
-                mut visited_procs,
-                mut next_traces,
-                mut next_txs,
-                mut next_jobs,
-                mut next_events,
-                mut next_procs,
+                mut bfs,
             )
-            loaded_records.push(move rec)
+            bfs.loaded_records.push(move rec)
         }
 
         if row_cnt < chunk_limit {
@@ -918,45 +941,48 @@ priv fn enqueue_slice_record_links(
     target_run_id: str,
     fork_filter: bdev.linkage.ForkFilter,
     project_filter: bdev.linkage.ProjectFilter,
-    mut visited_traces: std.SecureMap<str, bool>,
-    mut visited_txs: std.SecureMap<str, bool>,
-    mut visited_jobs: std.SecureMap<str, bool>,
-    mut visited_events: std.SecureMap<str, bool>,
-    mut visited_procs: std.SecureMap<str, bool>,
-    mut next_traces: Vec<str>,
-    mut next_txs: Vec<str>,
-    mut next_jobs: Vec<str>,
-    mut next_events: Vec<str>,
-    mut next_procs: Vec<str>,
+    mut bfs: SliceBfsState,
 ) {
     if rec.record is .ContractEvent(ev) {
         if ev.trace.trace_id is .Some(tid) {
-            enqueue_unique(mut visited_traces, mut next_traces, tid)
+            enqueue_unique(mut bfs.visited_traces, mut bfs.next_traces, tid)
         }
         if ev.ids.tx_id is .Some(txid) {
-            enqueue_unique(mut visited_txs, mut next_txs, txid)
+            enqueue_unique(mut bfs.visited_txs, mut bfs.next_txs, txid)
         }
         if ev.ids.job_id is .Some(jid) {
-            enqueue_unique(mut visited_jobs, mut next_jobs, jid)
+            enqueue_unique(mut bfs.visited_jobs, mut bfs.next_jobs, jid)
         }
-        enqueue_unique(mut visited_events, mut next_events, ev.event_id)
+        enqueue_unique(mut bfs.visited_events, mut bfs.next_events, ev.event_id)
         if ev.replay is .Some(rp) {
+            if rp.replay_of_run_id is .Some(rrid) {
+                enqueue_unique(mut bfs.visited_runs, mut bfs.next_runs, rrid)
+            }
+            if rp.replay_of_request_id is .Some(rrq) {
+                enqueue_unique(mut bfs.visited_requests, mut bfs.next_requests, rrq)
+            }
             if rp.replay_of_trace_id is .Some(rtid) {
-                enqueue_unique(mut visited_traces, mut next_traces, rtid)
+                enqueue_unique(mut bfs.visited_traces, mut bfs.next_traces, rtid)
             }
             if rp.replay_of_event_id is .Some(reid) {
-                enqueue_unique(mut visited_events, mut next_events, reid)
+                enqueue_unique(mut bfs.visited_events, mut bfs.next_events, reid)
             }
         }
         for lk in ev.links {
+            if lk.run_id is .Some(lrid) {
+                enqueue_unique(mut bfs.visited_runs, mut bfs.next_runs, lrid)
+            }
+            if lk.request_id is .Some(lrq) {
+                enqueue_unique(mut bfs.visited_requests, mut bfs.next_requests, lrq)
+            }
             if lk.trace_id is .Some(ltid) {
-                enqueue_unique(mut visited_traces, mut next_traces, ltid)
+                enqueue_unique(mut bfs.visited_traces, mut bfs.next_traces, ltid)
             }
             if lk.job_id is .Some(ljid) {
-                enqueue_unique(mut visited_jobs, mut next_jobs, ljid)
+                enqueue_unique(mut bfs.visited_jobs, mut bfs.next_jobs, ljid)
             }
             if lk.event_id is .Some(leid) {
-                enqueue_unique(mut visited_events, mut next_events, leid)
+                enqueue_unique(mut bfs.visited_events, mut bfs.next_events, leid)
             }
         }
         // Only expand `process_run_id` from events belonging to `target_run_id` within scope.
@@ -965,7 +991,7 @@ priv fn enqueue_slice_record_links(
             && matches_project_opt(ev.ids.project_id, project_filter)
         {
             if ev.ids.process_run_id is .Some(prid) {
-                enqueue_unique(mut visited_procs, mut next_procs, prid)
+                enqueue_unique(mut bfs.visited_procs, mut bfs.next_procs, prid)
             }
         }
     }

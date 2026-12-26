@@ -3454,3 +3454,865 @@ test "GenAI system_instructions and content-bearing OTLP attributes are redacted
         assert exp_b.outcome.redacted_fields_count > 0u64
     }
 }
+
+// ============================================================================
+// 25. Regression: Truncated causal slices never issue definitive InvariantProof
+// ============================================================================
+
+test "query_row_invariant_proof_with_limit refuses definitive proof when slice is truncated" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("prooftrunc")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "prooftrunc.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let recs: Vec<bdev.store_api.TelemetryRecord> = []
+        // Record 1: passing RowUnchanged check inside the first 5 records.
+        let ev_pass = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_chk_pass",
+            producer_id: "prod_proof",
+            producer_seq: 1u64,
+            kind: .CheckInvariant,
+            evidence_source: .LocalhostRequest,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 1_000u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(TEST_TRACE_A),
+                span_id: .Some(make_span_hex_for_index(1u64)),
+                parent_span_id: .None,
+                trace_flags: .Some("01"),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_proof"),
+                run_id: .Some("run_proof_trunc"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .CheckInvariant(bdev.contract.CheckInvariantPayload {
+                check_name: "users_row_42_unchanged",
+                check_kind: .RowUnchanged,
+                target_key: "users:42",
+                outcome: .Passed,
+                before_observed: true,
+                after_observed: true,
+                before_digest: .Some(TEST_DIGEST_A),
+                after_digest: .Some(TEST_DIGEST_A),
+            }),
+        }
+        recs.push(.ContractEvent(ev_pass))
+
+        // Records 2..11: filler events pushing the failing check past slice cap = 5.
+        for i in 0..10u64 {
+            let ev_mid = make_contract_http_event(
+                "evt_proof_mid_$i",
+                "prod_proof",
+                2u64 + i,
+                1_100u64 + i,
+                .Some("run_proof_trunc"),
+                .Some(TEST_TRACE_A),
+                .Some(make_span_hex_for_index(10u64 + i)),
+                .Some(make_span_hex_for_index(1u64)),
+                "/proof/mid/$i",
+            )
+            recs.push(.ContractEvent(ev_mid))
+        }
+
+        // Record 12: failing RowUnchanged check for the same target_key past cap = 5!
+        let ev_fail = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_chk_fail",
+            producer_id: "prod_proof",
+            producer_seq: 12u64,
+            kind: .CheckInvariant,
+            evidence_source: .LocalhostRequest,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 2_000u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(TEST_TRACE_A),
+                span_id: .Some(make_span_hex_for_index(99u64)),
+                parent_span_id: .Some(make_span_hex_for_index(1u64)),
+                trace_flags: .Some("01"),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_proof"),
+                run_id: .Some("run_proof_trunc"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .CheckInvariant(bdev.contract.CheckInvariantPayload {
+                check_name: "users_row_42_unchanged_later",
+                check_kind: .RowUnchanged,
+                target_key: "users:42",
+                outcome: .Failed,
+                before_observed: true,
+                after_observed: true,
+                before_digest: .Some(TEST_DIGEST_A),
+                after_digest: .Some(TEST_DIGEST_B),
+            }),
+        }
+        recs.push(.ContractEvent(ev_fail))
+
+        let w = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_proof_1"),
+                producer_id: .Some("prod_proof"),
+                sent_unix_ns: 2_001u64,
+                received_unix_ns: 2_002u64,
+                records: recs,
+            },
+        )?
+        assert w.accepted_count == 12u64
+
+        // Complete slice sees both checks -> ProvenViolated.
+        let full_proof = query_row_invariant_proof(
+            mut store,
+            "run_proof_trunc",
+            .All,
+            .All,
+            "users:42",
+        )?
+        assert full_proof.status == .ProvenViolated
+
+        // Truncated slice (cap = 5, omitting the failing check #12) MUST refuse to
+        // issue `ProvenUnchanged` and return `Inconclusive` instead!
+        let trunc_proof = query_row_invariant_proof_with_limit(
+            mut store,
+            "run_proof_trunc",
+            .All,
+            .All,
+            "users:42",
+            5u64,
+        )?
+        assert trunc_proof.status == .Inconclusive
+    }
+}
+
+// ============================================================================
+// 26. Regression: Expired run/span tombstones are not treated as active
+// ============================================================================
+
+test "re-ingesting a run after tombstone TTL expiry without expire_tombstones clears evicted status" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("exptomb")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "exptomb.db")
+        let base_cfg = new_runtime_store_config()?
+
+        let ev_old = make_contract_http_event(
+            "evt_et_old",
+            "prod_et",
+            1u64,
+            1_000u64,
+            .Some("run_et_reused"),
+            .Some(TEST_TRACE_A),
+            .Some(TEST_SPAN_1),
+            .None,
+            "/et/old",
+        )
+        let ev_keep = make_contract_http_event(
+            "evt_et_keep",
+            "prod_et_keep",
+            1u64,
+            1_500u64,
+            .Some("run_et_keep"),
+            .Some(TEST_TRACE_B),
+            .Some(TEST_SPAN_2),
+            .None,
+            "/et/keep",
+        )
+        let keep_sz = sanitize_telemetry_record(
+            .ContractEvent(ev_keep.clone()),
+            bdev.redact.RedactionPolicy.from_runtime_words(base_cfg.sip_key_lo, base_cfg.sip_key_hi),
+            .PrePersistence,
+        ).byte_size
+
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: keep_sz,
+            max_age_ns: 604_800_000_000_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: 1_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let _ = pin_active_run(mut store, "run_et_keep", 1_000u64)?
+            let w1 = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_et_1"),
+                    producer_id: .Some("prod_et"),
+                    sent_unix_ns: 2_000u64,
+                    received_unix_ns: 2_001u64,
+                    records: [.ContractEvent(ev_old)],
+                },
+            )?
+            assert w1.accepted_count == 1u64
+            let w2 = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_et_keep"),
+                    producer_id: .Some("prod_et_keep"),
+                    sent_unix_ns: 2_100u64,
+                    received_unix_ns: 2_101u64,
+                    records: [.ContractEvent(ev_keep)],
+                },
+            )?
+            assert w2.accepted_count == 1u64
+
+            // Evict `run_et_reused` at t = 5_000 (tombstone expires at 6_000).
+            let ev_out = enforce_size_cap(mut store, 5_000u64)?
+            match ev_out {
+                .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+                _ => assert false,
+            }
+            let rv_active = query_run_view(mut store, "run_et_reused", .All, .All)?
+            assert rv_active.run_evicted
+
+            // Without calling `expire_tombstones`, ingest a new live event for `run_et_reused`
+            // at t = 7_000 (> 6_000), referencing the expired parent span `TEST_SPAN_1`.
+            let ev_new = make_contract_http_event(
+                "evt_et_new",
+                "prod_et",
+                2u64,
+                7_000u64,
+                .Some("run_et_reused"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_3),
+                .Some(TEST_SPAN_1),
+                "/et/new",
+            )
+            let w3 = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_et_2"),
+                    producer_id: .Some("prod_et"),
+                    sent_unix_ns: 7_000u64,
+                    received_unix_ns: 7_001u64,
+                    records: [.ContractEvent(ev_new)],
+                },
+            )?
+            assert w3.accepted_count == 1u64
+
+            let rv_reused = query_run_view(mut store, "run_et_reused", .All, .All)?
+            assert !rv_reused.run_evicted
+            assert rv_reused.attributed_events.len() == 1u64
+            assert rv_reused.attributed_events[0].link_state == .ParentMissing
+        }
+
+        // Reopen from disk and verify expired tombstones stay inactive across restart.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(8_000u64),
+        })?
+        defer SqliteStore.close(move store2)
+
+        let rv_after = query_run_view(mut store2, "run_et_reused", .All, .All)?
+        assert !rv_after.run_evicted
+        assert rv_after.attributed_events.len() == 1u64
+        assert rv_after.attributed_events[0].link_state == .ParentMissing
+    }
+}
+
+// ============================================================================
+// 27. Regression: Run-only and request-only replay references (including links)
+// ============================================================================
+
+test "query_run_view expands run-only and request-only replay references and matches linkage oracle" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("replayref")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "replayref.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let oracle = bdev.linkage.State.with_key(cfg.sip_key())
+
+        // Original event A in `proj_orig` (completely disjoint trace/tx/job/process from replay).
+        let orig_a = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_orig_run_only",
+            producer_id: "prod_orig",
+            producer_seq: 1u64,
+            kind: .HttpRequest,
+            evidence_source: .LocalhostRequest,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 1_000u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(make_trace_hex_for_index(11u64)),
+                span_id: .Some(make_span_hex_for_index(11u64)),
+                parent_span_id: .None,
+                trace_flags: .Some("01"),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_orig"),
+                run_id: .Some("run_orig_a"),
+                request_id: .Some("req_orig_a"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                method: .Get,
+                route: "/orig/a",
+                status_code: 200u64,
+                body_omitted: true,
+                target_host: .Some("localhost"),
+            }),
+        }
+
+        // Original event B in `proj_orig` referenced ONLY by `request_id = "req_orig_b"`.
+        let orig_b = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_orig_req_only",
+            producer_id: "prod_orig",
+            producer_seq: 2u64,
+            kind: .HttpRequest,
+            evidence_source: .LocalhostRequest,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 1_100u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(make_trace_hex_for_index(12u64)),
+                span_id: .Some(make_span_hex_for_index(12u64)),
+                parent_span_id: .None,
+                trace_flags: .Some("01"),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_orig"),
+                run_id: .Some("run_orig_b"),
+                request_id: .Some("req_orig_b"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                method: .Post,
+                route: "/orig/b",
+                status_code: 200u64,
+                body_omitted: true,
+                target_host: .Some("localhost"),
+            }),
+        }
+
+        // Replay 1 in DIFFERENT project `proj_replay`: references original ONLY via `replay_of_run_id`.
+        let replay_run_only = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_replay_by_run",
+            producer_id: "prod_replay",
+            producer_seq: 1u64,
+            kind: .ReplayExecution,
+            evidence_source: .ReplayEngine,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 2_000u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(make_trace_hex_for_index(21u64)),
+                span_id: .Some(make_span_hex_for_index(21u64)),
+                parent_span_id: .None,
+                trace_flags: .Some("01"),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_replay"),
+                run_id: .Some("run_replay_by_run"),
+                request_id: .Some("req_replay_1"),
+            },
+            replay: .Some(bdev.contract.ReplayLink {
+                replay_id: .Some("rpl_1"),
+                replay_of_run_id: .Some("run_orig_a"),
+            }),
+            links: [],
+            carrier_conflicts: [],
+            payload: .ReplayExecution(bdev.contract.ReplayExecutionPayload {
+                replay_mode: .SyntheticSession,
+                status: .Succeeded,
+                auth_token_class: bdev.contract.REPLAY_AUTH_TOKEN_CLASS,
+                synthetic_session_used: true,
+                target_route: .Some("/orig/a"),
+                http_status_code: .Some(200u64),
+            }),
+        }
+
+        // Replay 2 in DIFFERENT project `proj_replay`: references original ONLY via `ReplayOf` link `request_id`.
+        let replay_req_link = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_replay_by_req_link",
+            producer_id: "prod_replay",
+            producer_seq: 2u64,
+            kind: .ReplayExecution,
+            evidence_source: .ReplayEngine,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 2_100u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(make_trace_hex_for_index(22u64)),
+                span_id: .Some(make_span_hex_for_index(22u64)),
+                parent_span_id: .None,
+                trace_flags: .Some("01"),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_replay"),
+                run_id: .Some("run_replay_by_req"),
+                request_id: .Some("req_replay_2"),
+            },
+            replay: .Some(bdev.contract.ReplayLink {
+                replay_id: .Some("rpl_2"),
+            }),
+            links: [bdev.contract.EventLink {
+                kind: .ReplayOf,
+                request_id: .Some("req_orig_b"),
+            }],
+            carrier_conflicts: [],
+            payload: .ReplayExecution(bdev.contract.ReplayExecutionPayload {
+                replay_mode: .SyntheticSession,
+                status: .Succeeded,
+                auth_token_class: bdev.contract.REPLAY_AUTH_TOKEN_CLASS,
+                synthetic_session_used: true,
+                target_route: .Some("/orig/b"),
+                http_status_code: .Some(200u64),
+            }),
+        }
+
+        let _ = bdev.linkage.ingest_event(mut oracle, orig_a.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, orig_b.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, replay_run_only.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, replay_req_link.clone())
+
+        let w1 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_orig"),
+                producer_id: .Some("prod_orig"),
+                sent_unix_ns: 1_200u64,
+                received_unix_ns: 1_201u64,
+                records: [.ContractEvent(orig_a), .ContractEvent(orig_b)],
+            },
+        )?
+        assert w1.accepted_count == 2u64
+        let w2 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_replay"),
+                producer_id: .Some("prod_replay"),
+                sent_unix_ns: 2_200u64,
+                received_unix_ns: 2_201u64,
+                records: [.ContractEvent(replay_run_only), .ContractEvent(replay_req_link)],
+            },
+        )?
+        assert w2.accepted_count == 2u64
+
+        // Both run-only and request-only cross-project replays MUST load their originals,
+        // detect non-isolation (`conflicting_events`, `replays.len() == 0`), and match
+        // the full-state `bdev.linkage` oracle identically!
+        let rv_run = query_run_view(mut store, "run_replay_by_run", .All, .All)?
+        let or_run = bdev.linkage.query_run_scoped(oracle, "run_replay_by_run", .All, .All)
+        assert rv_run.replays.len() == 0u64
+        assert rv_run.conflicting_events.len() == 1u64
+        match rv_run.conflicting_events[0].replay_lineage {
+            .Some(rl) => assert !rl.isolated,
+            .None => assert false,
+        }
+        assert bdev.linkage.RunView.semantic_eq(rv_run, or_run)
+
+        let rv_req = query_run_view(mut store, "run_replay_by_req", .All, .All)?
+        let or_req = bdev.linkage.query_run_scoped(oracle, "run_replay_by_req", .All, .All)
+        assert rv_req.replays.len() == 0u64
+        assert rv_req.conflicting_events.len() == 1u64
+        match rv_req.conflicting_events[0].replay_lineage {
+            .Some(rl) => assert !rl.isolated,
+            .None => assert false,
+        }
+        assert bdev.linkage.RunView.semantic_eq(rv_req, or_req)
+
+        // Also verify a valid same-project request-only replay derives the original run lineage.
+        let replay_same_proj = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_replay_same_proj_req",
+            producer_id: "prod_replay",
+            producer_seq: 3u64,
+            kind: .ReplayExecution,
+            evidence_source: .ReplayEngine,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 2_300u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(make_trace_hex_for_index(23u64)),
+                span_id: .Some(make_span_hex_for_index(23u64)),
+                parent_span_id: .None,
+                trace_flags: .Some("01"),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_orig"),
+                run_id: .Some("run_replay_same_proj"),
+                request_id: .Some("req_replay_3"),
+            },
+            replay: .Some(bdev.contract.ReplayLink {
+                replay_id: .Some("rpl_3"),
+                replay_of_request_id: .Some("req_orig_b"),
+            }),
+            links: [],
+            carrier_conflicts: [],
+            payload: .ReplayExecution(bdev.contract.ReplayExecutionPayload {
+                replay_mode: .SyntheticSession,
+                status: .Succeeded,
+                auth_token_class: bdev.contract.REPLAY_AUTH_TOKEN_CLASS,
+                synthetic_session_used: true,
+                target_route: .Some("/orig/b"),
+                http_status_code: .Some(200u64),
+            }),
+        }
+        let _ = bdev.linkage.ingest_event(mut oracle, replay_same_proj.clone())
+        let w3 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_replay_ok"),
+                producer_id: .Some("prod_replay"),
+                sent_unix_ns: 2_400u64,
+                received_unix_ns: 2_401u64,
+                records: [.ContractEvent(replay_same_proj)],
+            },
+        )?
+        assert w3.accepted_count == 1u64
+
+        let rv_ok = query_run_view(mut store, "run_replay_same_proj", .All, .All)?
+        let or_ok = bdev.linkage.query_run_scoped(oracle, "run_replay_same_proj", .All, .All)
+        assert rv_ok.replays.len() == 1u64
+        assert rv_ok.replays[0].isolated
+        assert rv_ok.replays[0].replay_of_run_id == .Some("run_orig_b")
+        assert bdev.linkage.RunView.semantic_eq(rv_ok, or_ok)
+    }
+}
+
+// ============================================================================
+// 28. Regression: Empty batch rejection and bounded accepted_batches pruning
+// ============================================================================
+
+test "empty or oversized-id batches are rejected and accepted_batches stays strictly bounded" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("batchcap")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "batchcap.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: base_cfg.max_live_bytes,
+            max_age_ns: 100_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: 1_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        let sp = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_1,
+            name: "bounded.batch.span",
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 1_500u64,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_bc"),
+                run_id: .Some("run_bc"),
+            }),
+        }
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+                max_accepted_batches: 3u64,
+            })?
+            defer SqliteStore.close(move store)
+
+            // 1. Empty batch MUST be rejected without committing any `accepted_batches` row.
+            let empty_res = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("empty_batch_1"),
+                    producer_id: .Some("prod_empty"),
+                    sent_unix_ns: 1_000u64,
+                    received_unix_ns: 1_001u64,
+                    records: [],
+                },
+            )?
+            match empty_res.status {
+                .RejectedInvalid { code, .. } => assert code == "empty_batch",
+                _ => assert false,
+            }
+            assert store.accepted_batch_count() == 0u64
+
+            // 2. Oversized batch_id (> 256 bytes) MUST be rejected before touching SQLite.
+            let long_buf = std.bytes.Bytes.with_capacity(300u64)
+            for _ in 0..270u64 { long_buf.push_byte('x') }
+            let long_bid = long_buf.into_str_lossy()
+            let bad_id_res = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some(long_bid),
+                    producer_id: .Some("prod_bc"),
+                    sent_unix_ns: 1_010u64,
+                    received_unix_ns: 1_011u64,
+                    records: [.GenericSpan(sp.clone())],
+                },
+            )?
+            match bad_id_res.status {
+                .RejectedInvalid { code, .. } => assert code == "invalid_batch_identity",
+                _ => assert false,
+            }
+            assert store.accepted_batch_count() == 0u64
+
+            // 3. Replaying the same record under 10 distinct `(producer_id, batch_id)` keys
+            //    MUST stay strictly bounded at `max_accepted_batches == 3`.
+            for i in 0..10u64 {
+                let wr = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("dup_batch_$i"),
+                        producer_id: .Some("prod_bc_$i"),
+                        sent_unix_ns: 2_000u64 + i,
+                        received_unix_ns: 2_001u64 + i,
+                        records: [.GenericSpan(sp.clone())],
+                    },
+                )?
+                assert wr.status == .Committed
+                assert store.accepted_batch_count() <= 3u64
+            }
+            assert store.accepted_batch_count() == 3u64
+            assert store.retained_records() == 1u64
+        }
+
+        // Reopen and verify bounded count persisted cleanly and age-cap prunes aged batches.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(3_000u64),
+            max_accepted_batches: 3u64,
+        })?
+        defer SqliteStore.close(move store2)
+
+        assert store2.accepted_batch_count() == 3u64
+        let _ = enforce_age_cap(mut store2, 200_000u64)?
+        assert store2.accepted_batch_count() == 0u64
+        assert store2.accepted_batch_bytes() == 0u64
+    }
+}
+
+// ============================================================================
+// 29. Regression: process.command_args/line fail-closed & trusted-project gate
+// ============================================================================
+
+test "process.command_args/line fail closed and SyntheticOptIn requires trusted project when gated" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("secparity")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "secparity.db")
+        let cfg = new_runtime_store_config()?
+
+        let pol_synth = bdev.redact.RedactionPolicy
+            .from_runtime_words(cfg.sip_key_lo, cfg.sip_key_hi)
+            .with_synthetic_opt_in("proj_trusted", bdev.redact.SyntheticOptIn.all_for_local_test_target())
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg,
+            redaction_policy: pol_synth,
+            initial_unix_ns: .Some(1_000u64),
+            require_trusted_project_for_synthetic_opt_in: true,
+        })?
+        let scratch_dir = store.scratch_dir()
+        defer SqliteStore.close(move store)
+
+        // 1. Untrusted self-declared `project_id = "proj_trusted"` WITHOUT matching
+        //    out-of-band `trusted_project_id` MUST NOT activate SyntheticOptIn, AND
+        //    `process.command_args`/`process.command_line` MUST fail closed unconditionally!
+        let sp_untrusted = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_1,
+            name: "worker.exec",
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 2_000u64,
+            attributes: [
+                bdev.store_api.TelemetryAttribute {
+                    key: "process.command_args",
+                    value: .StrArray(["worker", "--password", "swordfish_argv_canary"]),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "process.command_line",
+                    value: .Str("worker --password swordfish_cmd_canary"),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "http.request.body",
+                    value: .Str("UNTRUSTED_BODY_CANARY_42"),
+                },
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_trusted"),
+                run_id: .Some("run_untrusted"),
+            }),
+        }
+        let w1 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_untrusted"),
+                producer_id: .Some("prod_sec"),
+                sent_unix_ns: 2_000u64,
+                received_unix_ns: 2_001u64,
+                records: [.GenericSpan(sp_untrusted)],
+            },
+        )?
+        assert w1.accepted_count == 1u64
+
+        // 2. Same project with matching out-of-band `trusted_project_id` allows synthetic
+        //    `http.request.body` at PrePersistence, while STILL denying `process.command_args`
+        //    and `process.command_line` unconditionally!
+        let sp_trusted = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_B,
+            span_id: TEST_SPAN_2,
+            name: "worker.exec.trusted",
+            start_unix_ns: 2_500u64,
+            end_unix_ns: 3_000u64,
+            attributes: [
+                bdev.store_api.TelemetryAttribute {
+                    key: "process.command_args",
+                    value: .StrArray(["worker", "--token", "swordfish_trusted_argv"]),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "http.request.body",
+                    value: .Str("TRUSTED_SYNTHETIC_BODY_OK"),
+                },
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_trusted"),
+                run_id: .Some("run_trusted"),
+            }),
+        }
+        let w2 = write_batch_for_trusted_project(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_trusted"),
+                producer_id: .Some("prod_sec"),
+                sent_unix_ns: 3_000u64,
+                received_unix_ns: 3_001u64,
+                records: [.GenericSpan(sp_trusted)],
+            },
+            .Some("proj_trusted"),
+        )?
+        assert w2.accepted_count == 1u64
+        let _ = checkpoint_wal_truncate(mut store)?
+
+        let pg1 = query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_untrusted") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        match pg1.items[0].record {
+            .GenericSpan(got) => {
+                assert got.attributes[0].value == .Redacted
+                assert got.attributes[1].value == .Redacted
+                assert got.attributes[2].value == .Redacted
+            },
+            _ => assert false,
+        }
+
+        let pg2 = query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_trusted") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        match pg2.items[0].record {
+            .GenericSpan(got) => {
+                assert got.attributes[0].value == .Redacted
+                assert got.attributes[1].value == .Str("TRUSTED_SYNTHETIC_BODY_OK")
+            },
+            _ => assert false,
+        }
+
+        // Raw byte scan confirms zero argv/cmdline or untrusted body bytes reached disk!
+        let forbidden: Vec<str> = [
+            "swordfish_argv_canary",
+            "swordfish_cmd_canary",
+            "swordfish_trusted_argv",
+            "UNTRUSTED_BODY_CANARY_42",
+        ]
+        for secret in forbidden {
+            let needle = std.bytes.of_str(secret)
+            assert scan_store_files_for_bytes(db_path, scratch_dir, needle.view_of()).len() == 0u64
+        }
+
+        // PreExport strips even the trusted synthetic body.
+        let exp = export_sanitized_json(
+            mut store,
+            bdev.store_api.ExportRequest {
+                scope: bdev.store_api.QueryScope { run_id: .Some("run_trusted") },
+                format: .EvidenceBundleJson,
+            },
+        )?
+        assert !exp.payload.contains("TRUSTED_SYNTHETIC_BODY_OK")
+        assert !exp.payload.contains("swordfish")
+    }
+}

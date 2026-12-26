@@ -31,6 +31,13 @@ pub linear struct SqliteStore {
     priv queued_bytes: u64,
     priv queued_events: u64,
     priv page_size: u64,
+    priv open_collector_unix_ns: u64,
+    priv max_accepted_batches: u64,
+    priv max_accepted_batch_bytes: u64,
+    priv accepted_batches_count: u64,
+    priv accepted_batches_bytes: u64,
+    priv trusted_project_id: Option<str>,
+    priv require_trusted_project_for_synthetic_opt_in: bool,
 }
 
 /// Opens (or creates) a single-writer `bsqlite` WAL store using explicit options.
@@ -48,6 +55,9 @@ pub fn SqliteStore.open(
     }
     if options.config.sip_key_lo == 0u64 && options.config.sip_key_hi == 0u64 {
         fail Error.InvalidSipKey
+    }
+    if options.max_accepted_batches == 0u64 || options.max_accepted_batch_bytes == 0u64 {
+        fail Error.InvalidQuery { message: "max_accepted_batches and max_accepted_batch_bytes must be > 0" }
     }
 
     let sip_key = options.config.sip_key()
@@ -133,6 +143,16 @@ pub fn SqliteStore.open(
         queued_bytes: 0u64,
         queued_events: 0u64,
         page_size,
+        open_collector_unix_ns: match options.initial_unix_ns {
+            .Some(ts) => ts,
+            .None => 0u64,
+        },
+        max_accepted_batches: options.max_accepted_batches,
+        max_accepted_batch_bytes: options.max_accepted_batch_bytes,
+        accepted_batches_count: hyd.accepted_batches_count,
+        accepted_batches_bytes: hyd.accepted_batches_bytes,
+        trusted_project_id: options.trusted_project_id.clone(),
+        require_trusted_project_for_synthetic_opt_in: options.require_trusted_project_for_synthetic_opt_in,
     }
 }
 
@@ -205,6 +225,25 @@ pub fn SqliteStore.set_redaction_policy(
         policy.clone()
     }
     store.redaction_policy = eff
+}
+
+/// Sets or clears the host's out-of-band trusted project identity used to gate
+/// `SyntheticOptIn` activation independently of self-declared telemetry fields.
+pub fn SqliteStore.set_trusted_project_id(
+    mut store: SqliteStore,
+    project_id: Option<str>,
+) {
+    store.trusted_project_id = project_id.clone()
+}
+
+/// Returns the current number of persisted `accepted_batches` idempotency rows.
+pub fn SqliteStore.accepted_batch_count(store: SqliteStore) -> u64 {
+    store.accepted_batches_count
+}
+
+/// Returns the current tracked byte size of persisted `accepted_batches` idempotency rows.
+pub fn SqliteStore.accepted_batch_bytes(store: SqliteStore) -> u64 {
+    store.accepted_batches_bytes
 }
 
 /// Returns the combined authoritative `LossLedger` (matching durable SQLite).
@@ -291,7 +330,18 @@ pub fn write_batch(
     mut store: SqliteStore,
     req: bdev.store_api.BatchWriteRequest,
 ) -> bdev.store_api.BatchWriteResult needs { std.sys.Fs } fails { Error } {
-    let group = write_batches_group(mut store, [req.clone()])?
+    let group = write_batches_group_for_trusted_project(mut store, [req.clone()], .None)?
+    group.results[0].clone()
+}
+
+/// Writes a single `BatchWriteRequest` with an explicit out-of-band trusted
+/// project identity from the ingest transport (gating `SyntheticOptIn`).
+pub fn write_batch_for_trusted_project(
+    mut store: SqliteStore,
+    req: bdev.store_api.BatchWriteRequest,
+    trusted_project_id: Option<str>,
+) -> bdev.store_api.BatchWriteResult needs { std.sys.Fs } fails { Error } {
+    let group = write_batches_group_for_trusted_project(mut store, [req.clone()], trusted_project_id)?
     group.results[0].clone()
 }
 
@@ -303,6 +353,16 @@ pub fn write_batches_group(
     mut store: SqliteStore,
     reqs: Vec<bdev.store_api.BatchWriteRequest>,
 ) -> BatchWriteGroupResult needs { std.sys.Fs } fails { Error } {
+    write_batches_group_for_trusted_project(mut store, reqs, .None)?
+}
+
+/// Group-commit variant carrying an out-of-band trusted project identity from
+/// the ingest transport to gate `SyntheticOptIn`.
+pub fn write_batches_group_for_trusted_project(
+    mut store: SqliteStore,
+    reqs: Vec<bdev.store_api.BatchWriteRequest>,
+    trusted_project_override: Option<str>,
+) -> BatchWriteGroupResult needs { std.sys.Fs } fails { Error } {
     if reqs.len() == 0u64 {
         return BatchWriteGroupResult {
             results: [],
@@ -310,6 +370,8 @@ pub fn write_batches_group(
             committed_unix_ns: .None,
         }
     }
+
+    let ingest_policy = effective_ingest_redaction_policy(store, trusted_project_override)
 
     // Phase 1: Bounded admission and pre-persistence redaction before taking SQLite write lock.
     let admitted_indices: Vec<u64> = []
@@ -327,11 +389,71 @@ pub fn write_batches_group(
         }
         let rec_count = req.records.len()
 
+        // Reject empty batches before creating any `accepted_batches` metadata row.
+        if rec_count == 0u64 {
+            results.push(bdev.store_api.BatchWriteResult {
+                status: .RejectedInvalid {
+                    code: "empty_batch",
+                    reason: "batch must contain at least one telemetry record",
+                },
+                member_outcomes: [],
+                db_generation: store.db_generation,
+                committed_unix_ns: .None,
+                rejected_count: 0u64,
+            })
+            sanitized_batches.push([])
+            batch_digests.push("")
+            continue
+        }
+
+        // Enforce strict bounds on batch idempotency identifiers before touching storage.
+        let id_invalid_reason: Option<str> = match req.producer_id {
+            .Some(pid) => if pid.is_empty() || pid.len() > MAX_PRODUCER_ID_BYTES {
+                .Some("producer_id must be 1..256 bytes")
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+        let id_invalid_reason2: Option<str> = match id_invalid_reason {
+            .Some(r) => .Some(r),
+            .None => match req.batch_id {
+                .Some(bid) => if bid.is_empty() || bid.len() > MAX_BATCH_ID_BYTES {
+                    .Some("batch_id must be 1..256 bytes")
+                } else {
+                    .None
+                },
+                .None => .None,
+            },
+        }
+        if id_invalid_reason2 is .Some(reason) {
+            results.push(bdev.store_api.BatchWriteResult {
+                status: .RejectedInvalid {
+                    code: "invalid_batch_identity",
+                    reason,
+                },
+                member_outcomes: [],
+                db_generation: store.db_generation,
+                committed_unix_ns: .None,
+                rejected_count: rec_count,
+            })
+            sanitized_batches.push([])
+            batch_digests.push("")
+            continue
+        }
+
         // Pre-sanitize to compute exact persisted byte footprint and run PrePersistence redaction.
         let san_list: Vec<SanitizedTelemetryRecord> = []
-        let computed_bytes: u64 = 0u64
+        let id_overhead: u64 = 64u64
+        if req.producer_id is .Some(pid) {
+            id_overhead = bdev.linkage.saturating_add_u64(id_overhead, pid.len())
+        }
+        if req.batch_id is .Some(bid) {
+            id_overhead = bdev.linkage.saturating_add_u64(id_overhead, bid.len())
+        }
+        let computed_bytes: u64 = id_overhead
         for rec in req.records {
-            let san = sanitize_telemetry_record(rec, store.redaction_policy, .PrePersistence)
+            let san = sanitize_telemetry_record(rec, ingest_policy, .PrePersistence)
             computed_bytes = bdev.linkage.saturating_add_u64(computed_bytes, san.byte_size)
             san_list.push(move san)
         }
@@ -574,28 +696,30 @@ priv fn process_one_batch_in_tx(
         }
     }
 
-    // 3. Record `dropped_before_batch` once (idempotently via RetentionState).
+    // 3. Record `dropped_before_batch` once (non-zero drops only, avoiding zero-drop bloat).
     if req.dropped_before_batch is .Some(drops) {
-        if req.producer_id is .Some(b_pid) {
-            if req.batch_id is .Some(b_id) {
-                let drop_res = bdev.store_api.apply_retention_action(
-                    mut store.retention,
-                    .RecordBatchDrops {
-                        producer_id: b_pid.clone(),
-                        batch_id: b_id.clone(),
-                        dropped_before_batch: drops,
-                    },
-                )
-                if drop_res is .BatchDropsRecorded { .. } {
-                    let prow = ensure_touched_producer_row(mut tx, b_pid, mut touched_producers)?
-                    add_unique_batch_drop(mut prow.accepted_batches, b_id, drops)
-                    touched_producers.insert(b_pid.clone(), move prow)
+        if drops > 0u64 {
+            if req.producer_id is .Some(b_pid) {
+                if req.batch_id is .Some(b_id) {
+                    let drop_res = bdev.store_api.apply_retention_action(
+                        mut store.retention,
+                        .RecordBatchDrops {
+                            producer_id: b_pid.clone(),
+                            batch_id: b_id.clone(),
+                            dropped_before_batch: drops,
+                        },
+                    )
+                    if drop_res is .BatchDropsRecorded { .. } {
+                        let prow = ensure_touched_producer_row(mut tx, b_pid, mut touched_producers)?
+                        add_unique_batch_drop(mut prow.accepted_batches, b_id, drops)
+                        touched_producers.insert(b_pid.clone(), move prow)
+                    }
+                } else {
+                    store.extra_sdk_drops = bdev.linkage.saturating_add_u64(store.extra_sdk_drops, drops)
                 }
-            } else if drops > 0u64 {
+            } else {
                 store.extra_sdk_drops = bdev.linkage.saturating_add_u64(store.extra_sdk_drops, drops)
             }
-        } else if drops > 0u64 {
-            store.extra_sdk_drops = bdev.linkage.saturating_add_u64(store.extra_sdk_drops, drops)
         }
     }
 
@@ -730,14 +854,27 @@ priv fn process_one_batch_in_tx(
         member_outcomes.push(move out)
     }
 
-    // 4. Persist batch record with exact retry outcomes for crash/lost-ACK idempotence.
+    // 4. Persist batch record with exact retry outcomes and enforce strict count/byte/age bounds.
     if has_batch_key {
         if req.producer_id is .Some(b_pid) {
             if req.batch_id is .Some(b_id) {
                 let outcomes_json = encode_record_outcomes_json(retry_outcomes)
+                let ref_bytes = bdev.linkage.saturating_add_u64(0u64, referenced_records.len() * 128u64)
+                let row_bytes = bdev.linkage.saturating_add_u64(
+                    bdev.linkage.saturating_add_u64(
+                        bdev.linkage.saturating_add_u64(b_pid.len(), b_id.len()),
+                        bdev.linkage.saturating_add_u64(incoming_digest.len(), outcomes_json.len()),
+                    ),
+                    bdev.linkage.saturating_add_u64(ref_bytes, 64u64),
+                )
+                let row_bytes_i64 = if row_bytes > 9_223_372_036_854_775_807u64 {
+                    9_223_372_036_854_775_807i64
+                } else {
+                    row_bytes.to_i64()
+                }
                 try {
                     let _ = tx.exec_params(
-                        "INSERT INTO accepted_batches (producer_id, batch_id, content_digest, dropped_before_batch, member_outcomes_json, committed_unix_ns) VALUES (?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO accepted_batches (producer_id, batch_id, content_digest, dropped_before_batch, member_outcomes_json, committed_unix_ns, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
                         [
                             sql_text(b_pid),
                             sql_text(b_id),
@@ -745,6 +882,7 @@ priv fn process_one_batch_in_tx(
                             sql_opt_u64_ord(req.dropped_before_batch),
                             sql_text(outcomes_json),
                             sql_u64_ord(commit_ts),
+                            bsqlite.OwnedVal.Int(row_bytes_i64),
                         ],
                     )?
                     for rref in referenced_records {
@@ -764,6 +902,9 @@ priv fn process_one_batch_in_tx(
                 } catch {
                     e => fail Error.Sqlite(e)
                 }
+                store.accepted_batches_count = bdev.linkage.saturating_add_u64(store.accepted_batches_count, 1u64)
+                store.accepted_batches_bytes = bdev.linkage.saturating_add_u64(store.accepted_batches_bytes, row_bytes)
+                prune_accepted_batches_in_tx(mut tx, mut store, commit_ts)?
             }
         }
     }
@@ -1106,10 +1247,38 @@ priv fn ingest_one_record_in_tx(
         )
     }
 
-    // Clear any stale expired eviction metadata row when a unit is legitimately
-    // re-ingested live after tombstone expiry so hydration never replays it.
+    // Clear any stale expired eviction metadata and expired tombstones matching
+    // `bdev.store_api`'s `handle_ingest_unit` cleanup when a previously evicted
+    // unit/run/trace/span legitimately accepts new records after TTL expiry.
     try {
         let _ = tx.exec_params("DELETE FROM evicted_units_meta WHERE unit_id = ?", [sql_text(unit_id)])?
+        let _ = tx.exec_params(
+            "DELETE FROM eviction_tombstones WHERE target_kind = 'unit' AND target_id = ? AND expires_at_unix_ns <= ?",
+            [sql_text(unit_id), sql_u64_ord(received_unix_ns)],
+        )?
+        if rec.run_id() is .Some(rid) {
+            let _ = tx.exec_params(
+                "DELETE FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ? AND expires_at_unix_ns <= ?",
+                [sql_text(rid), sql_u64_ord(received_unix_ns)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM evicted_units_meta WHERE run_id = ? AND expires_at_unix_ns <= ?",
+                [sql_text(rid), sql_u64_ord(received_unix_ns)],
+            )?
+        }
+        if rec.trace_id() is .Some(tid) {
+            let _ = tx.exec_params(
+                "DELETE FROM eviction_tombstones WHERE target_kind = 'trace' AND target_id = ? AND expires_at_unix_ns <= ?",
+                [sql_text(tid), sql_u64_ord(received_unix_ns)],
+            )?
+            if rec.span_id() is .Some(sid) {
+                let stid = bdev.store_api.span_target_id(tid, sid)
+                let _ = tx.exec_params(
+                    "DELETE FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ? AND expires_at_unix_ns <= ?",
+                    [sql_text(stid), sql_u64_ord(received_unix_ns)],
+                )?
+            }
+        }
     } catch {
         e => fail Error.Sqlite(e)
     }
@@ -1255,6 +1424,12 @@ priv fn insert_telemetry_record_row(
                         [sql_text(reid), seq_val.clone()],
                     )?
                 }
+                if rp.replay_of_request_id is .Some(rrq) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_request_refs (ref_request_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(rrq), seq_val.clone()],
+                    )?
+                }
             }
             for lk in ev.links {
                 if lk.run_id is .Some(lrid) {
@@ -1273,6 +1448,12 @@ priv fn insert_telemetry_record_row(
                     let _ = tx.exec_params(
                         "INSERT OR IGNORE INTO record_event_refs (ref_event_id, ingest_seq) VALUES (?, ?)",
                         [sql_text(leid), seq_val.clone()],
+                    )?
+                }
+                if lk.request_id is .Some(lrq) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_request_refs (ref_request_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(lrq), seq_val.clone()],
                     )?
                 }
             }
@@ -1566,6 +1747,7 @@ pub fn expire_tombstones(
         } catch {
             e => fail Error.Sqlite(e)
         }
+        prune_expired_evicted_batches_in_tx(mut tx, mut store, now_unix_ns)?
         flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
         out_res
     }
@@ -1714,6 +1896,10 @@ priv fn run_eviction_cycle(
                 flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
             }
         }
+        if reason == .AgeCap {
+            prune_accepted_batches_in_tx(mut tx, mut store, now_unix_ns)?
+            flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+        }
         res
     }
     store.writer.push_linear(move w_db)
@@ -1750,6 +1936,7 @@ priv fn delete_telemetry_rows_for_unit_in_tx(
             let _ = tx.exec_params("DELETE FROM record_run_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
             let _ = tx.exec_params("DELETE FROM record_trace_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
             let _ = tx.exec_params("DELETE FROM record_event_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM record_request_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
             let _ = tx.exec_params("DELETE FROM foreign_span_index WHERE ingest_seq = ?", [sql_text(seq_s)])?
             // Retain scope-tagged `batch_record_refs` across retention eviction so a
             // subsequent scoped `delete_scope` still discovers and scrubs evicted
@@ -1898,6 +2085,9 @@ priv fn flush_store_meta_and_ledger_in_tx(
         now_unix_ns,
     )?
     write_meta_str(mut tx, "pending_deletion", if store.pending_deletion { "1" } else { "0" }, now_unix_ns)?
+    let prev_ts = read_meta_u64(mut tx, "last_collector_unix_ns", 0u64)?
+    let eff_ts = if now_unix_ns > prev_ts { now_unix_ns } else { prev_ts }
+    write_meta_u64(mut tx, "last_collector_unix_ns", eff_ts, now_unix_ns)?
     write_persisted_loss_ledger(mut tx, store.loss_ledger(), now_unix_ns)?
 }
 
@@ -2011,6 +2201,227 @@ priv fn rehydrate_from_writer(mut store: SqliteStore) needs { std.sys.Fs } fails
     store.refused_resurrections_extra = hyd.refused_resurrections_extra
     store.user_deleted_units_extra = hyd.user_deleted_units_extra
     store.user_deleted_records_extra = hyd.user_deleted_records_extra
+    store.accepted_batches_count = hyd.accepted_batches_count
+    store.accepted_batches_bytes = hyd.accepted_batches_bytes
+}
+
+priv fn effective_ingest_redaction_policy(
+    store: SqliteStore,
+    trusted_project_override: Option<str>,
+) -> bdev.redact.RedactionPolicy {
+    let trusted_proj: Option<str> = match trusted_project_override {
+        .Some(tp) => .Some(tp.clone()),
+        .None => store.trusted_project_id.clone(),
+    }
+    if store.require_trusted_project_for_synthetic_opt_in {
+        match (trusted_proj, store.redaction_policy.project_id) {
+            (.Some(tp), .Some(pol_pid)) => {
+                if tp == pol_pid {
+                    return store.redaction_policy.clone()
+                }
+            },
+            _ => (),
+        }
+        return strip_synthetic_opt_in(store.redaction_policy)
+    }
+    if trusted_proj is .Some(tp) {
+        if store.redaction_policy.project_id != .Some(tp) {
+            return strip_synthetic_opt_in(store.redaction_policy)
+        }
+    }
+    store.redaction_policy.clone()
+}
+
+priv fn strip_synthetic_opt_in(p: bdev.redact.RedactionPolicy) -> bdev.redact.RedactionPolicy {
+    bdev.redact.RedactionPolicy {
+        project_id: .None,
+        synthetic: bdev.redact.SyntheticOptIn.disabled(),
+        max_body_bytes: p.max_body_bytes,
+        max_field_bytes: p.max_field_bytes,
+        max_json_depth: p.max_json_depth,
+        keep_query_param_names: p.keep_query_param_names,
+        sip_key_lo: p.sip_key_lo,
+        sip_key_hi: p.sip_key_hi,
+    }
+}
+
+priv fn refresh_accepted_batches_stats_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+) needs { std.sys.Fs } fails { Error } {
+    let (cnt, bytes) = query_accepted_batches_stats(mut tx)?
+    store.accepted_batches_count = cnt
+    store.accepted_batches_bytes = bytes
+}
+
+/// Enforces age, row-count, and byte-budget caps on `accepted_batches` (cascading
+/// to `batch_record_refs`) so repeated duplicate or fresh-key batches can never
+/// cause unbounded SQLite growth.
+priv fn prune_accepted_batches_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    // 1. Age-out expired batch idempotency records older than `max_age_ns`.
+    if store.config.max_age_ns > 0u64 && now_unix_ns > store.config.max_age_ns {
+        let cutoff = now_unix_ns - store.config.max_age_ns
+        loop {
+            let aged_rs = try {
+                tx.query_params(
+                    "SELECT producer_id, batch_id, byte_size FROM accepted_batches WHERE committed_unix_ns < ? ORDER BY committed_unix_ns ASC, producer_id ASC, batch_id ASC LIMIT 64",
+                    [sql_u64_ord(cutoff)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if aged_rs.is_empty() {
+                break
+            }
+            for i in 0..aged_rs.len() {
+                let bp = row_str(aged_rs, i, 0u64, "accepted_batches.producer_id")?
+                let bb = row_str(aged_rs, i, 1u64, "accepted_batches.batch_id")?
+                let bs_i = row_i64(aged_rs, i, 2u64, "accepted_batches.byte_size")?
+                let bs = if bs_i > 0i64 { bs_i.to_u64() } else { 0u64 }
+                delete_accepted_batch_row_in_tx(mut tx, bp, bb)?
+                store.accepted_batches_count = bdev.linkage.saturating_sub_u64(store.accepted_batches_count, 1u64)
+                store.accepted_batches_bytes = bdev.linkage.saturating_sub_u64(store.accepted_batches_bytes, bs)
+            }
+            if aged_rs.len() < 64u64 {
+                break
+            }
+        }
+    }
+
+    // 2. Enforce FIFO count and byte caps (`max_accepted_batches` / `max_accepted_batch_bytes`).
+    while store.accepted_batches_count > store.max_accepted_batches
+        || (store.accepted_batches_bytes > store.max_accepted_batch_bytes && store.accepted_batches_count > 1u64)
+    {
+        let ev_rs = try {
+            tx.query(
+                "SELECT producer_id, batch_id, byte_size FROM accepted_batches ORDER BY committed_unix_ns ASC, producer_id ASC, batch_id ASC LIMIT 64",
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        if ev_rs.is_empty() {
+            store.accepted_batches_count = 0u64
+            store.accepted_batches_bytes = 0u64
+            break
+        }
+        for i in 0..ev_rs.len() {
+            if store.accepted_batches_count <= store.max_accepted_batches
+                && (store.accepted_batches_bytes <= store.max_accepted_batch_bytes || store.accepted_batches_count <= 1u64)
+            {
+                break
+            }
+            let bp = row_str(ev_rs, i, 0u64, "accepted_batches.producer_id")?
+            let bb = row_str(ev_rs, i, 1u64, "accepted_batches.batch_id")?
+            let bs_i = row_i64(ev_rs, i, 2u64, "accepted_batches.byte_size")?
+            let bs = if bs_i > 0i64 { bs_i.to_u64() } else { 0u64 }
+            delete_accepted_batch_row_in_tx(mut tx, bp, bb)?
+            store.accepted_batches_count = bdev.linkage.saturating_sub_u64(store.accepted_batches_count, 1u64)
+            store.accepted_batches_bytes = bdev.linkage.saturating_sub_u64(store.accepted_batches_bytes, bs)
+        }
+    }
+}
+
+/// Prunes aged `accepted_batches` rows older than `tombstone_ttl_ns` that no longer
+/// reference any live telemetry record (reclaiming evicted-only batch metadata).
+priv fn prune_expired_evicted_batches_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    if now_unix_ns <= store.config.tombstone_ttl_ns {
+        return
+    }
+    let cutoff = now_unix_ns - store.config.tombstone_ttl_ns
+    let cursor_ts: Option<str> = .None
+    let cursor_pid: str = ""
+    let cursor_bid: str = ""
+
+    loop {
+        let old_rs = match cursor_ts {
+            .None => try {
+                tx.query_params(
+                    "SELECT producer_id, batch_id, committed_unix_ns, byte_size FROM accepted_batches WHERE committed_unix_ns <= ? ORDER BY committed_unix_ns ASC, producer_id ASC, batch_id ASC LIMIT 64",
+                    [sql_u64_ord(cutoff)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            },
+            .Some(prev_ts) => try {
+                tx.query_params(
+                    "SELECT producer_id, batch_id, committed_unix_ns, byte_size FROM accepted_batches WHERE committed_unix_ns <= ? AND (committed_unix_ns > ? OR (committed_unix_ns = ? AND (producer_id > ? OR (producer_id = ? AND batch_id > ?)))) ORDER BY committed_unix_ns ASC, producer_id ASC, batch_id ASC LIMIT 64",
+                    [
+                        sql_u64_ord(cutoff),
+                        sql_text(prev_ts),
+                        sql_text(prev_ts),
+                        sql_text(cursor_pid),
+                        sql_text(cursor_pid),
+                        sql_text(cursor_bid),
+                    ],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            },
+        }
+        if old_rs.is_empty() {
+            break
+        }
+        let last_ts = ""
+        let last_pid = ""
+        let last_bid = ""
+        for i in 0..old_rs.len() {
+            let bp = row_str(old_rs, i, 0u64, "accepted_batches.producer_id")?
+            let bb = row_str(old_rs, i, 1u64, "accepted_batches.batch_id")?
+            let bts = row_str(old_rs, i, 2u64, "accepted_batches.committed_unix_ns")?
+            let bs_i = row_i64(old_rs, i, 3u64, "accepted_batches.byte_size")?
+            let bs = if bs_i > 0i64 { bs_i.to_u64() } else { 0u64 }
+            last_ts = bts
+            last_pid = bp.clone()
+            last_bid = bb.clone()
+
+            let live_rs = try {
+                tx.query_params(
+                    "SELECT tr.ingest_seq FROM batch_record_refs br JOIN telemetry_records tr ON tr.ingest_seq = br.ingest_seq WHERE br.producer_id = ? AND br.batch_id = ? LIMIT 1",
+                    [sql_text(bp), sql_text(bb)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if live_rs.is_empty() {
+                delete_accepted_batch_row_in_tx(mut tx, bp, bb)?
+                store.accepted_batches_count = bdev.linkage.saturating_sub_u64(store.accepted_batches_count, 1u64)
+                store.accepted_batches_bytes = bdev.linkage.saturating_sub_u64(store.accepted_batches_bytes, bs)
+            }
+        }
+        if old_rs.len() < 64u64 {
+            break
+        }
+        cursor_ts = .Some(last_ts)
+        cursor_pid = last_pid
+        cursor_bid = last_bid
+    }
+}
+
+priv fn delete_accepted_batch_row_in_tx(
+    mut tx: bsqlite.Database,
+    producer_id: str,
+    batch_id: str,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = tx.exec_params(
+            "DELETE FROM batch_record_refs WHERE producer_id = ? AND batch_id = ?",
+            [sql_text(producer_id), sql_text(batch_id)],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM accepted_batches WHERE producer_id = ? AND batch_id = ?",
+            [sql_text(producer_id), sql_text(batch_id)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
 }
 
 priv fn ensure_dir_exists(dir: str) needs { std.sys.Fs } fails { Error } {
