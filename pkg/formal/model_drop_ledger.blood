@@ -1,0 +1,585 @@
+namespace bdev.formal
+
+// ============================================================================
+// Model C: Sequence conservation, gap closure, and idempotent drop-ledger
+// accounting (`DropLedgerModel`)
+// ============================================================================
+
+pub const DL_PROD: str = "prod_dl_formal"
+pub const DL_BATCH_1: str = "batch_dl_1"
+
+pub const DL_U1: str = "u_dl_evict"
+pub const DL_U4: str = "u_dl_delete"
+pub const DL_RUN_1: str = "run_dl_evict"
+pub const DL_RUN_4: str = "run_dl_delete"
+
+pub const DL_MAX_LIVE_BYTES: u64 = 50
+pub const DL_TOMBSTONE_TTL_NS: u64 = 1_000
+
+pub fn drop_ledger_config() -> bdev.store_api.StoreConfig {
+    let base = bdev.store_api.StoreConfig.for_deterministic_tests()
+    bdev.store_api.StoreConfig {
+        max_live_bytes: DL_MAX_LIVE_BYTES,
+        tombstone_ttl_ns: DL_TOMBSTONE_TTL_NS,
+        ..base
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Seq1Phase {
+    Absent,
+    Stored,
+    Evicted,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Seq4Phase {
+    Absent,
+    Stored,
+    Deleted,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DropLedgerAct {
+    IngestU1Seq1,
+    RecordRejectedSeq2,
+    RecordStoredSeq3,
+    IngestU4Seq4Pinned,
+    EvictU1SizeCap,
+    DeleteU4Scope,
+    RecordBatch1Drops,
+    RetryBatch1DropsIdempotent,
+    SendBatch1DropsConflict,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DropLedgerMutant {
+    None,
+    /// Mutant 19: double-count sdk_reported_drops on idempotent (producer_id, batch_id) retry.
+    DoubleCountBatchRetryDrops,
+    /// Mutant 20: drop evicted seq 1 from producer accounting on EnforceSizeCap, breaking conservation.
+    DropEvictedSeqFromConservation,
+    /// Mutant 21: drop deleted seq 4 from producer accounting on UserDelete, breaking conservation.
+    DropDeletedSeqFromConservation,
+}
+
+priv const DLMASK_B1_REC: u8 = 1u8
+priv const DLMASK_B1_RETRY: u8 = 2u8
+priv const DLMASK_B1_CONF: u8 = 4u8
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DropLedgerState {
+    pub s1: Seq1Phase,
+    pub s2_rejected: bool,
+    pub s3_stored: bool,
+    pub s4: Seq4Phase,
+    pub batch_mask: u8,
+    pub offered_count: u8,
+    pub stored_count: u8,
+    pub evicted_count: u8,
+    pub deleted_count: u8,
+    pub rejected_count: u8,
+    pub leading_gap_count: u8,
+    pub interior_gap_count: u8,
+    pub visible_gap_count: u8,
+    pub reported_drops: u8,
+    pub sdk_explained_gap_count: u8,
+    pub unexplained_gap_count: u8,
+    pub ledger_sdk_drops: u8,
+    pub ledger_seq_gaps: u8,
+    pub ledger_rejected: u8,
+    pub all_conserved: bool,
+    pub result_mismatch: bool,
+}
+
+@derive(Copy)
+pub struct DropLedgerModel {
+    pub mutant: DropLedgerMutant,
+}
+
+pub fn drop_ledger_action_to_store_api(a: DropLedgerAct) -> bdev.store_api.RetentionAction {
+    match a {
+        .IngestU1Seq1 => .IngestUnit {
+            unit: bdev.store_api.RetentionUnit {
+                unit_id: DL_U1,
+                project_id: .Some(PROJ_1),
+                fork_id: .Some(FORK_1),
+                run_id: .Some(DL_RUN_1),
+                trace_id: .Some(TRACE_1),
+                oldest_unix_ns: 100u64,
+                newest_unix_ns: 100u64,
+                byte_size: 100u64,
+                record_count: 1u64,
+                pinned_active_run: false,
+                pinned_replay_original: false,
+                span_ids: ["6300000000000001"],
+                seq_refs: [bdev.store_api.ProducerSeqRef { producer_id: DL_PROD, producer_seq: 1u64 }],
+            },
+            now_unix_ns: 500u64,
+        },
+        .RecordRejectedSeq2 => .RecordSeq {
+            producer_id: DL_PROD,
+            producer_seq: 2u64,
+            unit_id: .None,
+            rejected: true,
+        },
+        .RecordStoredSeq3 => .RecordSeq {
+            producer_id: DL_PROD,
+            producer_seq: 3u64,
+            unit_id: .None,
+            rejected: false,
+        },
+        .IngestU4Seq4Pinned => .IngestUnit {
+            unit: bdev.store_api.RetentionUnit {
+                unit_id: DL_U4,
+                project_id: .Some(PROJ_1),
+                fork_id: .Some(FORK_1),
+                run_id: .Some(DL_RUN_4),
+                trace_id: .Some(TRACE_2),
+                oldest_unix_ns: 200u64,
+                newest_unix_ns: 200u64,
+                byte_size: 40u64,
+                record_count: 1u64,
+                pinned_active_run: true,
+                pinned_replay_original: false,
+                span_ids: ["6300000000000004"],
+                seq_refs: [bdev.store_api.ProducerSeqRef { producer_id: DL_PROD, producer_seq: 4u64 }],
+            },
+            now_unix_ns: 500u64,
+        },
+        .EvictU1SizeCap => .EnforceSizeCap { now_unix_ns: 1_000u64 },
+        .DeleteU4Scope => .UserDelete { scope: .ByRunId(DL_RUN_4), now_unix_ns: 1_100u64 },
+        .RecordBatch1Drops | .RetryBatch1DropsIdempotent => .RecordBatchDrops {
+            producer_id: DL_PROD,
+            batch_id: DL_BATCH_1,
+            dropped_before_batch: 1u64,
+        },
+        .SendBatch1DropsConflict => .RecordBatchDrops {
+            producer_id: DL_PROD,
+            batch_id: DL_BATCH_1,
+            dropped_before_batch: 3u64,
+        },
+    }
+}
+
+priv fn compute_drop_ledger_state(
+    mutant: DropLedgerMutant,
+    s1: Seq1Phase,
+    s2_rejected: bool,
+    s3_stored: bool,
+    s4: Seq4Phase,
+    batch_mask: u8,
+) -> DropLedgerState {
+    let double_drop_bug = mutant is .DoubleCountBatchRetryDrops
+    let drop_evict_bug = mutant is .DropEvictedSeqFromConservation
+    let drop_del_bug = mutant is .DropDeletedSeqFromConservation
+
+    let has1 = s1 != .Absent
+    let has2 = s2_rejected
+    let has3 = s3_stored
+    let has4 = s4 != .Absent
+
+    let highest: u8 = if has4 {
+        4u8
+    } else if has3 {
+        3u8
+    } else if has2 {
+        2u8
+    } else if has1 {
+        1u8
+    } else {
+        0u8
+    }
+
+    let min_seq: u8 = if has1 {
+        1u8
+    } else if has2 {
+        2u8
+    } else if has3 {
+        3u8
+    } else if has4 {
+        4u8
+    } else {
+        0u8
+    }
+
+    let stored: u8 = (if s1 == .Stored { 1u8 } else { 0u8 })
+        + (if s3_stored { 1u8 } else { 0u8 })
+        + (if s4 == .Stored { 1u8 } else { 0u8 })
+    let evicted: u8 = if s1 == .Evicted && !drop_evict_bug { 1u8 } else { 0u8 }
+    let deleted: u8 = if s4 == .Deleted && !drop_del_bug { 1u8 } else { 0u8 }
+    let rejected: u8 = if s2_rejected { 1u8 } else { 0u8 }
+
+    let accounted_seqs: u8 = (if has1 { 1u8 } else { 0u8 })
+        + (if has2 { 1u8 } else { 0u8 })
+        + (if has3 { 1u8 } else { 0u8 })
+        + (if has4 { 1u8 } else { 0u8 })
+
+    let offered: u8 = highest
+    let visible_gaps: u8 = if offered >= accounted_seqs { offered - accounted_seqs } else { 0u8 }
+    let leading_gaps: u8 = if min_seq > 1u8 { min_seq - 1u8 } else { 0u8 }
+    let interior_gaps: u8 = if visible_gaps >= leading_gaps { visible_gaps - leading_gaps } else { 0u8 }
+
+    let reported_drops: u8 = if (batch_mask & DLMASK_B1_REC) != 0u8 {
+        if double_drop_bug && (batch_mask & DLMASK_B1_RETRY) != 0u8 {
+            2u8
+        } else {
+            1u8
+        }
+    } else {
+        0u8
+    }
+
+    let sdk_explained: u8 = if reported_drops < visible_gaps { reported_drops } else { visible_gaps }
+    let unexplained: u8 = visible_gaps - sdk_explained
+
+    let conserved = (stored + evicted + deleted + rejected + sdk_explained + unexplained) == offered
+
+    DropLedgerState {
+        s1,
+        s2_rejected,
+        s3_stored,
+        s4,
+        batch_mask,
+        offered_count: offered,
+        stored_count: stored,
+        evicted_count: evicted,
+        deleted_count: deleted,
+        rejected_count: rejected,
+        leading_gap_count: leading_gaps,
+        interior_gap_count: interior_gaps,
+        visible_gap_count: visible_gaps,
+        reported_drops,
+        sdk_explained_gap_count: sdk_explained,
+        unexplained_gap_count: unexplained,
+        ledger_sdk_drops: reported_drops,
+        ledger_seq_gaps: visible_gaps,
+        ledger_rejected: rejected,
+        all_conserved: conserved,
+        result_mismatch: false,
+    }
+}
+
+impl verify.Named<DropLedgerAct> for DropLedgerModel {
+    fn action_name(_m: Self, a: DropLedgerAct) -> str {
+        match a {
+            .IngestU1Seq1 => "dl_ingest_u1_seq1",
+            .RecordRejectedSeq2 => "dl_record_rejected_seq2",
+            .RecordStoredSeq3 => "dl_record_stored_seq3",
+            .IngestU4Seq4Pinned => "dl_ingest_u4_seq4_pinned",
+            .EvictU1SizeCap => "dl_evict_u1_size_cap",
+            .DeleteU4Scope => "dl_delete_u4_scope",
+            .RecordBatch1Drops => "dl_record_batch1_drops",
+            .RetryBatch1DropsIdempotent => "dl_retry_batch1_drops_idempotent",
+            .SendBatch1DropsConflict => "dl_send_batch1_drops_conflict",
+        }
+    }
+}
+
+impl verify.Model<DropLedgerState, DropLedgerAct> for DropLedgerModel {
+    fn init(m: Self, mut out: Vec<DropLedgerState>) {
+        out.push(compute_drop_ledger_state(m.mutant, .Absent, false, false, .Absent, 0u8))
+    }
+
+    fn actions(_m: Self, s: DropLedgerState, mut out: Vec<DropLedgerAct>) {
+        if s.s1 == .Absent { out.push(.IngestU1Seq1) }
+        if !s.s2_rejected { out.push(.RecordRejectedSeq2) }
+        if !s.s3_stored { out.push(.RecordStoredSeq3) }
+        if s.s4 == .Absent { out.push(.IngestU4Seq4Pinned) }
+        if s.s1 == .Stored { out.push(.EvictU1SizeCap) }
+        if s.s4 == .Stored { out.push(.DeleteU4Scope) }
+        if (s.batch_mask & DLMASK_B1_REC) == 0u8 {
+            out.push(.RecordBatch1Drops)
+        } else {
+            if (s.batch_mask & DLMASK_B1_RETRY) == 0u8 { out.push(.RetryBatch1DropsIdempotent) }
+            if (s.batch_mask & DLMASK_B1_CONF) == 0u8 { out.push(.SendBatch1DropsConflict) }
+        }
+    }
+
+    fn step(m: Self, s: DropLedgerState, a: DropLedgerAct) -> Option<DropLedgerState> {
+        let s1 = s.s1
+        let s2 = s.s2_rejected
+        let s3 = s.s3_stored
+        let s4 = s.s4
+        let bmask = s.batch_mask
+
+        match a {
+            .IngestU1Seq1 => {
+                if s1 != .Absent { return .None }
+                s1 = .Stored
+            },
+            .RecordRejectedSeq2 => {
+                if s2 { return .None }
+                s2 = true
+            },
+            .RecordStoredSeq3 => {
+                if s3 { return .None }
+                s3 = true
+            },
+            .IngestU4Seq4Pinned => {
+                if s4 != .Absent { return .None }
+                s4 = .Stored
+            },
+            .EvictU1SizeCap => {
+                if s1 != .Stored { return .None }
+                s1 = .Evicted
+            },
+            .DeleteU4Scope => {
+                if s4 != .Stored { return .None }
+                s4 = .Deleted
+            },
+            .RecordBatch1Drops => {
+                if (bmask & DLMASK_B1_REC) != 0u8 { return .None }
+                bmask = bmask | DLMASK_B1_REC
+            },
+            .RetryBatch1DropsIdempotent => {
+                if (bmask & DLMASK_B1_REC) == 0u8 || (bmask & DLMASK_B1_RETRY) != 0u8 { return .None }
+                bmask = bmask | DLMASK_B1_RETRY
+            },
+            .SendBatch1DropsConflict => {
+                if (bmask & DLMASK_B1_REC) == 0u8 || (bmask & DLMASK_B1_CONF) != 0u8 { return .None }
+                bmask = bmask | DLMASK_B1_CONF
+            },
+        }
+
+        .Some(compute_drop_ledger_state(m.mutant, s1, s2, s3, s4, bmask))
+    }
+
+    fn check(_m: Self, s: DropLedgerState, mut broken: Vec<verify.FailureId>) {
+        // 1. Exact disjoint conservation across stored, evicted, deleted, rejected, and visible gaps.
+        let sum = s.stored_count + s.evicted_count + s.deleted_count + s.rejected_count + s.visible_gap_count
+        if !s.all_conserved || sum != s.offered_count {
+            if s.s1 == .Evicted && s.evicted_count == 0u8 {
+                broken.push(verify.FailureId.invariant(
+                    "drop_ledger",
+                    verify.FailureKind.Custom("conservation_violated_on_eviction"),
+                ))
+            } else if s.s4 == .Deleted && s.deleted_count == 0u8 {
+                broken.push(verify.FailureId.invariant(
+                    "drop_ledger",
+                    verify.FailureKind.Custom("conservation_violated_on_delete"),
+                ))
+            } else {
+                broken.push(verify.FailureId.invariant(
+                    "drop_ledger",
+                    verify.FailureKind.Custom("sequence_conservation_violated"),
+                ))
+            }
+        }
+
+        // 2. Leading + interior gaps equal visible gaps, and explained + unexplained reconcile with reported_drops.
+        if s.leading_gap_count + s.interior_gap_count != s.visible_gap_count {
+            broken.push(verify.FailureId.invariant(
+                "drop_ledger",
+                verify.FailureKind.Custom("gap_partition_mismatch"),
+            ))
+        }
+        let exp_explained = if s.reported_drops < s.visible_gap_count {
+            s.reported_drops
+        } else {
+            s.visible_gap_count
+        }
+        if s.sdk_explained_gap_count != exp_explained
+            || s.sdk_explained_gap_count + s.unexplained_gap_count != s.visible_gap_count
+        {
+            broken.push(verify.FailureId.invariant(
+                "drop_ledger",
+                verify.FailureKind.Custom("drop_gap_reconciliation_mismatch"),
+            ))
+        }
+
+        // 3. Batch drop idempotence: duplicate retry or conflicting batch reuse MUST NEVER double-count sdk_reported_drops.
+        let exp_drops: u8 = if (s.batch_mask & DLMASK_B1_REC) != 0u8 { 1u8 } else { 0u8 }
+        if s.reported_drops != exp_drops || s.ledger_sdk_drops != exp_drops {
+            broken.push(verify.FailureId.invariant(
+                "drop_ledger",
+                verify.FailureKind.Custom("double_counted_sdk_drops"),
+            ))
+        }
+
+        // 4. LossLedger mirrors exact producer gaps and rejected seqs.
+        if s.ledger_seq_gaps != s.visible_gap_count || s.ledger_rejected != s.rejected_count {
+            broken.push(verify.FailureId.invariant(
+                "drop_ledger",
+                verify.FailureKind.Custom("loss_ledger_mirror_mismatch"),
+            ))
+        }
+
+        if s.result_mismatch {
+            broken.push(verify.FailureId.invariant(
+                "drop_ledger",
+                verify.FailureKind.Custom("drop_ledger_result_mismatch"),
+            ))
+        }
+    }
+}
+
+pub struct DropLedgerSut {
+    pub state: bdev.store_api.RetentionState,
+    pub s1: Seq1Phase,
+    pub s2_rejected: bool,
+    pub s3_stored: bool,
+    pub s4: Seq4Phase,
+    pub batch_mask: u8,
+    pub result_mismatch: bool,
+}
+
+pub fn DropLedgerSut.new() -> DropLedgerSut {
+    DropLedgerSut {
+        state: bdev.store_api.RetentionState.with_config(drop_ledger_config()),
+        s1: .Absent,
+        s2_rejected: false,
+        s3_stored: false,
+        s4: .Absent,
+        batch_mask: 0u8,
+        result_mismatch: false,
+    }
+}
+
+impl verify.Sut<DropLedgerState, DropLedgerAct> for DropLedgerSut {
+    fn reset(mut sut: Self) {
+        sut.state = bdev.store_api.RetentionState.with_config(drop_ledger_config())
+        sut.s1 = .Absent
+        sut.s2_rejected = false
+        sut.s3_stored = false
+        sut.s4 = .Absent
+        sut.batch_mask = 0u8
+        sut.result_mismatch = false
+    }
+
+    fn apply(mut sut: Self, a: DropLedgerAct) fails { verify.Refused } {
+        let res = bdev.store_api.apply_retention_action(
+            mut sut.state,
+            drop_ledger_action_to_store_api(a),
+        )
+        match a {
+            .IngestU1Seq1 => {
+                sut.s1 = .Stored
+                if !(res is .UnitIngested { .. }) { sut.result_mismatch = true }
+            },
+            .RecordRejectedSeq2 => {
+                sut.s2_rejected = true
+                if !(res is .SeqRecorded { rejected: true, .. }) { sut.result_mismatch = true }
+            },
+            .RecordStoredSeq3 => {
+                sut.s3_stored = true
+                if !(res is .SeqRecorded { rejected: false, .. }) { sut.result_mismatch = true }
+            },
+            .IngestU4Seq4Pinned => {
+                sut.s4 = .Stored
+                if !(res is .UnitIngested { .. }) { sut.result_mismatch = true }
+            },
+            .EvictU1SizeCap => {
+                sut.s1 = .Evicted
+                match res {
+                    .EvictionApplied { reason, evicted_unit_ids, blocked_by_pins, .. } => {
+                        if reason != .SizeCap || evicted_unit_ids != [DL_U1] || blocked_by_pins {
+                            sut.result_mismatch = true
+                        }
+                    },
+                    _ => { sut.result_mismatch = true },
+                }
+            },
+            .DeleteU4Scope => {
+                sut.s4 = .Deleted
+                match res {
+                    .UserDeleteApplied { deleted_units, deleted_records, .. } => {
+                        if deleted_units != 1u64 || deleted_records != 1u64 {
+                            sut.result_mismatch = true
+                        }
+                    },
+                    _ => { sut.result_mismatch = true },
+                }
+            },
+            .RecordBatch1Drops => {
+                sut.batch_mask = sut.batch_mask | DLMASK_B1_REC
+                let want = bdev.store_api.RetentionActionResult.BatchDropsRecorded {
+                    producer_id: DL_PROD,
+                    batch_id: DL_BATCH_1,
+                    added_drops: 1u64,
+                    total_reported_drops: 1u64,
+                }
+                if res != want {
+                    sut.result_mismatch = true
+                }
+            },
+            .RetryBatch1DropsIdempotent => {
+                sut.batch_mask = sut.batch_mask | DLMASK_B1_RETRY
+                let want = bdev.store_api.RetentionActionResult.BatchDropsDuplicateIdempotent {
+                    producer_id: DL_PROD,
+                    batch_id: DL_BATCH_1,
+                    total_reported_drops: 1u64,
+                }
+                if res != want {
+                    sut.result_mismatch = true
+                }
+            },
+            .SendBatch1DropsConflict => {
+                sut.batch_mask = sut.batch_mask | DLMASK_B1_CONF
+                let want = bdev.store_api.RetentionActionResult.BatchDropsConflict {
+                    producer_id: DL_PROD,
+                    batch_id: DL_BATCH_1,
+                    existing_drops: 1u64,
+                    incoming_drops: 3u64,
+                }
+                if res != want {
+                    sut.result_mismatch = true
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> DropLedgerState {
+        let st = sut.state
+        let ledger = st.loss_ledger()
+        let acct_opt = st.producer_accounting(DL_PROD)
+        match acct_opt {
+            .None => DropLedgerState {
+                s1: sut.s1,
+                s2_rejected: sut.s2_rejected,
+                s3_stored: sut.s3_stored,
+                s4: sut.s4,
+                batch_mask: sut.batch_mask,
+                offered_count: 0u8,
+                stored_count: 0u8,
+                evicted_count: 0u8,
+                deleted_count: 0u8,
+                rejected_count: 0u8,
+                leading_gap_count: 0u8,
+                interior_gap_count: 0u8,
+                visible_gap_count: 0u8,
+                reported_drops: 0u8,
+                sdk_explained_gap_count: 0u8,
+                unexplained_gap_count: 0u8,
+                ledger_sdk_drops: ledger.sdk_reported_drops.to_u8(),
+                ledger_seq_gaps: ledger.sequence_gaps.to_u8(),
+                ledger_rejected: ledger.rejected_events.to_u8(),
+                all_conserved: st.all_producers_conserved(),
+                result_mismatch: sut.result_mismatch,
+            },
+            .Some(acct) => DropLedgerState {
+                s1: sut.s1,
+                s2_rejected: sut.s2_rejected,
+                s3_stored: sut.s3_stored,
+                s4: sut.s4,
+                batch_mask: sut.batch_mask,
+                offered_count: acct.offered_count.to_u8(),
+                stored_count: acct.stored_count.to_u8(),
+                evicted_count: acct.evicted_count.to_u8(),
+                deleted_count: acct.deleted_count.to_u8(),
+                rejected_count: acct.rejected_count.to_u8(),
+                leading_gap_count: acct.leading_gap_count.to_u8(),
+                interior_gap_count: acct.interior_gap_count.to_u8(),
+                visible_gap_count: acct.visible_gap_count.to_u8(),
+                reported_drops: acct.reported_drops.to_u8(),
+                sdk_explained_gap_count: acct.sdk_explained_gap_count.to_u8(),
+                unexplained_gap_count: acct.unexplained_gap_count.to_u8(),
+                ledger_sdk_drops: ledger.sdk_reported_drops.to_u8(),
+                ledger_seq_gaps: ledger.sequence_gaps.to_u8(),
+                ledger_rejected: ledger.rejected_events.to_u8(),
+                all_conserved: st.all_producers_conserved() && acct.conserved,
+                result_mismatch: sut.result_mismatch,
+            },
+        }
+    }
+}
