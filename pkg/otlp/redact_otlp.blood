@@ -343,14 +343,14 @@ pub fn sanitize_otlp_log_body_budgeted(
         }
     }
 
-    // Project-scoped synthetic opt-in active: render canonically and STILL scrub
-    // credentials, PG DETAIL, inline secrets, and local paths unconditionally.
-    let rendered = render_wire_any_value_for_body(val, eff, project_id, mut budget, mut report)?
+    // Project-scoped synthetic opt-in active: render canonically into a cap-bounded
+    // buffer and STILL scrub credentials, PG DETAIL, inline secrets, and local paths.
     let cap = if eff.max_body_bytes < eff.max_field_bytes {
         eff.max_body_bytes
     } else {
         eff.max_field_bytes
     }
+    let rendered = render_wire_any_value_for_body(val, cap, eff, project_id, mut budget, mut report)?
     let scrubbed = bdev.redact.redact_error_text_at(rendered, eff, .PrePersistence)
     let cur = scrubbed.text
     if scrubbed.report.has_redactions() {
@@ -630,23 +630,56 @@ priv fn classify_otlp_policy_category(key: str) -> Option<bdev.redact.PayloadCat
         return .Some(.RedisValue)
     }
 
-    // HTTP bodies.
+    // HTTP, GraphQL, RPC, and messaging request/response content bodies.
     if lower == "http.request.body"
         || lower == "http.response.body"
         || lower == "http.request.body.content"
         || lower == "http.response.body.content"
         || lower.starts_with("http.request.body.")
         || lower.starts_with("http.response.body.")
+        || lower == "graphql.document"
+        || lower == "graphql.variables"
+        || lower == "graphql.operation.document"
+        || lower.starts_with("graphql.document.")
+        || lower.starts_with("graphql.variables.")
+        || lower.starts_with("graphql.request.")
+        || lower.starts_with("graphql.response.")
+        || lower == "rpc.request.body"
+        || lower == "rpc.response.body"
+        || lower == "rpc.message.body"
+        || lower == "messaging.message.body"
+        || lower == "messaging.message.payload"
     {
-        if lower != "http.request.body.size" && lower != "http.response.body.size" {
+        if lower != "http.request.body.size"
+            && lower != "http.response.body.size"
+            && !lower.ends_with(".size")
+        {
             return .Some(.HttpBody)
         }
     }
 
-    // GenAI / LLM prompts, completions, messages, instructions, tool definitions/arguments/results,
-    // and evaluation explanations.
+    // GenAI / LLM prompts, completions, messages, instructions, tool/function definitions,
+    // arguments/results, and evaluation explanations.
     if lower.starts_with("gen_ai.") || lower.starts_with("llm.") {
-        if bdev.redact.contains_ascii_icase(lower, "prompt")
+        if lower == "llm.tools"
+            || lower == "llm.request.tools"
+            || lower == "llm.request.functions"
+            || lower == "llm.functions"
+            || lower == "llm.tool_calls"
+            || lower == "llm.function_call"
+            || lower == "gen_ai.tools"
+            || lower == "gen_ai.request.tools"
+            || lower == "gen_ai.request.functions"
+            || lower.starts_with("llm.tools.")
+            || lower.starts_with("llm.request.tools.")
+            || lower.starts_with("llm.request.functions.")
+            || lower.starts_with("llm.functions.")
+            || lower.starts_with("llm.tool_calls.")
+            || lower.starts_with("llm.function_call.")
+            || lower.starts_with("gen_ai.tools.")
+            || lower.starts_with("gen_ai.request.tools.")
+            || lower.starts_with("gen_ai.request.functions.")
+            || bdev.redact.contains_ascii_icase(lower, "prompt")
             || bdev.redact.contains_ascii_icase(lower, "completion")
             || bdev.redact.contains_ascii_icase(lower, "output")
             || bdev.redact.contains_ascii_icase(lower, "input")
@@ -655,7 +688,11 @@ priv fn classify_otlp_policy_category(key: str) -> Option<bdev.redact.PayloadCat
             || bdev.redact.contains_ascii_icase(lower, "instruction")
             || bdev.redact.contains_ascii_icase(lower, "tool.call.arguments")
             || bdev.redact.contains_ascii_icase(lower, "tool.call.result")
+            || bdev.redact.contains_ascii_icase(lower, "tool.arguments")
+            || bdev.redact.contains_ascii_icase(lower, "tool.result")
             || bdev.redact.contains_ascii_icase(lower, "tool.definition")
+            || bdev.redact.contains_ascii_icase(lower, "tool_call")
+            || bdev.redact.contains_ascii_icase(lower, "function_call")
             || bdev.redact.contains_ascii_icase(lower, "evaluation.explanation")
         {
             return .Some(.AiContent)
@@ -866,7 +903,8 @@ priv fn sanitize_single_otlp_attr(
     if is_otlp_headers_kvlist_key(raw_key) {
         if val is .KvList(hdr_kvs) {
             let max_depth = eff.effective_max_json_depth()
-            let cur = sanitize_nested_headers_kvlist_json(
+            let w = CappedJsonWriter.new(eff.max_field_bytes)
+            write_nested_headers_kvlist_json(
                 raw_key,
                 hdr_kvs,
                 WireStrModes.plain(),
@@ -877,14 +915,14 @@ priv fn sanitize_single_otlp_attr(
                 false,
                 1u64,
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
-            let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
-            if capped.truncated {
+            if w.truncated {
                 record_truncated_bounded(mut report, raw_key)
             }
-            return .Str(capped.text)
+            return .Str(w.buf.into_str_lossy())
         }
     }
 
@@ -1055,17 +1093,20 @@ priv fn sanitize_generic_wire_value(
 ) -> bdev.store_api.TelemetryAttrValue fails { BudgetError } {
     match val {
         .Empty => .Str(""),
-        .Str(s) => .Str(sanitize_wire_str_with_modes(
-            s,
-            field_name,
-            modes,
-            eff,
-            project_id,
-            is_redis_context,
-            is_sql_context,
-            scrub_paths,
-            mut report,
-        )),
+        .Str(s) => {
+            charge_raw_str_work(s, mut budget)?
+            .Str(sanitize_wire_str_with_modes(
+                s,
+                field_name,
+                modes,
+                eff,
+                project_id,
+                is_redis_context,
+                is_sql_context,
+                scrub_paths,
+                mut report,
+            ))
+        },
         .Bool(b) => .Bool(b),
         .Int64(n) => .Int64(n),
         .Float64Bits(bits) => .Float64Bits(bits),
@@ -1084,7 +1125,8 @@ priv fn sanitize_generic_wire_value(
         )?,
         .KvList(kvs) => {
             let max_depth = eff.effective_max_json_depth()
-            let cur = sanitize_nested_wire_kvlist_json(
+            let w = CappedJsonWriter.new(eff.max_field_bytes)
+            write_nested_wire_kvlist_json(
                 field_name,
                 kvs,
                 modes,
@@ -1095,14 +1137,14 @@ priv fn sanitize_generic_wire_value(
                 scrub_paths,
                 1u64,
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
-            let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
-            if capped.truncated {
+            if w.truncated {
                 record_truncated_bounded(mut report, field_name)
             }
-            .Str(capped.text)
+            .Str(w.buf.into_str_lossy())
         },
     }
 }
@@ -1162,6 +1204,7 @@ priv fn sanitize_wire_array(
         for item in items {
             budget.charge(1u64)?
             if item is .Str(s) {
+                charge_raw_str_work(s, mut budget)?
                 out.push(sanitize_wire_str_with_modes(
                     s,
                     field_name,
@@ -1208,11 +1251,12 @@ priv fn sanitize_wire_array(
         return .Float64BitsArray(move out)
     }
 
-    // Heterogeneous or nested array: apply OTLP redaction recursively BEFORE
-    // rendering canonical JSON so nested KvLists and arrays enforce every
-    // OTLP default-deny and parent/child key-specific rule at bounded depth.
+    // Heterogeneous or nested array: stream redacted canonical JSON directly into
+    // a single cap-bounded writer so nesting and JSON escaping never allocate past
+    // `eff.max_field_bytes` or copy across levels.
     let max_depth = eff.effective_max_json_depth()
-    let cur = sanitize_nested_wire_array_json(
+    let w = CappedJsonWriter.new(eff.max_field_bytes)
+    write_nested_wire_array_json(
         field_name,
         items,
         modes,
@@ -1223,14 +1267,14 @@ priv fn sanitize_wire_array(
         scrub_paths,
         1u64,
         max_depth,
+        mut w,
         mut budget,
         mut report,
     )?
-    let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
-    if capped.truncated {
+    if w.truncated {
         record_truncated_bounded(mut report, field_name)
     }
-    .Str(capped.text)
+    .Str(w.buf.into_str_lossy())
 }
 
 priv fn looks_like_redis_command(stmt: str) -> bool {
@@ -1499,8 +1543,198 @@ priv fn to_ascii_upper(s: str) -> str {
     out.into_str_lossy()
 }
 
+priv fn charge_raw_str_work(s: str, mut budget: WorkBudget) -> () fails { BudgetError } {
+    let units = s.len() / 64u64
+    if units > 0u64 {
+        budget.charge(units)?
+    }
+}
+
+priv fn json_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 {
+        '0' + n
+    } else {
+        'a' + (n - 10u8)
+    }
+}
+
+/// Cap-aware streaming JSON writer for nested OTLP `KvList` and `Array` values.
+///
+/// Writes all nesting levels directly into one buffer strictly bounded by
+/// `max_bytes`, stopping immediately on cutoff so JSON escape expansion (e.g.,
+/// `\u0001` 6x blowup) and deep nesting never over-allocate or copy across levels.
+priv struct CappedJsonWriter {
+    pub buf: std.bytes.Bytes,
+    pub max_bytes: u64,
+    pub charged_chunks: u64 = 0u64,
+    pub truncated: bool = false,
+}
+
+priv fn CappedJsonWriter.new(max_bytes: u64) -> CappedJsonWriter {
+    let init_cap = if max_bytes < 4_096u64 { max_bytes } else { 4_096u64 }
+    CappedJsonWriter {
+        buf: std.bytes.Bytes.with_capacity(init_cap),
+        max_bytes,
+    }
+}
+
+priv fn CappedJsonWriter.is_full(w: CappedJsonWriter) -> bool {
+    w.truncated || w.buf.len() >= w.max_bytes
+}
+
+priv fn CappedJsonWriter.sync_budget(
+    mut w: CappedJsonWriter,
+    mut budget: WorkBudget,
+) -> () fails { BudgetError } {
+    let chunks = w.buf.len() / 64u64
+    if chunks > w.charged_chunks {
+        let delta = chunks - w.charged_chunks
+        w.charged_chunks = chunks
+        budget.charge(delta)?
+    }
+}
+
+priv fn CappedJsonWriter.push_byte(
+    mut w: CappedJsonWriter,
+    b: u8,
+    mut budget: WorkBudget,
+) -> () fails { BudgetError } {
+    if w.truncated {
+        return ()
+    }
+    if w.buf.len() >= w.max_bytes {
+        w.truncated = true
+        return ()
+    }
+    w.buf.push_byte(b)
+    w.sync_budget(mut budget)?
+}
+
+priv fn CappedJsonWriter.push_raw(
+    mut w: CappedJsonWriter,
+    s: str,
+    mut budget: WorkBudget,
+) -> () fails { BudgetError } {
+    if w.truncated {
+        return ()
+    }
+    let cur_len = w.buf.len()
+    if cur_len >= w.max_bytes {
+        w.truncated = true
+        return ()
+    }
+    let rem = w.max_bytes - cur_len
+    if s.len() <= rem {
+        w.buf.push_str(s)
+    } else {
+        let part = bdev.redact.truncate_utf8_bytes(s, rem)
+        w.buf.push_str(part.text)
+        w.truncated = true
+    }
+    w.sync_budget(mut budget)?
+}
+
+priv fn CappedJsonWriter.push_json_str(
+    mut w: CappedJsonWriter,
+    s: str,
+    mut budget: WorkBudget,
+) -> () fails { BudgetError } {
+    if w.truncated {
+        return ()
+    }
+    if w.buf.len() >= w.max_bytes {
+        w.truncated = true
+        return ()
+    }
+    w.buf.push_byte('"')
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '"'
+            || b == '\\'
+            || b == 0x08u8
+            || b == 0x0cu8
+            || b == 0x0au8
+            || b == 0x0du8
+            || b == 0x09u8
+        {
+            if saturating_add_u64(w.buf.len(), 2u64) > w.max_bytes {
+                w.truncated = true
+                w.sync_budget(mut budget)?
+                return ()
+            }
+            w.buf.push_byte('\\')
+            if b == '"' {
+                w.buf.push_byte('"')
+            } else if b == '\\' {
+                w.buf.push_byte('\\')
+            } else if b == 0x08u8 {
+                w.buf.push_byte('b')
+            } else if b == 0x0cu8 {
+                w.buf.push_byte('f')
+            } else if b == 0x0au8 {
+                w.buf.push_byte('n')
+            } else if b == 0x0du8 {
+                w.buf.push_byte('r')
+            } else {
+                w.buf.push_byte('t')
+            }
+            i = i + 1u64
+        } else if b < 0x20u8 {
+            if saturating_add_u64(w.buf.len(), 6u64) > w.max_bytes {
+                w.truncated = true
+                w.sync_budget(mut budget)?
+                return ()
+            }
+            w.buf.push_str("\\u00")
+            w.buf.push_byte(json_hex_nibble((b >> 4u8) & 0x0fu8))
+            w.buf.push_byte(json_hex_nibble(b & 0x0fu8))
+            i = i + 1u64
+        } else if b < 0x80u8 {
+            if saturating_add_u64(w.buf.len(), 1u64) > w.max_bytes {
+                w.truncated = true
+                w.sync_budget(mut budget)?
+                return ()
+            }
+            w.buf.push_byte(b)
+            i = i + 1u64
+        } else {
+            let seq_len: u64 = if (b & 0xe0u8) == 0xc0u8 {
+                2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                3u64
+            } else if (b & 0xf8u8) == 0xf0u8 {
+                4u64
+            } else {
+                1u64
+            }
+            let avail = n - i
+            let take = if seq_len <= avail { seq_len } else { avail }
+            if saturating_add_u64(w.buf.len(), take) > w.max_bytes {
+                w.truncated = true
+                w.sync_budget(mut budget)?
+                return ()
+            }
+            w.buf.push_str_range(s, i, take)
+            i = i + take
+        }
+        if (w.buf.len() / 64u64) > w.charged_chunks {
+            w.sync_budget(mut budget)?
+        }
+    }
+    if saturating_add_u64(w.buf.len(), 1u64) > w.max_bytes {
+        w.truncated = true
+        w.sync_budget(mut budget)?
+        return ()
+    }
+    w.buf.push_byte('"')
+    w.sync_budget(mut budget)?
+}
+
 priv fn render_wire_any_value_for_body(
     val: WireAnyValue,
+    max_bytes: u64,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     mut budget: WorkBudget,
@@ -1508,7 +1742,10 @@ priv fn render_wire_any_value_for_body(
 ) -> str fails { BudgetError } {
     match val {
         .Empty => "",
-        .Str(s) => s.clone(),
+        .Str(s) => {
+            charge_raw_str_work(s, mut budget)?
+            s.clone()
+        },
         .Bool(b) => if b { "true" } else { "false" },
         .Int64(n) => {
             let b = std.bytes.Bytes.with_capacity(24u64)
@@ -1519,7 +1756,8 @@ priv fn render_wire_any_value_for_body(
         .Bytes(bs) => sha256_prefixed_bytes(bs.view_of()),
         .Array(items) => {
             let max_depth = eff.effective_max_json_depth()
-            sanitize_nested_wire_array_json(
+            let w = CappedJsonWriter.new(max_bytes)
+            write_nested_wire_array_json(
                 "log.body",
                 items,
                 WireStrModes.plain(),
@@ -1530,13 +1768,19 @@ priv fn render_wire_any_value_for_body(
                 true,
                 1u64,
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
+            if w.truncated {
+                record_truncated_bounded(mut report, "log.body")
+            }
+            w.buf.into_str_lossy()
         },
         .KvList(kvs) => {
             let max_depth = eff.effective_max_json_depth()
-            sanitize_nested_wire_kvlist_json(
+            let w = CappedJsonWriter.new(max_bytes)
+            write_nested_wire_kvlist_json(
                 "log.body",
                 kvs,
                 WireStrModes.plain(),
@@ -1547,22 +1791,38 @@ priv fn render_wire_any_value_for_body(
                 true,
                 1u64,
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
+            if w.truncated {
+                record_truncated_bounded(mut report, "log.body")
+            }
+            w.buf.into_str_lossy()
         },
     }
 }
 
-priv struct SanitizedJsonPair {
+priv struct SortedKvIndex {
     pub key: str,
-    pub val_json: str,
+    pub idx: u64,
 }
 
-priv fn encode_otlp_json_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
-    std.json.push_str(mut out, s)
-    out.into_str_lossy()
+priv fn sort_kv_indices(entries: std.SecureMap<str, u64>) -> Vec<SortedKvIndex> {
+    let ks = entries.keys_view()
+    let vs = entries.values_view()
+    let n = if ks.len < vs.len { ks.len } else { vs.len }
+    let pairs: Vec<SortedKvIndex> = Vec.with_capacity<SortedKvIndex>(n)
+    for i in 0..n {
+        pairs.push(SortedKvIndex {
+            key: ks[i].clone(),
+            idx: vs[i],
+        })
+    }
+    pairs.sort_by { (a: SortedKvIndex, b: SortedKvIndex) -> Ordering =>
+        std.text.cmp(a.key, b.key)
+    }
+    pairs
 }
 
 priv fn format_depth_exceeded_json(max_depth: u64) -> str {
@@ -1574,34 +1834,6 @@ priv fn format_depth_exceeded_json(max_depth: u64) -> str {
     w.finish()
 }
 
-priv fn emit_sorted_secure_map_json(entries: std.SecureMap<str, str>) -> str {
-    let ks = entries.keys_view()
-    let vs = entries.values_view()
-    let n = if ks.len < vs.len { ks.len } else { vs.len }
-    let pairs: Vec<SanitizedJsonPair> = Vec.with_capacity<SanitizedJsonPair>(n)
-    for i in 0..n {
-        pairs.push(SanitizedJsonPair {
-            key: ks[i].clone(),
-            val_json: vs[i].clone(),
-        })
-    }
-    pairs.sort_by { (a: SanitizedJsonPair, b: SanitizedJsonPair) -> Ordering =>
-        std.text.cmp(a.key, b.key)
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_byte('{')
-    for i in 0..pairs.len() {
-        if i > 0u64 {
-            out.push_byte(',')
-        }
-        std.json.push_str(mut out, pairs[i].key)
-        out.push_byte(':')
-        out.push_str(pairs[i].val_json)
-    }
-    out.push_byte('}')
-    out.into_str_lossy()
-}
-
 priv fn join_nested_field_path(parent: str, key: str) -> str {
     if parent.is_empty() {
         key.clone()
@@ -1610,7 +1842,7 @@ priv fn join_nested_field_path(parent: str, key: str) -> str {
     }
 }
 
-priv fn sanitize_nested_wire_kvlist_json(
+priv fn write_nested_wire_kvlist_json(
     parent_field: str,
     kvs: Vec<WireKeyValue>,
     inherited_modes: WireStrModes,
@@ -1621,24 +1853,51 @@ priv fn sanitize_nested_wire_kvlist_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut w: CappedJsonWriter,
     mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str fails { BudgetError } {
+) -> () fails { BudgetError } {
+    if w.is_full() {
+        w.truncated = true
+        return ()
+    }
     let is_redis_context = parent_is_redis || has_redis_db_system(kvs)
     let is_sql_context = parent_is_sql || has_sql_db_system(kvs)
-    let entries = std.SecureMap.with_key<str, str>(eff.sip_key())
+    let key_to_idx = std.SecureMap.with_key<str, u64>(eff.sip_key())
 
-    for kv in kvs {
+    for idx in 0..kvs.len() {
         budget.charge(1u64)?
-        let raw_key = kv.key
+        let raw_key = kvs[idx].key
         let key_cap = bdev.redact.truncate_utf8_bytes(raw_key, eff.max_field_bytes)
         let emitted_key = key_cap.text
-        let field_path = join_nested_field_path(parent_field, emitted_key)
         if key_cap.truncated {
-            record_truncated_bounded(mut report, field_path)
+            let fp = join_nested_field_path(parent_field, emitted_key)
+            record_truncated_bounded(mut report, fp)
         }
-        let val_json = sanitize_nested_otlp_kv_value_json(
-            raw_key,
+        key_to_idx.insert(move emitted_key, idx)
+    }
+
+    let sorted = sort_kv_indices(key_to_idx)
+    w.push_byte('{', mut budget)?
+    for i in 0..sorted.len() {
+        if w.is_full() {
+            w.truncated = true
+            return ()
+        }
+        if i > 0u64 {
+            w.push_byte(',', mut budget)?
+        }
+        let emitted_key = sorted[i].key
+        let kv = kvs[sorted[i].idx]
+        let field_path = join_nested_field_path(parent_field, emitted_key)
+        w.push_json_str(emitted_key, mut budget)?
+        w.push_byte(':', mut budget)?
+        if w.is_full() {
+            w.truncated = true
+            return ()
+        }
+        write_nested_otlp_kv_value_json(
+            kv.key,
             field_path,
             kv.value,
             inherited_modes,
@@ -1649,16 +1908,17 @@ priv fn sanitize_nested_wire_kvlist_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
-        entries.insert(move emitted_key, move val_json)
     }
-
-    emit_sorted_secure_map_json(entries)
+    if !w.truncated {
+        w.push_byte('}', mut budget)?
+    }
 }
 
-priv fn sanitize_nested_headers_kvlist_json(
+priv fn write_nested_headers_kvlist_json(
     parent_field: str,
     kvs: Vec<WireKeyValue>,
     inherited_modes: WireStrModes,
@@ -1669,28 +1929,55 @@ priv fn sanitize_nested_headers_kvlist_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut w: CappedJsonWriter,
     mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str fails { BudgetError } {
-    let entries = std.SecureMap.with_key<str, str>(eff.sip_key())
-    for kv in kvs {
+) -> () fails { BudgetError } {
+    if w.is_full() {
+        w.truncated = true
+        return ()
+    }
+    let key_to_idx = std.SecureMap.with_key<str, u64>(eff.sip_key())
+    for idx in 0..kvs.len() {
         budget.charge(1u64)?
-        let raw_hname = kv.key
+        let raw_hname = kvs[idx].key
         let lower_name = bdev.redact.to_ascii_lower(raw_hname.trim())
-        let norm_hname = normalize_header_key_dashes(lower_name)
         let key_cap = bdev.redact.truncate_utf8_bytes(lower_name, eff.max_field_bytes)
         let emitted_key = key_cap.text
-        let field_path = join_nested_field_path(parent_field, emitted_key)
         if key_cap.truncated {
-            record_truncated_bounded(mut report, field_path)
+            let fp = join_nested_field_path(parent_field, emitted_key)
+            record_truncated_bounded(mut report, fp)
+        }
+        key_to_idx.insert(move emitted_key, idx)
+    }
+
+    let sorted = sort_kv_indices(key_to_idx)
+    w.push_byte('{', mut budget)?
+    for i in 0..sorted.len() {
+        if w.is_full() {
+            w.truncated = true
+            return ()
+        }
+        if i > 0u64 {
+            w.push_byte(',', mut budget)?
+        }
+        let emitted_key = sorted[i].key
+        let kv = kvs[sorted[i].idx]
+        let lower_name = bdev.redact.to_ascii_lower(kv.key.trim())
+        let norm_hname = normalize_header_key_dashes(lower_name)
+        let field_path = join_nested_field_path(parent_field, emitted_key)
+        w.push_json_str(emitted_key, mut budget)?
+        w.push_byte(':', mut budget)?
+        if w.is_full() {
+            w.truncated = true
+            return ()
         }
         if !bdev.redact.is_safe_header(norm_hname) {
             record_redacted_bounded(mut report, field_path)
-            let marker = encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
-            entries.insert(move emitted_key, move marker)
+            w.push_json_str(bdev.redact.REDACTED_MARKER, mut budget)?
             continue
         }
-        let val_json = sanitize_nested_wire_value_json(
+        write_nested_wire_value_json(
             field_path,
             kv.value,
             inherited_modes,
@@ -1701,15 +1988,17 @@ priv fn sanitize_nested_headers_kvlist_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
-        entries.insert(move emitted_key, move val_json)
     }
-    emit_sorted_secure_map_json(entries)
+    if !w.truncated {
+        w.push_byte('}', mut budget)?
+    }
 }
 
-priv fn sanitize_nested_otlp_kv_value_json(
+priv fn write_nested_otlp_kv_value_json(
     raw_key: str,
     field_path: str,
     val: WireAnyValue,
@@ -1721,17 +2010,23 @@ priv fn sanitize_nested_otlp_kv_value_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut w: CappedJsonWriter,
     mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str fails { BudgetError } {
+) -> () fails { BudgetError } {
+    if w.is_full() {
+        w.truncated = true
+        return ()
+    }
     // Rule 1: HTTP request/response header attributes enforce default-deny header policy.
     if extract_otlp_http_header_name(raw_key) is .Some(raw_hname) {
         let hname = normalize_header_key_dashes(raw_hname)
         if !bdev.redact.is_safe_header(hname) {
             record_redacted_bounded(mut report, field_path)
-            return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
+            w.push_json_str(bdev.redact.REDACTED_MARKER, mut budget)?
+            return ()
         }
-        return sanitize_nested_wire_value_json(
+        return write_nested_wire_value_json(
             field_path,
             val,
             inherited_modes,
@@ -1742,6 +2037,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
@@ -1752,9 +2048,10 @@ priv fn sanitize_nested_otlp_kv_value_json(
         if val is .KvList(hdr_kvs) {
             if depth >= max_depth {
                 record_redacted_bounded(mut report, field_path)
-                return format_depth_exceeded_json(max_depth)
+                w.push_raw(format_depth_exceeded_json(max_depth), mut budget)?
+                return ()
             }
-            return sanitize_nested_headers_kvlist_json(
+            return write_nested_headers_kvlist_json(
                 field_path,
                 hdr_kvs,
                 inherited_modes,
@@ -1765,6 +2062,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
                 scrub_paths,
                 saturating_add_u64(depth, 1u64),
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
@@ -1775,13 +2073,14 @@ priv fn sanitize_nested_otlp_kv_value_json(
     // are unconditionally redacted (never overridden by synthetic opt-in).
     if is_otlp_query_or_fragment_key(raw_key) || is_otlp_command_args_or_line_key(raw_key) {
         record_redacted_bounded(mut report, field_path)
-        return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
+        w.push_json_str(bdev.redact.REDACTED_MARKER, mut budget)?
+        return ()
     }
 
     // Rule 3: Redis key attributes normalize key patterns BEFORE generic is_sensitive_key.
     if is_otlp_redis_key_attr(raw_key) {
         if val is .Str(_) | .Array(_) {
-            return sanitize_nested_wire_value_json(
+            return write_nested_wire_value_json(
                 field_path,
                 val,
                 WireStrModes.merge(inherited_modes, WireStrModes.redis_key()),
@@ -1792,23 +2091,26 @@ priv fn sanitize_nested_otlp_kv_value_json(
                 scrub_paths,
                 depth,
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
         }
         record_redacted_bounded(mut report, field_path)
-        return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
+        w.push_json_str(bdev.redact.REDACTED_MARKER, mut budget)?
+        return ()
     }
 
     // Rule 4: Unconditional credential/sensitive keys (never overridden by synthetic opt-in).
     if !is_safe_otlp_meta_key(raw_key) && bdev.redact.is_sensitive_key(raw_key) {
         record_redacted_bounded(mut report, field_path)
-        return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
+        w.push_json_str(bdev.redact.REDACTED_MARKER, mut budget)?
+        return ()
     }
 
     // Rule 5: URL attributes strip userinfo and query/fragment (merged with parent modes).
     if is_otlp_url_key(raw_key) {
-        return sanitize_nested_wire_value_json(
+        return write_nested_wire_value_json(
             field_path,
             val,
             WireStrModes.merge(inherited_modes, WireStrModes.url()),
@@ -1819,6 +2121,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
@@ -1826,7 +2129,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
 
     // Rule 5b: Route attributes strip query strings and userinfo (merged with parent modes).
     if is_otlp_route_key(raw_key) {
-        return sanitize_nested_wire_value_json(
+        return write_nested_wire_value_json(
             field_path,
             val,
             WireStrModes.merge(inherited_modes, WireStrModes.route()),
@@ -1837,6 +2140,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
@@ -1844,7 +2148,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
 
     // Rule 6: Host attributes strip bare userinfo (merged with parent modes).
     if is_otlp_host_key(raw_key) {
-        return sanitize_nested_wire_value_json(
+        return write_nested_wire_value_json(
             field_path,
             val,
             WireStrModes.merge(inherited_modes, WireStrModes.host()),
@@ -1855,6 +2159,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
@@ -1865,10 +2170,11 @@ priv fn sanitize_nested_otlp_kv_value_json(
     if classify_otlp_policy_category(raw_key) is .Some(cat) {
         if !eff.allows_category_for_project(cat, project_id) {
             record_omitted_bounded(mut report, field_path)
-            return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
+            w.push_json_str(bdev.redact.REDACTED_MARKER, mut budget)?
+            return ()
         }
         // Allowed under scoped synthetic opt-in: preserve inherited parent modes and scrub paths!
-        return sanitize_nested_wire_value_json(
+        return write_nested_wire_value_json(
             field_path,
             val,
             inherited_modes,
@@ -1879,6 +2185,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             true,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
@@ -1886,7 +2193,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
 
     // Rule 8a: SQL fingerprint attributes always redact SQL literals unconditionally.
     if is_otlp_sql_fingerprint_key(raw_key) {
-        return sanitize_nested_wire_value_json(
+        return write_nested_wire_value_json(
             field_path,
             val,
             WireStrModes.merge(inherited_modes, WireStrModes.sql_fingerprint()),
@@ -1897,6 +2204,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
@@ -1904,7 +2212,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
 
     // Rule 8b: SQL / Redis statements (merged with parent modes).
     if is_otlp_sql_key(raw_key) {
-        return sanitize_nested_wire_value_json(
+        return write_nested_wire_value_json(
             field_path,
             val,
             WireStrModes.merge(inherited_modes, WireStrModes.sql_or_redis()),
@@ -1915,6 +2223,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
@@ -1922,7 +2231,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
 
     // Rule 9: Inherit parent redaction modes and scrub local paths for exception/path keys.
     let next_scrub_paths = scrub_paths || is_otlp_exception_or_path_key(raw_key)
-    sanitize_nested_wire_value_json(
+    write_nested_wire_value_json(
         field_path,
         val,
         inherited_modes,
@@ -1933,12 +2242,13 @@ priv fn sanitize_nested_otlp_kv_value_json(
         next_scrub_paths,
         depth,
         max_depth,
+        mut w,
         mut budget,
         mut report,
     )?
 }
 
-priv fn sanitize_nested_wire_array_json(
+priv fn write_nested_wire_array_json(
     parent_field: str,
     items: Vec<WireAnyValue>,
     modes: WireStrModes,
@@ -1949,18 +2259,26 @@ priv fn sanitize_nested_wire_array_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut w: CappedJsonWriter,
     mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str fails { BudgetError } {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('[')
+) -> () fails { BudgetError } {
+    if w.is_full() {
+        w.truncated = true
+        return ()
+    }
+    w.push_byte('[', mut budget)?
     for idx in 0..items.len() {
         budget.charge(1u64)?
+        if w.is_full() {
+            w.truncated = true
+            return ()
+        }
         if idx > 0u64 {
-            out.push_byte(',')
+            w.push_byte(',', mut budget)?
         }
         let elem_path = "$parent_field[$idx]"
-        let elem_json = sanitize_nested_wire_value_json(
+        write_nested_wire_value_json(
             elem_path,
             items[idx],
             modes,
@@ -1971,16 +2289,17 @@ priv fn sanitize_nested_wire_array_json(
             scrub_paths,
             depth,
             max_depth,
+            mut w,
             mut budget,
             mut report,
         )?
-        out.push_str(elem_json)
     }
-    out.push_byte(']')
-    out.into_str_lossy()
+    if !w.truncated {
+        w.push_byte(']', mut budget)?
+    }
 }
 
-priv fn sanitize_nested_wire_value_json(
+priv fn write_nested_wire_value_json(
     field_path: str,
     val: WireAnyValue,
     modes: WireStrModes,
@@ -1991,45 +2310,55 @@ priv fn sanitize_nested_wire_value_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut w: CappedJsonWriter,
     mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str fails { BudgetError } {
+) -> () fails { BudgetError } {
+    if w.is_full() {
+        w.truncated = true
+        return ()
+    }
     match val {
-        .Empty => "null",
-        .Str(s) => encode_otlp_json_str(sanitize_wire_str_with_modes(
-            s,
-            field_path,
-            modes,
-            eff,
-            project_id,
-            is_redis_context,
-            is_sql_context,
-            scrub_paths,
-            mut report,
-        )),
-        .Bool(b) => if b { "true" } else { "false" },
+        .Empty => w.push_raw("null", mut budget)?,
+        .Str(s) => {
+            charge_raw_str_work(s, mut budget)?
+            let clean = sanitize_wire_str_with_modes(
+                s,
+                field_path,
+                modes,
+                eff,
+                project_id,
+                is_redis_context,
+                is_sql_context,
+                scrub_paths,
+                mut report,
+            )
+            w.push_json_str(clean, mut budget)?
+        },
+        .Bool(b) => w.push_raw(if b { "true" } else { "false" }, mut budget)?,
         .Int64(n) => {
             let b = std.bytes.Bytes.with_capacity(24u64)
             b.push_i64(n)
-            b.into_str_lossy()
+            w.push_raw(b.into_str_lossy(), mut budget)?
         },
         .Float64Bits(bits) => {
             let f = std.f64.from_bits(bits)
             if std.f64.is_finite(f) {
-                let w = std.json.Writer.new()
-                w.f64(f)
-                w.finish()
+                let jw = std.json.Writer.new()
+                jw.f64(f)
+                w.push_raw(jw.finish(), mut budget)?
             } else {
-                encode_otlp_json_str(format_f64_bits_deterministic(bits))
+                w.push_json_str(format_f64_bits_deterministic(bits), mut budget)?
             }
         },
-        .Bytes(bs) => encode_otlp_json_str(sha256_prefixed_bytes(bs.view_of())),
+        .Bytes(bs) => w.push_json_str(sha256_prefixed_bytes(bs.view_of()), mut budget)?,
         .Array(items) => {
             if depth >= max_depth {
                 record_redacted_bounded(mut report, field_path)
-                return format_depth_exceeded_json(max_depth)
+                w.push_raw(format_depth_exceeded_json(max_depth), mut budget)?
+                return ()
             }
-            sanitize_nested_wire_array_json(
+            write_nested_wire_array_json(
                 field_path,
                 items,
                 modes,
@@ -2040,6 +2369,7 @@ priv fn sanitize_nested_wire_value_json(
                 scrub_paths,
                 saturating_add_u64(depth, 1u64),
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
@@ -2047,9 +2377,10 @@ priv fn sanitize_nested_wire_value_json(
         .KvList(kvs) => {
             if depth >= max_depth {
                 record_redacted_bounded(mut report, field_path)
-                return format_depth_exceeded_json(max_depth)
+                w.push_raw(format_depth_exceeded_json(max_depth), mut budget)?
+                return ()
             }
-            sanitize_nested_wire_kvlist_json(
+            write_nested_wire_kvlist_json(
                 field_path,
                 kvs,
                 modes,
@@ -2060,6 +2391,7 @@ priv fn sanitize_nested_wire_value_json(
                 scrub_paths,
                 saturating_add_u64(depth, 1u64),
                 max_depth,
+                mut w,
                 mut budget,
                 mut report,
             )?
