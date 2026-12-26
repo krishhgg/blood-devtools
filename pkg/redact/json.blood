@@ -251,11 +251,16 @@ priv fn sanitize_json_object(
             continue
         }
 
-        // Rule 2: HTTP header objects inside JSON apply default-deny header policy.
+        // Rule 2: HTTP header objects or Phase 3 header-entry arrays inside JSON apply default-deny header policy.
         if is_headers_object_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Object {
                 let hdr_json = sanitize_json_headers_object(mut val_cursor, mut state, field_path)?
+                entries.insert(move emitted_key, move hdr_json)
+                continue
+            }
+            if vk is .Array {
+                let hdr_json = sanitize_json_headers_array(mut val_cursor, mut state, field_path)?
                 entries.insert(move emitted_key, move hdr_json)
                 continue
             }
@@ -377,9 +382,12 @@ priv fn sanitize_json_object(
             continue
         }
 
-        // Rule 3g: Preserve canonical `primary_key_digest` when it is a valid
-        // 71-byte SHA-256 digest so small `max_field_bytes` caps never truncate it.
-        if eq_ascii_icase(raw_key, "primary_key_digest") {
+        // Rule 3g: Preserve canonical primary key digests when they are valid
+        // 71-byte SHA-256 digests so small `max_field_bytes` caps never truncate them.
+        if eq_ascii_icase(raw_key, "primary_key_digest")
+            || eq_ascii_icase(raw_key, "old_primary_key_digest")
+            || eq_ascii_icase(raw_key, "target_primary_key_digest")
+        {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_pk = val_cursor.as_str()?
@@ -550,6 +558,80 @@ priv fn sanitize_json_headers_object(
     }
 
     emit_secure_map_as_json_object(entries)
+}
+
+priv fn sanitize_json_headers_array(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let idx: u64 = 0
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        if idx >= bdev.contract.MAX_HTTP_HEADERS {
+            elem.skip_value()?
+            state.report.record_truncated(path)
+            continue
+        }
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let elem_path = join_array_path(path, idx)
+        let ek = elem.kind()?
+        if ek is .Object {
+            let raw_name: Option<str> = .None
+            let raw_val: Option<str> = .None
+            let raw_redacted = false
+            while true {
+                let .Some(f) = elem.next_field()? else { break }
+                let k = f.key_str()?
+                if k == "name" && (f.value.kind()? is .Str) {
+                    raw_name = .Some(f.value.as_str()?)
+                } else if k == "value_redacted" && (f.value.kind()? is .Str) {
+                    raw_val = .Some(f.value.as_str()?)
+                } else if k == "redacted" && (f.value.kind()? is .Bool) {
+                    raw_redacted = f.value.as_bool()?
+                } else {
+                    f.value.skip_value()?
+                }
+            }
+            let lower_name = normalize_contract_header_name(to_ascii_lower((raw_name ?? "").trim()))
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("name", lower_name)
+            if !is_safe_header(lower_name) {
+                state.report.record_redacted("$elem_path.$lower_name")
+                w.field_null("value_redacted")
+                w.field_bool("redacted", true)
+            } else {
+                match raw_val {
+                    .Some(rv) => {
+                        let before_red = state.report.redacted_fields.len()
+                        let cap = min_u64(state.policy.max_field_bytes, 512u64)
+                        let cleaned = sanitize_plain_json_string(rv, mut state, "$elem_path.$lower_name", cap)
+                        let changed = state.report.redacted_fields.len() > before_red || cleaned != rv
+                        w.field_str("value_redacted", cleaned)
+                        w.field_bool("redacted", raw_redacted || changed)
+                    },
+                    .None => {
+                        w.field_null("value_redacted")
+                        w.field_bool("redacted", raw_redacted)
+                    },
+                }
+            }
+            w.end_object()
+            out.push_str(w.finish())
+        } else {
+            elem.skip_value()?
+            state.report.record_redacted(elem_path)
+            out.push_str("{\"name\":\"invalid-header\",\"value_redacted\":null,\"redacted\":true}")
+        }
+        idx = idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
 }
 
 priv fn sanitize_plain_json_string(
@@ -890,7 +972,10 @@ priv fn try_enforce_contract_omission_flag(
     policy: RedactionPolicy,
     event_project_id: Option<str>,
 ) -> Option<str> fails { std.json.Bad } {
-    if eq_ascii_icase(raw_key, "body_omitted") {
+    if eq_ascii_icase(raw_key, "body_omitted")
+        || eq_ascii_icase(raw_key, "request_body_omitted")
+        || eq_ascii_icase(raw_key, "response_body_omitted")
+    {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.HttpBody, event_project_id) { v } else { true }
@@ -939,6 +1024,7 @@ priv fn is_headers_object_key(key: str) -> bool {
 
 priv fn is_url_field_key(key: str) -> bool {
     eq_ascii_icase(key, "url")
+        || eq_ascii_icase(key, "url_redacted")
         || eq_ascii_icase(key, "request_url")
         || eq_ascii_icase(key, "target_url")
         || eq_ascii_icase(key, "uri")
@@ -976,6 +1062,8 @@ priv fn is_sha256_digest_key(key: str) -> bool {
 priv fn is_error_text_key(key: str) -> bool {
     eq_ascii_icase(key, "error")
         || eq_ascii_icase(key, "error_message")
+        || eq_ascii_icase(key, "error_message_redacted")
+        || eq_ascii_icase(key, "disagreement_summary")
         || eq_ascii_icase(key, "message")
         || eq_ascii_icase(key, "message_redacted")
         || eq_ascii_icase(key, "stack")

@@ -25,7 +25,11 @@ import {
   redactHeaders,
   redactSqlLiteral,
   redactUrl,
+  sanitizeDbColumnValues,
   sanitizeHost,
+  sanitizeHttpHeaderEntries,
+  sanitizeHttpRedirectHops,
+  sanitizeHttpStreamEvents,
   scrubEmbeddedUrls,
   scrubInlineSecrets,
   scrubLocalPaths,
@@ -33,12 +37,13 @@ import {
 } from "./redact.mjs";
 import { createTransport, nowUnixNs } from "./transport.mjs";
 
-const DB_KINDS = new Set(["db.query", "db.change", "db.snapshot_diff"]);
+const DB_KINDS = new Set(["db.query", "db.change", "db.snapshot_diff", "db.tx"]);
 const VALID_EVENT_KINDS = new Set([
   "http.request",
   "db.query",
   "db.change",
   "db.snapshot_diff",
+  "db.tx",
   "redis.command",
   "job.execution",
   "ai.call",
@@ -109,6 +114,46 @@ const VALID_HTTP_METHODS = new Set([
   "OPTIONS",
   "TRACE",
   "CONNECT",
+]);
+const VALID_HTTP_DIRECTIONS = new Set(["inbound", "outbound"]);
+const VALID_HTTP_OUTCOMES = new Set([
+  "completed",
+  "client_aborted",
+  "handler_error",
+  "connection_error",
+  "timeout",
+  "redirected",
+]);
+const VALID_HTTP_STREAM_PROTOCOLS = new Set(["sse", "chunked", "other"]);
+const VALID_HTTP_PERSISTENCE_OUTCOMES = new Set(["committed", "rolled_back", "unknown", "none"]);
+const VALID_DB_TX_OUTCOMES = new Set([
+  "committed",
+  "rolled_back",
+  "aborted",
+  "ambiguous_commit",
+  "committed_journal_missing",
+]);
+const VALID_DB_SAVEPOINT_ACTIONS = new Set(["savepoint", "release", "rollback_to"]);
+const VALID_DB_TABLE_CAPTURE_MODES = new Set([
+  "tx_journal",
+  "sqlite_changeset",
+  "temp_trigger",
+  "snapshot_diff",
+  "statement_only",
+  "unsupported",
+]);
+const VALID_DB_COVERAGE_COMPLETENESS = new Set(["complete", "partial", "unsupported"]);
+const VALID_DB_CHANGE_CAPTURE_MODES = new Set([
+  "tx_journal",
+  "sqlite_changeset",
+  "temp_trigger",
+  "snapshot_diff",
+]);
+const HTTP_ALLOW_NULL_STATUS_OUTCOMES = new Set([
+  "client_aborted",
+  "handler_error",
+  "connection_error",
+  "timeout",
 ]);
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const DECIMAL_U64_RE = /^(0|[1-9][0-9]{0,19})$/;
@@ -311,11 +356,37 @@ function extractTopFrame(stack) {
   return null;
 }
 
+function sanitizeTableCoverageItem(raw) {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const table = scrubTextField(raw.table ?? "", 128).text;
+  if (table.length === 0) {
+    return null;
+  }
+  const captureMode = VALID_DB_TABLE_CAPTURE_MODES.has(raw.capture_mode)
+    ? raw.capture_mode
+    : "unsupported";
+  const completeness = VALID_DB_COVERAGE_COMPLETENESS.has(raw.completeness)
+    ? raw.completeness
+    : "unsupported";
+  const out = {
+    table,
+    capture_mode: captureMode,
+    completeness,
+  };
+  if (typeof raw.reason === "string") {
+    out.reason = redactErrorText(raw.reason, { maxBytes: 256 }).text;
+  }
+  return out;
+}
+
 /**
  * Shared default-deny payload sanitizer enforced at the emitEvent() boundary
- * for ALL 11 event kinds. Strips non-schema fields and redacts credentials,
- * URL query strings/userinfo, SQL literals, Redis values/tokens, AI content,
- * Postgres DETAIL/STATEMENT clauses, inline secrets, and local paths.
+ * for ALL 12 event kinds (including Phase 3 HTTP and DB extensions). Strips
+ * non-schema fields and redacts credentials, URL query strings/userinfo, SQL
+ * literals, Redis values/tokens, AI content, Postgres DETAIL/STATEMENT clauses,
+ * inline secrets, and local paths.
  */
 function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
   if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
@@ -335,9 +406,17 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
       if (urlRes.truncated) {
         truncated = true;
       }
+
+      const outcome = VALID_HTTP_OUTCOMES.has(rawPayload.outcome) ? rawPayload.outcome : null;
       const rawStatus = rawPayload.status_code ?? rawPayload.statusCode;
-      const statusCode =
-        Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : 200;
+      let statusCode;
+      if (Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599) {
+        statusCode = rawStatus;
+      } else if (outcome !== null && HTTP_ALLOW_NULL_STATUS_OUTCOMES.has(outcome)) {
+        statusCode = null;
+      } else {
+        statusCode = 200;
+      }
 
       const syntheticAllowed = allowsCategoryForProject(
         config.syntheticOptIn,
@@ -360,8 +439,8 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
         payload.target_host = safeHost;
       }
 
-      const rawNames = rawPayload.redacted_header_names ?? rawPayload.redactedHeaderNames;
       const nameSet = new Set();
+      const rawNames = rawPayload.redacted_header_names ?? rawPayload.redactedHeaderNames;
       if (Array.isArray(rawNames)) {
         for (const n of rawNames) {
           nameSet.add(normalizeContractHeaderName(n));
@@ -373,10 +452,313 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
           nameSet.add(n);
         }
       }
+
+      if (VALID_HTTP_DIRECTIONS.has(rawPayload.direction)) {
+        payload.direction = rawPayload.direction;
+      }
+      if (outcome !== null) {
+        payload.outcome = outcome;
+      }
+      if (typeof rawPayload.error_code === "string" && rawPayload.error_code.trim().length > 0) {
+        const ec = scrubTextField(rawPayload.error_code.trim(), 128);
+        if (ec.text.length > 0) {
+          payload.error_code = ec.text;
+        }
+      }
+      const rawErrMsg = rawPayload.error_message_redacted ?? rawPayload.errorMessage;
+      if (typeof rawErrMsg === "string") {
+        const em = redactErrorText(rawErrMsg, { maxBytes: 512 });
+        payload.error_message_redacted = em.text;
+        if (em.truncated) {
+          truncated = true;
+        }
+      }
+
+      if (rawPayload.request_headers !== undefined) {
+        const reqH = sanitizeHttpHeaderEntries(rawPayload.request_headers);
+        if (reqH.truncated) {
+          truncated = true;
+        }
+        for (const n of reqH.redactedHeaderNames) {
+          nameSet.add(n);
+        }
+        if (reqH.entries.length > 0) {
+          payload.request_headers = reqH.entries;
+        }
+      }
+      if (rawPayload.response_headers !== undefined) {
+        const resH = sanitizeHttpHeaderEntries(rawPayload.response_headers);
+        if (resH.truncated) {
+          truncated = true;
+        }
+        for (const n of resH.redactedHeaderNames) {
+          nameSet.add(n);
+        }
+        if (resH.entries.length > 0) {
+          payload.response_headers = resH.entries;
+        }
+      }
+
       if (nameSet.size > 0) {
         payload.redacted_header_names = Array.from(nameSet).sort().slice(0, 64);
       }
 
+      let reqBodyOmitted = bodyOmitted;
+      if (typeof rawPayload.request_body_omitted === "boolean") {
+        reqBodyOmitted = syntheticAllowed && !bodyOmitted ? rawPayload.request_body_omitted : true;
+        payload.request_body_omitted = reqBodyOmitted;
+      } else if (!syntheticAllowed && rawPayload.request_body_preview !== undefined) {
+        reqBodyOmitted = true;
+        payload.request_body_omitted = true;
+      }
+      let resBodyOmitted = bodyOmitted;
+      if (typeof rawPayload.response_body_omitted === "boolean") {
+        resBodyOmitted = syntheticAllowed && !bodyOmitted ? rawPayload.response_body_omitted : true;
+        payload.response_body_omitted = resBodyOmitted;
+      } else if (!syntheticAllowed && rawPayload.response_body_preview !== undefined) {
+        resBodyOmitted = true;
+        payload.response_body_omitted = true;
+      }
+
+      if (typeof rawPayload.request_body_truncated === "boolean") {
+        payload.request_body_truncated = rawPayload.request_body_truncated;
+      }
+      if (typeof rawPayload.response_body_truncated === "boolean") {
+        payload.response_body_truncated = rawPayload.response_body_truncated;
+      }
+      const reqBytes = toSafeUint(rawPayload.request_body_bytes, 0);
+      if (reqBytes !== null) {
+        payload.request_body_bytes = reqBytes;
+      }
+      const resBytes = toSafeUint(rawPayload.response_body_bytes, 0);
+      if (resBytes !== null) {
+        payload.response_body_bytes = resBytes;
+      }
+      if (typeof rawPayload.request_content_type === "string" && rawPayload.request_content_type.trim().length > 0) {
+        const ct = scrubTextField(rawPayload.request_content_type.trim(), 256);
+        if (ct.text.length > 0) {
+          payload.request_content_type = ct.text;
+        }
+      }
+      if (typeof rawPayload.response_content_type === "string" && rawPayload.response_content_type.trim().length > 0) {
+        const ct = scrubTextField(rawPayload.response_content_type.trim(), 256);
+        if (ct.text.length > 0) {
+          payload.response_content_type = ct.text;
+        }
+      }
+      if (typeof rawPayload.request_content_encoding === "string" && rawPayload.request_content_encoding.trim().length > 0) {
+        const ce = scrubTextField(rawPayload.request_content_encoding.trim(), 64);
+        if (ce.text.length > 0) {
+          payload.request_content_encoding = ce.text;
+        }
+      }
+      if (typeof rawPayload.response_content_encoding === "string" && rawPayload.response_content_encoding.trim().length > 0) {
+        const ce = scrubTextField(rawPayload.response_content_encoding.trim(), 64);
+        if (ce.text.length > 0) {
+          payload.response_content_encoding = ce.text;
+        }
+      }
+      if (typeof rawPayload.request_is_binary === "boolean") {
+        payload.request_is_binary = rawPayload.request_is_binary;
+      }
+      if (typeof rawPayload.response_is_binary === "boolean") {
+        payload.response_is_binary = rawPayload.response_is_binary;
+      }
+
+      if (
+        syntheticAllowed &&
+        !bodyOmitted &&
+        !reqBodyOmitted &&
+        typeof rawPayload.request_body_preview === "string"
+      ) {
+        const bp = redactErrorText(rawPayload.request_body_preview, { maxBytes: 4096 });
+        payload.request_body_preview = bp.text;
+        if (bp.truncated) {
+          payload.request_body_truncated = true;
+          truncated = true;
+        }
+      }
+      if (
+        syntheticAllowed &&
+        !bodyOmitted &&
+        !resBodyOmitted &&
+        typeof rawPayload.response_body_preview === "string"
+      ) {
+        const bp = redactErrorText(rawPayload.response_body_preview, { maxBytes: 4096 });
+        payload.response_body_preview = bp.text;
+        if (bp.truncated) {
+          payload.response_body_truncated = true;
+          truncated = true;
+        }
+      }
+
+      if (typeof rawPayload.streaming === "boolean") {
+        payload.streaming = rawPayload.streaming;
+      }
+      if (VALID_HTTP_STREAM_PROTOCOLS.has(rawPayload.stream_protocol)) {
+        payload.stream_protocol = rawPayload.stream_protocol;
+      }
+      const streamCount = toSafeUint(rawPayload.stream_event_count, 0);
+      if (streamCount !== null) {
+        payload.stream_event_count = streamCount;
+      }
+      const streamBytes = toSafeUint(rawPayload.stream_bytes_captured, 0);
+      if (streamBytes !== null) {
+        payload.stream_bytes_captured = streamBytes;
+      }
+      let streamTruncated =
+        typeof rawPayload.stream_truncated === "boolean" ? rawPayload.stream_truncated : undefined;
+      if (Array.isArray(rawPayload.stream_events)) {
+        const sevRes = sanitizeHttpStreamEvents(rawPayload.stream_events, {
+          allowPreview: syntheticAllowed && !bodyOmitted && !resBodyOmitted,
+        });
+        if (sevRes.truncated) {
+          streamTruncated = true;
+          truncated = true;
+        }
+        if (sevRes.events.length > 0) {
+          payload.stream_events = sevRes.events;
+        }
+      }
+      if (streamTruncated !== undefined) {
+        payload.stream_truncated = streamTruncated;
+      }
+
+      if (Array.isArray(rawPayload.redirect_hops)) {
+        const hopsRes = sanitizeHttpRedirectHops(rawPayload.redirect_hops);
+        if (hopsRes.truncated) {
+          truncated = true;
+        }
+        if (hopsRes.hops.length > 0) {
+          payload.redirect_hops = hopsRes.hops;
+        }
+      }
+
+      const firstByteNs = toDecimalU64(rawPayload.first_byte_ns);
+      let lastByteNs = toDecimalU64(rawPayload.last_byte_ns);
+      if (firstByteNs !== null) {
+        payload.first_byte_ns = firstByteNs;
+        if (lastByteNs !== null && BigInt(lastByteNs) < BigInt(firstByteNs)) {
+          lastByteNs = firstByteNs;
+        }
+      }
+      if (lastByteNs !== null) {
+        payload.last_byte_ns = lastByteNs;
+      }
+      const handlerDurNs = toDecimalU64(rawPayload.handler_duration_ns);
+      if (handlerDurNs !== null) {
+        payload.handler_duration_ns = handlerDurNs;
+      }
+      if (VALID_HTTP_PERSISTENCE_OUTCOMES.has(rawPayload.persistence_outcome)) {
+        payload.persistence_outcome = rawPayload.persistence_outcome;
+      }
+
+      return { payload, truncated };
+    }
+
+    case "db.tx": {
+      const engine = VALID_DB_ENGINES.has(rawPayload.engine) ? rawPayload.engine : "postgres";
+      const txId = isValidOpaqueId(rawPayload.tx_id)
+        ? rawPayload.tx_id
+        : generateOpaqueId("tx", 8);
+      const connectionId = isValidOpaqueId(rawPayload.connection_id)
+        ? rawPayload.connection_id
+        : generateOpaqueId("conn", 8);
+      const outcome = VALID_DB_TX_OUTCOMES.has(rawPayload.outcome)
+        ? rawPayload.outcome
+        : "committed";
+      const statementCount = toSafeUint(rawPayload.statement_count, 0) ?? 0;
+
+      const payload = {
+        engine,
+        tx_id: txId,
+        connection_id: connectionId,
+        outcome,
+        autocommit: Boolean(rawPayload.autocommit),
+        statement_count: statementCount,
+      };
+      if (typeof rawPayload.deferred_constraint_failed === "boolean") {
+        payload.deferred_constraint_failed = rawPayload.deferred_constraint_failed;
+      }
+      if (typeof rawPayload.pool_reused_connection === "boolean") {
+        payload.pool_reused_connection = rawPayload.pool_reused_connection;
+      }
+      const svBefore = toSafeUint(rawPayload.schema_version_before, 0);
+      if (svBefore !== null) {
+        payload.schema_version_before = svBefore;
+      }
+      const svAfter = toSafeUint(rawPayload.schema_version_after, 0);
+      if (svAfter !== null) {
+        payload.schema_version_after = svAfter;
+      }
+      if (Array.isArray(rawPayload.savepoints)) {
+        const sps = [];
+        for (const sp of rawPayload.savepoints) {
+          if (sps.length >= 64) {
+            truncated = true;
+            break;
+          }
+          if (!sp || typeof sp !== "object") {
+            continue;
+          }
+          const name = scrubTextField(sp.name ?? "", 128).text;
+          if (name.length === 0) {
+            continue;
+          }
+          const action = VALID_DB_SAVEPOINT_ACTIONS.has(sp.action) ? sp.action : "savepoint";
+          sps.push({
+            name,
+            ordinal: toSafeUint(sp.ordinal, 0) ?? sps.length,
+            action,
+            depth: toSafeUint(sp.depth, 0) ?? 0,
+          });
+        }
+        if (sps.length > 0) {
+          payload.savepoints = sps;
+        }
+      }
+      let truncCov = Boolean(rawPayload.truncated_table_coverage);
+      if (Array.isArray(rawPayload.table_coverage)) {
+        const covs = [];
+        for (const tc of rawPayload.table_coverage) {
+          if (covs.length >= 64) {
+            truncCov = true;
+            truncated = true;
+            break;
+          }
+          const cleanTc = sanitizeTableCoverageItem(tc);
+          if (cleanTc !== null) {
+            covs.push(cleanTc);
+          }
+        }
+        if (covs.length > 0) {
+          payload.table_coverage = covs;
+        }
+      }
+      if (truncCov || typeof rawPayload.truncated_table_coverage === "boolean") {
+        payload.truncated_table_coverage = truncCov;
+      }
+      const affected = toSafeUint(rawPayload.affected_row_count, 0);
+      if (affected !== null) {
+        payload.affected_row_count = affected;
+      }
+      const durNs = toDecimalU64(rawPayload.duration_ns);
+      if (durNs !== null) {
+        payload.duration_ns = durNs;
+      }
+      if (typeof rawPayload.has_truncate === "boolean") {
+        payload.has_truncate = rawPayload.has_truncate;
+      }
+      if (typeof rawPayload.journal_vs_session_disagreement === "boolean") {
+        payload.journal_vs_session_disagreement = rawPayload.journal_vs_session_disagreement;
+      }
+      if (typeof rawPayload.disagreement_summary === "string") {
+        const ds = redactErrorText(rawPayload.disagreement_summary, { maxBytes: 512 });
+        payload.disagreement_summary = ds.text;
+        if (ds.truncated) {
+          truncated = true;
+        }
+      }
       return { payload, truncated };
     }
 
@@ -420,6 +802,45 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
       const rowCount = toSafeUint(rawPayload.row_count ?? rawPayload.rowCount, 0);
       if (rowCount !== null) {
         payload.row_count = rowCount;
+      }
+      if (isValidOpaqueId(rawPayload.tx_id)) {
+        payload.tx_id = rawPayload.tx_id;
+      }
+      if (isValidOpaqueId(rawPayload.connection_id)) {
+        payload.connection_id = rawPayload.connection_id;
+      }
+      if (typeof rawPayload.savepoint_name === "string" && rawPayload.savepoint_name.trim().length > 0) {
+        const sp = scrubTextField(rawPayload.savepoint_name.trim(), 128);
+        if (sp.text.length > 0) {
+          payload.savepoint_name = sp.text;
+        }
+      }
+      const durNs = toDecimalU64(rawPayload.duration_ns);
+      if (durNs !== null) {
+        payload.duration_ns = durNs;
+      }
+      if (typeof rawPayload.autocommit === "boolean") {
+        payload.autocommit = rawPayload.autocommit;
+      }
+      if (typeof rawPayload.statement_only === "boolean") {
+        payload.statement_only = rawPayload.statement_only;
+      }
+      if (typeof rawPayload.is_truncate === "boolean") {
+        payload.is_truncate = rawPayload.is_truncate;
+      }
+      if (typeof rawPayload.error_code === "string" && rawPayload.error_code.trim().length > 0) {
+        const ec = scrubTextField(rawPayload.error_code.trim(), 128);
+        if (ec.text.length > 0) {
+          payload.error_code = ec.text;
+        }
+      }
+      const rawErrMsg = rawPayload.error_message_redacted ?? rawPayload.errorMessage;
+      if (typeof rawErrMsg === "string") {
+        const em = redactErrorText(rawErrMsg, { maxBytes: 512 });
+        payload.error_message_redacted = em.text;
+        if (em.truncated) {
+          truncated = true;
+        }
       }
 
       return { payload, truncated };
@@ -480,6 +901,79 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
       if (rowCount !== null) {
         payload.row_count = rowCount;
       }
+      if (isValidOpaqueId(rawPayload.tx_id)) {
+        payload.tx_id = rawPayload.tx_id;
+      }
+      if (typeof rawPayload.savepoint_name === "string" && rawPayload.savepoint_name.trim().length > 0) {
+        const sp = scrubTextField(rawPayload.savepoint_name.trim(), 128);
+        if (sp.text.length > 0) {
+          payload.savepoint_name = sp.text;
+        }
+      }
+      if (VALID_DB_CHANGE_CAPTURE_MODES.has(rawPayload.capture_mode)) {
+        payload.capture_mode = rawPayload.capture_mode;
+      }
+      if (typeof rawPayload.is_net_change === "boolean") {
+        payload.is_net_change = rawPayload.is_net_change;
+      }
+      if (Array.isArray(rawPayload.primary_key_columns) && rawPayload.primary_key_columns.length > 0) {
+        if (rawPayload.primary_key_columns.length > 32) {
+          truncated = true;
+        }
+        payload.primary_key_columns = rawPayload.primary_key_columns
+          .filter((c) => typeof c === "string" && c.trim().length > 0)
+          .slice(0, 32)
+          .map((c) => scrubTextField(c.trim(), 128).text)
+          .filter((c) => c.length > 0);
+      }
+      if (typeof rawPayload.primary_key_changed === "boolean") {
+        payload.primary_key_changed = rawPayload.primary_key_changed;
+      }
+      if (typeof rawPayload.old_primary_key_digest === "string" && rawPayload.old_primary_key_digest.length > 0) {
+        payload.old_primary_key_digest = SHA256_DIGEST_RE.test(rawPayload.old_primary_key_digest)
+          ? rawPayload.old_primary_key_digest
+          : scrubTextField(rawPayload.old_primary_key_digest, 128).text;
+      }
+      if (typeof rawPayload.via_cascade_or_trigger === "boolean") {
+        payload.via_cascade_or_trigger = rawPayload.via_cascade_or_trigger;
+      }
+
+      let approvedCols = [];
+      if (Array.isArray(rawPayload.approved_columns) && rawPayload.approved_columns.length > 0) {
+        if (rawPayload.approved_columns.length > 64) {
+          truncated = true;
+        }
+        approvedCols = rawPayload.approved_columns
+          .filter((c) => typeof c === "string" && c.trim().length > 0)
+          .slice(0, 64)
+          .map((c) => scrubTextField(c.trim(), 128).text)
+          .filter((c) => c.length > 0);
+        if (approvedCols.length > 0) {
+          payload.approved_columns = approvedCols;
+        }
+      }
+      if (Array.isArray(rawPayload.before_values)) {
+        const bv = sanitizeDbColumnValues(rawPayload.before_values, approvedCols, {
+          allowValues: allowRowValues && !valuesOmitted,
+        });
+        if (bv.truncated) {
+          truncated = true;
+        }
+        if (bv.values.length > 0) {
+          payload.before_values = bv.values;
+        }
+      }
+      if (Array.isArray(rawPayload.after_values)) {
+        const av = sanitizeDbColumnValues(rawPayload.after_values, approvedCols, {
+          allowValues: allowRowValues && !valuesOmitted,
+        });
+        if (av.truncated) {
+          truncated = true;
+        }
+        if (av.values.length > 0) {
+          payload.after_values = av.values;
+        }
+      }
 
       return { payload, truncated };
     }
@@ -500,19 +994,54 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
       );
       const valuesOmitted = allowRowValues && rawPayload.values_omitted === false ? false : true;
 
-      return {
-        payload: {
-          engine,
-          before_ref: beforeRef,
-          after_ref: afterRef,
-          table,
-          rows_added: toSafeUint(rawPayload.rows_added, 0) ?? 0,
-          rows_updated: toSafeUint(rawPayload.rows_updated, 0) ?? 0,
-          rows_deleted: toSafeUint(rawPayload.rows_deleted, 0) ?? 0,
-          values_omitted: valuesOmitted,
-        },
-        truncated,
+      const payload = {
+        engine,
+        before_ref: beforeRef,
+        after_ref: afterRef,
+        table,
+        rows_added: toSafeUint(rawPayload.rows_added, 0) ?? 0,
+        rows_updated: toSafeUint(rawPayload.rows_updated, 0) ?? 0,
+        rows_deleted: toSafeUint(rawPayload.rows_deleted, 0) ?? 0,
+        values_omitted: valuesOmitted,
       };
+      if (typeof rawPayload.causal_attribution_allowed === "boolean") {
+        payload.causal_attribution_allowed = rawPayload.causal_attribution_allowed;
+      }
+      if (Array.isArray(rawPayload.coverage_notes) && rawPayload.coverage_notes.length > 0) {
+        if (rawPayload.coverage_notes.length > 32) {
+          truncated = true;
+        }
+        const notes = rawPayload.coverage_notes
+          .filter((n) => typeof n === "string" && n.trim().length > 0)
+          .slice(0, 32)
+          .map((n) => redactErrorText(n.trim(), { maxBytes: 256 }).text)
+          .filter((n) => n.length > 0);
+        if (notes.length > 0) {
+          payload.coverage_notes = notes;
+        }
+      }
+      if (rawPayload.table_coverage && typeof rawPayload.table_coverage === "object") {
+        const cleanTc = sanitizeTableCoverageItem(rawPayload.table_coverage);
+        if (cleanTc !== null) {
+          payload.table_coverage = cleanTc;
+        }
+      }
+      if (typeof rawPayload.target_primary_key_digest === "string" && rawPayload.target_primary_key_digest.length > 0) {
+        payload.target_primary_key_digest = SHA256_DIGEST_RE.test(rawPayload.target_primary_key_digest)
+          ? rawPayload.target_primary_key_digest
+          : scrubTextField(rawPayload.target_primary_key_digest, 128).text;
+      }
+      if (typeof rawPayload.unchanged_verified === "boolean") {
+        const hasDiff =
+          payload.rows_added > 0 || payload.rows_updated > 0 || payload.rows_deleted > 0;
+        if (rawPayload.unchanged_verified && !payload.target_primary_key_digest && hasDiff) {
+          payload.unchanged_verified = false;
+        } else {
+          payload.unchanged_verified = rawPayload.unchanged_verified;
+        }
+      }
+
+      return { payload, truncated };
     }
 
     case "redis.command": {
@@ -938,6 +1467,15 @@ export function createDevToolsClient(opts = {}, env = process.env) {
 
     if (DB_KINDS.has(input.kind)) {
       envelope.durability = VALID_DURABILITY.has(input.durability) ? input.durability : "unknown";
+      if (
+        input.kind === "db.tx" &&
+        sanitizedPayloadResult.payload.outcome === "committed_journal_missing"
+      ) {
+        envelope.durability = "committed";
+        if (envelope.completeness === "complete" || envelope.completeness === "unknown") {
+          envelope.completeness = "partial";
+        }
+      }
     }
 
     if (endNsStr !== null) {
@@ -1027,6 +1565,10 @@ export function createDevToolsClient(opts = {}, env = process.env) {
         envelope[field] = val;
       }
     }
+    if (input.kind === "db.tx") {
+      envelope.tx_id = sanitizedPayloadResult.payload.tx_id;
+      envelope.connection_id = sanitizedPayloadResult.payload.connection_id;
+    }
 
     // Optional replay linkage fields (guard against self-reuse).
     if (isValidOpaqueId(input.replay_of_run_id) && input.replay_of_run_id !== envelope.run_id) {
@@ -1094,13 +1636,39 @@ export function createDevToolsClient(opts = {}, env = process.env) {
       ...input,
       kind: "http.request",
       payload: {
+        ...input,
         method: input.method,
         route: input.route ?? input.url ?? "/",
-        status_code: input.status_code ?? input.statusCode,
+        status_code: input.status_code !== undefined ? input.status_code : input.statusCode,
         body_omitted: input.body_omitted,
         target_host: input.target_host ?? input.targetHost,
         redacted_header_names: input.redacted_header_names ?? input.redactedHeaderNames,
         headers: input.headers,
+      },
+    });
+  }
+
+  function recordDbTx(input = {}) {
+    if (config.mode === "off") {
+      return null;
+    }
+    const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
+    const parentSpanId =
+      input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
+
+    return emitEvent({
+      ...input,
+      span_id: spanId,
+      parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
+      kind: "db.tx",
+      payload: {
+        ...input,
+        engine: input.engine,
+        tx_id: input.tx_id,
+        connection_id: input.connection_id,
+        outcome: input.outcome,
+        autocommit: input.autocommit,
+        statement_count: input.statement_count,
       },
     });
   }
@@ -1119,6 +1687,7 @@ export function createDevToolsClient(opts = {}, env = process.env) {
       parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
       kind: "db.query",
       payload: {
+        ...input,
         engine: input.engine,
         operation: input.operation,
         statement_fingerprint: input.statement_fingerprint ?? input.sql ?? "SELECT 1",
@@ -1143,6 +1712,7 @@ export function createDevToolsClient(opts = {}, env = process.env) {
       parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
       kind: "db.change",
       payload: {
+        ...input,
         engine: input.engine,
         table: input.table,
         operation: input.operation,
@@ -1151,6 +1721,28 @@ export function createDevToolsClient(opts = {}, env = process.env) {
         values_omitted: input.values_omitted,
         changed_columns: input.changed_columns ?? input.changedColumns,
         row_count: input.row_count ?? input.rowCount,
+      },
+    });
+  }
+
+  function recordDbSnapshotDiff(input = {}) {
+    if (config.mode === "off") {
+      return null;
+    }
+    return emitEvent({
+      ...input,
+      kind: "db.snapshot_diff",
+      evidence_source: input.evidence_source ?? "snapshot_diff",
+      payload: {
+        ...input,
+        engine: input.engine,
+        before_ref: input.before_ref,
+        after_ref: input.after_ref,
+        table: input.table,
+        rows_added: input.rows_added,
+        rows_updated: input.rows_updated,
+        rows_deleted: input.rows_deleted,
+        values_omitted: input.values_omitted,
       },
     });
   }
@@ -1306,8 +1898,10 @@ export function createDevToolsClient(opts = {}, env = process.env) {
     config: safeConfigSnapshot(),
     emitEvent,
     recordHttpRequest,
+    recordDbTx,
     recordDbQuery,
     recordDbChange,
+    recordDbSnapshotDiff,
     recordRedisCommand,
     recordJobExecution,
     recordAiCall,
