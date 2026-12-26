@@ -1,0 +1,666 @@
+namespace bdev.otlp
+
+priv fn otlp_fixtures_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("pkg/otlp/fixtures/traces.pb")? {
+        return "pkg/otlp/fixtures"
+    }
+    "fixtures"
+}
+
+priv fn read_fixture_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = otlp_fixtures_root()?
+    std.sys.Fs.read("$root/$name")?
+}
+
+priv fn read_fixture_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let root = otlp_fixtures_root()?
+    std.sys.Fs.read_text("$root/$name")?
+}
+
+priv fn assert_no_forbidden_canaries(expected_json: str, rendered_outcome: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(expected_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let arr = c.field("forbidden_canaries")?
+    let checked: u64 = 0u64
+    while true {
+        let .Some(elem) = arr.next_elem()? else { break }
+        let canary = elem.as_str()?
+        assert !canary.is_empty()
+        assert !rendered_outcome.contains(canary)
+        checked = checked + 1u64
+    }
+    assert checked > 0u64
+}
+
+test "real OpenTelemetry SDK traces fixture: Protobuf and JSON normalize identically and match expected.json" {
+    provide { std.sys.SystemFs } {
+        let pb = read_fixture_bytes("traces.pb")?
+        let json = read_fixture_bytes("traces.json")?
+        let expected = read_fixture_text("traces.expected.json")?
+
+        let pb_out = decode_otlp_http(.Traces, "application/x-protobuf", .None, pb.view_of(), DecodeOptions.default())
+        let json_out = decode_otlp_http(.Traces, "application/json", .None, json.view_of(), DecodeOptions.default())
+        let gz_pb = std.compress.gzip.compress(pb.view_of())
+        let gz_json = std.compress.gzip.compress(json.view_of())
+        let gz_pb_out = decode_otlp_http(.Traces, "application/x-protobuf", .Some("gzip"), gz_pb.view_of(), DecodeOptions.default())
+        let gz_json_out = decode_otlp_http(.Traces, "application/json", .Some("gzip"), gz_json.view_of(), DecodeOptions.default())
+
+        assert pb_out.is_ok()
+        assert json_out.is_ok()
+        assert gz_pb_out.is_ok()
+        assert gz_json_out.is_ok()
+
+        // Exact differential equality: Protobuf == JSON == Gzip Protobuf == Gzip JSON.
+        assert pb_out.accepted == json_out.accepted
+        assert pb_out.accepted == gz_pb_out.accepted
+        assert json_out.accepted == gz_json_out.accepted
+
+        let exp_bytes = std.bytes.of_str(expected)
+        let exp_c = std.json.Cursor.new(exp_bytes.view_of())
+        let want_count = exp_c.field("record_count")?.as_u64()?
+        let want_svc = exp_c.field("service_name")?.as_str()?
+        let want_scope = exp_c.field("scope_name")?.as_str()?
+        let want_scope_ver = exp_c.field("scope_version")?.as_str()?
+        let want_proj = exp_c.field("project_id")?.as_str()?
+        let want_run = exp_c.field("run_id")?.as_str()?
+        let want_blob = exp_c.field("blob_digest")?.as_str()?
+
+        assert pb_out.accepted.len() == want_count
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(pb_out))?
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(json_out))?
+
+        let exp_spans = exp_c.field("spans")?
+        let idx: u64 = 0u64
+        while true {
+            let .Some(es) = exp_spans.next_elem()? else { break }
+            let rec = pb_out.accepted[idx].record
+            assert rec is .GenericSpan(_)
+            if rec is .GenericSpan(sp) {
+                assert sp.trace_id == es.field("trace_id")?.as_str()?
+                assert sp.span_id == es.field("span_id")?.as_str()?
+                let p_c = es.field("parent_span_id")?
+                if p_c.kind()? is .Null {
+                    assert sp.parent_span_id.is_none()
+                } else {
+                    assert sp.parent_span_id == .Some(p_c.as_str()?)
+                }
+                assert sp.trace_flags == .Some(es.field("trace_flags")?.as_str()?)
+                assert sp.name == es.field("name")?.as_str()?
+                assert sp.span_kind.as_str() == es.field("span_kind")?.as_str()?
+                assert sp.start_unix_ns == bdev.contract.parse_decimal_u64(es.field("start_unix_ns")?.as_str()?, "start")?
+                assert sp.end_unix_ns == bdev.contract.parse_decimal_u64(es.field("end_unix_ns")?.as_str()?, "end")?
+                assert sp.status_code.as_str() == es.field("status_code")?.as_str()?
+                assert sp.events.len() == es.field("event_count")?.as_u64()?
+                assert sp.links.len() == es.field("link_count")?.as_u64()?
+                assert sp.dropped_attributes_count == es.field("dropped_attributes_count")?.as_u64()?
+                assert sp.completeness == .Unknown
+                assert sp.evidence_source == .ExternalOtlp
+                assert sp.scope.name == want_scope
+                assert sp.scope.version == want_scope_ver
+                assert find_attr(sp.resource_attrs, "service.name") == .Some(.Str(want_svc.clone()))
+                assert sp.ids is .Some(ids) && ids.project_id == .Some(want_proj.clone()) && ids.run_id == .Some(want_run.clone())
+                assert sp.event_id.starts_with(bdev.store_api.OTLP_SPAN_EVENT_ID_PREFIX)
+                if idx == 0u64 {
+                    assert find_attr(sp.attributes, "custom.blob") == .Some(.BytesDigest(want_blob.clone()))
+                    assert find_attr(sp.attributes, "url.full") == .Some(.Str("https://api.local:8443/v1/orders"))
+                    assert find_attr(sp.attributes, "http.request.header.authorization") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "http.request.header.cookie") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "http.request.header.user-agent") == .Some(.Str("bdev-fixture-client/1.0"))
+                }
+                if idx == 1u64 {
+                    assert find_attr(sp.attributes, "gen_ai.usage.input_tokens") == .Some(.Int64(120i64))
+                    assert find_attr(sp.attributes, "gen_ai.prompt") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "gen_ai.completion") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "db.redis.value") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "db.redis.key") == .Some(.Str("session:<redacted>"))
+                    assert find_attr(sp.attributes, "db.statement") == .Some(.Str("SET session:<redacted> [REDACTED]"))
+                }
+            }
+            idx = idx + 1u64
+        }
+        assert idx == want_count
+    }
+}
+
+test "real OpenTelemetry SDK logs fixture: Protobuf and JSON normalize identically and match expected.json" {
+    provide { std.sys.SystemFs } {
+        let pb = read_fixture_bytes("logs.pb")?
+        let json = read_fixture_bytes("logs.json")?
+        let expected = read_fixture_text("logs.expected.json")?
+
+        let pb_out = decode_otlp_http(.Logs, "application/x-protobuf", .None, pb.view_of(), DecodeOptions.default())
+        let json_out = decode_otlp_http(.Logs, "application/json", .None, json.view_of(), DecodeOptions.default())
+        let gz_pb = std.compress.gzip.compress(pb.view_of())
+        let gz_pb_out = decode_otlp_http(.Logs, "application/x-protobuf", .Some("gzip"), gz_pb.view_of(), DecodeOptions.default())
+
+        assert pb_out.is_ok()
+        assert json_out.is_ok()
+        assert gz_pb_out.is_ok()
+        assert pb_out.log_batch_identity == json_out.log_batch_identity
+        assert pb_out.accepted == json_out.accepted
+        assert pb_out.accepted == gz_pb_out.accepted
+
+        let exp_bytes = std.bytes.of_str(expected)
+        let exp_c = std.json.Cursor.new(exp_bytes.view_of())
+        let want_count = exp_c.field("record_count")?.as_u64()?
+        let want_svc = exp_c.field("service_name")?.as_str()?
+        let want_scope = exp_c.field("scope_name")?.as_str()?
+
+        assert pb_out.accepted.len() == want_count
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(pb_out))?
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(json_out))?
+
+        // Repeated identical logs at indices 1 and 2 must keep distinct dedup keys.
+        assert pb_out.accepted[1].dedup_key != pb_out.accepted[2].dedup_key
+        assert pb_out.accepted[1].dedup_key_str != pb_out.accepted[2].dedup_key_str
+
+        let exp_logs = exp_c.field("logs")?
+        let idx: u64 = 0u64
+        while true {
+            let .Some(el) = exp_logs.next_elem()? else { break }
+            let rec = pb_out.accepted[idx].record
+            assert rec is .GenericLog(_)
+            if rec is .GenericLog(lg) {
+                assert lg.time_unix_ns == bdev.contract.parse_decimal_u64(el.field("time_unix_ns")?.as_str()?, "t")?
+                assert lg.observed_unix_ns == bdev.contract.parse_decimal_u64(el.field("observed_unix_ns")?.as_str()?, "obs")?
+                assert lg.severity_number == el.field("severity_number")?.as_u64()?.to_u32()
+                assert lg.severity_text == .Some(el.field("severity_text")?.as_str()?)
+                assert lg.body_omitted == el.field("body_omitted")?.as_bool()?
+                assert lg.dropped_attributes_count == el.field("dropped_attributes_count")?.as_u64()?
+                assert lg.completeness == .Unknown
+                assert lg.evidence_source == .ExternalOtlp
+                assert lg.scope.name == want_scope
+                assert find_attr(lg.resource_attrs, "service.name") == .Some(.Str(want_svc.clone()))
+
+                let tid_c = el.field("trace_id")?
+                if tid_c.kind()? is .Null {
+                    assert lg.trace_id.is_none()
+                } else {
+                    assert lg.trace_id == .Some(tid_c.as_str()?)
+                }
+                let sid_c = el.field("span_id")?
+                if sid_c.kind()? is .Null {
+                    assert lg.span_id.is_none()
+                } else {
+                    assert lg.span_id == .Some(sid_c.as_str()?)
+                }
+            }
+            idx = idx + 1u64
+        }
+        assert idx == want_count
+
+        // Verify project-scoped synthetic opt-in also produces identical Protobuf vs JSON log bodies
+        // while still stripping Bearer secrets.
+        let synth_policy = bdev.redact.RedactionPolicy.for_local_test_target(
+            "proj_checkout",
+            bdev.redact.SyntheticOptIn.all_for_local_test_target(),
+        )
+        let synth_opts = DecodeOptions.default()
+            .with_policy(synth_policy)
+            .with_trusted_project_id("proj_checkout")
+        let pb_synth = decode_otlp_http(.Logs, "application/x-protobuf", .None, pb.view_of(), synth_opts)
+        let json_synth = decode_otlp_http(.Logs, "application/json", .None, json.view_of(), synth_opts)
+        assert pb_synth.is_ok() && json_synth.is_ok()
+        assert pb_synth.accepted == json_synth.accepted
+        let shown_synth = std.text.show<DecodeOutcome>(pb_synth)
+        assert !shown_synth.contains("CANARY_LOG_BODY_SECRET")
+        assert !shown_synth.contains("CANARY_LOG_API_KEY")
+        assert !shown_synth.contains("CANARY_LOG_URL_PASS")
+    }
+}
+
+test "real OpenTelemetry SDK metrics fixture: Protobuf and JSON normalize identically and match expected.json" {
+    provide { std.sys.SystemFs } {
+        let pb = read_fixture_bytes("metrics.pb")?
+        let json = read_fixture_bytes("metrics.json")?
+        let expected = read_fixture_text("metrics.expected.json")?
+
+        let pb_out = decode_otlp_http(.Metrics, "application/x-protobuf", .None, pb.view_of(), DecodeOptions.default())
+        let json_out = decode_otlp_http(.Metrics, "application/json", .None, json.view_of(), DecodeOptions.default())
+        let gz_json = std.compress.gzip.compress(json.view_of())
+        let gz_json_out = decode_otlp_http(.Metrics, "application/json", .Some("gzip"), gz_json.view_of(), DecodeOptions.default())
+
+        assert pb_out.is_ok()
+        assert json_out.is_ok()
+        assert gz_json_out.is_ok()
+        assert pb_out.accepted == json_out.accepted
+        assert json_out.accepted == gz_json_out.accepted
+
+        let exp_bytes = std.bytes.of_str(expected)
+        let exp_c = std.json.Cursor.new(exp_bytes.view_of())
+        let want_count = exp_c.field("record_count")?.as_u64()?
+        let want_svc = exp_c.field("service_name")?.as_str()?
+        let want_scope = exp_c.field("scope_name")?.as_str()?
+
+        assert pb_out.accepted.len() == want_count
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(pb_out))?
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(json_out))?
+
+        // Distinct time-series points across SDK collection intervals keep distinct dedup keys.
+        assert pb_out.accepted[0].dedup_key != pb_out.accepted[2].dedup_key
+        assert pb_out.accepted[1].dedup_key != pb_out.accepted[3].dedup_key
+
+        let exp_pts = exp_c.field("points")?
+        let idx: u64 = 0u64
+        while true {
+            let .Some(ep) = exp_pts.next_elem()? else { break }
+            let rec = pb_out.accepted[idx].record
+            assert rec is .GenericMetric(_)
+            if rec is .GenericMetric(mp) {
+                assert mp.metric_name == ep.field("metric_name")?.as_str()?
+                assert mp.metric_kind.as_str() == ep.field("metric_kind")?.as_str()?
+                assert mp.temporality.as_str() == ep.field("temporality")?.as_str()?
+                let mono_c = ep.field("is_monotonic")?
+                if mono_c.kind()? is .Null {
+                    assert mp.is_monotonic.is_none()
+                } else {
+                    assert mp.is_monotonic == .Some(mono_c.as_bool()?)
+                }
+                assert mp.start_unix_ns == bdev.contract.parse_decimal_u64(ep.field("start_unix_ns")?.as_str()?, "start")?
+                assert mp.time_unix_ns == bdev.contract.parse_decimal_u64(ep.field("time_unix_ns")?.as_str()?, "t")?
+                assert mp.completeness == .Unknown
+                assert mp.evidence_source == .ExternalOtlp
+                assert mp.scope.name == want_scope
+                assert find_attr(mp.resource_attrs, "service.name") == .Some(.Str(want_svc.clone()))
+
+                if idx == 0u64 {
+                    assert mp.value == bdev.store_api.MetricValue.from_f64(12.5)
+                    assert find_attr(mp.attributes, "http.request.header.authorization") == .Some(.Redacted)
+                }
+                if idx == 1u64 {
+                    assert mp.value == .Int64(42i64)
+                }
+                if idx == 2u64 {
+                    assert mp.value == bdev.store_api.MetricValue.from_f64(15.5)
+                    assert find_attr(mp.attributes, "http.request.header.authorization") == .Some(.Redacted)
+                }
+                if idx == 3u64 {
+                    assert mp.value == .Int64(49i64)
+                }
+                if idx == 4u64 {
+                    assert mp.value == .Histogram {
+                        count: 5u64,
+                        sum_bits: .Some(bdev.store_api.float64_to_bits(225.5)),
+                        bucket_counts: [1u64, 2u64, 1u64, 1u64],
+                        explicit_bounds_bits: [
+                            bdev.store_api.float64_to_bits(10.0),
+                            bdev.store_api.float64_to_bits(50.0),
+                            bdev.store_api.float64_to_bits(100.0),
+                        ],
+                    }
+                }
+            }
+            idx = idx + 1u64
+        }
+        assert idx == want_count
+    }
+}
+
+test "large 256 KiB Resource fanned out across 4096 spans, logs, and metrics is rejected fast under default limits" {
+    let chunk_64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let kb_buf = std.bytes.Bytes.with_capacity(1_024u64)
+    for _ in 0..16u64 {
+        kb_buf.push_str(chunk_64)
+    }
+    let chunk_1k = kb_buf.into_str_lossy()
+    let big_buf = std.bytes.Bytes.with_capacity(262_144u64)
+    for _ in 0..256u64 {
+        big_buf.push_str(chunk_1k)
+    }
+    let big_svc = big_buf.into_str_lossy()
+    assert big_svc.len() == 262_144u64
+
+    let tid: Vec<u8> = match try std.enc.hex_decode_vec("4bf92f3577b34da6a3ce929d0e0e4736") {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; [] },
+    }
+
+    // Build 256 KiB Resource + 4,096 minimal spans (~500 KiB wire, well under 16 MiB cap).
+    let val_w = proto.Writer.new()
+    val_w.string(1u32, big_svc)
+    let kv_w = proto.Writer.new()
+    kv_w.string(1u32, "service.name")
+    kv_w.message(2u32, val_w.finish().view_of())
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_w.finish().view_of())
+    let res_b = res_w.finish()
+
+    let ss_w = proto.Writer.new()
+    let json_sp_buf = std.bytes.Bytes.with_capacity(700_000u64)
+    json_sp_buf.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"")
+    json_sp_buf.push_str(big_svc)
+    json_sp_buf.push_str("\"}}]},\"scopeSpans\":[{\"spans\":[")
+
+    for i in 0..4_096u64 {
+        let hi = ((i + 1u64) >> 8u64).to_u8()
+        let lo = ((i + 1u64) & 0xffu64).to_u8()
+        let sid: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 1u8, hi, lo]
+        let sp_w = proto.Writer.new()
+        sp_w.present_bytes(1u32, tid.view_of())
+        sp_w.present_bytes(2u32, sid)
+        sp_w.string(5u32, "s")
+        sp_w.present_fixed64(7u32, 10u64)
+        sp_w.present_fixed64(8u32, 20u64)
+        ss_w.message(2u32, sp_w.finish().view_of())
+
+        if i > 0u64 { json_sp_buf.push_byte(',') }
+        json_sp_buf.push_str("{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"")
+        json_sp_buf.push_str(bytes_to_lower_hex(sid))
+        json_sp_buf.push_str("\",\"name\":\"s\",\"startTimeUnixNano\":\"10\",\"endTimeUnixNano\":\"20\"}")
+    }
+    json_sp_buf.push_str("]}]}]}")
+
+    let rs_w = proto.Writer.new()
+    rs_w.message(1u32, res_b.view_of())
+    rs_w.message(2u32, ss_w.finish().view_of())
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rs_w.finish().view_of())
+    let pb_req = req_w.finish()
+    let json_req = std.bytes.Bytes.into_vec(move json_sp_buf)
+
+    // Under DEFAULT limits (262,144 work units), 256 KiB resource x 4,096 spans MUST fail fast
+    // with work_budget_exceeded instead of scanning >1 GiB or materializing 256 MiB!
+    let pb_out = decode_otlp_traces_protobuf(pb_req.view_of(), DecodeOptions.default())
+    let json_out = decode_otlp_traces_json(json_req.view_of(), DecodeOptions.default())
+    assert pb_out.error_kind == .Some(.PermanentInvalid)
+    assert pb_out.error_code == .Some("work_budget_exceeded")
+    assert json_out.error_kind == .Some(.PermanentInvalid)
+    assert json_out.error_code == .Some("work_budget_exceeded")
+
+    // Verify single-pass sanitization works cleanly when record count stays within default budget (8 spans).
+    let ss_8 = proto.Writer.new()
+    for i in 0..8u64 {
+        let sid: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, (i + 1u64).to_u8()]
+        let sp_w = proto.Writer.new()
+        sp_w.present_bytes(1u32, tid.view_of())
+        sp_w.present_bytes(2u32, sid)
+        sp_w.string(5u32, "s")
+        sp_w.present_fixed64(7u32, 10u64)
+        sp_w.present_fixed64(8u32, 20u64)
+        ss_8.message(2u32, sp_w.finish().view_of())
+    }
+    let rs_8 = proto.Writer.new()
+    rs_8.message(1u32, res_b.view_of())
+    rs_8.message(2u32, ss_8.finish().view_of())
+    let req_8 = proto.Writer.new()
+    req_8.message(1u32, rs_8.finish().view_of())
+    let ok_8 = decode_otlp_traces_protobuf(req_8.finish().view_of(), DecodeOptions.default())
+    assert ok_8.is_ok()
+    assert ok_8.accepted.len() == 8u64
+    assert ok_8.work_units_used > 12_000u64
+    if ok_8.accepted[0].record is .GenericSpan(sp0) {
+        if find_attr(sp0.resource_attrs, "service.name") is .Some(.Str(sn)) {
+            assert sn.len() == 65_536u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Logs & Metrics 256 KiB resource x 400 records also reject fast under DEFAULT limits (>262,144 units).
+    let lg_buf = std.bytes.Bytes.with_capacity(320_000u64)
+    lg_buf.push_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"")
+    lg_buf.push_str(big_svc)
+    lg_buf.push_str("\"}}]},\"scopeLogs\":[{\"logRecords\":[")
+    for i in 0..400u64 {
+        if i > 0u64 { lg_buf.push_byte(',') }
+        lg_buf.push_str("{\"timeUnixNano\":\"10\",\"observedTimeUnixNano\":\"11\",\"severityNumber\":9}")
+    }
+    lg_buf.push_str("]}]}]}")
+    let lg_vec = std.bytes.Bytes.into_vec(move lg_buf)
+    assert decode_otlp_logs_json(lg_vec.view_of(), DecodeOptions.default()).error_code == .Some("work_budget_exceeded")
+
+    let mt_buf = std.bytes.Bytes.with_capacity(320_000u64)
+    mt_buf.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"")
+    mt_buf.push_str(big_svc)
+    mt_buf.push_str("\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m.fanout\",\"gauge\":{\"dataPoints\":[")
+    for i in 0..400u64 {
+        if i > 0u64 { mt_buf.push_byte(',') }
+        mt_buf.push_str("{\"startTimeUnixNano\":\"10\",\"timeUnixNano\":\"20\",\"asInt\":1}")
+    }
+    mt_buf.push_str("]}}]}]}]}")
+    let mt_vec = std.bytes.Bytes.into_vec(move mt_buf)
+    assert decode_otlp_metrics_json(mt_vec.view_of(), DecodeOptions.default()).error_code == .Some("work_budget_exceeded")
+}
+
+test "3,000 unique sensitive keys inside one KvList completes in linear time with bounded redaction diagnostics" {
+    let tid = hex_bytes("4bf92f3577b34da6a3ce929d0e0e4736")
+    let sid: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 1u8]
+
+    let kv_w = proto.Writer.new()
+    let j_buf = std.bytes.Bytes.with_capacity(262_144u64)
+    j_buf.push_str("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"0000000000000901\",\"name\":\"kv3k\",\"kind\":1,\"startTimeUnixNano\":\"10\",\"endTimeUnixNano\":\"20\",\"attributes\":[{\"key\":\"bag\",\"value\":{\"kvlistValue\":{\"values\":[")
+    for i in 0..3_000u64 {
+        let key = "secret_$i"
+        let val = "CANARY_3K_$i"
+        let av = proto.Writer.new()
+        av.string(1u32, val)
+        let kv = proto.Writer.new()
+        kv.string(1u32, key)
+        kv.message(2u32, av.finish().view_of())
+        kv_w.message(1u32, kv.finish().view_of())
+        if i > 0u64 {
+            j_buf.push_byte(',')
+        }
+        j_buf.push_str("{\"key\":\"")
+        j_buf.push_str(key)
+        j_buf.push_str("\",\"value\":{\"stringValue\":\"")
+        j_buf.push_str(val)
+        j_buf.push_str("\"}}")
+    }
+    j_buf.push_str("]}}}]}]}]}]}")
+    let kv_any_w = proto.Writer.new()
+    kv_any_w.message(6u32, kv_w.finish().view_of())
+    let bag_kv = proto.Writer.new()
+    bag_kv.string(1u32, "bag")
+    bag_kv.message(2u32, kv_any_w.finish().view_of())
+
+    let sp_w = proto.Writer.new()
+    sp_w.present_bytes(1u32, tid.view_of())
+    sp_w.present_bytes(2u32, sid)
+    sp_w.string(5u32, "kv3k")
+    sp_w.enum_i32(6u32, 1i32)
+    sp_w.present_fixed64(7u32, 10u64)
+    sp_w.present_fixed64(8u32, 20u64)
+    sp_w.message(9u32, bag_kv.finish().view_of())
+    let ss_w = proto.Writer.new()
+    ss_w.message(2u32, sp_w.finish().view_of())
+    let rs_w = proto.Writer.new()
+    rs_w.message(2u32, ss_w.finish().view_of())
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rs_w.finish().view_of())
+    let pb_req = req_w.finish()
+    let json_req = std.bytes.Bytes.into_vec(move j_buf)
+
+    let pb_out = decode_otlp_traces_protobuf(pb_req.view_of(), DecodeOptions.default())
+    let json_out = decode_otlp_traces_json(json_req.view_of(), DecodeOptions.default())
+    assert pb_out.is_ok() && json_out.is_ok()
+    assert pb_out.accepted == json_out.accepted
+    assert !std.text.show<DecodeOutcome>(pb_out).contains("CANARY_3K_")
+    assert pb_out.redaction_report.redacted_fields.len() == MAX_REDACTION_DIAGNOSTIC_FIELDS + 1u64
+    assert json_out.redaction_report.redacted_fields.len() == MAX_REDACTION_DIAGNOSTIC_FIELDS + 1u64
+    assert pb_out.redaction_report.redacted_fields[MAX_REDACTION_DIAGNOSTIC_FIELDS] == REDACTION_DIAGNOSTICS_CAPPED_MARKER
+    assert json_out.redaction_report.redacted_fields[MAX_REDACTION_DIAGNOSTIC_FIELDS] == REDACTION_DIAGNOSTICS_CAPPED_MARKER
+    assert pb_out.work_units_used > 20_000u64
+
+    // Finalization charges work for all 3,000 nested KvList entries, so a budget that
+    // covers wire decode but not finalization rejects cleanly with work_budget_exceeded.
+    let tight_final = DecodeOptions.default().with_limits(bdev.store_api.CodecLimits {
+        max_total_work_units: pb_out.work_units_used - 500u64,
+    })
+    assert decode_otlp_traces_protobuf(pb_req.view_of(), tight_final).error_code == .Some("work_budget_exceeded")
+}
+
+test "deeply nested 256 KiB U+0001 KvList stays capped at max_field_bytes without escape blowup" {
+    let tid = hex_bytes("4bf92f3577b34da6a3ce929d0e0e4736")
+    let sid: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 2u8]
+
+    let ctrl_buf = std.bytes.Bytes.with_capacity(262_144u64)
+    for _ in 0..262_144u64 {
+        ctrl_buf.push_byte(0x01u8)
+    }
+    let ctrl_str = ctrl_buf.into_str_lossy()
+
+    let av = proto.Writer.new()
+    av.string(1u32, ctrl_str)
+    let cur = av.finish()
+    for lvl in 0..6u64 {
+        let kv = proto.Writer.new()
+        kv.string(1u32, "k$lvl")
+        kv.message(2u32, cur.view_of())
+        let kl = proto.Writer.new()
+        kl.message(1u32, kv.finish().view_of())
+        let wrap = proto.Writer.new()
+        wrap.message(6u32, kl.finish().view_of())
+        cur = wrap.finish()
+    }
+    let outer_kv = proto.Writer.new()
+    outer_kv.string(1u32, "deep.ctrl")
+    outer_kv.message(2u32, cur.view_of())
+
+    let sp_w = proto.Writer.new()
+    sp_w.present_bytes(1u32, tid.view_of())
+    sp_w.present_bytes(2u32, sid)
+    sp_w.string(5u32, "ctrl256k")
+    sp_w.enum_i32(6u32, 1i32)
+    sp_w.present_fixed64(7u32, 10u64)
+    sp_w.present_fixed64(8u32, 20u64)
+    sp_w.message(9u32, outer_kv.finish().view_of())
+    let ss_w = proto.Writer.new()
+    ss_w.message(2u32, sp_w.finish().view_of())
+    let rs_w = proto.Writer.new()
+    rs_w.message(2u32, ss_w.finish().view_of())
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rs_w.finish().view_of())
+    let pb_req = req_w.finish()
+
+    let out = decode_otlp_traces_protobuf(pb_req.view_of(), DecodeOptions.default())
+    assert out.is_ok()
+    assert out.redaction_report.truncated
+    // Charges raw 256 KiB scan (4,096) + emitted 64 KiB (1,024) > 5,000 units.
+    assert out.work_units_used > 5_000u64
+    if out.accepted[0].record is .GenericSpan(sp) {
+        if find_attr(sp.attributes, "deep.ctrl") is .Some(.Str(s)) {
+            assert s.len() <= 65_536u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "4,000 repeated single-item AnyValue array_value and kvlist_value submessages merge in linear time" {
+    let tid = hex_bytes("4bf92f3577b34da6a3ce929d0e0e4736")
+    let sid: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 3u8]
+
+    let arr_any = proto.Writer.new()
+    let kv_any = proto.Writer.new()
+    for i in 0..4_000u64 {
+        let item_av = proto.Writer.new()
+        item_av.present_int64(3u32, i.to_i64())
+        let a_chunk = proto.Writer.new()
+        a_chunk.message(1u32, item_av.finish().view_of())
+        arr_any.message(5u32, a_chunk.finish().view_of())
+
+        let kv_val = proto.Writer.new()
+        kv_val.present_int64(3u32, i.to_i64())
+        let kv_entry = proto.Writer.new()
+        kv_entry.string(1u32, "k$i")
+        kv_entry.message(2u32, kv_val.finish().view_of())
+        let k_chunk = proto.Writer.new()
+        k_chunk.message(1u32, kv_entry.finish().view_of())
+        kv_any.message(6u32, k_chunk.finish().view_of())
+    }
+
+    let kv_a = proto.Writer.new()
+    kv_a.string(1u32, "big.arr")
+    kv_a.message(2u32, arr_any.finish().view_of())
+    let kv_k = proto.Writer.new()
+    kv_k.string(1u32, "big.kv")
+    kv_k.message(2u32, kv_any.finish().view_of())
+
+    let sp_w = proto.Writer.new()
+    sp_w.present_bytes(1u32, tid.view_of())
+    sp_w.present_bytes(2u32, sid)
+    sp_w.string(5u32, "any4k")
+    sp_w.enum_i32(6u32, 1i32)
+    sp_w.present_fixed64(7u32, 10u64)
+    sp_w.present_fixed64(8u32, 20u64)
+    sp_w.message(9u32, kv_a.finish().view_of())
+    sp_w.message(9u32, kv_k.finish().view_of())
+    let ss_w = proto.Writer.new()
+    ss_w.message(2u32, sp_w.finish().view_of())
+    let rs_w = proto.Writer.new()
+    rs_w.message(2u32, ss_w.finish().view_of())
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rs_w.finish().view_of())
+    let pb_req = req_w.finish()
+
+    let out = decode_otlp_traces_protobuf(pb_req.view_of(), DecodeOptions.default())
+    assert out.is_ok()
+    if out.accepted[0].record is .GenericSpan(sp) {
+        if find_attr(sp.attributes, "big.arr") is .Some(.Int64Array(xs)) {
+            assert xs.len() == 4_000u64
+            assert xs[0] == 0i64
+            assert xs[3_999] == 3_999i64
+        } else {
+            assert false
+        }
+        assert find_attr(sp.attributes, "big.kv") is .Some(.Str(_))
+    } else {
+        assert false
+    }
+}
+
+test "high-operand Redis statement sanitizes in O(1) without tokenizing trailing operands" {
+    let tid = hex_bytes("4bf92f3577b34da6a3ce929d0e0e4736")
+    let sid: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 4u8]
+
+    // Build a 1 MiB Redis command with ~500,000 tiny `x ` operands after `GET session:abcdef1234567890 `.
+    let stmt_buf = std.bytes.Bytes.with_capacity(1_050_000u64)
+    stmt_buf.push_str("GET session:abcdef1234567890")
+    for _ in 0..500_000u64 {
+        stmt_buf.push_str(" x")
+    }
+    let big_redis_stmt = stmt_buf.into_str_lossy()
+
+    let av_sys = proto.Writer.new()
+    av_sys.string(1u32, "redis")
+    let kv_sys = proto.Writer.new()
+    kv_sys.string(1u32, "db.system")
+    kv_sys.message(2u32, av_sys.finish().view_of())
+
+    let av_stmt = proto.Writer.new()
+    av_stmt.string(1u32, big_redis_stmt)
+    let kv_stmt = proto.Writer.new()
+    kv_stmt.string(1u32, "db.statement")
+    kv_stmt.message(2u32, av_stmt.finish().view_of())
+
+    let sp_w = proto.Writer.new()
+    sp_w.present_bytes(1u32, tid.view_of())
+    sp_w.present_bytes(2u32, sid)
+    sp_w.string(5u32, "redis.many.ops")
+    sp_w.enum_i32(6u32, 3i32)
+    sp_w.present_fixed64(7u32, 10u64)
+    sp_w.present_fixed64(8u32, 20u64)
+    sp_w.message(9u32, kv_sys.finish().view_of())
+    sp_w.message(9u32, kv_stmt.finish().view_of())
+    let ss_w = proto.Writer.new()
+    ss_w.message(2u32, sp_w.finish().view_of())
+    let rs_w = proto.Writer.new()
+    rs_w.message(2u32, ss_w.finish().view_of())
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rs_w.finish().view_of())
+    let pb_req = req_w.finish()
+
+    let out = decode_otlp_traces_protobuf(pb_req.view_of(), DecodeOptions.default())
+    assert out.is_ok()
+    assert out.work_units_used > 15_000u64
+    if out.accepted[0].record is .GenericSpan(sp) {
+        assert find_attr(sp.attributes, "db.statement") == .Some(.Str("GET session:<redacted> [REDACTED]"))
+    } else {
+        assert false
+    }
+}
