@@ -1,0 +1,1617 @@
+export const REDACTED_MARKER = "[REDACTED]";
+export const REDACTED_MALFORMED_URL = "[REDACTED_MALFORMED_URL]";
+export const REDACTED_PRIVATE_KEY = "[REDACTED_PRIVATE_KEY]";
+export const LOCAL_PATH_PLACEHOLDER = "<local-path>";
+
+export const DEFAULT_MAX_FIELD_BYTES = 65536;
+
+const SAFE_CONTRACT_META_KEYS = new Set([
+  "primary_key_digest",
+  "key_pattern",
+  "target_key",
+  "input_tokens",
+  "output_tokens",
+  "cached_tokens",
+  "total_tokens",
+  "prompt_tokens",
+  "completion_tokens",
+  "auth_token_class",
+  "synthetic_session_used",
+  "redacted_header_names",
+  "redacted_fields",
+  "truncated_fields",
+  "omitted_fields",
+  "omitted_by_policy",
+]);
+
+const EXACT_SENSITIVE_KEYS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+  "x-csrf-token",
+  "x-xsrf-token",
+  "x-session-token",
+  "www-authenticate",
+  "proxy-authenticate",
+]);
+
+const SENSITIVE_KEY_SUBSTRINGS = [
+  "secret",
+  "token",
+  "key",
+  "password",
+  "passwd",
+  "pwd",
+  "credential",
+  "bearer",
+  "jwt",
+  "session",
+  "private",
+  "auth",
+  "signature",
+  "cvv",
+  "cvc",
+  "ssn",
+  "cookie",
+  "passphrase",
+];
+
+const BDEV_CORRELATION_HEADERS = new Set([
+  "x-bdev-project-id",
+  "x-bdev-worktree-id",
+  "x-bdev-preview-id",
+  "x-bdev-group-id",
+  "x-bdev-service-id",
+  "x-bdev-scenario-id",
+  "x-bdev-checkpoint-id",
+  "x-bdev-fork-id",
+  "x-bdev-verification-id",
+  "x-bdev-run-id",
+  "x-bdev-process-run-id",
+  "x-bdev-action-id",
+  "x-bdev-request-id",
+  "x-bdev-replay-id",
+  "x-bdev-attempt-id",
+]);
+
+const SAFE_HTTP_HEADERS = new Set([
+  "content-type",
+  "content-length",
+  "content-encoding",
+  "content-language",
+  "x-request-id",
+  "x-correlation-id",
+  "traceparent",
+  "tracestate",
+  "cache-control",
+  "accept",
+  "accept-charset",
+  "accept-encoding",
+  "accept-language",
+  "user-agent",
+  "host",
+  "origin",
+  "date",
+  "etag",
+  "expires",
+  "if-match",
+  "if-modified-since",
+  "if-none-match",
+  "if-unmodified-since",
+  "last-modified",
+  "pragma",
+  "range",
+  "retry-after",
+  "server",
+  "transfer-encoding",
+  "vary",
+  "via",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+]);
+
+const SENSITIVE_REDIS_NAMESPACES = new Set([
+  "sess",
+  "csrf",
+  "otp",
+  "totp",
+  "oauth",
+  "refresh",
+  "reset",
+  "magic",
+]);
+
+const PREFIXED_SECRET_RULES = [
+  { prefix: "github_pat_", minTail: 8 },
+  { prefix: "sk_live_", minTail: 8 },
+  { prefix: "sk_test_", minTail: 8 },
+  { prefix: "rk_live_", minTail: 8 },
+  { prefix: "rk_test_", minTail: 8 },
+  { prefix: "pk_live_", minTail: 8 },
+  { prefix: "sq0csp-", minTail: 8 },
+  { prefix: "sq0atp-", minTail: 8 },
+  { prefix: "glpat-", minTail: 8 },
+  { prefix: "xoxb-", minTail: 8 },
+  { prefix: "xoxp-", minTail: 8 },
+  { prefix: "xoxa-", minTail: 8 },
+  { prefix: "xoxr-", minTail: 8 },
+  { prefix: "xoxs-", minTail: 8 },
+  { prefix: "pypi-", minTail: 8 },
+  { prefix: "ghp_", minTail: 8 },
+  { prefix: "gho_", minTail: 8 },
+  { prefix: "ghu_", minTail: 8 },
+  { prefix: "ghs_", minTail: 8 },
+  { prefix: "ghr_", minTail: 8 },
+  { prefix: "npm_", minTail: 8 },
+  { prefix: "AIza", minTail: 16 },
+  { prefix: "AKIA", minTail: 16 },
+  { prefix: "ASIA", minTail: 16 },
+  { prefix: "sk-", minTail: 8 },
+  { prefix: "hf_", minTail: 8 },
+  { prefix: "SG.", minTail: 8 },
+];
+
+const AUTH_SCHEMES = ["bearer", "basic", "digest", "apikey", "api-key"];
+
+export function isSafeContractMetaKey(key) {
+  if (typeof key !== "string") {
+    return false;
+  }
+  return SAFE_CONTRACT_META_KEYS.has(key.toLowerCase());
+}
+
+export function isSensitiveKey(key) {
+  if (typeof key !== "string" || key.length === 0) {
+    return true;
+  }
+  const lower = key.toLowerCase();
+  if (SAFE_CONTRACT_META_KEYS.has(lower)) {
+    return false;
+  }
+  if (EXACT_SENSITIVE_KEYS.has(lower)) {
+    return true;
+  }
+  for (const sub of SENSITIVE_KEY_SUBSTRINGS) {
+    if (lower.includes(sub)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSensitiveHeader(name) {
+  if (typeof name !== "string") {
+    return true;
+  }
+  const trimmed = name.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  return isSensitiveKey(trimmed);
+}
+
+export function isBdevCorrelationHeader(name) {
+  if (typeof name !== "string") {
+    return false;
+  }
+  return BDEV_CORRELATION_HEADERS.has(name.trim().toLowerCase());
+}
+
+export function isSafeHeader(name) {
+  if (typeof name !== "string") {
+    return false;
+  }
+  const lower = name.trim().toLowerCase();
+  if (lower.length === 0 || isSensitiveHeader(lower)) {
+    return false;
+  }
+  if (BDEV_CORRELATION_HEADERS.has(lower)) {
+    return true;
+  }
+  return SAFE_HTTP_HEADERS.has(lower);
+}
+
+/**
+ * Checks whether a payload category is permitted for a specific event project_id.
+ * Credentials and Postgres DETAIL are ALWAYS denied regardless of opt-in.
+ */
+export function allowsCategoryForProject(policy, category, eventProjectId) {
+  if (category === "credential" || category === "pg_detail") {
+    return false;
+  }
+  if (!policy || !policy.syntheticOptIn || !policy.localTestTarget) {
+    return false;
+  }
+  if (typeof policy.projectId !== "string" || policy.projectId.length === 0) {
+    return false;
+  }
+  if (typeof eventProjectId !== "string" || eventProjectId !== policy.projectId) {
+    return false;
+  }
+  switch (category) {
+    case "http_body":
+      return Boolean(policy.allowHttpBodies);
+    case "sql_params":
+      return Boolean(policy.allowSqlParams);
+    case "row_values":
+      return Boolean(policy.allowRowValues);
+    case "redis_value":
+      return Boolean(policy.allowRedisValues);
+    case "ai_content":
+      return Boolean(policy.allowAiContent);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Truncates `str` to at most `maxBytes` UTF-8 bytes without splitting a Unicode scalar.
+ */
+export function truncateUtf8Bytes(input, maxBytes) {
+  const str = typeof input === "string" ? input : String(input ?? "");
+  const origBytes = Buffer.byteLength(str, "utf8");
+  if (origBytes <= maxBytes) {
+    return { text: str, truncated: false, originalByteLen: origBytes };
+  }
+  if (maxBytes <= 0) {
+    return { text: "", truncated: true, originalByteLen: origBytes };
+  }
+  let used = 0;
+  let cutIndex = 0;
+  for (const ch of str) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > maxBytes) {
+      break;
+    }
+    used += chBytes;
+    cutIndex += ch.length;
+  }
+  return {
+    text: str.slice(0, cutIndex),
+    truncated: true,
+    originalByteLen: origBytes,
+  };
+}
+
+function isAsciiAlpha(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code) {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiAlnum(code) {
+  return isAsciiAlpha(code) || isAsciiDigit(code);
+}
+
+function isAsciiWs(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function isHorizWs(code) {
+  return code === 32 || code === 9;
+}
+
+function isKeyChar(code) {
+  return isAsciiAlnum(code) || code === 95 || code === 45;
+}
+
+function isTokenChar(code) {
+  return (
+    isAsciiAlnum(code) ||
+    code === 45 ||
+    code === 95 ||
+    code === 46 ||
+    code === 126 ||
+    code === 43 ||
+    code === 47 ||
+    code === 61
+  );
+}
+
+function isBase64UrlChar(code) {
+  return isAsciiAlnum(code) || code === 45 || code === 95 || code === 61;
+}
+
+function isAuthValueStop(code) {
+  return (
+    isAsciiWs(code) ||
+    code === 34 ||
+    code === 39 ||
+    code === 44 ||
+    code === 59 ||
+    code === 41 ||
+    code === 93 ||
+    code === 125 ||
+    code === 60 ||
+    code === 62
+  );
+}
+
+function isKvValueStop(code) {
+  return isAuthValueStop(code) || code === 38;
+}
+
+function isUrlAuthorityStop(code) {
+  return (
+    isAsciiWs(code) ||
+    code === 47 ||
+    code === 63 ||
+    code === 35 ||
+    code === 34 ||
+    code === 39 ||
+    code === 92 ||
+    code === 44 ||
+    code === 59 ||
+    code === 41 ||
+    code === 93 ||
+    code === 125 ||
+    code === 60 ||
+    code === 62
+  );
+}
+
+function isPathStop(code) {
+  return (
+    isAsciiWs(code) ||
+    code === 34 ||
+    code === 39 ||
+    code === 44 ||
+    code === 59 ||
+    code === 41 ||
+    code === 93 ||
+    code === 125 ||
+    code === 60 ||
+    code === 62
+  );
+}
+
+function isUsernameStop(code) {
+  return isPathStop(code) || code === 47 || code === 92 || code === 58;
+}
+
+function matchesIcaseAt(str, at, needle) {
+  if (at + needle.length > str.length) {
+    return false;
+  }
+  return str.slice(at, at + needle.length).toLowerCase() === needle;
+}
+
+function matchPemPrivateKeyEnd(s, at) {
+  if (!matchesIcaseAt(s, at, "-----begin ")) {
+    return -1;
+  }
+  const n = s.length;
+  let headerEnd = at + 11;
+  let foundPk = false;
+  while (headerEnd < n) {
+    if (matchesIcaseAt(s, headerEnd, "private key-----")) {
+      foundPk = true;
+      headerEnd += 16;
+      break;
+    }
+    const ch = s.charCodeAt(headerEnd);
+    if (ch === 10 || ch === 13) {
+      break;
+    }
+    headerEnd += 1;
+  }
+  if (!foundPk) {
+    return -1;
+  }
+  let pos = headerEnd;
+  while (pos < n) {
+    if (matchesIcaseAt(s, pos, "-----end ")) {
+      let scan = pos + 9;
+      while (scan < n) {
+        if (matchesIcaseAt(s, scan, "private key-----")) {
+          return scan + 16;
+        }
+        const ch = s.charCodeAt(scan);
+        if (ch === 10 || ch === 13) {
+          break;
+        }
+        scan += 1;
+      }
+    }
+    pos += 1;
+  }
+  return n;
+}
+
+function matchJwtEnd(s, at) {
+  if (!s.startsWith("eyJ", at)) {
+    return -1;
+  }
+  const n = s.length;
+  let p = at + 3;
+  let seg1 = 3;
+  while (p < n && isBase64UrlChar(s.charCodeAt(p))) {
+    p += 1;
+    seg1 += 1;
+  }
+  if (seg1 < 6 || p >= n || s.charCodeAt(p) !== 46) {
+    return -1;
+  }
+  p += 1;
+  let seg2 = 0;
+  while (p < n && isBase64UrlChar(s.charCodeAt(p))) {
+    p += 1;
+    seg2 += 1;
+  }
+  if (seg2 < 6 || p >= n || s.charCodeAt(p) !== 46) {
+    return -1;
+  }
+  p += 1;
+  let seg3 = 0;
+  while (p < n && isBase64UrlChar(s.charCodeAt(p))) {
+    p += 1;
+    seg3 += 1;
+  }
+  if (seg3 < 4) {
+    return -1;
+  }
+  return p;
+}
+
+function matchPrefixedSecretEnd(s, at) {
+  for (const rule of PREFIXED_SECRET_RULES) {
+    if (s.startsWith(rule.prefix, at)) {
+      let p = at + rule.prefix.length;
+      let tail = 0;
+      while (p < s.length && isTokenChar(s.charCodeAt(p))) {
+        p += 1;
+        tail += 1;
+      }
+      if (tail >= rule.minTail) {
+        return p;
+      }
+    }
+  }
+  return -1;
+}
+
+function matchAuthSchemeLen(s, at) {
+  for (const scheme of AUTH_SCHEMES) {
+    if (matchesIcaseAt(s, at, scheme)) {
+      return scheme.length;
+    }
+  }
+  return 0;
+}
+
+export function scrubInlineSecrets(input) {
+  const s = typeof input === "string" ? input : String(input ?? "");
+  const n = s.length;
+  let out = "";
+  let redacted = false;
+  let i = 0;
+
+  while (i < n) {
+    const code = s.charCodeAt(i);
+
+    // 1. PEM private keys.
+    if (code === 45) {
+      const pemEnd = matchPemPrivateKeyEnd(s, i);
+      if (pemEnd !== -1) {
+        out += REDACTED_PRIVATE_KEY;
+        redacted = true;
+        i = pemEnd;
+        continue;
+      }
+    }
+
+    // 2. Connection-string / URL userinfo (`://user:pass@`).
+    if (code === 58 && s.startsWith("://", i)) {
+      const authStart = i + 3;
+      let scan = authStart;
+      let lastAt = -1;
+      while (scan < n && !isUrlAuthorityStop(s.charCodeAt(scan))) {
+        if (s.charCodeAt(scan) === 64) {
+          lastAt = scan;
+        }
+        scan += 1;
+      }
+      if (lastAt > authStart) {
+        const already = s.slice(authStart, lastAt) === REDACTED_MARKER;
+        out += `://${REDACTED_MARKER}@`;
+        if (!already) {
+          redacted = true;
+        }
+        i = lastAt + 1;
+        continue;
+      }
+    }
+
+    const atWordBoundary = i === 0 || !isKeyChar(s.charCodeAt(i - 1));
+    if (atWordBoundary) {
+      // 3. JWT compact tokens.
+      if (code === 101) {
+        const jwtEnd = matchJwtEnd(s, i);
+        if (jwtEnd !== -1) {
+          out += REDACTED_MARKER;
+          redacted = true;
+          i = jwtEnd;
+          continue;
+        }
+      }
+
+      // 4. Known prefixed API keys/tokens.
+      const tokEnd = matchPrefixedSecretEnd(s, i);
+      if (tokEnd !== -1) {
+        out += REDACTED_MARKER;
+        redacted = true;
+        i = tokEnd;
+        continue;
+      }
+
+      // 5. Authorization schemes (`Bearer <tok>`, `Basic <tok>`, etc.).
+      const schemeLen = matchAuthSchemeLen(s, i);
+      if (schemeLen > 0) {
+        const afterScheme = i + schemeLen;
+        if (afterScheme < n && isHorizWs(s.charCodeAt(afterScheme))) {
+          let wsEnd = afterScheme;
+          while (wsEnd < n && isHorizWs(s.charCodeAt(wsEnd))) {
+            wsEnd += 1;
+          }
+          if (wsEnd < n && !isAuthValueStop(s.charCodeAt(wsEnd))) {
+            if (s.startsWith(REDACTED_MARKER, wsEnd)) {
+              const endMark = wsEnd + REDACTED_MARKER.length;
+              out += s.slice(i, endMark);
+              i = endMark;
+              continue;
+            }
+            let valEnd = wsEnd;
+            while (valEnd < n && !isAuthValueStop(s.charCodeAt(valEnd))) {
+              valEnd += 1;
+            }
+            out += `${s.slice(i, i + schemeLen)} ${REDACTED_MARKER}`;
+            redacted = true;
+            i = valEnd;
+            continue;
+          }
+        }
+      }
+
+      // 6. Inline sensitive key=value or key: value assignments.
+      if (isAsciiAlpha(code)) {
+        let keyEnd = i;
+        while (keyEnd < n && isKeyChar(s.charCodeAt(keyEnd)) && keyEnd - i < 64) {
+          keyEnd += 1;
+        }
+        const keyLen = keyEnd - i;
+        if (keyLen >= 3 && keyEnd < n) {
+          const keyStr = s.slice(i, keyEnd);
+          if (isSensitiveKey(keyStr)) {
+            // Case A: Postgres `Key (password)=(secret)` syntax.
+            if (i > 0 && s.charCodeAt(i - 1) === 40 && s.startsWith(")=(", keyEnd)) {
+              const valStart = keyEnd + 3;
+              let valEnd = valStart;
+              while (
+                valEnd < n &&
+                s.charCodeAt(valEnd) !== 41 &&
+                s.charCodeAt(valEnd) !== 10 &&
+                s.charCodeAt(valEnd) !== 13
+              ) {
+                valEnd += 1;
+              }
+              const already = s.slice(valStart, valEnd) === REDACTED_MARKER;
+              out += s.slice(i, valStart) + REDACTED_MARKER;
+              if (!already) {
+                redacted = true;
+              }
+              i = valEnd;
+              continue;
+            }
+
+            // Case B: `key=value`, `key: value`, `"key": "value"`.
+            let sepPos = keyEnd;
+            if (i > 0) {
+              const prevQ = s.charCodeAt(i - 1);
+              if ((prevQ === 34 || prevQ === 39) && sepPos < n && s.charCodeAt(sepPos) === prevQ) {
+                sepPos += 1;
+              }
+            }
+            while (sepPos < n && isHorizWs(s.charCodeAt(sepPos))) {
+              sepPos += 1;
+            }
+            if (sepPos < n) {
+              const sepCode = s.charCodeAt(sepPos);
+              const isValidSep =
+                sepCode === 61 ||
+                (sepCode === 58 && !s.startsWith("://", sepPos) && !s.startsWith("::", sepPos));
+              if (isValidSep) {
+                let valStart = sepPos + 1;
+                while (valStart < n && isHorizWs(s.charCodeAt(valStart))) {
+                  valStart += 1;
+                }
+                if (valStart < n && s.charCodeAt(valStart) !== 10 && s.charCodeAt(valStart) !== 13) {
+                  const firstV = s.charCodeAt(valStart);
+                  if (firstV === 34 || firstV === 39) {
+                    let scan = valStart + 1;
+                    while (
+                      scan < n &&
+                      s.charCodeAt(scan) !== firstV &&
+                      s.charCodeAt(scan) !== 10 &&
+                      s.charCodeAt(scan) !== 13
+                    ) {
+                      if (s.charCodeAt(scan) === 92 && scan + 1 < n) {
+                        scan += 2;
+                      } else {
+                        scan += 1;
+                      }
+                    }
+                    const closeEnd = scan < n && s.charCodeAt(scan) === firstV ? scan + 1 : scan;
+                    const already = s.slice(valStart + 1, scan) === REDACTED_MARKER;
+                    out += s.slice(i, valStart) + String.fromCharCode(firstV) + REDACTED_MARKER;
+                    if (scan < n && s.charCodeAt(scan) === firstV) {
+                      out += String.fromCharCode(firstV);
+                    }
+                    if (!already) {
+                      redacted = true;
+                    }
+                    i = closeEnd;
+                    continue;
+                  }
+
+                  if (s.startsWith(REDACTED_MARKER, valStart)) {
+                    const endMark = valStart + REDACTED_MARKER.length;
+                    out += s.slice(i, endMark);
+                    i = endMark;
+                    continue;
+                  }
+
+                  if (firstV === 45) {
+                    const pemEnd = matchPemPrivateKeyEnd(s, valStart);
+                    if (pemEnd !== -1) {
+                      out += s.slice(i, valStart) + REDACTED_PRIVATE_KEY;
+                      redacted = true;
+                      i = pemEnd;
+                      continue;
+                    }
+                  }
+
+                  const lowerKey = keyStr.toLowerCase();
+                  if ((lowerKey === "cookie" || lowerKey === "set-cookie") && sepCode === 58) {
+                    let valEnd = valStart;
+                    while (valEnd < n) {
+                      const cb = s.charCodeAt(valEnd);
+                      if (
+                        cb === 10 ||
+                        cb === 13 ||
+                        cb === 34 ||
+                        cb === 39 ||
+                        cb === 125 ||
+                        cb === 93
+                      ) {
+                        break;
+                      }
+                      valEnd += 1;
+                    }
+                    out += s.slice(i, valStart) + REDACTED_MARKER;
+                    redacted = true;
+                    i = valEnd;
+                    continue;
+                  }
+
+                  if (!isKvValueStop(firstV)) {
+                    let valEnd = valStart;
+                    if (lowerKey === "authorization" || lowerKey === "proxy-authorization") {
+                      const slen = matchAuthSchemeLen(s, valStart);
+                      if (slen > 0 && valStart + slen < n && isHorizWs(s.charCodeAt(valStart + slen))) {
+                        let afterS = valStart + slen;
+                        while (afterS < n && isHorizWs(s.charCodeAt(afterS))) {
+                          afterS += 1;
+                        }
+                        if (s.startsWith(REDACTED_MARKER, afterS)) {
+                          const endMark = afterS + REDACTED_MARKER.length;
+                          out += s.slice(i, endMark);
+                          i = endMark;
+                          continue;
+                        }
+                        valEnd = afterS;
+                      }
+                    }
+                    while (valEnd < n && !isKvValueStop(s.charCodeAt(valEnd))) {
+                      valEnd += 1;
+                    }
+                    out += s.slice(i, valStart) + REDACTED_MARKER;
+                    redacted = true;
+                    i = valEnd;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    out += s[i];
+    i += 1;
+  }
+
+  return { text: out, redacted };
+}
+
+export function scrubLocalPaths(input) {
+  const s = typeof input === "string" ? input : String(input ?? "");
+  const n = s.length;
+  let out = "";
+  let redacted = false;
+  let i = 0;
+
+  while (i < n) {
+    const code = s.charCodeAt(i);
+    const boundaryOk = i === 0 || !isAsciiAlnum(s.charCodeAt(i - 1));
+
+    if (boundaryOk && code === 47) {
+      let prefixLen = 0;
+      if (s.startsWith("/private/Users/", i)) {
+        prefixLen = 15;
+      } else if (s.startsWith("/Users/", i)) {
+        prefixLen = 7;
+      } else if (s.startsWith("/home/", i)) {
+        prefixLen = 6;
+      }
+
+      if (prefixLen > 0) {
+        const userStart = i + prefixLen;
+        let userEnd = userStart;
+        while (userEnd < n && !isUsernameStop(s.charCodeAt(userEnd))) {
+          userEnd += 1;
+        }
+        if (userEnd > userStart) {
+          out += LOCAL_PATH_PLACEHOLDER;
+          redacted = true;
+          i = userEnd;
+          continue;
+        }
+      }
+    }
+
+    if (boundaryOk && isAsciiAlpha(code) && i + 10 <= n && s.charCodeAt(i + 1) === 58) {
+      const sep1 = s.charCodeAt(i + 2);
+      if (sep1 === 92 || sep1 === 47) {
+        let afterSep1 = i + 3;
+        if (sep1 === 92 && afterSep1 < n && s.charCodeAt(afterSep1) === 92) {
+          afterSep1 += 1;
+        }
+        if (matchesIcaseAt(s, afterSep1, "users")) {
+          const sep2Pos = afterSep1 + 5;
+          if (sep2Pos < n && (s.charCodeAt(sep2Pos) === 92 || s.charCodeAt(sep2Pos) === 47)) {
+            const sep2 = s.charCodeAt(sep2Pos);
+            let userStart = sep2Pos + 1;
+            if (sep2 === 92 && userStart < n && s.charCodeAt(userStart) === 92) {
+              userStart += 1;
+            }
+            let userEnd = userStart;
+            while (userEnd < n && !isUsernameStop(s.charCodeAt(userEnd))) {
+              userEnd += 1;
+            }
+            if (userEnd > userStart) {
+              out += LOCAL_PATH_PLACEHOLDER;
+              redacted = true;
+              let p = userEnd;
+              while (p < n && !isPathStop(s.charCodeAt(p))) {
+                if (s.charCodeAt(p) === 92) {
+                  out += "/";
+                  p += p + 1 < n && s.charCodeAt(p + 1) === 92 ? 2 : 1;
+                } else {
+                  out += s[p];
+                  p += 1;
+                }
+              }
+              i = p;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    out += s[i];
+    i += 1;
+  }
+
+  return { text: out, redacted };
+}
+
+export function normalizeContractHeaderName(name) {
+  const lower = String(name ?? "").trim().toLowerCase();
+  if (lower.length === 0) {
+    return "invalid-header";
+  }
+  const cap = Math.min(lower.length, 128);
+  let out = "";
+  for (let i = 0; i < cap; i += 1) {
+    const c = lower.charCodeAt(i);
+    if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45) {
+      out += lower[i];
+    } else {
+      out += "-";
+    }
+  }
+  return out.length > 0 ? out : "invalid-header";
+}
+
+function iterateHeaderEntries(rawHeaders) {
+  const entries = [];
+  if (!rawHeaders) {
+    return entries;
+  }
+  if (typeof Headers !== "undefined" && rawHeaders instanceof Headers) {
+    for (const [k, v] of rawHeaders.entries()) {
+      entries.push([k, v]);
+    }
+    return entries;
+  }
+  if (rawHeaders instanceof Map) {
+    for (const [k, v] of rawHeaders.entries()) {
+      entries.push([String(k), v]);
+    }
+    return entries;
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (const item of rawHeaders) {
+      if (Array.isArray(item) && item.length >= 2) {
+        entries.push([String(item[0]), item[1]]);
+      }
+    }
+    return entries;
+  }
+  if (typeof rawHeaders === "object") {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (v === undefined) {
+        continue;
+      }
+      if (Array.isArray(v)) {
+        for (const sub of v) {
+          entries.push([k, String(sub)]);
+        }
+      } else {
+        entries.push([k, String(v)]);
+      }
+    }
+  }
+  return entries;
+}
+
+export function redactHeaders(rawHeaders, options = {}) {
+  const maxFieldBytes = options.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES;
+  const entries = iterateHeaderEntries(rawHeaders);
+  const kept = Object.create(null);
+  const redactedSet = new Set();
+  let truncated = false;
+
+  for (const [rawName, rawValue] of entries) {
+    const lowerName = String(rawName ?? "").trim().toLowerCase();
+    const contractName = normalizeContractHeaderName(lowerName);
+
+    if (!isSafeHeader(lowerName)) {
+      redactedSet.add(contractName);
+      continue;
+    }
+
+    const valStr = Array.isArray(rawValue) ? rawValue.join(", ") : String(rawValue ?? "");
+    const scrubbed = scrubInlineSecrets(valStr);
+    const pathScrubbed = scrubLocalPaths(scrubbed.text);
+    if (scrubbed.redacted || pathScrubbed.redacted) {
+      redactedSet.add(contractName);
+    }
+
+    const capped = truncateUtf8Bytes(pathScrubbed.text, maxFieldBytes);
+    if (capped.truncated) {
+      truncated = true;
+    }
+    kept[lowerName] = capped.text;
+  }
+
+  const redactedHeaderNames = Array.from(redactedSet).sort().slice(0, 64);
+
+  return {
+    headers: kept,
+    redactedHeaderNames,
+    truncated,
+  };
+}
+
+function hasDisallowedUrlBytes(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const b = s.charCodeAt(i);
+    if (b <= 0x20 || b === 0x7f || b === 92 || b === 34 || b === 60 || b === 62) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidHostPort(hostPort) {
+  if (!hostPort || hostPort.length === 0) {
+    return false;
+  }
+  if (hostPort.startsWith("[")) {
+    const close = hostPort.indexOf("]");
+    if (close <= 1) {
+      return false;
+    }
+    const ipv6 = hostPort.slice(1, close);
+    if (!/^[0-9a-fA-F:.]+$/.test(ipv6)) {
+      return false;
+    }
+    const rest = hostPort.slice(close + 1);
+    if (rest.length === 0) {
+      return true;
+    }
+    return /^:[0-9]+$/.test(rest);
+  }
+  const colon = hostPort.indexOf(":");
+  const host = colon === -1 ? hostPort : hostPort.slice(0, colon);
+  if (host.length === 0 || !/^[A-Za-z0-9._-]+$/.test(host)) {
+    return false;
+  }
+  if (colon !== -1) {
+    const port = hostPort.slice(colon + 1);
+    return /^[0-9]+$/.test(port);
+  }
+  return true;
+}
+
+function parseAuthorityAndPath(raw, start, end) {
+  if (start >= end) {
+    return { valid: false };
+  }
+  const slashIdx = raw.indexOf("/", start);
+  const authEnd = slashIdx !== -1 && slashIdx < end ? slashIdx : end;
+
+  let lastAt = -1;
+  for (let i = start; i < authEnd; i += 1) {
+    if (raw.charCodeAt(i) === 64) {
+      lastAt = i;
+    }
+  }
+  const hadUserinfo = lastAt !== -1;
+  const hostStart = hadUserinfo ? lastAt + 1 : start;
+  const hostPort = raw.slice(hostStart, authEnd);
+  if (!isValidHostPort(hostPort)) {
+    return { valid: false };
+  }
+  const pathPart = raw.slice(authEnd, end);
+  return { valid: true, hadUserinfo, hostPort, path: pathPart };
+}
+
+export function sanitizeHost(rawHost) {
+  if (typeof rawHost !== "string") {
+    return null;
+  }
+  const trimmed = rawHost.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  // Strip any bare userinfo prefix (`user:pass@host:port`).
+  let lastAt = -1;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed.charCodeAt(i);
+    if (ch === 47 || ch === 63 || ch === 35 || isAsciiWs(ch)) {
+      break;
+    }
+    if (ch === 64) {
+      lastAt = i;
+    }
+  }
+  const stripped = lastAt !== -1 ? trimmed.slice(lastAt + 1) : trimmed;
+  if (stripped.length === 0) {
+    return null;
+  }
+  const scrubbed = scrubLocalPaths(scrubInlineSecrets(stripped).text).text;
+  const capped = truncateUtf8Bytes(scrubbed, 255).text;
+  return capped.length > 0 ? capped : null;
+}
+
+export function redactUrl(rawUrl, options = {}) {
+  const maxFieldBytes = options.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES;
+  if (typeof rawUrl !== "string" || rawUrl.length === 0 || hasDisallowedUrlBytes(rawUrl)) {
+    return {
+      url: REDACTED_MALFORMED_URL,
+      route: "/[REDACTED]",
+      targetHost: null,
+      hadUserinfo: false,
+      hadQuery: false,
+      hadFragment: false,
+      malformed: true,
+      truncated: false,
+    };
+  }
+
+  const hashIdx = rawUrl.indexOf("#");
+  const hadFragment = hashIdx !== -1;
+  const beforeFrag = hadFragment ? hashIdx : rawUrl.length;
+
+  const queryIdx = rawUrl.indexOf("?");
+  const hadQuery = queryIdx !== -1 && queryIdx < beforeFrag;
+  const beforeQuery = hadQuery ? queryIdx : beforeFrag;
+
+  let hadUserinfo = false;
+  let outUrl = "";
+  let routeRaw = "/";
+  let targetHost = null;
+
+  if (rawUrl.charCodeAt(0) === 47) {
+    if (beforeQuery >= 2 && rawUrl.charCodeAt(1) === 47) {
+      const auth = parseAuthorityAndPath(rawUrl, 2, beforeQuery);
+      if (!auth.valid) {
+        return {
+          url: REDACTED_MALFORMED_URL,
+          route: "/[REDACTED]",
+          targetHost: null,
+          hadUserinfo: false,
+          hadQuery,
+          hadFragment,
+          malformed: true,
+          truncated: false,
+        };
+      }
+      hadUserinfo = auth.hadUserinfo;
+      targetHost = sanitizeHost(auth.hostPort);
+      outUrl = `//${auth.hostPort}${auth.path}`;
+      routeRaw = auth.path.length > 0 ? auth.path : "/";
+    } else {
+      const p = rawUrl.slice(0, beforeQuery);
+      outUrl = p;
+      routeRaw = p.length > 0 ? p : "/";
+    }
+  } else {
+    const schemeSep = rawUrl.indexOf("://");
+    if (schemeSep <= 0 || schemeSep >= beforeQuery || schemeSep > 32) {
+      return {
+        url: REDACTED_MALFORMED_URL,
+        route: "/[REDACTED]",
+        targetHost: null,
+        hadUserinfo: false,
+        hadQuery,
+        hadFragment,
+        malformed: true,
+        truncated: false,
+      };
+    }
+    const scheme = rawUrl.slice(0, schemeSep);
+    if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) {
+      return {
+        url: REDACTED_MALFORMED_URL,
+        route: "/[REDACTED]",
+        targetHost: null,
+        hadUserinfo: false,
+        hadQuery,
+        hadFragment,
+        malformed: true,
+        truncated: false,
+      };
+    }
+    const auth = parseAuthorityAndPath(rawUrl, schemeSep + 3, beforeQuery);
+    if (!auth.valid) {
+      return {
+        url: REDACTED_MALFORMED_URL,
+        route: "/[REDACTED]",
+        targetHost: null,
+        hadUserinfo: false,
+        hadQuery,
+        hadFragment,
+        malformed: true,
+        truncated: false,
+      };
+    }
+    hadUserinfo = auth.hadUserinfo;
+    targetHost = sanitizeHost(auth.hostPort);
+    outUrl = `${scheme.toLowerCase()}://${auth.hostPort}${auth.path}`;
+    routeRaw = auth.path.length > 0 ? auth.path : "/";
+  }
+
+  const scrubbedUrl = scrubLocalPaths(scrubInlineSecrets(outUrl).text).text;
+  const scrubbedRoute = scrubLocalPaths(scrubInlineSecrets(routeRaw).text).text;
+
+  const cappedUrl = truncateUtf8Bytes(scrubbedUrl, maxFieldBytes);
+  const routeLimit = Math.min(maxFieldBytes, 512);
+  const cappedRoute = truncateUtf8Bytes(scrubbedRoute.length > 0 ? scrubbedRoute : "/", routeLimit);
+
+  return {
+    url: cappedUrl.text,
+    route: cappedRoute.text.length > 0 ? cappedRoute.text : "/",
+    targetHost,
+    hadUserinfo,
+    hadQuery,
+    hadFragment,
+    malformed: false,
+    truncated: cappedUrl.truncated || cappedRoute.truncated,
+  };
+}
+
+function isSqlIdentChar(code) {
+  return isAsciiAlnum(code) || code === 95 || code === 36;
+}
+
+function isSqlStrPrefix(code) {
+  return (
+    code === 69 ||
+    code === 101 ||
+    code === 78 ||
+    code === 110 ||
+    code === 88 ||
+    code === 120 ||
+    code === 66 ||
+    code === 98
+  );
+}
+
+function findClosedSingleQuote(sql, quotePos, allowBackslash) {
+  const n = sql.length;
+  let i = quotePos + 1;
+  while (i < n) {
+    const ch = sql.charCodeAt(i);
+    if (allowBackslash && ch === 92 && i + 1 < n) {
+      i += 2;
+      continue;
+    }
+    if (ch === 39) {
+      if (i + 1 < n && sql.charCodeAt(i + 1) === 39) {
+        i += 2;
+        continue;
+      }
+      return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function scanDollarQuotedSqlLiteral(sql, start) {
+  const n = sql.length;
+  let p = start + 1;
+  if (p < n && isAsciiDigit(sql.charCodeAt(p))) {
+    return -1;
+  }
+  while (p < n && sql.charCodeAt(p) !== 36) {
+    const c = sql.charCodeAt(p);
+    if (!(isAsciiAlnum(c) || c === 95) || p - start > 32) {
+      return -1;
+    }
+    p += 1;
+  }
+  if (p >= n || sql.charCodeAt(p) !== 36) {
+    return -1;
+  }
+  const tag = sql.slice(start, p + 1);
+  const closeIdx = sql.indexOf(tag, p + 1);
+  return closeIdx === -1 ? n : closeIdx + tag.length;
+}
+
+function isValidPostSqlLiteralChar(code) {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 44 ||
+    code === 41 ||
+    code === 59 ||
+    code === 124 ||
+    code === 43 ||
+    code === 45 ||
+    code === 42 ||
+    code === 47 ||
+    code === 61 ||
+    code === 60 ||
+    code === 62 ||
+    code === 33 ||
+    code === 58 ||
+    code === 93
+  );
+}
+
+function ansiSqlQuotesBalancedFrom(sql, start) {
+  const n = sql.length;
+  let i = start;
+  while (i < n) {
+    const b = sql.charCodeAt(i);
+    if (b === 45 && i + 1 < n && sql.charCodeAt(i + 1) === 45) {
+      i += 2;
+      while (i < n && sql.charCodeAt(i) !== 10 && sql.charCodeAt(i) !== 13) {
+        i += 1;
+      }
+      continue;
+    }
+    if (b === 47 && i + 1 < n && sql.charCodeAt(i + 1) === 42) {
+      const end = sql.indexOf("*/", i + 2);
+      if (end === -1) {
+        return false;
+      }
+      i = end + 2;
+      continue;
+    }
+    if (b === 34 || b === 96) {
+      const q = b;
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        const cb = sql.charCodeAt(i);
+        i += 1;
+        if (cb === q) {
+          if (i < n && sql.charCodeAt(i) === q) {
+            i += 1;
+          } else {
+            closed = true;
+            break;
+          }
+        }
+      }
+      if (!closed) {
+        return false;
+      }
+      continue;
+    }
+    if ((b === 69 || b === 101) && i + 1 < n && sql.charCodeAt(i + 1) === 39) {
+      const prevOk = i === 0 || !isSqlIdentChar(sql.charCodeAt(i - 1));
+      if (prevOk) {
+        const closedAt = findClosedSingleQuote(sql, i + 1, true);
+        if (closedAt === -1) {
+          return false;
+        }
+        i = closedAt;
+        continue;
+      }
+    }
+    if (b === 39) {
+      const closedAt = findClosedSingleQuote(sql, i, false);
+      if (closedAt === -1) {
+        return false;
+      }
+      i = closedAt;
+      continue;
+    }
+    if (b === 36) {
+      const dqEnd = scanDollarQuotedSqlLiteral(sql, i);
+      if (dqEnd !== -1) {
+        i = dqEnd;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return true;
+}
+
+function scanStandardSqlLiteralFailClosed(sql, quotePos) {
+  const n = sql.length;
+  const endAnsi = findClosedSingleQuote(sql, quotePos, false);
+  if (endAnsi === -1 || endAnsi >= n) {
+    return n;
+  }
+  let p = endAnsi - 1;
+  let bsCount = 0;
+  while (p > quotePos + 1 && sql.charCodeAt(p - 1) === 92) {
+    bsCount += 1;
+    p -= 1;
+  }
+  if ((bsCount & 1) === 1) {
+    if (!isValidPostSqlLiteralChar(sql.charCodeAt(endAnsi)) || !ansiSqlQuotesBalancedFrom(sql, endAnsi)) {
+      return n;
+    }
+  }
+  return endAnsi;
+}
+
+function scanSqlNumber(sql, start) {
+  const n = sql.length;
+  let i = start;
+  if (
+    sql.charCodeAt(i) === 48 &&
+    i + 1 < n &&
+    (sql.charCodeAt(i + 1) === 120 || sql.charCodeAt(i + 1) === 88)
+  ) {
+    i += 2;
+    while (i < n && /[0-9a-fA-F]/.test(sql[i])) {
+      i += 1;
+    }
+    return i;
+  }
+  while (i < n && isAsciiDigit(sql.charCodeAt(i))) {
+    i += 1;
+  }
+  if (i < n && sql.charCodeAt(i) === 46 && i + 1 < n && isAsciiDigit(sql.charCodeAt(i + 1))) {
+    i += 1;
+    while (i < n && isAsciiDigit(sql.charCodeAt(i))) {
+      i += 1;
+    }
+  }
+  if (i < n && (sql.charCodeAt(i) === 101 || sql.charCodeAt(i) === 69)) {
+    let exp = i + 1;
+    if (exp < n && (sql.charCodeAt(exp) === 43 || sql.charCodeAt(exp) === 45)) {
+      exp += 1;
+    }
+    if (exp < n && isAsciiDigit(sql.charCodeAt(exp))) {
+      i = exp;
+      while (i < n && isAsciiDigit(sql.charCodeAt(i))) {
+        i += 1;
+      }
+    }
+  }
+  return i;
+}
+
+export function redactSqlLiteral(sql) {
+  const s = typeof sql === "string" ? sql : String(sql ?? "");
+  const n = s.length;
+  let out = "";
+  let redacted = false;
+  let i = 0;
+
+  while (i < n) {
+    const b = s.charCodeAt(i);
+
+    if (b === 45 && i + 1 < n && s.charCodeAt(i + 1) === 45) {
+      let lineEnd = i + 2;
+      while (lineEnd < n && s.charCodeAt(lineEnd) !== 10 && s.charCodeAt(lineEnd) !== 13) {
+        lineEnd += 1;
+      }
+      const cscrub = scrubInlineSecrets(s.slice(i, lineEnd));
+      out += cscrub.text;
+      if (cscrub.redacted) {
+        redacted = true;
+      }
+      i = lineEnd;
+      continue;
+    }
+
+    if (b === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) {
+      const close = s.indexOf("*/", i + 2);
+      const endPos = close === -1 ? n : close + 2;
+      const cscrub = scrubInlineSecrets(s.slice(i, endPos));
+      out += cscrub.text;
+      if (cscrub.redacted) {
+        redacted = true;
+      }
+      i = endPos;
+      continue;
+    }
+
+    if (b === 34 || b === 96) {
+      const q = b;
+      out += s[i];
+      i += 1;
+      while (i < n) {
+        const cb = s.charCodeAt(i);
+        out += s[i];
+        i += 1;
+        if (cb === q) {
+          if (i < n && s.charCodeAt(i) === q) {
+            out += s[i];
+            i += 1;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isSqlStrPrefix(b) && i + 1 < n && s.charCodeAt(i + 1) === 39) {
+      const prevOk = i === 0 || !isSqlIdentChar(s.charCodeAt(i - 1));
+      if (prevOk) {
+        const closedAt = findClosedSingleQuote(s, i + 1, b === 69 || b === 101);
+        out += "?";
+        redacted = true;
+        i = closedAt === -1 ? n : closedAt;
+        continue;
+      }
+    }
+
+    if (b === 39) {
+      const endLit = scanStandardSqlLiteralFailClosed(s, i);
+      out += "?";
+      redacted = true;
+      i = endLit;
+      continue;
+    }
+
+    if (b === 36) {
+      const dqEnd = scanDollarQuotedSqlLiteral(s, i);
+      if (dqEnd !== -1) {
+        out += "?";
+        redacted = true;
+        i = dqEnd;
+        continue;
+      }
+      out += "$";
+      i += 1;
+      while (i < n && isAsciiDigit(s.charCodeAt(i))) {
+        out += s[i];
+        i += 1;
+      }
+      continue;
+    }
+
+    if (isAsciiDigit(b)) {
+      const prevOk = i === 0 || !isSqlIdentChar(s.charCodeAt(i - 1));
+      if (prevOk) {
+        const endNum = scanSqlNumber(s, i);
+        out += "?";
+        redacted = true;
+        i = endNum;
+        continue;
+      }
+    }
+
+    out += s[i];
+    i += 1;
+  }
+
+  const scrubbed = scrubInlineSecrets(out);
+  return {
+    text: scrubbed.text,
+    redacted: redacted || scrubbed.redacted,
+  };
+}
+
+function isPgClauseBoundary(code) {
+  return (
+    code === 10 ||
+    code === 13 ||
+    code === 32 ||
+    code === 9 ||
+    code === 59 ||
+    code === 44 ||
+    code === 124 ||
+    code === 40
+  );
+}
+
+function stripPostgresDetailAndStatement(raw) {
+  const n = raw.length;
+  let out = "";
+  let strippedDetail = false;
+  let redactedStatement = false;
+  let i = 0;
+
+  while (i < n) {
+    const atBoundary = i === 0 || isPgClauseBoundary(raw.charCodeAt(i - 1));
+    if (atBoundary && matchesIcaseAt(raw, i, "detail:")) {
+      out += `DETAIL: ${REDACTED_MARKER}`;
+      strippedDetail = true;
+      let scan = i + 7;
+      while (scan < n && raw.charCodeAt(scan) !== 10 && raw.charCodeAt(scan) !== 13) {
+        scan += 1;
+      }
+      i = scan;
+      continue;
+    }
+
+    if (atBoundary && matchesIcaseAt(raw, i, "statement:")) {
+      out += "STATEMENT: ";
+      let scan = i + 10;
+      while (scan < n && isHorizWs(raw.charCodeAt(scan))) {
+        scan += 1;
+      }
+      let lineEnd = scan;
+      while (lineEnd < n && raw.charCodeAt(lineEnd) !== 10 && raw.charCodeAt(lineEnd) !== 13) {
+        lineEnd += 1;
+      }
+      const redStmt = redactSqlLiteral(raw.slice(scan, lineEnd));
+      out += redStmt.text;
+      if (redStmt.redacted) {
+        redactedStatement = true;
+      }
+      i = lineEnd;
+      continue;
+    }
+
+    out += raw[i];
+    i += 1;
+  }
+
+  return { text: out, strippedDetail, redactedStatement };
+}
+
+export function redactErrorText(raw, options = {}) {
+  const maxBytes = options.maxBytes ?? 512;
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
+  const pg = stripPostgresDetailAndStatement(s);
+  const inline = scrubInlineSecrets(pg.text);
+  const paths = scrubLocalPaths(inline.text);
+  const capped = truncateUtf8Bytes(paths.text, maxBytes);
+  return {
+    text: capped.text,
+    redacted: pg.strippedDetail || pg.redactedStatement || inline.redacted || paths.redacted,
+    truncated: capped.truncated,
+  };
+}
+
+function isSensitiveRedisNamespace(seg) {
+  const lower = seg.toLowerCase();
+  return isSensitiveKey(lower) || SENSITIVE_REDIS_NAMESPACES.has(lower);
+}
+
+function isSafeRedisNamespaceLabel(seg) {
+  if (seg.length === 0 || seg.length > 24) {
+    return false;
+  }
+  if ((seg[0] === "v" || seg[0] === "V") && seg.length >= 2 && seg.length <= 4) {
+    if (/^[0-9]+$/.test(seg.slice(1))) {
+      return true;
+    }
+  }
+  return /^[a-z][a-z_-]*$/.test(seg);
+}
+
+function isIpv4Segment(seg) {
+  if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(seg)) {
+    return false;
+  }
+  return seg.split(".").every((part) => Number(part) <= 255);
+}
+
+function normalizeRedisSegment(seg) {
+  if (seg === "<id>" || seg === "<uuid>" || seg === "<ip>" || seg === "<redacted>") {
+    return { text: seg, wasRedacted: false };
+  }
+  if (/^[0-9]+$/.test(seg)) {
+    return { text: "<id>", wasRedacted: true };
+  }
+  if (/^[0-9a-fA-F]{32}$/.test(seg) || /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(seg)) {
+    return { text: "<uuid>", wasRedacted: true };
+  }
+  if (isIpv4Segment(seg)) {
+    return { text: "<ip>", wasRedacted: true };
+  }
+  if (/^[^@]+@[^@]+\.[^@]+$/.test(seg) || /^[0-9a-fA-F]{12,}$/.test(seg)) {
+    return { text: "<redacted>", wasRedacted: true };
+  }
+  if (isSafeRedisNamespaceLabel(seg)) {
+    return { text: seg.toLowerCase(), wasRedacted: false };
+  }
+  return { text: "<redacted>", wasRedacted: true };
+}
+
+export function normalizeRedisKeyPattern(rawKey) {
+  if (typeof rawKey !== "string" || rawKey.length === 0) {
+    return { text: "<redacted>", redacted: true, truncated: false };
+  }
+  const parts = rawKey.split(":");
+  const out = [];
+  let redactFollowing = false;
+  let redacted = false;
+
+  for (const seg of parts) {
+    if (seg.length === 0) {
+      out.push("<redacted>");
+      redacted = true;
+      continue;
+    }
+    if (redactFollowing) {
+      out.push("<redacted>");
+      if (seg !== "<redacted>") {
+        redacted = true;
+      }
+      continue;
+    }
+    const norm = normalizeRedisSegment(seg);
+    out.push(norm.text);
+    if (norm.wasRedacted) {
+      redacted = true;
+    }
+    if (isSensitiveRedisNamespace(seg)) {
+      redactFollowing = true;
+    }
+  }
+
+  const capped = truncateUtf8Bytes(out.join(":"), 256);
+  return {
+    text: capped.text,
+    redacted,
+    truncated: capped.truncated,
+  };
+}

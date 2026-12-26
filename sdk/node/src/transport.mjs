@@ -1,0 +1,753 @@
+import http from "node:http";
+import https from "node:https";
+import { gzip as gzipCallback } from "node:zlib";
+import { promisify } from "node:util";
+import { CONTRACT_ID, MAX_CONTRACT_BATCH_EVENTS, SCHEMA_VERSION } from "./config.mjs";
+import { generateOpaqueId } from "./context.mjs";
+
+const gzipAsync = promisify(gzipCallback);
+
+const WALL_BASE_NS = BigInt(Date.now()) * 1_000_000n;
+const MONO_BASE_NS = process.hrtime.bigint();
+const BATCH_WRAPPER_OVERHEAD_BYTES = 256;
+
+const DEFINITE_NON_DELIVERY_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EAI_AGAIN",
+]);
+
+export function nowUnixNs() {
+  const delta = process.hrtime.bigint() - MONO_BASE_NS;
+  return WALL_BASE_NS + (delta >= 0n ? delta : 0n);
+}
+
+export function nowMonoNs() {
+  return process.hrtime.bigint();
+}
+
+export function parseRetryAfterMs(headerValue, maxRetryDelayMs) {
+  if (headerValue === undefined || headerValue === null) {
+    return null;
+  }
+  const raw = Array.isArray(headerValue) ? headerValue[0] : String(headerValue);
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (/^[0-9]+(?:\.[0-9]+)?$/.test(trimmed)) {
+    const ms = Math.ceil(Number(trimmed) * 1000);
+    if (!Number.isFinite(ms) || ms < 0) {
+      return 0;
+    }
+    return Math.min(ms, maxRetryDelayMs);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = Math.max(0, dateMs - Date.now());
+    return Math.min(delta, maxRetryDelayMs);
+  }
+  return null;
+}
+
+function sleepAbortable(ms, signal) {
+  if (ms <= 0 || signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({
+        ok: false,
+        retryable: false,
+        definiteNonDelivery: false,
+        aborted: true,
+        errorCode: "ABORTED",
+      });
+      return;
+    }
+
+    const transportLib = collector.protocol === "https:" ? https : http;
+    const headers = {
+      "content-type": "application/json",
+      "content-length": String(encoded.body.byteLength),
+      connection: "close",
+    };
+    if (encoded.gzipped) {
+      headers["content-encoding"] = "gzip";
+    }
+    if (producerToken) {
+      headers.authorization = `Bearer ${producerToken}`;
+    }
+
+    let settled = false;
+    let req;
+
+    const finish = (result) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+      finish({
+        ok: false,
+        retryable: false,
+        definiteNonDelivery: false,
+        aborted: true,
+        errorCode: "ABORTED",
+      });
+    };
+
+    try {
+      req = transportLib.request(
+        {
+          protocol: collector.protocol,
+          hostname: collector.hostname,
+          port: collector.port,
+          path: collector.path,
+          method: "POST",
+          headers,
+          agent: false,
+          timeout: Math.max(1, Math.floor(timeoutMs)),
+        },
+        (res) => {
+          const statusCode = res.statusCode ?? 0;
+          const retryAfterHeader = res.headers["retry-after"];
+          res.resume();
+          res.once("end", () => {
+            if (statusCode >= 200 && statusCode < 300) {
+              finish({ ok: true, statusCode });
+              return;
+            }
+            if (statusCode === 503 || statusCode === 429) {
+              finish({
+                ok: false,
+                retryable: true,
+                definiteNonDelivery: true,
+                statusCode,
+                retryAfterHeader,
+              });
+              return;
+            }
+            if (statusCode === 408 || statusCode === 500 || statusCode === 502 || statusCode === 504) {
+              finish({
+                ok: false,
+                retryable: true,
+                definiteNonDelivery: false,
+                statusCode,
+              });
+              return;
+            }
+            finish({
+              ok: false,
+              retryable: false,
+              rejected: statusCode >= 400 && statusCode < 500,
+              definiteNonDelivery: false,
+              statusCode,
+            });
+          });
+          res.once("error", (err) => {
+            finish({
+              ok: false,
+              retryable: true,
+              definiteNonDelivery: false,
+              errorCode: err?.code || "RES_ERROR",
+            });
+          });
+        },
+      );
+
+      req.once("timeout", () => {
+        if (!req.destroyed) {
+          req.destroy();
+        }
+        finish({
+          ok: false,
+          retryable: true,
+          definiteNonDelivery: false,
+          errorCode: "ETIMEDOUT",
+        });
+      });
+
+      req.once("error", (err) => {
+        const code = err?.code || "NET_ERROR";
+        finish({
+          ok: false,
+          retryable: true,
+          definiteNonDelivery: DEFINITE_NON_DELIVERY_CODES.has(code),
+          errorCode: code,
+        });
+      });
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      req.end(encoded.body);
+    } catch (err) {
+      finish({
+        ok: false,
+        retryable: false,
+        definiteNonDelivery: true,
+        errorCode: err?.code || "REQ_INIT_ERROR",
+      });
+    }
+  });
+}
+
+export function createTransport({ config, producerId }) {
+  const mode = config.mode;
+
+  // Off mode: zero-allocation fast path, zero timers, zero sockets, zero active handles.
+  if (mode === "off") {
+    return {
+      mode,
+      producerId,
+      offer() {
+        return { accepted: false, mode: "off" };
+      },
+      async flush() {
+        return { ok: true, timedOut: false, remainingQueueLength: 0 };
+      },
+      async shutdown() {
+        return { ok: true, timedOut: false, droppedShutdown: 0 };
+      },
+      stats() {
+        return {
+          mode,
+          producerId,
+          nextProducerSeq: "1",
+          offered: 0,
+          enqueued: 0,
+          eventsSent: 0,
+          eventsDiscardedNullSink: 0,
+          batchesBuilt: 0,
+          batchesSent: 0,
+          batchesDiscardedNullSink: 0,
+          batchesRetried: 0,
+          batchesRejected: 0,
+          batchesFailed: 0,
+          droppedQueueFull: 0,
+          droppedQueueBytes: 0,
+          droppedOversized: 0,
+          droppedTransport: 0,
+          droppedShutdown: 0,
+          pendingDrops: "0",
+          queueLength: 0,
+          queueBytes: 0,
+          transportErrors: 0,
+          serializedBytes: 0,
+          compressedBytes: 0,
+        };
+      },
+    };
+  }
+
+  let nextProducerSeq = 1n;
+  let pendingDrops = 0n;
+  const queue = [];
+  let queueBytes = 0;
+
+  let flushTimer = null;
+  let drainPromise = null;
+  let activeDeadlineMs = null;
+  let shutdownDeadlineExceeded = false;
+  let closed = false;
+  let shutdownPromise = null;
+  const abortController = new AbortController();
+
+  const counters = {
+    offered: 0,
+    enqueued: 0,
+    eventsSent: 0,
+    eventsDiscardedNullSink: 0,
+    batchesBuilt: 0,
+    batchesSent: 0,
+    batchesDiscardedNullSink: 0,
+    batchesRetried: 0,
+    batchesRejected: 0,
+    batchesFailed: 0,
+    droppedQueueFull: 0,
+    droppedQueueBytes: 0,
+    droppedOversized: 0,
+    droppedTransport: 0,
+    droppedShutdown: 0,
+    transportErrors: 0,
+    serializedBytes: 0,
+    compressedBytes: 0,
+  };
+
+  function clearFlushTimer() {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  }
+
+  function scheduleFlushTimer() {
+    if (closed || flushTimer !== null || config.flushIntervalMs <= 0 || queue.length === 0) {
+      return;
+    }
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (queue.length > 0) {
+        void kickDrain(null);
+      }
+    }, config.flushIntervalMs);
+    flushTimer.unref();
+  }
+
+  function offer(envelope) {
+    if (closed) {
+      counters.droppedShutdown += 1;
+      return { accepted: false, droppedReason: "shutdown" };
+    }
+
+    // Assign monotonic producer_seq STRICTLY BEFORE queue admission / drop checks.
+    const assignedSeq = nextProducerSeq;
+    nextProducerSeq += 1n;
+    envelope.producer_id = producerId;
+    envelope.producer_seq = assignedSeq.toString();
+    counters.offered += 1;
+
+    let byteLength;
+    try {
+      byteLength = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+    } catch {
+      pendingDrops += 1n;
+      counters.droppedOversized += 1;
+      return {
+        accepted: false,
+        producerSeq: envelope.producer_seq,
+        droppedReason: "serialization_error",
+      };
+    }
+
+    if (
+      byteLength + BATCH_WRAPPER_OVERHEAD_BYTES > config.maxBatchBytes ||
+      byteLength > config.maxQueueBytes
+    ) {
+      pendingDrops += 1n;
+      counters.droppedOversized += 1;
+      return {
+        accepted: false,
+        producerSeq: envelope.producer_seq,
+        droppedReason: "oversized",
+      };
+    }
+
+    if (config.dropPolicy === "drop_oldest") {
+      while (
+        queue.length >= config.maxQueueEvents ||
+        (queue.length > 0 && queueBytes + byteLength > config.maxQueueBytes)
+      ) {
+        const wasCountFull = queue.length >= config.maxQueueEvents;
+        const evicted = queue.shift();
+        queueBytes -= evicted.byteLength;
+        const lost = evicted.droppedBefore + 1n;
+        if (queue.length > 0) {
+          queue[0].droppedBefore += lost;
+        } else {
+          pendingDrops += lost;
+        }
+        if (wasCountFull) {
+          counters.droppedQueueFull += 1;
+        } else {
+          counters.droppedQueueBytes += 1;
+        }
+      }
+      queue.push({ envelope, byteLength, droppedBefore: pendingDrops });
+      pendingDrops = 0n;
+      queueBytes += byteLength;
+      counters.enqueued += 1;
+    } else {
+      if (queue.length >= config.maxQueueEvents) {
+        pendingDrops += 1n;
+        counters.droppedQueueFull += 1;
+        return {
+          accepted: false,
+          producerSeq: envelope.producer_seq,
+          droppedReason: "queue_full",
+        };
+      }
+      if (queueBytes + byteLength > config.maxQueueBytes) {
+        pendingDrops += 1n;
+        counters.droppedQueueBytes += 1;
+        return {
+          accepted: false,
+          producerSeq: envelope.producer_seq,
+          droppedReason: "queue_bytes",
+        };
+      }
+      queue.push({ envelope, byteLength, droppedBefore: pendingDrops });
+      pendingDrops = 0n;
+      queueBytes += byteLength;
+      counters.enqueued += 1;
+    }
+
+    if (queue.length >= config.maxBatchEvents || queueBytes >= config.maxBatchBytes) {
+      clearFlushTimer();
+      queueMicrotask(() => {
+        void kickDrain(null);
+      });
+    } else {
+      scheduleFlushTimer();
+    }
+
+    return { accepted: true, producerSeq: envelope.producer_seq };
+  }
+
+  function popNextBatch() {
+    if (queue.length === 0) {
+      return null;
+    }
+    const items = [];
+    let batchBytes = BATCH_WRAPPER_OVERHEAD_BYTES;
+    const maxItems = Math.min(config.maxBatchEvents, MAX_CONTRACT_BATCH_EVENTS);
+
+    while (queue.length > 0 && items.length < maxItems) {
+      const next = queue[0];
+      // Keep dropped_before_batch exact for events[0] by ending the batch before any later drop gap.
+      if (items.length > 0 && next.droppedBefore > 0n) {
+        break;
+      }
+      const addedBytes = next.byteLength + (items.length > 0 ? 1 : 0);
+      if (items.length > 0 && batchBytes + addedBytes > config.maxBatchBytes) {
+        break;
+      }
+      queue.shift();
+      queueBytes -= next.byteLength;
+      batchBytes += addedBytes;
+      items.push(next);
+    }
+
+    if (items.length === 0) {
+      return null;
+    }
+
+    const droppedBeforeBatch = items[0].droppedBefore;
+    const batch = {
+      contract_id: CONTRACT_ID,
+      schema_version: SCHEMA_VERSION,
+      batch_id: generateOpaqueId("batch", 12),
+      producer_id: producerId,
+      sent_unix_ns: nowUnixNs().toString(),
+      dropped_before_batch: droppedBeforeBatch.toString(),
+      events: items.map((item) => item.envelope),
+    };
+
+    return { batch, droppedBeforeBatch };
+  }
+
+  async function encodeBatch(batch) {
+    const raw = Buffer.from(JSON.stringify(batch), "utf8");
+    counters.serializedBytes += raw.byteLength;
+
+    if (
+      config.gzip === "always" ||
+      (config.gzip === true && raw.byteLength >= config.gzipThresholdBytes)
+    ) {
+      try {
+        const compressed = await gzipAsync(raw);
+        if (config.gzip === "always" || compressed.byteLength < raw.byteLength) {
+          counters.compressedBytes += compressed.byteLength;
+          return { body: compressed, gzipped: true };
+        }
+      } catch {
+        // Fail open to uncompressed JSON.
+      }
+    }
+
+    return { body: raw, gzipped: false };
+  }
+
+  function restoreUndeliveredDrops(droppedBeforeBatch, eventCount) {
+    const lost = droppedBeforeBatch + BigInt(eventCount);
+    if (lost <= 0n) {
+      return;
+    }
+    if (queue.length > 0) {
+      queue[0].droppedBefore += lost;
+    } else {
+      pendingDrops += lost;
+    }
+  }
+
+  async function deliverBatch(popped) {
+    const { batch, droppedBeforeBatch } = popped;
+    counters.batchesBuilt += 1;
+
+    // Serialize and optionally compress ONCE so retries carry byte-for-byte identical batch identity.
+    const encoded = await encodeBatch(batch);
+
+    if (mode === "null_sink") {
+      counters.batchesDiscardedNullSink += 1;
+      counters.eventsDiscardedNullSink += batch.events.length;
+      return;
+    }
+
+    const producerToken = config.getProducerToken();
+    let lastOutcome = null;
+
+    for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
+      if (abortController.signal.aborted) {
+        shutdownDeadlineExceeded = true;
+        lastOutcome = { ok: false, aborted: true, definiteNonDelivery: false };
+        break;
+      }
+
+      let timeoutMs = config.requestTimeoutMs;
+      if (activeDeadlineMs !== null) {
+        const remaining = activeDeadlineMs - Date.now();
+        if (remaining <= 0) {
+          shutdownDeadlineExceeded = true;
+          lastOutcome = { ok: false, aborted: true, definiteNonDelivery: false };
+          break;
+        }
+        timeoutMs = Math.min(timeoutMs, remaining);
+      }
+
+      const outcome = await httpPostBatch(
+        config.collector,
+        encoded,
+        producerToken,
+        timeoutMs,
+        abortController.signal,
+      );
+      lastOutcome = outcome;
+
+      if (outcome.ok) {
+        counters.batchesSent += 1;
+        counters.eventsSent += batch.events.length;
+        return;
+      }
+
+      counters.transportErrors += 1;
+
+      if (outcome.aborted) {
+        shutdownDeadlineExceeded = true;
+      }
+
+      if (outcome.rejected) {
+        counters.batchesRejected += 1;
+        counters.droppedTransport += batch.events.length;
+        return;
+      }
+
+      if (!outcome.retryable || attempt >= config.maxRetries || abortController.signal.aborted) {
+        if (activeDeadlineMs !== null && Date.now() >= activeDeadlineMs) {
+          shutdownDeadlineExceeded = true;
+        }
+        break;
+      }
+
+      let delayMs;
+      if (outcome.statusCode === 503 || outcome.statusCode === 429) {
+        const parsedRetryAfter = parseRetryAfterMs(
+          outcome.retryAfterHeader,
+          config.maxRetryDelayMs,
+        );
+        delayMs =
+          parsedRetryAfter !== null
+            ? parsedRetryAfter
+            : Math.min(config.retryBaseDelayMs * 2 ** attempt, config.maxRetryDelayMs);
+      } else {
+        delayMs = Math.min(config.retryBaseDelayMs * 2 ** attempt, config.maxRetryDelayMs);
+      }
+
+      if (activeDeadlineMs !== null) {
+        const remaining = activeDeadlineMs - Date.now();
+        if (remaining <= 0) {
+          shutdownDeadlineExceeded = true;
+          break;
+        }
+        delayMs = Math.min(delayMs, remaining);
+      }
+
+      counters.batchesRetried += 1;
+      await sleepAbortable(delayMs, abortController.signal);
+    }
+
+    counters.batchesFailed += 1;
+    counters.droppedTransport += batch.events.length;
+    if (lastOutcome?.definiteNonDelivery) {
+      restoreUndeliveredDrops(droppedBeforeBatch, batch.events.length);
+    }
+  }
+
+  function kickDrain(deadlineMs) {
+    if (deadlineMs !== null) {
+      activeDeadlineMs =
+        activeDeadlineMs === null ? deadlineMs : Math.min(activeDeadlineMs, deadlineMs);
+    }
+    if (drainPromise !== null) {
+      return drainPromise;
+    }
+
+    drainPromise = (async () => {
+      try {
+        while (queue.length > 0) {
+          if (abortController.signal.aborted) {
+            shutdownDeadlineExceeded = true;
+            break;
+          }
+          if (activeDeadlineMs !== null && Date.now() >= activeDeadlineMs) {
+            shutdownDeadlineExceeded = true;
+            break;
+          }
+          const popped = popNextBatch();
+          if (!popped) {
+            break;
+          }
+          await deliverBatch(popped);
+        }
+      } catch {
+        counters.transportErrors += 1;
+      } finally {
+        drainPromise = null;
+        if (!closed) {
+          activeDeadlineMs = null;
+          if (queue.length > 0) {
+            scheduleFlushTimer();
+          }
+        }
+      }
+    })();
+
+    return drainPromise;
+  }
+
+  async function flush(timeoutMs = config.shutdownTimeoutMs) {
+    clearFlushTimer();
+    const waitMs = Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : config.shutdownTimeoutMs);
+    if (queue.length === 0 && drainPromise === null) {
+      return { ok: true, timedOut: false, remainingQueueLength: 0 };
+    }
+
+    const work = kickDrain(null);
+    let timedOut = false;
+    let timer = null;
+
+    try {
+      await Promise.race([
+        work,
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, waitMs);
+        }),
+      ]);
+    } catch {
+      // Fail-open: flush never throws.
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+
+    return {
+      ok: !timedOut && queue.length === 0,
+      timedOut,
+      remainingQueueLength: queue.length,
+    };
+  }
+
+  function shutdown(timeoutMs = config.shutdownTimeoutMs) {
+    if (shutdownPromise !== null) {
+      return shutdownPromise;
+    }
+    closed = true;
+    clearFlushTimer();
+
+    const waitMs = Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : config.shutdownTimeoutMs);
+    const deadlineMs = Date.now() + waitMs;
+
+    shutdownPromise = (async () => {
+      let timedOut = false;
+      let timer = null;
+
+      try {
+        const work = queue.length > 0 || drainPromise !== null ? kickDrain(deadlineMs) : Promise.resolve();
+        await Promise.race([
+          work,
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              abortController.abort();
+              resolve();
+            }, waitMs);
+          }),
+        ]);
+      } catch {
+        // Fail-open: shutdown never throws.
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+      }
+
+      if (queue.length > 0) {
+        counters.droppedShutdown += queue.length;
+        pendingDrops += BigInt(queue.length);
+        queue.length = 0;
+        queueBytes = 0;
+      }
+
+      const finalTimedOut = timedOut || shutdownDeadlineExceeded;
+      return {
+        ok: !finalTimedOut,
+        timedOut: finalTimedOut,
+        droppedShutdown: counters.droppedShutdown,
+      };
+    })();
+
+    return shutdownPromise;
+  }
+
+  function stats() {
+    return {
+      mode,
+      producerId,
+      nextProducerSeq: nextProducerSeq.toString(),
+      ...counters,
+      pendingDrops: pendingDrops.toString(),
+      queueLength: queue.length,
+      queueBytes,
+    };
+  }
+
+  return {
+    mode,
+    producerId,
+    offer,
+    flush,
+    shutdown,
+    stats,
+  };
+}
