@@ -26,7 +26,7 @@ Compatibility rules from `1.0.0-rc1` onward:
 - `trace_id` and `replay_of_trace_id`: exactly 32 lowercase hexadecimal ASCII characters matching `^[0-9a-f]{32}$`. The all-zero value `00000000000000000000000000000000` is invalid.
 - `span_id` and `parent_span_id`: exactly 16 lowercase hexadecimal ASCII characters matching `^[0-9a-f]{16}$`. The all-zero value `0000000000000000` is invalid.
 - `trace_flags`: optional 2-character lowercase hexadecimal string matching `^[0-9a-f]{2}$`.
-- `tracestate`: optional W3C `tracestate` string, 1 to 512 bytes.
+- `tracestate`: optional printable ASCII W3C `tracestate` string, 1 to 512 bytes (`^[ -~]{1,512}$`, bytes `0x20` through `0x7E`).
 
 ### Opaque DevTools and sibling identifiers
 
