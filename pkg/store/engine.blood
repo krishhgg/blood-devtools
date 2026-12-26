@@ -1212,15 +1212,18 @@ priv fn process_one_batch_in_tx(
     }
 
     // 3b. Record `dropped_before_batch` durably and idempotently independent of
-    //     the bounded `accepted_batches` metadata cache.
-    //     - For sequenced batches, credit drops ONLY when at least one newly
-    //       accepted sequence has not yet been durably marked in
-    //       `producer_windows.drop_credited_ranges`, then coalesce all newly
-    //       accepted sequences of this batch into `drop_credited_ranges`.
-    //     - For generic-only (unsequenced) batches, credit drops ONLY when at
-    //       least one new record was accepted (`accepted_count > 0`).
-    //     Retrying a pruned batch (whether live duplicates or evicted) therefore
-    //     NEVER double-counts `sdk_reported_drops`.
+    //     the bounded `accepted_batches` metadata cache without any lossy
+    //     drop-credit watermark:
+    //     - Every live retry is caught by Step 1 (`DuplicateIdempotent`/`DuplicateConflict`),
+    //       and every evicted, user-deleted, or watermark-compacted retry is caught by
+    //       Step 3 (`RejectedEvicted`).
+    //     - Therefore, a sequenced batch has `new_seqs.len() > 0` IF AND ONLY IF at
+    //       least one sequence arrived for the very first time, preserving genuine
+    //       SDK drop credits on arbitrarily delayed first deliveries while guaranteeing
+    //       zero double-counting across `accepted_batches` pruning, eviction, scoped
+    //       deletion, and restarts.
+    //     - For generic-only (unsequenced) batches, credit drops ONLY when at least
+    //       one new record was accepted (`accepted_count > 0`).
     if req.dropped_before_batch is .Some(drops) {
         if drops > 0u64 {
             let credit_drops = false
@@ -1228,22 +1231,10 @@ priv fn process_one_batch_in_tx(
                 if req.producer_id is .Some(b_pid) {
                     if accepted_seqs_by_producer.get_cloned_str(b_pid) is .Some(new_seqs) {
                         if new_seqs.len() > 0u64 {
+                            credit_drops = true
                             let prow = ensure_touched_producer_row(mut tx, b_pid, mut touched_producers)?
-                            let any_uncredited = for s in new_seqs {
-                                if !is_drop_credited(prow, s) {
-                                    break true
-                                }
-                            } else {
-                                false
-                            }
-                            if any_uncredited {
-                                credit_drops = true
-                                for s in new_seqs {
-                                    mark_drop_credited(mut prow, s)
-                                }
-                                prow.reported_drops = bdev.linkage.saturating_add_u64(prow.reported_drops, drops)
-                                touched_producers.insert(b_pid.clone(), move prow)
-                            }
+                            prow.reported_drops = bdev.linkage.saturating_add_u64(prow.reported_drops, drops)
+                            touched_producers.insert(b_pid.clone(), move prow)
                         }
                     }
                 } else {
@@ -1251,22 +1242,10 @@ priv fn process_one_batch_in_tx(
                     for spid in spids {
                         if accepted_seqs_by_producer.get_cloned_str(spid) is .Some(new_seqs) {
                             if new_seqs.len() > 0u64 {
+                                credit_drops = true
                                 let prow = ensure_touched_producer_row(mut tx, spid, mut touched_producers)?
-                                let any_uncredited = for s in new_seqs {
-                                    if !is_drop_credited(prow, s) {
-                                        break true
-                                    }
-                                } else {
-                                    false
-                                }
-                                if any_uncredited {
-                                    credit_drops = true
-                                    for s in new_seqs {
-                                        mark_drop_credited(mut prow, s)
-                                    }
-                                    prow.reported_drops = bdev.linkage.saturating_add_u64(prow.reported_drops, drops)
-                                    touched_producers.insert(spid.clone(), move prow)
-                                }
+                                prow.reported_drops = bdev.linkage.saturating_add_u64(prow.reported_drops, drops)
+                                touched_producers.insert(spid.clone(), move prow)
                             }
                         }
                     }
@@ -1595,10 +1574,12 @@ priv fn ingest_one_record_in_tx(
         },
     }
 
-    // 3. Guard against silent resurrection of evicted producer sequences, spans,
-    //    units, runs, and traces. Producer sequences are checked in O(log R) against
-    //    durable coalesced `evicted_ranges` so refusal survives tombstone TTL expiry,
-    //    scoped deletion of evicted runs, and store restarts at any history size.
+    // 3. Guard against silent resurrection of evicted, user-deleted, or
+    //    watermark-compacted producer sequences, plus evicted spans, units,
+    //    runs, and traces. Producer sequences are checked in O(log R) against
+    //    durable coalesced `evicted_ranges`, `deleted_ranges`, and
+    //    `terminal_watermark_seq` so refusal survives tombstone TTL expiry,
+    //    scoped deletion, watermark compaction, and store restarts at any scale.
     if rec is .ContractEvent(ev) {
         let foreign_unseq = ev.evidence_source == .ExternalOtlp && ev.producer_seq == 0u64
         if !foreign_unseq {
@@ -1606,14 +1587,14 @@ priv fn ingest_one_record_in_tx(
                 || producer_window_exists_in_tx(mut tx, ev.producer_id)?
             if has_pw {
                 let prow = ensure_touched_producer_row(mut tx, ev.producer_id, mut touched_producers)?
-                let is_evicted_seq = is_terminal_evicted_or_compacted_seq(prow, ev.producer_seq)
+                let refusal_opt = terminal_seq_refusal_reason(prow, ev.producer_seq)
                 touched_producers.insert(ev.producer_id.clone(), move prow)
-                if is_evicted_seq {
+                if refusal_opt is .Some(refusal_reason) {
                     store.refused_resurrections_extra = bdev.linkage.saturating_add_u64(store.refused_resurrections_extra, 1u64)
                     store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
                     return .RejectedEvicted {
                         target_id: bdev.store_api.seq_target_id(ev.producer_id, ev.producer_seq),
-                        reason: "evicted or compacted producer sequence",
+                        reason: refusal_reason,
                     }
                 }
             }
@@ -1755,7 +1736,6 @@ priv fn ingest_one_record_in_tx(
     touched_units.insert(unit_id.clone(), true)
     for sr in seq_refs {
         let prow = ensure_touched_producer_row(mut tx, sr.producer_id, mut touched_producers)?
-        let _ = seq_ranges_remove_one(mut prow.deleted_ranges, sr.producer_seq)
         let _ = seq_ranges_insert_one(mut prow.stored_ranges, sr.producer_seq)
         touched_producers.insert(sr.producer_id.clone(), move prow)
     }

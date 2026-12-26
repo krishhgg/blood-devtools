@@ -2407,7 +2407,8 @@ test "delete_scope scrubs cross-batch idempotent duplicate references and raw ca
         }
 
         // Retrying duplicate-only Batch B and Batch B_ev MUST NOT falsely return
-        // `BatchDurabilityStatus.DuplicateIdempotent` referencing deleted records.
+        // `BatchDurabilityStatus.DuplicateIdempotent` referencing deleted records,
+        // and sequenced deleted `ContractEvent` Batch B_ev MUST refuse resurrection.
         let wb_retry = write_batch(mut store, batch_span_b)?
         assert wb_retry.status == .Committed
         assert wb_retry.accepted_count == 1u64
@@ -2415,8 +2416,11 @@ test "delete_scope scrubs cross-batch idempotent duplicate references and raw ca
 
         let wb_ev_retry = write_batch(mut store, batch_ev_b)?
         assert wb_ev_retry.status == .Committed
-        assert wb_ev_retry.accepted_count == 1u64
+        assert wb_ev_retry.accepted_count == 0u64
         assert wb_ev_retry.duplicate_count == 0u64
+        assert wb_ev_retry.rejected_count == 1u64
+        assert wb_ev_retry.member_outcomes.len() == 1u64
+        assert wb_ev_retry.member_outcomes[0] is .RejectedEvicted { .. }
     }
 }
 
@@ -5232,14 +5236,14 @@ test "producer drop ledger stays O(1) without growing producer_windows across fr
 
             // Inspect SQLite directly: `producer_windows` must have ONLY the real
             // producer row (0 rows for the 20 fake producers), `accepted_batches_json == "[]"`,
-            // and `drop_credited_ranges_json` coalesced into a single range `[["1","21"]]`.
+            // `reported_drops == 45`, and `stored_seqs_json` coalesced into `[["1","21"]]`.
             let snap = store.open_snapshot_reader()?
             defer bsqlite.Database.close(move snap)
             let cnt_rs = try { snap.query("SELECT COUNT(*) FROM producer_windows")? } catch { e => fail Error.Sqlite(e) }
             assert row_i64(cnt_rs, 0u64, 0u64, "count")? == 1i64
             let ab_rs = try {
                 snap.query_params(
-                    "SELECT accepted_batches_json, reported_drops, drop_credited_ranges_json FROM producer_windows WHERE producer_id = ?",
+                    "SELECT accepted_batches_json, reported_drops, stored_seqs_json FROM producer_windows WHERE producer_id = ?",
                     [sql_text("prod_dl_real")],
                 )?
             } catch {
@@ -5247,7 +5251,7 @@ test "producer drop ledger stays O(1) without growing producer_windows across fr
             }
             assert row_str(ab_rs, 0u64, 0u64, "accepted_batches_json")? == "[]"
             assert row_u64_ord(ab_rs, 0u64, 1u64, "reported_drops")? == 45u64
-            assert row_str(ab_rs, 0u64, 2u64, "drop_credited_ranges_json")? == "[[\"1\",\"21\"]]"
+            assert row_str(ab_rs, 0u64, 2u64, "stored_seqs_json")? == "[[\"1\",\"21\"]]"
         }
 
         // Reopen: exact drop total persists, and retrying the retained batch does
@@ -7922,10 +7926,11 @@ test "watermark compaction eliminates phantom gaps and silent resurrection acros
 }
 
 // ============================================================================
-// 50. Monotonic drop-credit watermark compaction beyond 4,096 disjoint batches
+// 50. O(1) drop-credit idempotence beyond 4,096 disjoint batches across pruning,
+//     copy-compaction, and reopen
 // ============================================================================
 
-test "drop_credited_watermark_seq prevents drop double-counting beyond 4,096 disjoint batches across compaction and reopen" {
+test "drop accounting prevents double-counting beyond 4,096 disjoint batches across pruning, compaction, and reopen" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
         let dir = new_test_temp_dir("wm_drops")?
         defer cleanup_test_temp_dir(dir)
@@ -7952,8 +7957,8 @@ test "drop_credited_watermark_seq prevents drop double-counting beyond 4,096 dis
         }
 
         // Deliver 4,250 disjoint batches (`seq = 2, 4, 6, ..., 8500`), each with
-        // `dropped_before_batch = 1`, exceeding `DEFAULT_MAX_HISTORY_SEQS_PER_PRODUCER` (4,096)
-        // AND `DEFAULT_MAX_ACCEPTED_BATCHES` (4,096).
+        // `dropped_before_batch = 1`, exceeding 4,096 disjoint sequences and pruning
+        // `b_dc_0` from `accepted_batches` (`max_accepted_batches = 64`).
         let total_batches: u64 = 4_250u64
         {
             let store = SqliteStore.open(OpenOptions {
@@ -7997,27 +8002,21 @@ test "drop_credited_watermark_seq prevents drop double-counting beyond 4,096 dis
 
             assert store.loss_ledger().sdk_reported_drops == total_batches
 
-            // Verify `drop_credited_ranges` compacted to `<= 4,096` and `drop_credited_watermark_seq > 0`,
-            // AND `b_dc_0` was evicted from `accepted_batches`.
+            // Verify `b_dc_0` was evicted from `accepted_batches` while `producer_windows`
+            // keeps `accepted_batches_json == "[]"` and exact `reported_drops`.
             {
                 let snap = store.open_snapshot_reader()?
                 defer bsqlite.Database.close(move snap)
                 let rs = try {
                     snap.query_params(
-                        "SELECT drop_credited_ranges_json, drop_credited_watermark_seq FROM producer_windows WHERE producer_id = ?",
+                        "SELECT accepted_batches_json, reported_drops FROM producer_windows WHERE producer_id = ?",
                         [sql_text("prod_dc")],
                     )?
                 } catch {
                     e => fail Error.Sqlite(e)
                 }
-                let dc_r = decode_seq_ranges_json(
-                    row_str(rs, 0u64, 0u64, "drop_credited_ranges_json")?,
-                    "drop_credited_ranges_json",
-                    MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
-                )?
-                let dc_w = row_u64_ord(rs, 0u64, 1u64, "drop_credited_watermark_seq")?
-                assert dc_r.len() <= DEFAULT_MAX_HISTORY_SEQS_PER_PRODUCER
-                assert dc_w >= 4_000u64
+                assert row_str(rs, 0u64, 0u64, "accepted_batches_json")? == "[]"
+                assert row_u64_ord(rs, 0u64, 1u64, "reported_drops")? == total_batches
 
                 let ab = try {
                     snap.query_params(
@@ -8037,7 +8036,7 @@ test "drop_credited_watermark_seq prevents drop double-counting beyond 4,096 dis
             assert store.loss_ledger().sdk_reported_drops == total_batches
 
             // Exercise copy-compaction via an unrelated dummy run so `copy_all_live_tables`
-            // is proven to preserve `drop_credited_watermark_seq`.
+            // preserves all `producer_windows` columns cleanly.
             let _ = write_batch(
                 mut store,
                 bdev.store_api.BatchWriteRequest {
@@ -8359,6 +8358,405 @@ test "sealed_gap_count preserves genuine missing sequences across watermark comp
             )?
             assert w201.accepted_count == 1u64
             assert store3.loss_ledger().sequence_gaps == 2u64
+        }
+    }
+}
+
+// ============================================================================
+// 52. Delayed first delivery preserves exact SDK drop credits regardless of
+//     batch arrival order across 4,098 single-event batches and reopen
+// ============================================================================
+
+test "delayed first delivery credits exact 14,097 SDK drops across 4,098 batches in any order and refuses retry double-counting" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("delayed_drops")?
+        defer cleanup_test_temp_dir(dir)
+        let cfg = new_runtime_store_config()?
+
+        // Construct 4,098 single-event batches for one producer:
+        // - Batch 1 (`seq = 2`, 1 missing before it): `dropped_before_batch = 1`
+        // - Batch 2 (`seq = 10_003`, 10,000 missing before it): `dropped_before_batch = 10_000`
+        // - Batches 3..4098 (4,096 batches, `seq = 10_005 + k*2`, 1 missing each): `dropped_before_batch = 1`
+        // Exact totals: `sequence_gaps = 1 + 10_000 + 4_096 = 14_097`, `sdk_reported_drops = 14_097`.
+        let batch_1 = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_ord_1"),
+            producer_id: .Some("prod_ord"),
+            sent_unix_ns: 10_001u64,
+            received_unix_ns: 10_002u64,
+            dropped_before_batch: .Some(1u64),
+            records: [.ContractEvent(make_contract_http_event(
+                "evt_ord_2",
+                "prod_ord",
+                2u64,
+                10_001u64,
+                .Some("run_ord"),
+                .Some(TEST_TRACE_A),
+                .Some(make_span_hex_for_index(2u64)),
+                .None,
+                "/ord/2",
+            ))],
+        }
+        let batch_2 = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_ord_2"),
+            producer_id: .Some("prod_ord"),
+            sent_unix_ns: 10_010u64,
+            received_unix_ns: 10_011u64,
+            dropped_before_batch: .Some(10_000u64),
+            records: [.ContractEvent(make_contract_http_event(
+                "evt_ord_10003",
+                "prod_ord",
+                10_003u64,
+                10_010u64,
+                .Some("run_ord"),
+                .Some(TEST_TRACE_A),
+                .Some(make_span_hex_for_index(10_003u64)),
+                .None,
+                "/ord/10003",
+            ))],
+        }
+        let tail_groups: Vec<Vec<bdev.store_api.BatchWriteRequest>> = []
+        let group_sz: u64 = 256u64
+        let num_groups: u64 = 4_096u64 / group_sz
+        for g in 0..num_groups {
+            let grp: Vec<bdev.store_api.BatchWriteRequest> = []
+            for k in 0..group_sz {
+                let idx = g * group_sz + k
+                let seq = 10_005u64 + idx * 2u64
+                let bnum = idx + 3u64
+                grp.push(bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_ord_$bnum"),
+                    producer_id: .Some("prod_ord"),
+                    sent_unix_ns: 20_000u64 + idx,
+                    received_unix_ns: 20_001u64 + idx,
+                    dropped_before_batch: .Some(1u64),
+                    records: [.ContractEvent(make_contract_http_event(
+                        "evt_ord_$seq",
+                        "prod_ord",
+                        seq,
+                        20_000u64 + idx,
+                        .Some("run_ord"),
+                        .Some(TEST_TRACE_A),
+                        .Some(make_span_hex_for_index(seq)),
+                        .None,
+                        "/ord/$seq",
+                    ))],
+                })
+            }
+            tail_groups.push(move grp)
+        }
+
+        // Order A: In-order delivery (Batch 1, Batch 2, Batches 3..4098).
+        {
+            let db_a = std.path.join(dir, "in_order.db")
+            let store_a = SqliteStore.open(OpenOptions {
+                db_path: db_a,
+                config: cfg.clone(),
+                max_accepted_batches: 64u64,
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store_a)
+
+            let w1 = write_batch(mut store_a, batch_1)?
+            assert w1.accepted_count == 1u64
+            let w2 = write_batch(mut store_a, batch_2)?
+            assert w2.accepted_count == 1u64
+            for grp in tail_groups {
+                let gr = write_batches_group(mut store_a, grp)?
+                assert gr.total_accepted == group_sz
+            }
+            assert store_a.loss_ledger().sequence_gaps == 14_097u64
+            assert store_a.loss_ledger().sdk_reported_drops == 14_097u64
+        }
+
+        // Order B: Delayed first delivery (Batch 1, Batches 3..4098, then Batch 2 LAST).
+        let db_b = std.path.join(dir, "delayed_order.db")
+        {
+            let store_b = SqliteStore.open(OpenOptions {
+                db_path: db_b.clone(),
+                config: cfg.clone(),
+                max_accepted_batches: 64u64,
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store_b)
+
+            let w1 = write_batch(mut store_b, batch_1)?
+            assert w1.accepted_count == 1u64
+            for grp in tail_groups {
+                let gr = write_batches_group(mut store_b, grp)?
+                assert gr.total_accepted == group_sz
+            }
+            // Before delayed Batch 2 arrives: seq 10,003 is also missing (`14,098` gaps),
+            // and 4,097 drops are credited.
+            assert store_b.loss_ledger().sequence_gaps == 14_098u64
+            assert store_b.loss_ledger().sdk_reported_drops == 4_097u64
+
+            // Deliver delayed Batch 2 LAST: MUST accept its 1 event AND credit all 10,000 drops!
+            let w2_late = write_batch(mut store_b, batch_2)?
+            assert w2_late.status == .Committed
+            assert w2_late.accepted_count == 1u64
+            assert store_b.loss_ledger().sequence_gaps == 14_097u64
+            assert store_b.loss_ledger().sdk_reported_drops == 14_097u64
+        }
+
+        // Reopen Order B store: exact 14,097 gaps & 14,097 drops persist, AND retrying
+        // Batch 2 with a fresh `batch_id` yields 0 accepted and keeps drops at 14,097!
+        {
+            let store_b2 = SqliteStore.open(OpenOptions {
+                db_path: db_b,
+                config: cfg,
+                max_accepted_batches: 64u64,
+                initial_unix_ns: .Some(50_000u64),
+            })?
+            defer SqliteStore.close(move store_b2)
+
+            assert store_b2.loss_ledger().sequence_gaps == 14_097u64
+            assert store_b2.loss_ledger().sdk_reported_drops == 14_097u64
+
+            let retry_b2_fresh_id = bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ord_2_retry_fresh"),
+                producer_id: .Some("prod_ord"),
+                sent_unix_ns: 50_010u64,
+                received_unix_ns: 50_011u64,
+                dropped_before_batch: .Some(10_000u64),
+                records: batch_2.records.clone(),
+            }
+            let wr = write_batch(mut store_b2, retry_b2_fresh_id)?
+            assert wr.accepted_count == 0u64
+            assert wr.duplicate_count == 1u64
+            assert store_b2.loss_ledger().sequence_gaps == 14_097u64
+            assert store_b2.loss_ledger().sdk_reported_drops == 14_097u64
+        }
+    }
+}
+
+// ============================================================================
+// 53. Scoped user deletion permanently refuses identical batch resurrection
+//     both live and after restart without double-counting SDK drops
+// ============================================================================
+
+test "scoped user deletion refuses byte-identical batch resurrection live and after restart without double-counting drops" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("del_no_resurrect")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "del_no_resurrect.db")
+        let cfg = new_runtime_store_config()?
+
+        let run1_recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for s in 1..11u64 {
+            run1_recs.push(.ContractEvent(make_contract_http_event(
+                "evt_ud_r1_$s",
+                "prod_ud",
+                s,
+                10_000u64 + s,
+                .Some("run_ud_1"),
+                .Some(make_trace_hex_for_index(1u64)),
+                .Some(make_span_hex_for_index(s)),
+                .None,
+                "/ud/r1/$s",
+            )))
+        }
+        let batch_r1 = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_ud_r1"),
+            producer_id: .Some("prod_ud"),
+            sent_unix_ns: 11_000u64,
+            received_unix_ns: 11_001u64,
+            dropped_before_batch: .Some(7u64),
+            records: run1_recs,
+        }
+
+        let run2_recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for s in 11..21u64 {
+            run2_recs.push(.ContractEvent(make_contract_http_event(
+                "evt_ud_r2_$s",
+                "prod_ud",
+                s,
+                12_000u64 + s,
+                .Some("run_ud_2"),
+                .Some(make_trace_hex_for_index(2u64)),
+                .Some(make_span_hex_for_index(s)),
+                .None,
+                "/ud/r2/$s",
+            )))
+        }
+        let batch_r2 = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_ud_r2"),
+            producer_id: .Some("prod_ud"),
+            sent_unix_ns: 13_000u64,
+            received_unix_ns: 13_001u64,
+            records: run2_recs,
+        }
+
+        let run3_recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for s in 21..31u64 {
+            run3_recs.push(.ContractEvent(make_contract_http_event(
+                "evt_ud_r3_$s",
+                "prod_ud",
+                s,
+                14_000u64 + s,
+                .Some("run_ud_3"),
+                .Some(make_trace_hex_for_index(3u64)),
+                .Some(make_span_hex_for_index(s)),
+                .None,
+                "/ud/r3/$s",
+            )))
+        }
+        let batch_r3 = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_ud_r3"),
+            producer_id: .Some("prod_ud"),
+            sent_unix_ns: 15_000u64,
+            received_unix_ns: 15_001u64,
+            dropped_before_batch: .Some(3u64),
+            records: run3_recs,
+        }
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let w1 = write_batch(mut store, batch_r1)?
+            assert w1.accepted_count == 10u64
+            let w2 = write_batch(mut store, batch_r2)?
+            assert w2.accepted_count == 10u64
+            let w3 = write_batch(mut store, batch_r3)?
+            assert w3.accepted_count == 10u64
+            assert store.loss_ledger().sdk_reported_drops == 10u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+
+            // 1. Delete live `run_ud_1` (10 records deleted).
+            let d1 = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_ud_1"),
+                    requested_unix_ns: 20_000u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert d1.deleted_records == 10u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+            let q1_after_del = query_records(
+                mut store,
+                bdev.store_api.QueryScope { run_id: .Some("run_ud_1") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?
+            assert q1_after_del.items.len() == 0u64
+
+            // 2. Retransmit byte-identical `batch_r1` LIVE (without restart):
+            //    MUST refuse all 10 events, resurrect 0 rows, and NOT double-count drops!
+            let retry_live = write_batch(mut store, batch_r1)?
+            assert retry_live.accepted_count == 0u64
+            assert retry_live.duplicate_count == 0u64
+            assert retry_live.rejected_count == 10u64
+            for mo in retry_live.member_outcomes {
+                assert mo is .RejectedEvicted { .. }
+            }
+            assert store.loss_ledger().sdk_reported_drops == 10u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+            let q1_after_live_retry = query_records(
+                mut store,
+                bdev.store_api.QueryScope { run_id: .Some("run_ud_1") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?
+            assert q1_after_live_retry.items.len() == 0u64
+
+            // 3. Delete live `run_ud_3` (10 records deleted) WITHOUT retrying live,
+            //    so the very first retransmission happens AFTER restart.
+            let d3 = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_ud_3"),
+                    requested_unix_ns: 21_000u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert d3.deleted_records == 10u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+        }
+
+        // 4. Restart store: confirm deleted runs return 0 events, and retransmitting
+        //    byte-identical original batches (and fresh-batch_id retries) refuses all 10
+        //    events with 0 resurrection and 0 drop double-counting!
+        {
+            let store2 = SqliteStore.open(OpenOptions {
+                db_path,
+                config: cfg,
+                initial_unix_ns: .Some(30_000u64),
+            })?
+            defer SqliteStore.close(move store2)
+
+            assert store2.loss_ledger().sdk_reported_drops == 10u64
+            assert store2.loss_ledger().sequence_gaps == 0u64
+            assert query_records(
+                mut store2,
+                bdev.store_api.QueryScope { run_id: .Some("run_ud_1") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?.items.len() == 0u64
+            assert query_records(
+                mut store2,
+                bdev.store_api.QueryScope { run_id: .Some("run_ud_3") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?.items.len() == 0u64
+            assert query_records(
+                mut store2,
+                bdev.store_api.QueryScope { run_id: .Some("run_ud_2") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?.items.len() == 10u64
+
+            // Retransmit byte-identical `batch_r1` after restart.
+            let retry_r1_restart = write_batch(mut store2, batch_r1)?
+            assert retry_r1_restart.accepted_count == 0u64
+            assert retry_r1_restart.duplicate_count == 0u64
+            assert retry_r1_restart.rejected_count == 10u64
+            for mo in retry_r1_restart.member_outcomes {
+                assert mo is .RejectedEvicted { .. }
+            }
+            assert store2.loss_ledger().sdk_reported_drops == 10u64
+
+            // Retransmit byte-identical `batch_r3` (first retry ever, post-restart).
+            let retry_r3_restart = write_batch(mut store2, batch_r3)?
+            assert retry_r3_restart.accepted_count == 0u64
+            assert retry_r3_restart.duplicate_count == 0u64
+            assert retry_r3_restart.rejected_count == 10u64
+            for mo in retry_r3_restart.member_outcomes {
+                match mo {
+                    .RejectedEvicted { reason, .. } => assert reason == "deleted producer sequence",
+                    _ => assert false,
+                }
+            }
+            assert store2.loss_ledger().sdk_reported_drops == 10u64
+
+            // Retransmit `batch_r1` events with a fresh `batch_id` after restart.
+            let retry_r1_fresh_id = bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ud_r1_fresh_retry"),
+                producer_id: .Some("prod_ud"),
+                sent_unix_ns: 31_000u64,
+                received_unix_ns: 31_001u64,
+                dropped_before_batch: .Some(7u64),
+                records: batch_r1.records.clone(),
+            }
+            let rr_fresh = write_batch(mut store2, retry_r1_fresh_id)?
+            assert rr_fresh.accepted_count == 0u64
+            assert rr_fresh.duplicate_count == 0u64
+            assert rr_fresh.rejected_count == 10u64
+            assert store2.loss_ledger().sdk_reported_drops == 10u64
+            assert store2.loss_ledger().sequence_gaps == 0u64
+
+            // Confirm neither deleted run resurrected any events.
+            assert query_records(
+                mut store2,
+                bdev.store_api.QueryScope { run_id: .Some("run_ud_1") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?.items.len() == 0u64
+            assert query_records(
+                mut store2,
+                bdev.store_api.QueryScope { run_id: .Some("run_ud_3") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?.items.len() == 0u64
         }
     }
 }
