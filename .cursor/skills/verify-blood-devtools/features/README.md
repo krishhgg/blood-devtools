@@ -15,7 +15,7 @@ This directory is the maintained source for verifying the user-visible behavior 
 - Start each recipe from the verified baseline state unless its preconditions state otherwise.
 - Drive the real compiled `bdev-devtools` binary, real loopback HTTP endpoints, real SQLite/WAL files, and real `sdk/node` exports. Do not substitute mocks for the collector or store.
 - Treat quoted flags, routes, headers, and expected status codes as literal.
-- Run lifecycle helpers through `.cursor/skills/verify-blood-devtools/scripts/{launch,doctor,drive,cleanup}.mjs`.
+- Run the 4 executable entry scripts (`launch.mjs`, `doctor.mjs`, `drive.mjs`, `cleanup.mjs`, mode `0755`) under `.cursor/skills/verify-blood-devtools/scripts/`, which share the `0644` library module `lib.mjs`.
 - Run cleanup after every pass and every failure, killing only the recorded PIDs from `$SCRATCH_DIR/instance.json` and keeping `$EVIDENCE_DIR` intact.
 
 ## Proof and skip reporting
@@ -45,6 +45,6 @@ Update this index and the matching feature file in the same PR whenever you add,
 | Feature | Phase 2 status | Scope covered |
 | --- | --- | --- |
 | [Collector lifecycle and auth](./collector-lifecycle-and-auth.md) | Covered | Ephemeral loopback launch, `0600` role-separated tokens, `/healthz`, `doctor`, `401`/`403`/`413` security gates, offline `--data-dir` queries, and restart persistence |
-| [Ingest and attribution](./ingest-and-attribution.md) | Covered | Concurrent same-route SDK isolation, `observed_during_run` unscoped activity, late carrier conflicts, and 12-case OTLP Protobuf/JSON plain/gzip ingest |
-| [Redaction, export, and deletion](./redaction-export-and-deletion.md) | Covered | Default-deny redaction, self-declared `project_id` opt-in rejection, sanitized JSON and JSONL export, physical deletion, and raw SQLite/WAL byte scans |
+| [Ingest and attribution](./ingest-and-attribution.md) | Covered | Concurrent same-route SDK isolation, durable `ingest_seq` parity, composite `(project_id, fork_id, run_id)` scopes, `observed_during_run`, late carrier conflicts, 12-case OTLP ingest (`10` deduplicated records), and OTLP-only `run_sdk_01` `generic_records` |
+| [Redaction, export, and deletion](./redaction-export-and-deletion.md) | Covered | Default-deny redaction (including PG embedded-quote diagnostics and free-text relative URLs), self-declared `project_id` opt-in rejection, `X-Bdev-Export-*` headers, sanitized JSON and JSONL export, physical deletion, and raw SQLite/WAL byte scans |
 | [Fail-open Node SDK](./fail-open-node-sdk.md) | Covered | `BDEV_MODE=off`, invalid mode fallback, `BDEV_MODE=null_sink` zero-network pipeline, and `BDEV_MODE=full` collector-down `200 OK` fail-open |

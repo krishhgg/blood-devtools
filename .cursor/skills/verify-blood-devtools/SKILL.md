@@ -174,6 +174,8 @@ After a full run and cleanup, `--evidence-dir` holds:
 - `collector-lifecycle-and-auth/restart-and-offline.json`
 - `ingest-and-attribution/run-a.json`
 - `ingest-and-attribution/run-b.json`
+- `ingest-and-attribution/ingest-seq-parity.json`
+- `ingest-and-attribution/composite-run-scopes.json`
 - `ingest-and-attribution/run-a-after-conflict.json`
 - `ingest-and-attribution/otlp-ingest.json`
 - `redaction-export-and-deletion/self-declared-optin-check.json`
@@ -205,15 +207,15 @@ Cleanup rules:
 
 ## Helpers
 
-All helper scripts under `.cursor/skills/verify-blood-devtools/scripts/` are executable Node 22 ESM scripts with zero external npm dependencies:
+`.cursor/skills/verify-blood-devtools/scripts/` contains 4 executable entry scripts (`launch.mjs`, `doctor.mjs`, `drive.mjs`, `cleanup.mjs`, mode `0755`) plus 1 shared library module (`lib.mjs`, mode `0644`), all written in Node 22 ESM with zero external npm dependencies:
 
 | Script | Purpose | Exact invocation |
 | --- | --- | --- |
-| `scripts/launch.mjs` | Build (if needed), start detached collector from empty `--data-dir` on `--port 0`, verify ready JSON, tokens, and `doctor --json`, write `instance.json` and `launch.json` | `.cursor/skills/verify-blood-devtools/scripts/launch.mjs --scratch-dir "$SCRATCH_DIR" --evidence-dir "$EVIDENCE_DIR" [--binary <path>]` |
-| `scripts/doctor.mjs` | Read-only check of recorded PID, token file modes, `/healthz`, `bdev-devtools doctor --json`, and zero token leaks | `.cursor/skills/verify-blood-devtools/scripts/doctor.mjs --state "$SCRATCH_DIR/instance.json" [--evidence-dir "$EVIDENCE_DIR"]` |
-| `scripts/drive.mjs` | Drive one mapped feature or `all` with known-good and negative controls, writing proof artifacts to `--evidence-dir` | `.cursor/skills/verify-blood-devtools/scripts/drive.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR" --feature <name\|all>` |
-| `scripts/cleanup.mjs` | Gracefully stop or kill only recorded PIDs, remove `$SCRATCH_DIR`, and verify `$EVIDENCE_DIR` survived intact | `.cursor/skills/verify-blood-devtools/scripts/cleanup.mjs --state "$SCRATCH_DIR/instance.json" [--evidence-dir "$EVIDENCE_DIR"]` |
-| `scripts/lib.mjs` | Shared process, HTTP, raw TCP, token check, and SQLite/WAL byte-scan helpers imported by the four CLI scripts | Imported internally by the four executable scripts |
+| `scripts/launch.mjs` | Executable (`0755`): build (if needed), start detached collector from empty `--data-dir` on `--port 0`, verify ready JSON, tokens, and `doctor --json`, write `instance.json` and `launch.json` | `.cursor/skills/verify-blood-devtools/scripts/launch.mjs --scratch-dir "$SCRATCH_DIR" --evidence-dir "$EVIDENCE_DIR" [--binary <path>]` |
+| `scripts/doctor.mjs` | Executable (`0755`): read-only check of recorded PID, token file modes, `/healthz`, `bdev-devtools doctor --json`, and zero token leaks | `.cursor/skills/verify-blood-devtools/scripts/doctor.mjs --state "$SCRATCH_DIR/instance.json" [--evidence-dir "$EVIDENCE_DIR"]` |
+| `scripts/drive.mjs` | Executable (`0755`): drive one mapped feature or `all` with known-good and negative controls, writing proof artifacts to `--evidence-dir` | `.cursor/skills/verify-blood-devtools/scripts/drive.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR" --feature <name\|all>` |
+| `scripts/cleanup.mjs` | Executable (`0755`): gracefully stop or kill only recorded PIDs, remove `$SCRATCH_DIR`, and verify `$EVIDENCE_DIR` survived intact | `.cursor/skills/verify-blood-devtools/scripts/cleanup.mjs --state "$SCRATCH_DIR/instance.json" [--evidence-dir "$EVIDENCE_DIR"]` |
+| `scripts/lib.mjs` | Shared library module (`0644`): process, HTTP, raw TCP, token check, and SQLite/WAL byte-scan helpers | Imported internally by the 4 executable entry scripts |
 
 ### Full copy-pasteable verification run
 

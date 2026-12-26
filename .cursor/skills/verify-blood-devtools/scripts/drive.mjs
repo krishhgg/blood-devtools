@@ -72,6 +72,13 @@ function startInstrumentedAppServer(client, { onItemsRequestEnter = null } = {})
           input_tokens: 42,
           output_tokens: 18,
         });
+        client.recordError({
+          error_type: "DatabaseError",
+          message:
+            'invalid input syntax for type integer: "a"synthetic-private-row-canary"\n' +
+            "request failed for /account/reset/qmwzptlskavhxrneubjfcio",
+          handled: true,
+        });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, route: "/api/items", run_id: runTag }));
         return;
@@ -538,6 +545,154 @@ async function driveIngestAndAttribution(state, evidenceDir) {
       assert.ok(!tracesB.has(t), "Overlapping same-route requests must have distinct trace_ids");
     }
 
+    // P2.1: Durable ingest_seq on /v1/admin/runs/<run_id> must match /v1/admin/events.
+    const ingestSeqParity = {};
+    for (const [targetRunId, runViewObj] of [
+      ["run_verify_a", runA],
+      ["run_verify_b", runB],
+    ]) {
+      const evResp = await httpRequest(
+        `${state.url}/v1/admin/events?run_id=${encodeURIComponent(targetRunId)}&limit=100`,
+        {
+          method: "GET",
+          headers: { authorization: `Bearer ${tokens.adminToken}` },
+        },
+      );
+      assert.equal(evResp.status, 200, `GET /v1/admin/events for ${targetRunId} failed: ${evResp.body}`);
+      const evRows = JSON.parse(evResp.body).events;
+      const durableByEventId = new Map(
+        evRows
+          .filter((row) => row.record && row.record.event_id)
+          .map((row) => [row.record.event_id, String(row.ingest_seq)]),
+      );
+      assert.ok(durableByEventId.size >= 4, `Expected >= 4 durable events for ${targetRunId}`);
+      const matchedPairs = [];
+      for (const attr of runViewObj.attributed_events) {
+        const expectedSeq = durableByEventId.get(attr.event_id);
+        assert.equal(
+          String(attr.ingest_seq),
+          expectedSeq,
+          `RunView ingest_seq for ${attr.event_id} must match durable /v1/admin/events ingest_seq`,
+        );
+        matchedPairs.push({ event_id: attr.event_id, ingest_seq: String(attr.ingest_seq) });
+      }
+      ingestSeqParity[targetRunId] = matchedPairs;
+    }
+
+    // P1.4: Shared run_id across two distinct (project_id, fork_id) scopes returns two distinct scoped summaries in /v1/admin/runs.
+    const scopeNow = BigInt(Date.now()) * 1_000_000n;
+    const sharedScopeBatch = {
+      contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+      schema_version: EXPECTED_SCHEMA_VERSION,
+      batch_id: "batch_verify_shared_scope",
+      producer_id: "prod_verify_shared_scope",
+      sent_unix_ns: scopeNow.toString(),
+      dropped_before_batch: "0",
+      events: [
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: EXPECTED_SCHEMA_VERSION,
+          event_id: "evt_verify_scope_1a",
+          producer_id: "prod_verify_shared_scope",
+          producer_seq: "1",
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (scopeNow + 1n).toString(),
+          trace_id: "33333333333333333333333333333331",
+          span_id: "3333333333333331",
+          project_id: "proj_verify_scope_1",
+          fork_id: "fork_verify_scope_1",
+          run_id: "run_verify_shared_scope",
+          payload: { method: "GET", route: "/scope/1a", status_code: 200, body_omitted: true },
+        },
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: EXPECTED_SCHEMA_VERSION,
+          event_id: "evt_verify_scope_1b",
+          producer_id: "prod_verify_shared_scope",
+          producer_seq: "2",
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (scopeNow + 2n).toString(),
+          trace_id: "33333333333333333333333333333332",
+          span_id: "3333333333333332",
+          project_id: "proj_verify_scope_1",
+          fork_id: "fork_verify_scope_1",
+          run_id: "run_verify_shared_scope",
+          payload: { method: "GET", route: "/scope/1b", status_code: 200, body_omitted: true },
+        },
+        {
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: EXPECTED_SCHEMA_VERSION,
+          event_id: "evt_verify_scope_2a",
+          producer_id: "prod_verify_shared_scope",
+          producer_seq: "3",
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (scopeNow + 3n).toString(),
+          trace_id: "44444444444444444444444444444441",
+          span_id: "4444444444444441",
+          project_id: "proj_verify_scope_2",
+          fork_id: "fork_verify_scope_2",
+          run_id: "run_verify_shared_scope",
+          payload: { method: "GET", route: "/scope/2a", status_code: 200, body_omitted: true },
+        },
+      ],
+    };
+    const sharedScopeRes = await httpRequest(`${state.url}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${tokens.producerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(sharedScopeBatch),
+    });
+    assert.equal(sharedScopeRes.status, 200, `Shared scope batch failed: ${sharedScopeRes.body}`);
+
+    const pagedRuns = [];
+    let runsCursor = null;
+    for (let guard = 0; guard < 30; guard += 1) {
+      const qs = runsCursor ? `?limit=2&cursor=${encodeURIComponent(runsCursor)}` : "?limit=2";
+      const runsPageRes = await httpRequest(`${state.url}/v1/admin/runs${qs}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${tokens.adminToken}` },
+      });
+      assert.equal(runsPageRes.status, 200, `GET /v1/admin/runs${qs} failed: ${runsPageRes.body}`);
+      const pageJson = JSON.parse(runsPageRes.body);
+      pagedRuns.push(...pageJson.runs);
+      if (!pageJson.next_cursor) {
+        break;
+      }
+      runsCursor = pageJson.next_cursor;
+    }
+    const sharedSummaries = pagedRuns.filter((r) => r.run_id === "run_verify_shared_scope");
+    assert.equal(
+      sharedSummaries.length,
+      2,
+      `Expected 2 distinct composite scopes for run_verify_shared_scope, got ${JSON.stringify(sharedSummaries)}`,
+    );
+    assert.ok(
+      sharedSummaries.some(
+        (r) =>
+          r.project_id === "proj_verify_scope_1" &&
+          r.fork_id === "fork_verify_scope_1" &&
+          r.record_count === 2,
+      ),
+      "Missing (proj_verify_scope_1, fork_verify_scope_1) summary",
+    );
+    assert.ok(
+      sharedSummaries.some(
+        (r) =>
+          r.project_id === "proj_verify_scope_2" &&
+          r.fork_id === "fork_verify_scope_2" &&
+          r.record_count === 1,
+      ),
+      "Missing (proj_verify_scope_2, fork_verify_scope_2) summary",
+    );
+
     assert.ok(
       runA.observed_during_run.some(
         (e) => e.event_id === unscopedEventId && e.attribution === "observed_during_run",
@@ -596,7 +751,20 @@ async function driveIngestAndAttribution(state, evidenceDir) {
       "Late conflict event must leave attributed_events",
     );
 
-    // Known-good: real OTLP ingest across Protobuf/JSON and plain/gzip for all 3 signals.
+    // Known-good: real OTLP ingest across Protobuf/JSON and plain/gzip for all 3 signals
+    // (generated from real OpenTelemetry JS SDK providers: 2 spans, 3 logs, 5 metric points = 10 deduplicated records).
+    const statusBeforeOtlp = (
+      await runCliJson(state.binary, [
+        "status",
+        "--url",
+        state.url,
+        "--token-file",
+        state.admin_token_file,
+        "--json",
+      ])
+    ).json;
+    const foreignBeforeOtlp = BigInt(statusBeforeOtlp.loss_ledger.foreign_otlp_unknown_completeness_records);
+
     const otlpMatrix = [
       { endpoint: "/v1/traces", file: "traces.pb", contentType: "application/x-protobuf", gzip: false },
       { endpoint: "/v1/traces", file: "traces.pb", contentType: "application/x-protobuf", gzip: true },
@@ -678,11 +846,18 @@ async function driveIngestAndAttribution(state, evidenceDir) {
         "--json",
       ])
     ).json;
-    assert.ok(
-      BigInt(statusAfterOtlp.loss_ledger.foreign_otlp_unknown_completeness_records) > 0n,
-      "OTLP ingest must increment foreign_otlp_unknown_completeness_records",
+    const foreignAfterOtlp = BigInt(statusAfterOtlp.loss_ledger.foreign_otlp_unknown_completeness_records);
+    assert.equal(
+      foreignAfterOtlp - foreignBeforeOtlp,
+      10n,
+      `Expected 10 deduplicated OTLP records (2 spans + 3 logs + 5 metrics), got ${foreignAfterOtlp - foreignBeforeOtlp}`,
     );
 
+    const expectedOtlpCounts = {
+      generic_span: 2,
+      generic_log: 3,
+      generic_metric: 5,
+    };
     const otlpRecordCounts = {};
     for (const rk of ["generic_span", "generic_log", "generic_metric"]) {
       const evResp = await httpRequest(`${state.url}/v1/admin/events?record_kind=${rk}`, {
@@ -691,12 +866,43 @@ async function driveIngestAndAttribution(state, evidenceDir) {
       });
       assert.equal(evResp.status, 200);
       const parsed = JSON.parse(evResp.body);
-      assert.ok(parsed.events.length > 0, `Expected persisted OTLP records for record_kind=${rk}`);
+      assert.equal(
+        parsed.events.length,
+        expectedOtlpCounts[rk],
+        `Expected ${expectedOtlpCounts[rk]} persisted OTLP records for record_kind=${rk}, got ${parsed.events.length}`,
+      );
       otlpRecordCounts[rk] = parsed.events.length;
     }
 
+    // P2.4: OTLP-only run (run_sdk_01) exposes generic_records in /v1/admin/runs/run_sdk_01 instead of appearing empty.
+    const otlpRunResp = await httpRequest(`${state.url}/v1/admin/runs/run_sdk_01`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens.adminToken}` },
+    });
+    assert.equal(otlpRunResp.status, 200, `GET /v1/admin/runs/run_sdk_01 failed: ${otlpRunResp.body}`);
+    const otlpRunView = JSON.parse(otlpRunResp.body);
+    assert.equal(otlpRunView.attributed_events.length, 0, "OTLP-only run_sdk_01 must keep attributed_events empty");
+    assert.equal(otlpRunView.generic_record_count, 10, `Expected generic_record_count=10 for run_sdk_01, got ${otlpRunView.generic_record_count}`);
+    assert.equal(otlpRunView.generic_records.length, 10);
+    const otlpRunKinds = new Set(otlpRunView.generic_records.map((r) => r.record_kind));
+    assert.ok(
+      otlpRunKinds.has("generic_span") && otlpRunKinds.has("generic_log") && otlpRunKinds.has("generic_metric"),
+      `run_sdk_01 generic_records must include span, log, and metric kinds (got ${Array.from(otlpRunKinds).join(", ")})`,
+    );
+
     writeJsonArtifact(path.join(outDir, "run-a.json"), runA);
     writeJsonArtifact(path.join(outDir, "run-b.json"), runB);
+    writeJsonArtifact(path.join(outDir, "ingest-seq-parity.json"), {
+      feature: "ingest-and-attribution",
+      parity_verified: true,
+      runs: ingestSeqParity,
+    });
+    writeJsonArtifact(path.join(outDir, "composite-run-scopes.json"), {
+      feature: "ingest-and-attribution",
+      run_id: "run_verify_shared_scope",
+      distinct_scope_count: sharedSummaries.length,
+      summaries: sharedSummaries,
+    });
     writeJsonArtifact(path.join(outDir, "run-a-after-conflict.json"), {
       conflict_response: JSON.parse(conflictResp.body),
       run_view: runAAfterConflict,
@@ -707,6 +913,12 @@ async function driveIngestAndAttribution(state, evidenceDir) {
       persisted_counts: otlpRecordCounts,
       foreign_otlp_unknown_completeness_records:
         statusAfterOtlp.loss_ledger.foreign_otlp_unknown_completeness_records,
+      otlp_only_run_sdk_01: {
+        run_id: otlpRunView.run_id,
+        attributed_events_count: otlpRunView.attributed_events.length,
+        generic_record_count: otlpRunView.generic_record_count,
+        record_kinds: Array.from(otlpRunKinds).sort(),
+      },
     });
 
     return {
@@ -715,6 +927,8 @@ async function driveIngestAndAttribution(state, evidenceDir) {
       artifacts: [
         "ingest-and-attribution/run-a.json",
         "ingest-and-attribution/run-b.json",
+        "ingest-and-attribution/ingest-seq-parity.json",
+        "ingest-and-attribution/composite-run-scopes.json",
         "ingest-and-attribution/run-a-after-conflict.json",
         "ingest-and-attribution/otlp-ingest.json",
       ],
@@ -830,6 +1044,27 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
           value_omitted: false,
         },
       },
+      {
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: EXPECTED_SCHEMA_VERSION,
+        event_id: "evt_verify_raw_p1_1_error",
+        producer_id: "prod_verify_untrusted_optin",
+        producer_seq: "4",
+        kind: "error.exception",
+        evidence_source: "instrumented_span",
+        completeness: "complete",
+        time_unix_ns: nowNs,
+        project_id: "proj_self_declared_optin",
+        run_id: "run_verify_self_declared",
+        payload: {
+          error_type: "DatabaseError",
+          fingerprint: "err_fp_verify_p1_1",
+          message_redacted:
+            'invalid input syntax for type integer: "a"synthetic-private-row-canary"\n' +
+            "request failed for /account/reset/qmwzptlskavhxrneubjfcio",
+          handled: true,
+        },
+      },
     ],
   };
 
@@ -852,7 +1087,7 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
   );
   assert.equal(selfDeclEventsResp.status, 200);
   const selfDeclEvents = JSON.parse(selfDeclEventsResp.body).events;
-  assert.equal(selfDeclEvents.length, 3);
+  assert.equal(selfDeclEvents.length, 4);
 
   const httpEv = selfDeclEvents.find((e) => e.record.event_id === "evt_verify_self_decl_http");
   const sqlEv = selfDeclEvents.find((e) => e.record.event_id === "evt_verify_self_decl_sql");
@@ -889,6 +1124,38 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
   const exportBundle = JSON.parse(exportJsonRaw);
   assert.ok(exportBundle.exported_records >= 3);
 
+  // P2.5: /v1/admin/export emits X-Bdev-Export-Truncated / X-Bdev-Export-Count headers (and X-Bdev-Next-Cursor when truncated).
+  const httpExportTruncated = await httpRequest(`${state.url}/v1/admin/export`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokens.adminToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ format: "jsonl", max_records: 2 }),
+  });
+  assert.equal(httpExportTruncated.status, 200, `Truncated HTTP export failed: ${httpExportTruncated.body}`);
+  assert.equal(httpExportTruncated.headers["x-bdev-export-truncated"], "true");
+  assert.equal(httpExportTruncated.headers["x-bdev-export-count"], "2");
+  assert.ok(
+    httpExportTruncated.headers["x-bdev-next-cursor"],
+    "Truncated /v1/admin/export must emit X-Bdev-Next-Cursor",
+  );
+
+  const httpExportFull = await httpRequest(`${state.url}/v1/admin/export`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokens.adminToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ format: "jsonl" }),
+  });
+  assert.equal(httpExportFull.status, 200, `Full HTTP export failed: ${httpExportFull.body}`);
+  assert.equal(httpExportFull.headers["x-bdev-export-truncated"], "false");
+  assert.ok(
+    Number(httpExportFull.headers["x-bdev-export-count"]) >= 4,
+    `Expected X-Bdev-Export-Count >= 4, got ${httpExportFull.headers["x-bdev-export-count"]}`,
+  );
+
   const exportJsonlPath = path.join(outDir, "export.jsonl");
   const exportJsonlMeta = (
     await runCliJson(state.binary, [
@@ -905,8 +1172,20 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
     ])
   ).json;
   assert.equal(exportJsonlMeta.ok, true);
+  assert.equal(exportJsonlMeta.truncated, false);
   const exportJsonlRaw = fs.readFileSync(exportJsonlPath, "utf8");
-  assert.ok(exportJsonlRaw.trim().split("\n").length >= 3);
+  const exportJsonlLines = exportJsonlRaw
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0);
+  assert.equal(
+    exportJsonlLines.length,
+    exportJsonlMeta.exported_records,
+    `CLI JSONL export line count (${exportJsonlLines.length}) must match exported_records (${exportJsonlMeta.exported_records})`,
+  );
+  assert.ok(exportJsonlLines.length >= 4);
+  for (const line of exportJsonlLines) {
+    JSON.parse(line);
+  }
 
   const allEventsResp = await httpRequest(`${state.url}/v1/admin/events?limit=1000`, {
     method: "GET",
@@ -930,10 +1209,13 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
     "CANARY_VERIFY_SELF_DECL_QUERY_555",
     "CANARY_VERIFY_SELF_DECL_SQL_666",
     "CANARY_VERIFY_REDIS_RAW_KEY_321",
+    "synthetic-private-row-canary",
+    "qmwzptlskavhxrneubjfcio",
     "CANARY_AUTH_TOKEN_999",
     "CANARY_COOKIE_SECRET",
     "CANARY_URL_PASS",
     "CANARY_QUERY_SECRET",
+    "CANARY_FRAG",
     "CANARY_SQL_EMAIL@example.com",
     "CANARY_AI_PROMPT_TOP_SECRET",
     "CANARY_AI_OUTPUT_TOP_SECRET",
@@ -947,6 +1229,8 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
     "CANARY_LOG_URL_PASS",
     "CANARY_OAUTH_CODE",
     "CANARY_LOG_BODY_DUPLICATE",
+    "CANARY_METRIC_AUTH",
+    "CANARY_METRIC_SQL_SSN",
   ];
 
   const canaryScanResults = [];
@@ -978,6 +1262,17 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
     zero_leaks: true,
     export_json_bytes: exportJsonMeta.bytes_written,
     export_jsonl_bytes: exportJsonlMeta.bytes_written,
+    export_jsonl_records: exportJsonlMeta.exported_records,
+    export_jsonl_truncated: exportJsonlMeta.truncated,
+    http_export_truncated_headers: {
+      truncated: httpExportTruncated.headers["x-bdev-export-truncated"],
+      count: httpExportTruncated.headers["x-bdev-export-count"],
+      has_next_cursor: Boolean(httpExportTruncated.headers["x-bdev-next-cursor"]),
+    },
+    http_export_full_headers: {
+      truncated: httpExportFull.headers["x-bdev-export-truncated"],
+      count: httpExportFull.headers["x-bdev-export-count"],
+    },
     results: canaryScanResults,
   });
 
