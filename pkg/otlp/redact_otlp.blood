@@ -983,6 +983,14 @@ priv fn looks_like_redis_command(stmt: str) -> bool {
         }
         return true
     }
+    if tokens.len() >= 2u64
+        && (bdev.redact.eq_ascii_icase(cmd, "HELLO")
+            || bdev.redact.eq_ascii_icase(cmd, "ACL")
+            || bdev.redact.eq_ascii_icase(cmd, "CONFIG")
+            || bdev.redact.eq_ascii_icase(cmd, "MIGRATE"))
+    {
+        return true
+    }
     bdev.redact.eq_ascii_icase(cmd, "SETEX")
         || bdev.redact.eq_ascii_icase(cmd, "PSETEX")
         || bdev.redact.eq_ascii_icase(cmd, "SETNX")
@@ -1001,6 +1009,26 @@ priv fn looks_like_redis_command(stmt: str) -> bool {
         || bdev.redact.eq_ascii_icase(cmd, "DEL")
 }
 
+priv fn is_ascii_digits_only(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_redis_post_auth_keyword(tok: str) -> bool {
+    bdev.redact.eq_ascii_icase(tok, "SETNAME")
+        || bdev.redact.eq_ascii_icase(tok, "KEYS")
+        || bdev.redact.eq_ascii_icase(tok, "COPY")
+        || bdev.redact.eq_ascii_icase(tok, "REPLACE")
+}
+
 priv fn sanitize_redis_statement(
     stmt: str,
     field_name: str,
@@ -1016,26 +1044,104 @@ priv fn sanitize_redis_statement(
     let cmd = tokens[0]
     let cmd_upper = to_ascii_upper(cmd)
 
-    // AUTH always hides all arguments unconditionally (credential invariant).
+    // Unconditional credential-bearing Redis commands (never permitted by synthetic opt-in):
+    // 1. AUTH [username] password
     if cmd_upper == "AUTH" {
         report.record_redacted(field_name)
         return "AUTH [REDACTED]"
+    }
+
+    // 2. ACL SETUSER / GENPASS / credential-bearing ACL subcommands
+    if cmd_upper == "ACL" {
+        if tokens.len() == 1u64 {
+            return "ACL"
+        }
+        let sub = to_ascii_upper(tokens[1])
+        if sub == "SETUSER" || sub == "GENPASS" || tokens.len() > 2u64 {
+            report.record_redacted(field_name)
+            return "ACL $sub [REDACTED]"
+        }
+        return sanitize_otlp_text("ACL $sub", field_name, eff, false, mut report)
+    }
+
+    // 3. CONFIG SET (e.g., requirepass, masterauth, tls-key-file-pass)
+    if cmd_upper == "CONFIG" && tokens.len() >= 2u64 && to_ascii_upper(tokens[1]) == "SET" {
+        report.record_redacted(field_name)
+        return "CONFIG SET [REDACTED]"
+    }
+
+    // 4. HELLO [protover [AUTH username password] [SETNAME clientname]]
+    if cmd_upper == "HELLO" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("HELLO")
+        let idx: u64 = 1u64
+        while idx < tokens.len() {
+            let tok = tokens[idx]
+            if bdev.redact.eq_ascii_icase(tok, "AUTH") || bdev.redact.eq_ascii_icase(tok, "AUTH2") {
+                out.push_byte(' ')
+                out.push_str(to_ascii_upper(tok))
+                out.push_byte(' ')
+                out.push_str(bdev.redact.REDACTED_MARKER)
+                report.record_redacted(field_name)
+                idx = idx + 1u64
+                let skipped: u64 = 0u64
+                while idx < tokens.len() {
+                    if skipped >= 2u64 && bdev.redact.eq_ascii_icase(tokens[idx], "SETNAME") {
+                        break
+                    }
+                    idx = idx + 1u64
+                    skipped = skipped + 1u64
+                }
+            } else if bdev.redact.eq_ascii_icase(tok, "SETNAME") {
+                out.push_str(" SETNAME")
+                idx = idx + 1u64
+                if idx < tokens.len() {
+                    out.push_byte(' ')
+                    let clean_name = sanitize_otlp_text(tokens[idx], field_name, eff, false, mut report)
+                    out.push_str(clean_name)
+                    idx = idx + 1u64
+                }
+            } else if idx == 1u64 && is_ascii_digits_only(tok) {
+                out.push_byte(' ')
+                out.push_str(tok)
+                idx = idx + 1u64
+            } else if !eff.allows_category_for_project(.RedisValue, project_id) {
+                out.push_byte(' ')
+                out.push_str(bdev.redact.REDACTED_MARKER)
+                report.record_redacted(field_name)
+                idx = idx + 1u64
+            } else {
+                out.push_byte(' ')
+                let scrubbed = sanitize_otlp_text(tok, field_name, eff, false, mut report)
+                out.push_str(scrubbed)
+                idx = idx + 1u64
+            }
+        }
+        return sanitize_otlp_text(out.into_str_lossy(), field_name, eff, false, mut report)
     }
 
     if tokens.len() == 1u64 {
         return sanitize_otlp_text(cmd_upper, field_name, eff, false, mut report)
     }
 
-    // Second token is the Redis key: normalize key pattern unconditionally.
-    let norm_key = bdev.redact.normalize_redis_key_pattern(tokens[1])
-    if norm_key.report.has_redactions() {
-        report.record_redacted(field_name)
-    }
-
+    // Second token is the target host for MIGRATE (strip userinfo) or the Redis key
+    // for all other commands (normalize key pattern unconditionally).
     let out = std.bytes.Bytes.new()
     out.push_str(cmd_upper)
     out.push_byte(' ')
-    out.push_str(norm_key.text)
+    if cmd_upper == "MIGRATE" {
+        let stripped = bdev.redact.strip_host_userinfo(tokens[1])
+        if stripped.redacted {
+            report.record_redacted(field_name)
+        }
+        out.push_str(sanitize_otlp_text(stripped.text, field_name, eff, false, mut report))
+    } else {
+        let norm_key = bdev.redact.normalize_redis_key_pattern(tokens[1])
+        if norm_key.report.has_redactions() {
+            report.record_redacted(field_name)
+        }
+        out.push_str(norm_key.text)
+    }
 
     if tokens.len() > 2u64 {
         if !eff.allows_category_for_project(.RedisValue, project_id) {
@@ -1043,10 +1149,42 @@ priv fn sanitize_redis_statement(
             out.push_str(bdev.redact.REDACTED_MARKER)
             report.record_redacted(field_name)
         } else {
-            for idx in 2..tokens.len() {
-                out.push_byte(' ')
-                let scrubbed = sanitize_otlp_text(tokens[idx], field_name, eff, false, mut report)
-                out.push_str(scrubbed)
+            let idx: u64 = 2u64
+            while idx < tokens.len() {
+                let tok = tokens[idx]
+                // Even under scoped synthetic opt-in, inline AUTH / AUTH2 operands
+                // (e.g., MIGRATE ... AUTH pass / AUTH2 user pass) are unconditionally redacted.
+                if bdev.redact.eq_ascii_icase(tok, "AUTH") || bdev.redact.eq_ascii_icase(tok, "AUTH2") {
+                    let auth_kw = to_ascii_upper(tok)
+                    let min_skip: u64 = if auth_kw == "AUTH2" { 2u64 } else { 1u64 }
+                    out.push_byte(' ')
+                    out.push_str(auth_kw)
+                    out.push_byte(' ')
+                    out.push_str(bdev.redact.REDACTED_MARKER)
+                    report.record_redacted(field_name)
+                    idx = idx + 1u64
+                    let skipped: u64 = 0u64
+                    while idx < tokens.len() {
+                        if skipped >= min_skip && is_redis_post_auth_keyword(tokens[idx]) {
+                            break
+                        }
+                        idx = idx + 1u64
+                        skipped = skipped + 1u64
+                    }
+                } else if cmd_upper == "MIGRATE" && idx == 3u64 && tok != "\"\"" {
+                    let norm_mig_key = bdev.redact.normalize_redis_key_pattern(tok)
+                    if norm_mig_key.report.has_redactions() {
+                        report.record_redacted(field_name)
+                    }
+                    out.push_byte(' ')
+                    out.push_str(norm_mig_key.text)
+                    idx = idx + 1u64
+                } else {
+                    out.push_byte(' ')
+                    let scrubbed = sanitize_otlp_text(tok, field_name, eff, false, mut report)
+                    out.push_str(scrubbed)
+                    idx = idx + 1u64
+                }
             }
         }
     }
