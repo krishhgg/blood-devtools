@@ -1,5 +1,8 @@
 namespace bdev.linkage
 
+pub const MAX_DERIVED_CLAIM_CHARS: u64 = 256
+pub const MAX_DERIVED_CLAIMS_PER_CONFLICT: u64 = 64
+
 pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
     if a > std.u64.MAX - b {
         return .None
@@ -159,11 +162,24 @@ priv fn job_status_tag(s: bdev.contract.JobStatus) -> u8 {
     }
 }
 
+priv fn check_kind_tag(k: bdev.contract.CheckKind) -> u8 {
+    match k {
+        .RowUnchanged => 1u8,
+        .RowChanged => 2u8,
+        .Generic => 3u8,
+    }
+}
+
 priv fn check_outcome_tag(o: bdev.contract.CheckOutcome) -> u8 {
     match o {
         .Passed => 1u8,
         .Failed => 2u8,
         .Inconclusive => 3u8,
+        .Regression => 4u8,
+        .ExistingFailure => 5u8,
+        .Unstable => 6u8,
+        .SetupFailed => 7u8,
+        .Obsolete => 8u8,
     }
 }
 
@@ -273,6 +289,7 @@ priv fn hash_payload(mut h: std.crypto.Sha256, payload: bdev.contract.EventPaylo
         .CheckInvariant(p) => {
             hash_tag(mut h, 10u8)
             hash_str(mut h, p.check_name)
+            hash_tag(mut h, check_kind_tag(p.check_kind))
             hash_str(mut h, p.target_key)
             hash_tag(mut h, check_outcome_tag(p.outcome))
             hash_bool(mut h, p.before_observed)
@@ -291,6 +308,17 @@ priv fn hash_payload(mut h: std.crypto.Sha256, payload: bdev.contract.EventPaylo
             hash_opt_u64(mut h, p.http_status_code)
         },
     }
+}
+
+priv fn format_sha256_hex(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(71)
+    out.push_str("sha256:")
+    for i in 0..32u64 {
+        let byte = digest[i]
+        out.push_byte(hex_digit((byte >> 4) & 0x0fu8))
+        out.push_byte(hex_digit(byte & 0x0fu8))
+    }
+    bytes_to_ascii_str(out)
 }
 
 /// Pure deterministic SHA-256 content digest over all normalized fields of `ValidatedEvent`.
@@ -325,6 +353,8 @@ pub fn event_content_digest(event: bdev.contract.ValidatedEvent) -> str {
     hash_opt_str(mut h, event.ids.project_id)
     hash_opt_str(mut h, event.ids.worktree_id)
     hash_opt_str(mut h, event.ids.preview_id)
+    hash_opt_str(mut h, event.ids.group_id)
+    hash_opt_str(mut h, event.ids.service_id)
     hash_opt_str(mut h, event.ids.scenario_id)
     hash_opt_str(mut h, event.ids.checkpoint_id)
     hash_opt_str(mut h, event.ids.fork_id)
@@ -363,6 +393,8 @@ pub fn event_content_digest(event: bdev.contract.ValidatedEvent) -> str {
         hash_opt_str(mut h, link.job_id)
         hash_opt_str(mut h, link.checkpoint_id)
         hash_opt_str(mut h, link.fork_id)
+        hash_opt_str(mut h, link.verification_id)
+        hash_opt_str(mut h, link.scenario_id)
         hash_opt_str(mut h, link.label)
     }
 
@@ -378,15 +410,23 @@ pub fn event_content_digest(event: bdev.contract.ValidatedEvent) -> str {
 
     hash_payload(mut h, event.payload)
 
-    let digest = h.finish()
-    let out = std.bytes.Bytes.with_capacity(71)
-    out.push_str("sha256:")
-    for i in 0..32u64 {
-        let byte = digest[i]
-        out.push_byte(hex_digit((byte >> 4) & 0x0fu8))
-        out.push_byte(hex_digit(byte & 0x0fu8))
+    format_sha256_hex(h.finish())
+}
+
+/// Pure deterministic SHA-256 content digest for `IngestBatch` retry and reuse detection.
+/// Excludes `sent_unix_ns` so transport retries of the same batch remain idempotent.
+pub fn batch_content_digest(batch: bdev.contract.IngestBatch) -> str {
+    let h = std.crypto.Sha256.new()
+    hash_str(mut h, batch.contract_id)
+    hash_str(mut h, batch.schema_version)
+    hash_str(mut h, batch.batch_id)
+    hash_str(mut h, batch.producer_id)
+    hash_opt_u64(mut h, batch.dropped_before_batch)
+    hash_u64(mut h, batch.events.len())
+    for ev in batch.events {
+        hash_str(mut h, event_content_digest(ev))
     }
-    bytes_to_ascii_str(out)
+    format_sha256_hex(h.finish())
 }
 
 /// Length-prefixed composite key helpers preventing collisions across arbitrary opaque strings.
@@ -446,25 +486,6 @@ priv fn cmp_opt_u64(a: Option<u64>, b: Option<u64>) -> Ordering {
     }
 }
 
-priv fn carrier_field_ord(f: bdev.contract.CarrierField) -> u64 {
-    match f {
-        .ProjectId => 0,
-        .WorktreeId => 1,
-        .PreviewId => 2,
-        .ScenarioId => 3,
-        .CheckpointId => 4,
-        .ForkId => 5,
-        .VerificationId => 6,
-        .RunId => 7,
-        .ActionId => 8,
-        .RequestId => 9,
-        .ReplayId => 10,
-        .AttemptId => 11,
-        .TraceId => 12,
-        .SpanId => 13,
-    }
-}
-
 priv fn link_kind_ord(k: bdev.contract.LinkKind) -> u64 {
     match k {
         .JobOrigin => 0,
@@ -474,7 +495,38 @@ priv fn link_kind_ord(k: bdev.contract.LinkKind) -> u64 {
     }
 }
 
-priv fn cmp_carrier_claim(a: bdev.contract.CarrierClaim, b: bdev.contract.CarrierClaim) -> Ordering {
+priv fn truncate_claim_str(s: str, max_chars: u64) -> str {
+    if s.len() == 0 {
+        return "<empty>"
+    }
+    let byte_pos: u64 = 0
+    let count: u64 = 0
+    while byte_pos < s.len() && count < max_chars && s.is_char_boundary(byte_pos) {
+        let d = std.text.decode_char(s, byte_pos)
+        if d.len == 0 {
+            break
+        }
+        byte_pos = saturating_add_u64(byte_pos, d.len)
+        count = saturating_add_u64(count, 1)
+    }
+    if byte_pos >= s.len() {
+        return s.clone()
+    }
+    let prefix: view str = s[0..byte_pos]
+    prefix.to_owned()
+}
+
+priv fn make_derived_claim(carrier: str, value: str) -> bdev.contract.DerivedConflictClaim {
+    bdev.contract.DerivedConflictClaim {
+        carrier: truncate_claim_str(carrier, MAX_DERIVED_CLAIM_CHARS),
+        value: truncate_claim_str(value, MAX_DERIVED_CLAIM_CHARS),
+    }
+}
+
+priv fn cmp_derived_claim(
+    a: bdev.contract.DerivedConflictClaim,
+    b: bdev.contract.DerivedConflictClaim,
+) -> Ordering {
     let c1 = std.text.cmp(a.carrier, b.carrier)
     if !(c1 is .Equal) { return c1 }
     std.text.cmp(a.value, b.value)
@@ -499,16 +551,25 @@ priv fn cmp_event_link(a: bdev.contract.EventLink, b: bdev.contract.EventLink) -
     if !(c7 is .Equal) { return c7 }
     let c8 = cmp_opt_str(a.fork_id, b.fork_id)
     if !(c8 is .Equal) { return c8 }
+    let c9 = cmp_opt_str(a.verification_id, b.verification_id)
+    if !(c9 is .Equal) { return c9 }
+    let c10 = cmp_opt_str(a.scenario_id, b.scenario_id)
+    if !(c10 is .Equal) { return c10 }
     cmp_opt_str(a.label, b.label)
 }
 
-priv fn sort_and_dedup_claims(raw: Vec<bdev.contract.CarrierClaim>) -> Vec<bdev.contract.CarrierClaim> {
-    let sorted = raw.clone()
-    sorted.sort_by { (a: bdev.contract.CarrierClaim, b: bdev.contract.CarrierClaim) -> Ordering =>
-        cmp_carrier_claim(a, b)
+priv fn sort_and_dedup_derived_claims(
+    raw: Vec<bdev.contract.DerivedConflictClaim>,
+) -> Vec<bdev.contract.DerivedConflictClaim> {
+    let sanitized: Vec<bdev.contract.DerivedConflictClaim> = []
+    for cl in raw {
+        sanitized.push(make_derived_claim(cl.carrier, cl.value))
     }
-    let out: Vec<bdev.contract.CarrierClaim> = []
-    for claim in sorted {
+    sanitized.sort_by { (a: bdev.contract.DerivedConflictClaim, b: bdev.contract.DerivedConflictClaim) -> Ordering =>
+        cmp_derived_claim(a, b)
+    }
+    let out: Vec<bdev.contract.DerivedConflictClaim> = []
+    for claim in sanitized {
         let is_dup = if out.len() > 0 {
             let last_idx = saturating_sub_u64(out.len(), 1)
             out[last_idx] == claim
@@ -522,9 +583,12 @@ priv fn sort_and_dedup_claims(raw: Vec<bdev.contract.CarrierClaim>) -> Vec<bdev.
     out
 }
 
-/// Merges, deduplicates, and canonically sorts carrier conflicts by field then (carrier, value).
-/// Guarantees order-independence regardless of event or conflict arrival order.
-priv fn normalize_conflicts(raw: Vec<bdev.contract.CarrierConflict>) -> Vec<bdev.contract.CarrierConflict> {
+/// Merges, sanitizes (carrier/value <= 256 chars), deduplicates, caps at 64 claims
+/// (setting `claims_truncated: .Some(true)` when capped), and ensures `claims.len() >= 2`
+/// so every `DerivedConflict` conforms to the `StoredEvent` JSON Schema.
+priv fn normalize_derived_conflicts(
+    raw: Vec<bdev.contract.DerivedConflict>,
+) -> Vec<bdev.contract.DerivedConflict> {
     if raw.len() == 0 {
         return []
     }
@@ -532,11 +596,14 @@ priv fn normalize_conflicts(raw: Vec<bdev.contract.CarrierConflict>) -> Vec<bdev
         .ProjectId,
         .WorktreeId,
         .PreviewId,
+        .GroupId,
+        .ServiceId,
         .ScenarioId,
         .CheckpointId,
         .ForkId,
         .VerificationId,
         .RunId,
+        .ProcessRunId,
         .ActionId,
         .RequestId,
         .ReplayId,
@@ -544,22 +611,42 @@ priv fn normalize_conflicts(raw: Vec<bdev.contract.CarrierConflict>) -> Vec<bdev
         .TraceId,
         .SpanId,
     ]
-    let out: Vec<bdev.contract.CarrierConflict> = []
+    let out: Vec<bdev.contract.DerivedConflict> = []
     for field in fields {
-        let collected: Vec<bdev.contract.CarrierClaim> = []
+        let collected: Vec<bdev.contract.DerivedConflictClaim> = []
+        let already_truncated = false
         for conflict in raw {
             if conflict.field == field {
-                for claim in conflict.claims {
-                    collected.push(claim.clone())
+                if conflict.claims_truncated == .Some(true) {
+                    already_truncated = true
+                }
+                for cl in conflict.claims {
+                    collected.push(cl.clone())
                 }
             }
         }
         if collected.len() > 0 {
-            let deduped = sort_and_dedup_claims(collected)
-            if deduped.len() > 0 {
-                out.push(bdev.contract.CarrierConflict {
+            let deduped = sort_and_dedup_derived_claims(collected)
+            if deduped.len() == 1 {
+                deduped.push(make_derived_claim("context:unset", "<unset>"))
+                deduped = sort_and_dedup_derived_claims(deduped)
+            }
+            if deduped.len() >= 2 {
+                let was_capped = already_truncated || deduped.len() > MAX_DERIVED_CLAIMS_PER_CONFLICT
+                let final_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+                let limit = if deduped.len() > MAX_DERIVED_CLAIMS_PER_CONFLICT {
+                    MAX_DERIVED_CLAIMS_PER_CONFLICT
+                } else {
+                    deduped.len()
+                }
+                for i in 0..limit {
+                    final_claims.push(deduped[i].clone())
+                }
+                let claims_truncated: Option<bool> = if was_capped { .Some(true) } else { .None }
+                out.push(bdev.contract.DerivedConflict {
                     field,
-                    claims: deduped,
+                    claims: final_claims,
+                    claims_truncated,
                 })
             }
         }
