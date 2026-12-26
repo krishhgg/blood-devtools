@@ -505,12 +505,17 @@ pub const BATCH_EVT_1: str = "evt_bf_1"
 pub const BATCH_EVT_2: str = "evt_bf_2"
 pub const BATCH_EVT_ROGUE: str = "evt_bf_rogue"
 pub const BATCH_EVT_MISMATCH: str = "evt_bf_mismatch"
+pub const BATCH_EVT_MIXED_CONFLICT: str = "evt_bf_mixed_conflict"
+pub const BATCH_EVT_MIXED_FRESH: str = "evt_bf_mixed_fresh"
 
 @derive(Copy, Eq, Hash, Show)
 pub enum BatchAck {
     None,
     Accepted,
+    AcceptedMixedConflictAndFresh,
     IdempotentRetry,
+    IdempotentRetryMixedConflictAndDup,
+    IdempotentRetryMixedAllDup,
     ConflictingReuse,
     ProducerMismatch,
     Unexpected,
@@ -524,6 +529,8 @@ pub enum BatchAct {
     SendBatch1ConflictEvents,
     SendBatchProducerMismatch,
     SendBatch2Accepted,
+    SendMixedBatch3,
+    RetryMixedBatch3Identical,
 }
 
 @derive(Copy, Eq, Show)
@@ -531,6 +538,8 @@ pub enum BatchMutant {
     None,
     /// Mutant 10: double-count `dropped_before_batch` when retrying an identical (producer_id, batch_id).
     DoubleCountBatchRetryDrops,
+    /// Mutant 12: convert a rejected mixed-batch conflict member into DuplicateIdempotent on retry.
+    MixedBatchRetryAcksConflict,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -541,7 +550,9 @@ pub struct BatchState {
     pub batch_conflict_records: u8,
     pub rejected_batches: u8,
     pub stored_events: u8,
+    pub dup_conflict_count: u8,
     pub reported_dropped: u8,
+    pub has_mixed_fresh_event: bool,
     pub has_rogue_or_mismatch_event: bool,
     pub last_ack: BatchAck,
 }
@@ -557,6 +568,8 @@ priv const BMASK_B1_CONF_DROP: u8 = 4u8
 priv const BMASK_B1_CONF_EVT: u8 = 8u8
 priv const BMASK_MISMATCH: u8 = 16u8
 priv const BMASK_B2_ORIG: u8 = 32u8
+priv const BMASK_MIXED_ORIG: u8 = 64u8
+priv const BMASK_MIXED_RETRY: u8 = 128u8
 
 pub fn batch_action_to_linkage(a: BatchAct) -> bdev.linkage.Action {
     let ev1 = new_http_event(
@@ -659,6 +672,43 @@ pub fn batch_action_to_linkage(a: BatchAct) -> bdev.linkage.Action {
                 events: [ev2],
             })
         },
+        // Mixed batch: member 0 conflicts with already-accepted (prod_batch_formal, seq 4),
+        // member 1 is a fresh event at seq 20.
+        .SendMixedBatch3 | .RetryMixedBatch3Identical => {
+            let ev_conflict = new_http_event(
+                BATCH_EVT_MIXED_CONFLICT,
+                BATCH_PROD,
+                4,
+                .InstrumentedSpan,
+                405,
+                bdev.contract.TraceContext { trace_id: .Some(TRACE_1), span_id: .Some("6000000000000014") },
+                bdev.contract.CorrelationIds { run_id: .Some(BATCH_RUN_ID) },
+                .Delete,
+                "/batch/mixed_conflict",
+                .None,
+            )
+            let ev_fresh = new_http_event(
+                BATCH_EVT_MIXED_FRESH,
+                BATCH_PROD,
+                20,
+                .InstrumentedSpan,
+                520,
+                bdev.contract.TraceContext { trace_id: .Some(TRACE_4), span_id: .Some("6000000000000020") },
+                bdev.contract.CorrelationIds { run_id: .Some(BATCH_RUN_ID) },
+                .Post,
+                "/batch/mixed_fresh",
+                .None,
+            )
+            .IngestBatch(bdev.contract.IngestBatch {
+                contract_id: bdev.contract.CONTRACT_ID,
+                schema_version: bdev.contract.SCHEMA_VERSION,
+                batch_id: "batch_3_mixed",
+                producer_id: BATCH_PROD,
+                sent_unix_ns: 600,
+                dropped_before_batch: .Some(4),
+                events: [ev_conflict, ev_fresh],
+            })
+        },
     }
 }
 
@@ -666,7 +716,12 @@ priv fn expected_batch_dropped(mask: u8) -> u8 {
     let d: u8 = 0u8
     if bit_set(mask, BMASK_B1_ORIG) { d = d + 3u8 }
     if bit_set(mask, BMASK_B2_ORIG) { d = d + 2u8 }
+    if bit_set(mask, BMASK_MIXED_ORIG) { d = d + 4u8 }
     d
+}
+
+priv fn expected_batch_dup_conflicts(mask: u8) -> u8 {
+    if bit_set(mask, BMASK_MIXED_ORIG) { 1u8 } else { 0u8 }
 }
 
 impl verify.Named<BatchAct> for BatchModel {
@@ -678,6 +733,8 @@ impl verify.Named<BatchAct> for BatchModel {
             .SendBatch1ConflictEvents => "send_batch1_conflict_events",
             .SendBatchProducerMismatch => "send_batch_producer_mismatch",
             .SendBatch2Accepted => "send_batch2_accepted",
+            .SendMixedBatch3 => "send_mixed_batch3",
+            .RetryMixedBatch3Identical => "retry_mixed_batch3_identical",
         }
     }
 }
@@ -691,7 +748,9 @@ impl verify.Model<BatchState, BatchAct> for BatchModel {
             batch_conflict_records: 0u8,
             rejected_batches: 0u8,
             stored_events: 0u8,
+            dup_conflict_count: 0u8,
             reported_dropped: 0u8,
+            has_mixed_fresh_event: false,
             has_rogue_or_mismatch_event: false,
             last_ack: .None,
         })
@@ -710,6 +769,12 @@ impl verify.Model<BatchState, BatchAct> for BatchModel {
         }
         if !bit_set(s.mask, BMASK_MISMATCH) { out.push(.SendBatchProducerMismatch) }
         if !bit_set(s.mask, BMASK_B2_ORIG) { out.push(.SendBatch2Accepted) }
+        if bit_set(s.mask, BMASK_B1_ORIG) && !bit_set(s.mask, BMASK_MIXED_ORIG) {
+            out.push(.SendMixedBatch3)
+        }
+        if bit_set(s.mask, BMASK_MIXED_ORIG) && !bit_set(s.mask, BMASK_MIXED_RETRY) {
+            out.push(.RetryMixedBatch3Identical)
+        }
     }
 
     fn step(m: Self, s: BatchState, a: BatchAct) -> Option<BatchState> {
@@ -718,9 +783,12 @@ impl verify.Model<BatchState, BatchAct> for BatchModel {
         let conflicts = s.conflict_batches
         let rejected = s.rejected_batches
         let events = s.stored_events
+        let dup_confs = s.dup_conflict_count
         let dropped = s.reported_dropped
+        let has_mixed_fresh = s.has_mixed_fresh_event
         let ack: BatchAck = .None
         let double_drop_bug = m.mutant is .DoubleCountBatchRetryDrops
+        let mixed_ack_bug = m.mutant is .MixedBatchRetryAcksConflict
 
         match a {
             .SendBatch1Orig => {
@@ -763,6 +831,26 @@ impl verify.Model<BatchState, BatchAct> for BatchModel {
                 dropped = dropped + 2u8
                 ack = .Accepted
             },
+            .SendMixedBatch3 => {
+                if !bit_set(mask, BMASK_B1_ORIG) || bit_set(mask, BMASK_MIXED_ORIG) { return .None }
+                mask = mask | BMASK_MIXED_ORIG
+                accepted = accepted + 1u8
+                events = events + 1u8
+                dup_confs = dup_confs + 1u8
+                dropped = dropped + 4u8
+                has_mixed_fresh = true
+                ack = .AcceptedMixedConflictAndFresh
+            },
+            .RetryMixedBatch3Identical => {
+                if !bit_set(mask, BMASK_MIXED_ORIG) || bit_set(mask, BMASK_MIXED_RETRY) { return .None }
+                mask = mask | BMASK_MIXED_RETRY
+                if double_drop_bug { dropped = dropped + 4u8 }
+                ack = if mixed_ack_bug {
+                    .IdempotentRetryMixedAllDup
+                } else {
+                    .IdempotentRetryMixedConflictAndDup
+                }
+            },
         }
 
         .Some(BatchState {
@@ -772,7 +860,9 @@ impl verify.Model<BatchState, BatchAct> for BatchModel {
             batch_conflict_records: conflicts,
             rejected_batches: rejected,
             stored_events: events,
+            dup_conflict_count: dup_confs,
             reported_dropped: dropped,
+            has_mixed_fresh_event: has_mixed_fresh,
             has_rogue_or_mismatch_event: false,
             last_ack: ack,
         })
@@ -785,10 +875,22 @@ impl verify.Model<BatchState, BatchAct> for BatchModel {
                 verify.FailureKind.Custom("unexpected_batch_outcome"),
             ))
         }
+        if s.last_ack == .IdempotentRetryMixedAllDup {
+            broken.push(verify.FailureId.invariant(
+                "batch_retry",
+                verify.FailureKind.Custom("mixed_batch_retry_acked_conflict"),
+            ))
+        }
         if s.reported_dropped != expected_batch_dropped(s.mask) {
             broken.push(verify.FailureId.invariant(
                 "batch_retry",
                 verify.FailureKind.Custom("double_counted_batch_retry_drops"),
+            ))
+        }
+        if s.dup_conflict_count != expected_batch_dup_conflicts(s.mask) {
+            broken.push(verify.FailureId.invariant(
+                "batch_retry",
+                verify.FailureKind.Custom("mixed_batch_dup_conflict_count_mismatch"),
             ))
         }
         if s.has_rogue_or_mismatch_event {
@@ -835,17 +937,36 @@ impl verify.Sut<BatchState, BatchAct> for BatchSut {
             .SendBatch1ConflictEvents => sut.mask = sut.mask | BMASK_B1_CONF_EVT,
             .SendBatchProducerMismatch => sut.mask = sut.mask | BMASK_MISMATCH,
             .SendBatch2Accepted => sut.mask = sut.mask | BMASK_B2_ORIG,
+            .SendMixedBatch3 => sut.mask = sut.mask | BMASK_MIXED_ORIG,
+            .RetryMixedBatch3Identical => sut.mask = sut.mask | BMASK_MIXED_RETRY,
         }
         let res = bdev.linkage.apply_action(mut sut.state, batch_action_to_linkage(a))
         sut.last_ack = match res {
             .BatchIngested(out) => match out.status {
                 .Accepted => if out.event_outcomes.len() == 1 && (out.event_outcomes[0] is .Accepted { .. }) {
                     .Accepted
+                } else if out.event_outcomes.len() == 2
+                    && (out.event_outcomes[0] is .DuplicateConflict { .. })
+                    && (out.event_outcomes[1] is .Accepted { .. })
+                {
+                    .AcceptedMixedConflictAndFresh
                 } else {
                     .Unexpected
                 },
-                .DuplicateIdempotent => if out.event_outcomes.len() == 1 && (out.event_outcomes[0] is .DuplicateIdempotent { .. }) {
+                .DuplicateIdempotent => if out.event_outcomes.len() == 1
+                    && (out.event_outcomes[0] is .DuplicateIdempotent { .. })
+                {
                     .IdempotentRetry
+                } else if out.event_outcomes.len() == 2
+                    && (out.event_outcomes[0] is .DuplicateConflict { .. })
+                    && (out.event_outcomes[1] is .DuplicateIdempotent { .. })
+                {
+                    .IdempotentRetryMixedConflictAndDup
+                } else if out.event_outcomes.len() == 2
+                    && (out.event_outcomes[0] is .DuplicateIdempotent { .. })
+                    && (out.event_outcomes[1] is .DuplicateIdempotent { .. })
+                {
+                    .IdempotentRetryMixedAllDup
                 } else {
                     .Unexpected
                 },
@@ -872,6 +993,7 @@ impl verify.Sut<BatchState, BatchAct> for BatchSut {
         }
         let has_rogue_or_mismatch = bdev.linkage.contains_event(st, BATCH_EVT_ROGUE)
             || bdev.linkage.contains_event(st, BATCH_EVT_MISMATCH)
+            || bdev.linkage.contains_event(st, BATCH_EVT_MIXED_CONFLICT)
 
         BatchState {
             mask: sut.mask,
@@ -880,7 +1002,9 @@ impl verify.Sut<BatchState, BatchAct> for BatchSut {
             batch_conflict_records: bdev.linkage.batch_conflicts(st).len().to_u8(),
             rejected_batches: bdev.linkage.rejected_batch_count(st).to_u8(),
             stored_events: bdev.linkage.event_count(st).to_u8(),
+            dup_conflict_count: bdev.linkage.conflict_duplicate_count(st).to_u8(),
             reported_dropped,
+            has_mixed_fresh_event: bdev.linkage.contains_event(st, BATCH_EVT_MIXED_FRESH),
             has_rogue_or_mismatch_event: has_rogue_or_mismatch,
             last_ack: sut.last_ack,
         }

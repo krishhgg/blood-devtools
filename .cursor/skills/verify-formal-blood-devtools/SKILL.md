@@ -12,7 +12,7 @@ This skill checks every reachable state of Blood DevTools attribution and linkag
 Run this check whenever a change touches any file listed in the coverage record below, or whenever the diff against the recorded sync commit includes `pkg/linkage/`, `pkg/contract/contract.blood`, or `pkg/formal/`:
 
 ```bash
-git diff --name-only 51aab81e4d331fe4133377cff2bfe06162e11d67 -- pkg/linkage pkg/contract/contract.blood pkg/formal
+git diff --name-only 72004b36f85c1df3244982ed49cb96502c72a32c -- pkg/linkage pkg/contract/contract.blood pkg/formal
 ```
 
 If that command outputs any path, run the formal verification command before opening or updating a PR.
@@ -27,9 +27,9 @@ If that command outputs any path, run the formal verification command before ope
    - Harm prevented: showing stale, contradictory attribution depending on network or worker flush order.
 4. **Exact `LinkState` separation.** Every event resolves to the exact ground-truth variant among `Root`, `Resolved`, `ParentMissing`, `ParentEvicted`, and `InvalidParent`; evicted span or run tombstones produce `ParentEvicted` and never collapse into `ParentMissing`, while self-loops, 2-span cycles, missing-trace parents, and cross-fork or cross-project parents produce `InvalidParent`.
    - Harm prevented: hiding retention eviction as an unexplained missing parent or rendering cyclic/invalid trace trees.
-5. **Idempotent duplicate delivery, exact reducer acknowledgements, and batch retry idempotence.** Retransmitting an identical `(producer_id, producer_seq)` event returns `DuplicateIdempotent` without mutating state, while a conflicting `(producer_id, producer_seq)` duplicate or conflicting unsequenced external OTLP `event_id` returns `DuplicateConflict`, increments both `conflict_duplicate_count` and `duplicate_conflicts`, and never overwrites the original stored event. Retrying an identical `(producer_id, batch_id)` returns `BatchIngestStatus.DuplicateIdempotent` without double-counting `reported_dropped`, while conflicting batch reuse (`ConflictBatchReuse`) and mismatched batch event producers (`RejectedProducerMismatch`) are rejected without mutating `reported_dropped` or ingesting partial events.
-   - Harm prevented: silent event tampering, wrong ingest acknowledgements, or inflated dropped-event counts during producer retries.
-6. **Replay isolation across event-only, trace-only, and run-only references, plus job lineage.** A valid replay runs with fresh explicit `trace_id`, `run_id`, and `replay_id`, resolves as `Root`, `Direct`, and `isolated == true`, appears in `RunView.replays` and `query_replay_lineage`, and never enters the original run's `causal_trees`. Non-isolated replays referencing the original work by event only (`replay_of_event_id`), trace only (`replay_of_trace_id`), or run only (`replay_of_run_id`, including omitted explicit `run_id` inheriting the original run from a parent span, and fresh `run_id` reusing the original `trace_id`) are rejected as `Attribution.Conflicting` with `isolated == false` and excluded from `causal_trees` and `replays` in both arrival orders. Orphan jobs stay surfaced with `is_orphan == true`, multi-origin jobs retain all `JobOrigin` links across retries, and cross-fork job origins are marked `Conflicting` and excluded from narrowed fork views.
+5. **Idempotent duplicate delivery, exact reducer acknowledgements, and mixed/idempotent batch retries.** Retransmitting an identical `(producer_id, producer_seq)` event returns `DuplicateIdempotent` without mutating state, while a conflicting `(producer_id, producer_seq)` duplicate or conflicting unsequenced external OTLP `event_id` returns `DuplicateConflict`, increments both `conflict_duplicate_count` and `duplicate_conflicts`, and never overwrites the original stored event. Retrying an identical `(producer_id, batch_id)` returns `BatchIngestStatus.DuplicateIdempotent` without double-counting `reported_dropped` or `conflict_duplicate_count`, preserves rejected `DuplicateConflict` member outcomes on mixed-batch retries (`[DuplicateConflict, DuplicateIdempotent]`), and rejects conflicting batch reuse (`ConflictBatchReuse`) and mismatched batch event producers (`RejectedProducerMismatch`) without mutating `reported_dropped` or ingesting partial events.
+   - Harm prevented: silent event tampering, falsely acknowledging rejected conflicting batch members on retry, or inflated dropped-event counts during producer retries.
+6. **Replay isolation, multi-request run-only granularity, and job lineage.** A valid replay runs with fresh explicit `trace_id`, `run_id`, and `replay_id`, resolves as `Root`, `Direct`, and `isolated == true`, appears in `RunView.replays` and `query_replay_lineage`, and never enters the original run's `causal_trees`. When multiple unrelated original requests exist in the same original run, a valid run-only replay keeps `replay_of_run_id` while leaving `replay_of_event_id`, `replay_of_trace_id`, and `replay_of_request_id` unset (`None`) instead of fabricating a cross-request pairing. Non-isolated replays referencing the original work by event only (`replay_of_event_id`), trace only (`replay_of_trace_id`), or run only (`replay_of_run_id`, including omitted explicit `run_id` inheriting the original run from a parent span, and fresh `run_id` reusing an original request's `trace_id` or `request_id`) are rejected as `Attribution.Conflicting` with `isolated == false` and excluded from `causal_trees` and `replays` in both arrival orders. Orphan jobs stay surfaced with `is_orphan == true`, multi-origin jobs retain all `JobOrigin` links across retries, and cross-fork job origins are marked `Conflicting` and excluded from narrowed fork views.
    - Harm prevented: corrupting the original trace tree with replay traffic or dropping unattributed background jobs.
 7. **Row-proof contradiction refusal.** `query_row_invariant_proof_scoped` never returns `RowProofStatus.ProvenUnchanged` for a passing `CheckKind.Generic` check, for a `RowUnchanged` check with contradicting `before_digest != after_digest`, for an incomplete observation (`after_observed == false`), for a conflicted check, or alongside a contradicting `RowChanged` or `Regression` check.
    - Harm prevented: falsely certifying that a database row stayed unchanged when check evidence is generic, incomplete, or contradictory.
@@ -41,7 +41,7 @@ This check uses Blood `0.0.23`'s built-in `verify` package (`source: .Blood`, pi
 - `Spec.explore` performs exhaustive breadth-first search and requires `Proof.Proved` (rejecting `.Bounded`, `.Sampled`, and `.Unknown`).
 - `Spec.conform` replays every reachable abstract edge directly against production `bdev.linkage` functions (`apply_action`, `resolve_event`, `resolve_stored_event`, `query_run`, `query_run_scoped`, `query_unresolved_conflicts`, `query_job`, `query_action`, `query_replay_lineage`, `query_row_invariant_proof_scoped`, `event_count`, `conflict_duplicate_count`, `duplicate_conflicts`, `accepted_batch_count`, `conflict_batch_count`, `rejected_batch_count`, `batch_conflicts`, `producer_stream_summary`), preventing model-to-code drift.
 - `ReachTracker` asserts that every safety property was evaluated and every critical state and transition was reached, blocking vacuous passes.
-- `verify.breaks` runs eleven planted mutants (ten model mutants plus a conformance SUT-drift mutant) on every test run so weakened invariants fail immediately.
+- `verify.breaks` runs thirteen planted mutants (twelve model mutants plus a conformance SUT-drift mutant) on every test run so weakened invariants fail immediately.
 - Contributors need no extra binary beyond the pinned Blood `0.0.23` toolchain already installed for `blood test`.
 
 ## How to run
@@ -55,18 +55,19 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --db "$(mktemp -d)/formal.db" pkg/formal/
 Expected passing output:
 
 - `7` test roots executed, `7` passed, `0` failed, `0` refused.
-- All `9` exhaustive models return `Proof.Proved` for both `Spec.explore` and `Spec.conform` (`1,136` abstract states and `3,503` conformed edges total):
+- All `10` exhaustive models return `Proof.Proved` for both `Spec.explore` and `Spec.conform` (`1,376` abstract states and `4,217` conformed edges total):
   - `IsolationModel` (`pkg/formal/model_isolation.blood`): 128 states, 448 edges.
   - `ScopeBucketsModel` (`pkg/formal/model_isolation.blood`): 64 states, 192 edges.
   - `OrderModel` (`pkg/formal/model_order_eviction.blood`): 256 states, 1,024 edges.
   - `CycleModel` (`pkg/formal/model_order_eviction.blood`): 8 states, 12 edges.
   - `DupModel` (`pkg/formal/model_duplicates.blood`): 377 states, 941 edges.
-  - `BatchModel` (`pkg/formal/model_duplicates.blood`): 79 states, 166 edges.
+  - `BatchModel` (`pkg/formal/model_duplicates.blood`): 287 states, 800 edges.
   - `ReplayIsoModel` (`pkg/formal/model_jobs_replay.blood`): 64 states, 192 edges.
   - `JobLineageModel` (`pkg/formal/model_jobs_replay.blood`): 32 states, 80 edges.
+  - `MultiReqReplayModel` (`pkg/formal/model_jobs_replay.blood`): 32 states, 80 edges.
   - `RowProofModel` (`pkg/formal/model_row_proof.blood`): 128 states, 448 edges.
 - Full-`RunView` and `ResolvedAttribution` semantic equality passes across all `24` (`4!`) arrival permutations of parent, child, contradictory span, and late carrier conflict (`formal 3`).
-- All `11` planted mutants in `formal 7` return `BreakVerdict.Caught` via `verify.assert_all_break`.
+- All `13` planted mutants in `formal 7` return `BreakVerdict.Caught` via `verify.assert_all_break`.
 
 Before opening or updating a PR, also run the full workspace gate:
 
@@ -79,7 +80,7 @@ Before opening or updating a PR, also run the full workspace gate:
 Read the failing test name and `verify` failure kind first:
 
 1. **`Spec.conform` failure (`ConformDrift`, `ConformRefused`, `ConformAccepted`, or `ConformReset`).**
-   - Look at the failing suite name (`bdev_isolation_conform`, `bdev_scope_buckets_conform`, `bdev_order_eviction_conform`, `bdev_cycle_malformed_conform`, `bdev_duplicates_conform`, `bdev_batch_retry_conform`, `bdev_replay_isolation_conform`, `bdev_job_lineage_conform`, or `bdev_row_proof_conform`) and the failing action name (`op`).
+   - Look at the failing suite name (`bdev_isolation_conform`, `bdev_scope_buckets_conform`, `bdev_order_eviction_conform`, `bdev_cycle_malformed_conform`, `bdev_duplicates_conform`, `bdev_batch_retry_conform`, `bdev_replay_isolation_conform`, `bdev_job_lineage_conform`, `bdev_multi_req_replay_conform`, or `bdev_row_proof_conform`) and the failing action name (`op`).
    - That action is the shortest prefix of `bdev.linkage.Action` calls where production `pkg/linkage/` returned a different attribution, `LinkState`, query bucket, reducer acknowledgement, duplicate/batch counter, stored event, or row-proof verdict than the proved specification.
    - Check the contract in `docs/contracts/run-trace-linkage.md` to decide:
      - **Real code bug:** production `pkg/linkage/` broke a contract invariant. Report the counterexample sequence in plain code terms and fix `pkg/linkage/`. Never weaken `Model.check`, `ReachTracker`, or `Sut.observe` to make the failure disappear.
@@ -89,7 +90,7 @@ Read the failing test name and `verify` failure kind first:
 3. **`ReachTracker` failure (`[always]` or `[sometimes]`).**
    - Either a required invariant evaluated false or a critical branch became unreachable (vacuous check). Inspect the named reachability site in `pkg/formal/formal_tests.blood` and restore coverage.
 4. **`verify.breaks` failure (`SURVIVED` or `WRONG_FAILURE`).**
-   - One of the eleven planted mutants stopped triggering its expected invariant or `ConformDrift` failure. Strengthen the invariant or `Sut.observe` until all eleven mutants fail again.
+   - One of the thirteen planted mutants stopped triggering its expected invariant or `ConformDrift` failure. Strengthen the invariant or `Sut.observe` until all thirteen mutants fail again.
 5. **Permutation invariance failure (`formal 3`).**
    - Two concrete arrival orders of `{ParentA, ChildB, ContraSpanC, RecordLateConflictOnA}` produced non-equal `RunView` or `ResolvedAttribution` outputs in production `bdev.linkage`. Check canonical sorting and read-time derivation in `pkg/linkage/resolve.blood` and `pkg/linkage/digest.blood`.
 
@@ -114,11 +115,12 @@ Follow these steps when an intentional change updates covered code in `pkg/linka
 | `OrderModel` | 1 trace, 2 forks, 2 producers, 5 events (parent, child, contradictory span, evictable child, self-loop), 2 eviction tombstones (span + run), 1 late carrier conflict | 256 | 1,024 | Yes (`Spec.conform`) |
 | `CycleModel` | 1 trace, 2 mutually cyclic spans (`S1 <-> S2`), 1 missing-`trace_id` child | 8 | 12 | Yes (`Spec.conform`) |
 | `DupModel` | 2 sequenced producers (`prod_1`, `prod_2`), 1 external OTLP unsequenced producer, 7 delivery actions with per-step `IngestOutcome` acknowledgement checks | 377 | 941 | Yes (`Spec.conform`) |
-| `BatchModel` | 2 producers (`prod_batch_formal`, `prod_batch_other`), 6 batch actions covering `Accepted`, `DuplicateIdempotent` retry, `ConflictBatchReuse` (dropped and events), `RejectedProducerMismatch`, and second batch | 79 | 166 | Yes (`Spec.conform`) |
+| `BatchModel` | 2 producers (`prod_batch_formal`, `prod_batch_other`), 8 batch actions covering `Accepted`, `DuplicateIdempotent` retry, mixed conflict+fresh batch and lost-acknowledgment retry, `ConflictBatchReuse` (dropped and events), `RejectedProducerMismatch`, and second batch | 287 | 800 | Yes (`Spec.conform`) |
 | `ReplayIsoModel` | 1 original request, 1 valid isolated replay, 4 non-isolated replays (event-only, trace-only, run-only with omitted explicit `run_id`, run-only with fresh `run_id` reusing original `trace_id`) | 64 | 192 | Yes (`Spec.conform`) |
 | `JobLineageModel` | 1 original request, 1 orphan job, 2 retry attempts of a 2-origin job, 1 cross-fork job | 32 | 80 | Yes (`Spec.conform`) |
+| `MultiReqReplayModel` | 2 unrelated original requests (`ev_a` with `trace_b`/`req_b`, `ev_b` with `trace_a`/`req_a`) in `orig_run`, 1 valid run-only replay, 2 non-isolated run-only replays (reusing `trace_a` or `req_b`) | 32 | 80 | Yes (`Spec.conform`) |
 | `RowProofModel` | 1 target key, 6 explicit `CheckInvariant` events (`Generic`, partial `RowUnchanged`, digest-mismatch `RowUnchanged`, valid `RowUnchanged`, valid `RowChanged`, `Regression`) + 1 late carrier conflict | 128 | 448 | Yes (`Spec.conform`) |
-| Total | 9 exhaustive models (plus 24 concrete arrival permutations and 11 mutation gates) | 1,136 | 3,503 | Yes |
+| Total | 10 exhaustive models (plus 24 concrete arrival permutations and 13 mutation gates) | 1,376 | 4,217 | Yes |
 
 ### `Spec.conform` shortest-prefix scope note
 
@@ -141,7 +143,7 @@ Follow these steps when an intentional change updates covered code in `pkg/linka
 
 ## Coverage record
 
-- **Sync commit:** `51aab81e4d331fe4133377cff2bfe06162e11d67`
+- **Sync commit:** `72004b36f85c1df3244982ed49cb96502c72a32c`
 - **Blood toolchain:** `0.0.23` (`verify` pinned via `package.lock`)
 - **Formal verification package:** `pkg/formal/` (`fixtures.blood`, `model_isolation.blood`, `model_order_eviction.blood`, `model_duplicates.blood`, `model_jobs_replay.blood`, `model_row_proof.blood`, `formal_tests.blood`)
 
