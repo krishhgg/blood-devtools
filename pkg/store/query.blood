@@ -273,6 +273,7 @@ priv struct BoundedSliceBundle {
     pub truncated_by_slice_limit: bool,
     pub sql_rows_fetched: u64,
     pub events_by_id: std.SecureMap<str, bdev.contract.ValidatedEvent>,
+    pub unverified_solo_snapshot_ids: Vec<str>,
 }
 
 priv fn compute_bounded_row_proof(
@@ -332,12 +333,17 @@ priv fn compute_bounded_run_view(
         project_filter,
         max_slice_records,
     )?
-    let base_view = bdev.linkage.query_run_scoped(
+    let raw_view = bdev.linkage.query_run_scoped(
         bundle.lstate,
         run_id,
         fork_filter,
         project_filter,
     )
+    let base_view = if bundle.unverified_solo_snapshot_ids.len() > 0u64 {
+        demote_unverified_solo_snapshots(move raw_view, bundle.unverified_solo_snapshot_ids)
+    } else {
+        raw_view
+    }
 
     // Reconcile `producer_gaps` and `duplicate_conflicts` from indexed SQLite
     // `producer_windows` and `duplicate_conflicts` tables for touched producers
@@ -370,16 +376,20 @@ priv fn compute_bounded_run_view(
             }
         }
 
-        // Load duplicate conflicts for this touched producer via `idx_dup_conflicts_producer`.
+        // Load bounded duplicate conflicts for this touched producer via `idx_dup_conflicts_producer_id`.
+        let dc_limit_i64 = MAX_DUPLICATE_CONFLICTS_PER_PRODUCER_QUERY.to_i64()
         let dc_rs = try {
             db.query_params(
-                "SELECT producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id FROM duplicate_conflicts WHERE producer_id = ?",
-                [sql_text(pid)],
+                "SELECT producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id FROM duplicate_conflicts WHERE producer_id = ? ORDER BY id DESC LIMIT ?",
+                [sql_text(pid), bsqlite.OwnedVal.Int(dc_limit_i64)],
             )?
         } catch {
             e => fail Error.Sqlite(e)
         }
         for i in 0..dc_rs.len() {
+            if reconciled_dup_conflicts.len() >= DEFAULT_MAX_DUPLICATE_CONFLICTS {
+                break
+            }
             let pseq = row_u64_ord(dc_rs, i, 0u64, "duplicate_conflicts.producer_seq")?
             let ex_eid = row_str(dc_rs, i, 1u64, "duplicate_conflicts.existing_event_id")?
             let in_eid = row_str(dc_rs, i, 2u64, "duplicate_conflicts.incoming_event_id")?
@@ -763,22 +773,7 @@ priv fn build_bounded_linkage_slice(
             }
 
             // Load any late carrier conflicts for this event via `idx_late_conflicts_event_id`.
-            let lc_rs = try {
-                db.query_params(
-                    "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id ASC",
-                    [sql_text(ev.event_id)],
-                )?
-            } catch {
-                e => fail Error.Sqlite(e)
-            }
-            for i in 0..lc_rs.len() {
-                let f_str = row_str(lc_rs, i, 0u64, "late_carrier_conflicts.field")?
-                let c_json = row_str(lc_rs, i, 1u64, "late_carrier_conflicts.claims_json")?
-                if bdev.contract.CarrierField.from_str(f_str) is .Some(cf) {
-                    let claims = decode_carrier_claims_json(c_json, "late_carrier_conflicts.claims_json")?
-                    bdev.linkage.record_carrier_conflict(mut lstate, ev.event_id, cf, claims)
-                }
-            }
+            load_late_conflicts_for_event_into_state(mut db, ev.event_id, mut lstate)?
         }
     }
 
@@ -831,13 +826,430 @@ priv fn build_bounded_linkage_slice(
         }
     }
 
+    // Verify solo-isolation for any `DbSnapshotDiff` that resolved to `Linked` in
+    // the slice by running a bounded indexed probe for competing unscoped/runless
+    // DB writers outside the causal neighborhood. If a witness is found it is
+    // loaded into `lstate` so `bdev.linkage` demotes the snapshot natively; if the
+    // bounded probe saturates (or the slice was truncated), conservatively decline
+    // solo-isolation promotion instead of scanning unbounded history.
+    let unverified_solo_snapshot_ids: Vec<str> = []
+    let extra_witness_count: u64 = 0u64
+    for rec in bfs.loaded_records {
+        if rec.record is .ContractEvent(ev) {
+            if ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff {
+                if bdev.linkage.resolve_event(lstate, ev.event_id) is .Some(snap_res) {
+                    if snap_res.attribution == .Linked {
+                        if bfs.truncated_by_slice_limit {
+                            add_unique_str(mut unverified_solo_snapshot_ids, ev.event_id)
+                        } else {
+                            let (verified_ok, added_cnt) = probe_competing_db_writers_for_snapshot(
+                                mut db,
+                                sip_key,
+                                ev,
+                                snap_res,
+                                mut bfs,
+                                mut lstate,
+                                mut events_by_id,
+                            )?
+                            extra_witness_count = bdev.linkage.saturating_add_u64(extra_witness_count, added_cnt)
+                            if !verified_ok {
+                                add_unique_str(mut unverified_solo_snapshot_ids, ev.event_id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     BoundedSliceBundle {
         lstate,
-        loaded_record_count: bfs.loaded_records.len(),
+        loaded_record_count: bdev.linkage.saturating_add_u64(bfs.loaded_records.len(), extra_witness_count),
         loaded_tombstone_count: loaded_tombstones,
         truncated_by_slice_limit: bfs.truncated_by_slice_limit,
         sql_rows_fetched: bfs.sql_rows_fetched,
         events_by_id,
+        unverified_solo_snapshot_ids,
+    }
+}
+
+priv fn load_late_conflicts_for_event_into_state(
+    mut db: bsqlite.Database,
+    event_id: str,
+    mut lstate: bdev.linkage.State,
+) needs { std.sys.Fs } fails { Error } {
+    let lc_rs = try {
+        db.query_params(
+            "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id ASC",
+            [sql_text(event_id)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    for i in 0..lc_rs.len() {
+        let f_str = row_str(lc_rs, i, 0u64, "late_carrier_conflicts.field")?
+        let c_json = row_str(lc_rs, i, 1u64, "late_carrier_conflicts.claims_json")?
+        if bdev.contract.CarrierField.from_str(f_str) is .Some(cf) {
+            let claims = decode_carrier_claims_json(c_json, "late_carrier_conflicts.claims_json")?
+            bdev.linkage.record_carrier_conflict(mut lstate, event_id, cf, claims)
+        }
+    }
+}
+
+priv enum CandidateWriterVerdict {
+    Competing(Vec<bdev.contract.ValidatedEvent>),
+    CleanLinkedWriter,
+    UnverifiedOverCap,
+}
+
+/// Runs bounded indexed SQLite probes for competing unscoped/runless DB writers
+/// that `check_snapshot_diff_solo_isolated_check` considers before promoting a
+/// `DbSnapshotDiff` to `Linked`. Returns `(verified_or_witness_loaded, added_events)`.
+priv fn probe_competing_db_writers_for_snapshot(
+    mut db: bsqlite.Database,
+    sip_key: std.crypto.SipKey,
+    snap_ev: bdev.contract.ValidatedEvent,
+    snap_res: bdev.linkage.ResolvedAttribution,
+    mut bfs: SliceBfsState,
+    mut lstate: bdev.linkage.State,
+    mut events_by_id: std.SecureMap<str, bdev.contract.ValidatedEvent>,
+) -> (bool, u64) needs { std.sys.Fs } fails { Error } {
+    // Collect process_run_ids associated with the snapshot, its linked check, and its run.
+    let snap_process_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    if snap_ev.ids.process_run_id is .Some(prid) {
+        snap_process_ids.insert(prid.clone(), true)
+    }
+    for lk in snap_ev.links {
+        if lk.kind == .CausedBy {
+            if lk.event_id is .Some(teid) {
+                if events_by_id.get_view_str(teid) is .Some(tev) {
+                    if tev.kind == .CheckInvariant && tev.evidence_source == .ExplicitCheck {
+                        if tev.ids.process_run_id is .Some(tprid) {
+                            snap_process_ids.insert(tprid.clone(), true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if snap_res.effective_run_id is .Some(srid) {
+        for rec in bfs.loaded_records {
+            if rec.record is .ContractEvent(other) {
+                let mut_match = other.ids.run_id == .Some(srid.clone())
+                if !mut_match {
+                    if bdev.linkage.resolve_event(lstate, other.event_id) is .Some(ores) {
+                        if ores.effective_run_id == .Some(srid.clone()) {
+                            mut_match = true
+                        }
+                    }
+                }
+                if mut_match {
+                    if other.ids.process_run_id is .Some(oprid) {
+                        snap_process_ids.insert(oprid.clone(), true)
+                    }
+                }
+            }
+        }
+    }
+
+    let writer_preds: Vec<str> = [
+        "event_kind = 'db.change'",
+        "evidence_source = 'tx_journal'",
+        "evidence_source = 'sqlite_changeset'",
+    ]
+    let trace_clauses: Vec<str> = [
+        "trace_id IS NULL AND request_id IS NULL",
+        "(trace_id IS NOT NULL OR request_id IS NOT NULL)",
+    ]
+
+    let added_total: u64 = 0u64
+    let probe_limit = MAX_COMPETING_WRITER_PROBES
+    let limit_i64 = probe_limit.to_i64()
+
+    for tclause in trace_clauses {
+        for wpred in writer_preds {
+            let sql = "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE record_kind = 'contract_event' AND $wpred"
+            let params: Vec<bsqlite.OwnedVal> = []
+            if snap_res.effective_run_id.is_some() {
+                sql = "$sql AND run_id IS NULL"
+            }
+            sql = "$sql AND $tclause"
+            if snap_res.effective_project_id is .Some(sp) {
+                sql = "$sql AND (project_id IS NULL OR project_id = ?)"
+                params.push(sql_text(sp))
+            }
+            if snap_ev.ids.fork_id is .Some(sf) {
+                sql = "$sql AND (fork_id IS NULL OR fork_id = ?)"
+                params.push(sql_text(sf))
+            }
+            sql = "$sql ORDER BY ingest_seq ASC LIMIT ?"
+            params.push(bsqlite.OwnedVal.Int(limit_i64))
+
+            let rs = try {
+                db.query_params(sql, params.view_of())?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            let row_cnt = rs.len()
+            bfs.sql_rows_fetched = bdev.linkage.saturating_add_u64(bfs.sql_rows_fetched, row_cnt)
+
+            for i in 0..row_cnt {
+                let seq_s = row_str(rs, i, 0u64, "telemetry_records.ingest_seq")?
+                if bfs.loaded_seqs.contains_str(seq_s) {
+                    continue
+                }
+                let cand_rec = decode_stored_record_row(rs, i)?
+                if cand_rec.record is .ContractEvent(cand) {
+                    if cand.event_id == snap_ev.event_id {
+                        continue
+                    }
+                    // Check exact run/process/fork compatibility with `check_snapshot_diff_solo_isolated_check`.
+                    let scope_competes = match cand.ids.run_id {
+                        .Some(orid) => snap_res.effective_run_id.is_none()
+                            || snap_res.effective_run_id == .Some(orid.clone()),
+                        .None => match cand.ids.process_run_id {
+                            .Some(oprid) => snap_process_ids.contains_str(oprid)
+                                || (snap_ev.ids.fork_id.is_some() && cand.ids.fork_id == snap_ev.ids.fork_id)
+                                || snap_process_ids.len() == 0u64,
+                            .None => true,
+                        },
+                    }
+                    if !scope_competes {
+                        continue
+                    }
+
+                    let verdict = verify_candidate_is_competing_db_writer(
+                        mut db,
+                        sip_key,
+                        cand,
+                        mut bfs.sql_rows_fetched,
+                    )?
+                    match move verdict {
+                        .Competing(witness_events) => {
+                            for wev in witness_events {
+                                if !events_by_id.contains_str(wev.event_id) {
+                                    let _ = bdev.linkage.ingest_event(mut lstate, wev)
+                                    load_late_conflicts_for_event_into_state(mut db, wev.event_id, mut lstate)?
+                                    events_by_id.insert(wev.event_id.clone(), wev.clone())
+                                    added_total = bdev.linkage.saturating_add_u64(added_total, 1u64)
+                                }
+                            }
+                            if bdev.linkage.resolve_event(lstate, snap_ev.event_id) is .Some(after_res) {
+                                if after_res.attribution != .Linked {
+                                    return (true, added_total)
+                                }
+                            }
+                        },
+                        .CleanLinkedWriter => (),
+                        .UnverifiedOverCap => {
+                            return (false, added_total)
+                        },
+                    }
+                }
+            }
+
+            if row_cnt >= probe_limit {
+                // Bounded probe hit its ceiling without finding a witness: decline
+                // solo-isolation promotion conservatively rather than scanning unboundedly.
+                return (false, added_total)
+            }
+        }
+    }
+
+    (true, added_total)
+}
+
+priv fn verify_candidate_is_competing_db_writer(
+    mut db: bsqlite.Database,
+    sip_key: std.crypto.SipKey,
+    cand: bdev.contract.ValidatedEvent,
+    mut sql_rows_fetched: u64,
+) -> CandidateWriterVerdict needs { std.sys.Fs } fails { Error } {
+    // Unlinked writer with no tx anchor possibility is immediately a definite witness.
+    if cand.trace.trace_id.is_none()
+        && cand.ids.request_id.is_none()
+        && (cand.ids.connection_id.is_none() || cand.ids.tx_id.is_none())
+    {
+        return .Competing([cand.clone()])
+    }
+
+    let scratch = bdev.linkage.State.with_key(sip_key)
+    let loaded_events: Vec<bdev.contract.ValidatedEvent> = []
+    let seen_eids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+
+    let _ = bdev.linkage.ingest_event(mut scratch, cand)
+    load_late_conflicts_for_event_into_state(mut db, cand.event_id, mut scratch)?
+    seen_eids.insert(cand.event_id.clone(), true)
+    loaded_events.push(cand.clone())
+
+    // Load bounded tx-group partners when `(connection_id, tx_id)` is present.
+    if cand.ids.connection_id is .Some(_) {
+        if cand.ids.tx_id is .Some(txid) {
+            let tx_rs = try {
+                db.query_params(
+                    "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE tx_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 33",
+                    [sql_text(txid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            sql_rows_fetched = bdev.linkage.saturating_add_u64(sql_rows_fetched, tx_rs.len())
+            if tx_rs.len() > 32u64 {
+                return .UnverifiedOverCap
+            }
+            for i in 0..tx_rs.len() {
+                let rec = decode_stored_record_row(tx_rs, i)?
+                if rec.record is .ContractEvent(pev) {
+                    if !seen_eids.contains_str(pev.event_id) {
+                        let _ = bdev.linkage.ingest_event(mut scratch, pev)
+                        load_late_conflicts_for_event_into_state(mut db, pev.event_id, mut scratch)?
+                        seen_eids.insert(pev.event_id.clone(), true)
+                        loaded_events.push(pev)
+                    }
+                }
+            }
+        }
+    }
+
+    // Load bounded span-group & direct CausedBy/link targets for every loaded event
+    // so anchor conflicts (e.g., cross-project links or duplicate span claims) are
+    // accurately evaluated before calling a writer clean.
+    let base_len = loaded_events.len()
+    for idx in 0..base_len {
+        let ev = loaded_events[idx].clone()
+        if ev.trace.trace_id is .Some(tid) {
+            let sp_rs = try {
+                db.query_params(
+                    "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 17",
+                    [sql_text(tid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            sql_rows_fetched = bdev.linkage.saturating_add_u64(sql_rows_fetched, sp_rs.len())
+            if sp_rs.len() > 16u64 {
+                return .UnverifiedOverCap
+            }
+            for j in 0..sp_rs.len() {
+                let srec = decode_stored_record_row(sp_rs, j)?
+                if srec.record is .ContractEvent(sev) {
+                    if !seen_eids.contains_str(sev.event_id) {
+                        let _ = bdev.linkage.ingest_event(mut scratch, sev)
+                        load_late_conflicts_for_event_into_state(mut db, sev.event_id, mut scratch)?
+                        seen_eids.insert(sev.event_id.clone(), true)
+                        loaded_events.push(sev)
+                    }
+                }
+            }
+        }
+        for lk in ev.links {
+            if lk.event_id is .Some(leid) {
+                if !seen_eids.contains_str(leid) {
+                    let lk_rs = try {
+                        db.query_params(
+                            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' LIMIT 1",
+                            [sql_text(leid)],
+                        )?
+                    } catch {
+                        e => fail Error.Sqlite(e)
+                    }
+                    sql_rows_fetched = bdev.linkage.saturating_add_u64(sql_rows_fetched, lk_rs.len())
+                    if !lk_rs.is_empty() {
+                        let lrec = decode_stored_record_row(lk_rs, 0u64)?
+                        if lrec.record is .ContractEvent(lev) {
+                            let _ = bdev.linkage.ingest_event(mut scratch, lev)
+                            load_late_conflicts_for_event_into_state(mut db, lev.event_id, mut scratch)?
+                            seen_eids.insert(lev.event_id.clone(), true)
+                            loaded_events.push(lev)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cand.trace.trace_id.is_none() && cand.ids.request_id.is_none() {
+        if cand.ids.connection_id is .Some(cid) {
+            if cand.ids.tx_id is .Some(txid) {
+                if bdev.linkage.query_transaction(scratch, cid, txid) is .Some(txs) {
+                    if !txs.has_conflict && txs.writer_known {
+                        return .CleanLinkedWriter
+                    }
+                }
+            }
+        }
+        return .Competing(loaded_events)
+    }
+
+    if bdev.linkage.resolve_event(scratch, cand.event_id) is .Some(cres) {
+        if cres.attribution == .Conflicting {
+            return .Competing(loaded_events)
+        }
+    }
+    .CleanLinkedWriter
+}
+
+priv fn demote_unverified_solo_snapshots(
+    move view: bdev.linkage.RunView,
+    snap_ids: Vec<str>,
+) -> bdev.linkage.RunView {
+    let kept_attributed: Vec<bdev.linkage.ResolvedAttribution> = []
+    let next_observed = view.observed_during_run.clone()
+    let demoted_any = false
+
+    for item in view.attributed_events {
+        if item.attribution == .Linked
+            && (item.kind == .DbSnapshotDiff || item.evidence_source == .SnapshotDiff)
+            && vec_has_str(snap_ids, item.event_id)
+        {
+            next_observed.push(bdev.linkage.ResolvedAttribution {
+                attribution: .ObservedDuringRun,
+                ..item
+            })
+            demoted_any = true
+        } else {
+            kept_attributed.push(item.clone())
+        }
+    }
+    if !demoted_any {
+        return view
+    }
+
+    next_observed.sort_by { (a: bdev.linkage.ResolvedAttribution, b: bdev.linkage.ResolvedAttribution) -> Ordering =>
+        if a.time_unix_ns < b.time_unix_ns { return .Less }
+        if a.time_unix_ns > b.time_unix_ns { return .Greater }
+        std.text.cmp(a.event_id, b.event_id)
+    }
+
+    let next_trees: Vec<bdev.linkage.CausalTreeNode> = []
+    for node in view.causal_trees {
+        if vec_has_str(snap_ids, node.event_id) {
+            for ch in node.children {
+                next_trees.push(ch.clone())
+            }
+        } else {
+            next_trees.push(node.clone())
+        }
+    }
+
+    let next_snaps: Vec<bdev.linkage.SnapshotDiffSummary> = []
+    for sd in view.snapshot_diffs {
+        if sd.attribution == .Linked && vec_has_str(snap_ids, sd.event_id) {
+            next_snaps.push(bdev.linkage.SnapshotDiffSummary {
+                attribution: .ObservedDuringRun,
+                ..sd
+            })
+        } else {
+            next_snaps.push(sd.clone())
+        }
+    }
+
+    bdev.linkage.RunView {
+        attributed_events: kept_attributed,
+        causal_trees: next_trees,
+        observed_during_run: next_observed,
+        snapshot_diffs: next_snaps,
+        ..view
     }
 }
 

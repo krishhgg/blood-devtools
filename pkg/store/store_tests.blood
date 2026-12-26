@@ -4316,3 +4316,776 @@ test "process.command_args/line fail closed and SyntheticOptIn requires trusted 
         assert !exp.payload.contains("swordfish")
     }
 }
+
+// ============================================================================
+// 30. Regression: Deleting incoming scope of DuplicateConflict scrubs batch
+// ============================================================================
+
+test "deleting incoming scope of duplicate conflict scrubs incoming id from accepted_batches and disk" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("dupconf_del")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "dupconf_del.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        let scratch_dir = store.scratch_dir()
+        defer SqliteStore.close(move store)
+
+        let ev_existing = make_contract_http_event(
+            "evt_existing_run_a",
+            "prod_dc_scope",
+            1u64,
+            1_000u64,
+            .Some("run_keep_a"),
+            .Some(TEST_TRACE_A),
+            .Some(TEST_SPAN_1),
+            .None,
+            "/keep/a",
+        )
+        let ev_existing_scoped = bdev.contract.ValidatedEvent {
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_keep_a"),
+                fork_id: .Some("fork_keep_a"),
+                run_id: .Some("run_keep_a"),
+            },
+            ..ev_existing
+        }
+        let w1 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_existing_a"),
+                producer_id: .Some("prod_dc_scope"),
+                sent_unix_ns: 1_000u64,
+                received_unix_ns: 1_001u64,
+                records: [.ContractEvent(ev_existing_scoped)],
+            },
+        )?
+        assert w1.accepted_count == 1u64
+
+        // Batch B mixes:
+        // - member 0: conflicting event in `run_delete_b` / `proj_delete_b` / `fork_delete_b`
+        //   reusing `("prod_dc_scope", 1)` with a distinct canary event_id and route
+        // - member 1: accepted event in `run_keep_c`
+        let incoming_canary = "evt_INCOMING_CONFLICT_CANARY_987654"
+        let ev_conflict_b = make_contract_http_event(
+            incoming_canary,
+            "prod_dc_scope",
+            1u64,
+            2_000u64,
+            .Some("run_delete_b"),
+            .Some(TEST_TRACE_B),
+            .Some(TEST_SPAN_2),
+            .None,
+            "/conflict/b",
+        )
+        let ev_conflict_b_scoped = bdev.contract.ValidatedEvent {
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_delete_b"),
+                fork_id: .Some("fork_delete_b"),
+                run_id: .Some("run_delete_b"),
+            },
+            ..ev_conflict_b
+        }
+        let ev_keep_c = make_contract_http_event(
+            "evt_keep_run_c",
+            "prod_dc_scope",
+            2u64,
+            2_010u64,
+            .Some("run_keep_c"),
+            .Some(TEST_TRACE_B),
+            .Some(TEST_SPAN_3),
+            .None,
+            "/keep/c",
+        )
+        let batch_b = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_mixed_conflict_b"),
+            producer_id: .Some("prod_dc_scope"),
+            sent_unix_ns: 2_000u64,
+            received_unix_ns: 2_001u64,
+            records: [.ContractEvent(ev_conflict_b_scoped), .ContractEvent(ev_keep_c)],
+        }
+        let w2 = write_batch(mut store, batch_b.clone())?
+        assert w2.accepted_count == 1u64
+        assert w2.rejected_count == 1u64
+        assert w2.member_outcomes[0] is .DuplicateConflict { .. }
+        assert w2.member_outcomes[1] is .Accepted { .. }
+        assert store.duplicate_conflict_count() == 1u64
+
+        // Delete ONLY the incoming conflicting run (`run_delete_b`) and physically compact!
+        let del = delete_scope(
+            mut store,
+            bdev.store_api.DeletionRequest {
+                scope: .ByRunId("run_delete_b"),
+                requested_unix_ns: 3_000u64,
+                force_unpin: true,
+                compact_storage: true,
+            },
+        )?
+        assert del.status == .Completed
+        assert store.duplicate_conflict_count() == 0u64
+
+        // Raw byte scan across DB/WAL/SHM/journal/scratch MUST find ZERO occurrences
+        // of the deleted incoming event ID!
+        let needle = std.bytes.of_str(incoming_canary)
+        let hits = scan_store_files_for_bytes(db_path, scratch_dir, needle.view_of())
+        assert hits.len() == 0u64
+
+        // Surviving events in `run_keep_a` and `run_keep_c` remain intact.
+        let pg_a = query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_keep_a") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        assert pg_a.items.len() == 1u64
+        let pg_c = query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_keep_c") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        assert pg_c.items.len() == 1u64
+
+        // Retrying Batch B returns scrubbed DuplicateConflict for member 0 and
+        // preserves DuplicateIdempotent for surviving member 1.
+        let retry_b = write_batch(mut store, batch_b)?
+        assert retry_b.status == .DuplicateIdempotent
+        match retry_b.member_outcomes[0] {
+            .DuplicateConflict { existing_id, incoming_id, reason } => {
+                assert existing_id == "[DELETED]"
+                assert incoming_id == "[DELETED]"
+                assert reason == "[DELETED]"
+            },
+            _ => assert false,
+        }
+        assert retry_b.member_outcomes[1] is .DuplicateIdempotent { .. }
+    }
+}
+
+// ============================================================================
+// 31. Regression: Pre-ingestion late carrier conflict backfills causal indexes
+// ============================================================================
+
+test "record_late_carrier_conflict recorded before event ingestion matches post-ingestion query_run_view" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("pre_late_conf")?
+        defer cleanup_test_temp_dir(dir)
+        let db_pre = std.path.join(dir, "pre.db")
+        let db_post = std.path.join(dir, "post.db")
+        let cfg = new_runtime_store_config()?
+
+        let ev = make_contract_http_event(
+            "evt_pre_late_1",
+            "prod_pre_late",
+            1u64,
+            2_000u64,
+            .Some("run_claim_a"),
+            .Some(TEST_TRACE_A),
+            .Some(TEST_SPAN_1),
+            .None,
+            "/orders/pre",
+        )
+        let claims: Vec<bdev.contract.CarrierClaim> = [
+            bdev.contract.CarrierClaim { carrier: "x-bdev-run-id", value: "run_claim_a" },
+            bdev.contract.CarrierClaim { carrier: "tracestate", value: "run_claim_b" },
+        ]
+        let batch = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_pre_late"),
+            producer_id: .Some("prod_pre_late"),
+            sent_unix_ns: 2_000u64,
+            received_unix_ns: 2_001u64,
+            records: [.ContractEvent(ev.clone())],
+        }
+
+        // Full-state oracle.
+        let oracle = bdev.linkage.State.with_key(cfg.sip_key())
+        bdev.linkage.record_carrier_conflict(mut oracle, "evt_pre_late_1", .RunId, claims)
+        let _ = bdev.linkage.ingest_event(mut oracle, ev)
+
+        // Store 1: record late conflict BEFORE event ingestion.
+        {
+            let s_pre = SqliteStore.open(OpenOptions {
+                db_path: db_pre.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move s_pre)
+
+            record_late_carrier_conflict(mut s_pre, "evt_pre_late_1", .RunId, claims, 1_500u64)?
+            let wr = write_batch(mut s_pre, batch)?
+            assert wr.accepted_count == 1u64
+        }
+
+        // Store 2: ingest event FIRST, then record late conflict AFTER.
+        let s_post = SqliteStore.open(OpenOptions {
+            db_path: db_post,
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move s_post)
+        let wr2 = write_batch(mut s_post, batch)?
+        assert wr2.accepted_count == 1u64
+        record_late_carrier_conflict(mut s_post, "evt_pre_late_1", .RunId, claims, 2_500u64)?
+
+        // Reopen Store 1 and compare `run_claim_a` and `run_claim_b` views across
+        // pre-ingestion, post-ingestion, and full-state oracle!
+        let s_pre2 = SqliteStore.open(OpenOptions {
+            db_path: db_pre,
+            config: cfg,
+            initial_unix_ns: .Some(3_000u64),
+        })?
+        defer SqliteStore.close(move s_pre2)
+
+        let rv_pre_b = query_run_view(mut s_pre2, "run_claim_b", .All, .All)?
+        let rv_post_b = query_run_view(mut s_post, "run_claim_b", .All, .All)?
+        let or_b = bdev.linkage.query_run_scoped(oracle, "run_claim_b", .All, .All)
+        assert rv_pre_b.conflicting_events.len() == 1u64
+        assert rv_pre_b.conflicting_events[0].event_id == "evt_pre_late_1"
+        assert rv_pre_b.conflicting_events[0].attribution == .Conflicting
+        assert bdev.linkage.RunView.semantic_eq(rv_pre_b, rv_post_b)
+        assert bdev.linkage.RunView.semantic_eq(rv_pre_b, or_b)
+
+        let rv_pre_a = query_run_view(mut s_pre2, "run_claim_a", .All, .All)?
+        let rv_post_a = query_run_view(mut s_post, "run_claim_a", .All, .All)?
+        let or_a = bdev.linkage.query_run_scoped(oracle, "run_claim_a", .All, .All)
+        assert bdev.linkage.RunView.semantic_eq(rv_pre_a, rv_post_a)
+        assert bdev.linkage.RunView.semantic_eq(rv_pre_a, or_a)
+    }
+}
+
+// ============================================================================
+// 32. Regression: Unscoped DB writers prevent solo snapshot_diff promotion
+// ============================================================================
+
+test "unscoped db writer blocks solo snapshot_diff promotion to Linked matching linkage oracle" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("snap_unscoped")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "snap_unscoped.db")
+        let cfg = new_runtime_store_config()?
+        let same_digest = "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+
+        let iso_req = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_iso_req",
+            producer_id: "prod_snap_iso",
+            producer_seq: 1u64,
+            kind: .HttpRequest,
+            evidence_source: .LocalhostRequest,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 100u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(make_trace_hex_for_index(31u64)),
+                span_id: .Some(make_span_hex_for_index(31u64)),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_iso"),
+                fork_id: .Some("fork-iso"),
+                run_id: .Some("run_snap_iso"),
+                process_run_id: .Some("proc_iso_1"),
+                request_id: .Some("req_iso_1"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                method: .Post,
+                route: "/iso",
+                status_code: 200u64,
+                body_omitted: true,
+                target_host: .Some("localhost"),
+            }),
+        }
+        let iso_chk = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_iso_chk",
+            producer_id: "prod_snap_iso",
+            producer_seq: 2u64,
+            kind: .CheckInvariant,
+            evidence_source: .ExplicitCheck,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 110u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_iso"),
+                fork_id: .Some("fork-iso"),
+                verification_id: .Some("verif_iso"),
+                run_id: .Some("run_snap_iso"),
+                process_run_id: .Some("proc_iso_1"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .CheckInvariant(bdev.contract.CheckInvariantPayload {
+                check_name: "row_check",
+                check_kind: .RowUnchanged,
+                target_key: "orders:iso",
+                outcome: .Passed,
+                before_observed: true,
+                after_observed: true,
+                before_digest: .Some(same_digest.clone()),
+                after_digest: .Some(same_digest),
+            }),
+        }
+        let iso_snap = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_iso_snap",
+            producer_id: "prod_snap_iso",
+            producer_seq: 3u64,
+            kind: .DbSnapshotDiff,
+            evidence_source: .SnapshotDiff,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 115u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_iso"),
+                fork_id: .Some("fork-iso"),
+                verification_id: .Some("verif_iso"),
+                run_id: .Some("run_snap_iso"),
+            },
+            replay: .None,
+            links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_iso_chk") }],
+            carrier_conflicts: [],
+            payload: .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
+                engine: .Sqlite,
+                before_ref: "snap_before",
+                after_ref: "snap_after",
+                table: "orders",
+                rows_added: 0u64,
+                rows_updated: 1u64,
+                rows_deleted: 0u64,
+                values_omitted: true,
+            }),
+        }
+        let other_fork_writer = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_other_fork_writer",
+            producer_id: "prod_sqlite_iso",
+            producer_seq: 1u64,
+            kind: .DbChange,
+            evidence_source: .SqliteChangeset,
+            completeness: .Complete,
+            durability: .Some(.Committed),
+            time_unix_ns: 112u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_iso"),
+                fork_id: .Some("fork-other"),
+                process_run_id: .Some("proc_iso_1"),
+                connection_id: .Some("conn_other_fork"),
+                tx_id: .Some("tx_other_fork"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .DbChange(bdev.contract.DbChangePayload {
+                engine: .Sqlite,
+                table: "orders",
+                operation: .Update,
+                primary_key_digest: "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+                values_omitted: true,
+            }),
+        }
+        // Clean tx-anchored runless writer (should NOT block solo-isolated snapshot!).
+        let clean_tx_anchor = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_clean_tx_anchor",
+            producer_id: "prod_bg_clean",
+            producer_seq: 1u64,
+            kind: .DbQuery,
+            evidence_source: .InstrumentedSpan,
+            completeness: .Complete,
+            durability: .Some(.Committed),
+            time_unix_ns: 111u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {
+                trace_id: .Some(make_trace_hex_for_index(32u64)),
+                span_id: .Some(make_span_hex_for_index(32u64)),
+            },
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_iso"),
+                run_id: .Some("run_unrelated_traced"),
+                connection_id: .Some("conn_clean_bg"),
+                tx_id: .Some("tx_clean_bg"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .DbQuery(bdev.contract.DbQueryPayload {
+                engine: .Sqlite,
+                operation: .Update,
+                statement_fingerprint: "UPDATE orders SET status = ?",
+                params_omitted: true,
+                table: .Some("orders"),
+            }),
+        }
+        let anchored_runless_change = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_anchored_runless_change",
+            producer_id: "prod_sqlite_iso",
+            producer_seq: 2u64,
+            kind: .DbChange,
+            evidence_source: .SqliteChangeset,
+            completeness: .Complete,
+            durability: .Some(.Committed),
+            time_unix_ns: 113u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                connection_id: .Some("conn_clean_bg"),
+                tx_id: .Some("tx_clean_bg"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .DbChange(bdev.contract.DbChangePayload {
+                engine: .Sqlite,
+                table: "orders",
+                operation: .Update,
+                primary_key_digest: "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+                values_omitted: true,
+            }),
+        }
+        // Completely unscoped unlinked DB writer (shares NO run, project, fork, process, trace, tx, job, or link).
+        let completely_unscoped_writer = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_completely_unscoped_writer",
+            producer_id: "prod_sqlite_iso",
+            producer_seq: 3u64,
+            kind: .DbChange,
+            evidence_source: .SqliteChangeset,
+            completeness: .Complete,
+            durability: .Some(.Committed),
+            time_unix_ns: 114u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                connection_id: .Some("conn_bg_3"),
+                tx_id: .Some("tx_bg_3"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .DbChange(bdev.contract.DbChangePayload {
+                engine: .Sqlite,
+                table: "orders",
+                operation: .Update,
+                primary_key_digest: "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+                values_omitted: true,
+            }),
+        }
+
+        let oracle = bdev.linkage.State.with_key(cfg.sip_key())
+        let _ = bdev.linkage.ingest_event(mut oracle, iso_req.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, iso_chk.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, iso_snap.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, other_fork_writer.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, clean_tx_anchor.clone())
+        let _ = bdev.linkage.ingest_event(mut oracle, anchored_runless_change.clone())
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(100u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let w1a = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_iso_clean"),
+                    producer_id: .Some("prod_snap_iso"),
+                    sent_unix_ns: 120u64,
+                    received_unix_ns: 121u64,
+                    records: [
+                        .ContractEvent(iso_req),
+                        .ContractEvent(iso_chk),
+                        .ContractEvent(iso_snap),
+                    ],
+                },
+            )?
+            assert w1a.accepted_count == 3u64
+            let w1b = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_iso_sqlite"),
+                    producer_id: .Some("prod_sqlite_iso"),
+                    sent_unix_ns: 122u64,
+                    received_unix_ns: 123u64,
+                    records: [
+                        .ContractEvent(other_fork_writer),
+                        .ContractEvent(anchored_runless_change),
+                    ],
+                },
+            )?
+            assert w1b.accepted_count == 2u64
+            let w1c = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_iso_bg_clean"),
+                    producer_id: .Some("prod_bg_clean"),
+                    sent_unix_ns: 124u64,
+                    received_unix_ns: 125u64,
+                    records: [.ContractEvent(clean_tx_anchor)],
+                },
+            )?
+            assert w1c.accepted_count == 1u64
+
+            // Phase 1: With only `other_fork_writer` and a clean tx-anchored runless writer,
+            // `evt_iso_snap` stays `Linked` and matches full-state oracle identically.
+            let rv_clean = query_run_view(mut store, "run_snap_iso", .OnlyFork("fork-iso"), .All)?
+            let or_clean = bdev.linkage.query_run_scoped(oracle, "run_snap_iso", .OnlyFork("fork-iso"), .All)
+            assert rv_clean.snapshot_diffs.len() == 1u64
+            assert rv_clean.snapshot_diffs[0].attribution == .Linked
+            assert bdev.linkage.RunView.semantic_eq(rv_clean, or_clean)
+
+            // Phase 2: Ingest completely unscoped DB writer sharing NO causal/scope fields.
+            let _ = bdev.linkage.ingest_event(mut oracle, completely_unscoped_writer.clone())
+            let w2 = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_unscoped_writer"),
+                    producer_id: .Some("prod_sqlite_iso"),
+                    sent_unix_ns: 130u64,
+                    received_unix_ns: 131u64,
+                    records: [.ContractEvent(completely_unscoped_writer)],
+                },
+            )?
+            assert w2.accepted_count == 1u64
+
+            // `evt_iso_snap` MUST now be demoted to `ObservedDuringRun` (NOT in `attributed_events`),
+            // matching test 11 in `pkg/linkage/linkage_tests.blood` and the full-state oracle!
+            let rv_demoted = query_run_view(mut store, "run_snap_iso", .OnlyFork("fork-iso"), .All)?
+            let or_demoted = bdev.linkage.query_run_scoped(oracle, "run_snap_iso", .OnlyFork("fork-iso"), .All)
+            assert rv_demoted.snapshot_diffs.len() == 1u64
+            assert rv_demoted.snapshot_diffs[0].attribution == .ObservedDuringRun
+            for ae in rv_demoted.attributed_events {
+                assert ae.event_id != "evt_iso_snap"
+            }
+            let saw_snap_obs = false
+            for oe in rv_demoted.observed_during_run {
+                if oe.event_id == "evt_iso_snap" { saw_snap_obs = true }
+                assert oe.event_id != "evt_completely_unscoped_writer"
+            }
+            assert saw_snap_obs
+            assert bdev.linkage.RunView.semantic_eq(rv_demoted, or_demoted)
+        }
+
+        // Phase 3: Reopen from disk and verify exact equivalence persists.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(200u64),
+        })?
+        defer SqliteStore.close(move store2)
+
+        let rv_reopen = query_run_view(mut store2, "run_snap_iso", .OnlyFork("fork-iso"), .All)?
+        let or_final = bdev.linkage.query_run_scoped(oracle, "run_snap_iso", .OnlyFork("fork-iso"), .All)
+        assert rv_reopen.snapshot_diffs.len() == 1u64
+        assert rv_reopen.snapshot_diffs[0].attribution == .ObservedDuringRun
+        assert bdev.linkage.RunView.semantic_eq(rv_reopen, or_final)
+    }
+}
+
+// ============================================================================
+// 33. Regression: Bounded duplicate_conflicts history, dedupe, compaction & age
+// ============================================================================
+
+test "duplicate_conflicts stays strictly bounded, deduplicates retries, and prunes on eviction and age" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("dupconf_cap")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "dupconf_cap.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: base_cfg.max_live_bytes,
+            max_age_ns: 100_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: 1_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+                max_duplicate_conflicts: 4u64,
+                force_copy_compact_on_delete: true,
+            })?
+            defer SqliteStore.close(move store)
+
+            let base_ev = make_contract_http_event(
+                "evt_dc_base",
+                "prod_dc_cap",
+                1u64,
+                1_000u64,
+                .Some("run_dc_cap"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_1),
+                .None,
+                "/dc/base",
+            )
+            let unrelated_ev = make_contract_http_event(
+                "evt_dc_unrelated",
+                "prod_dc_other",
+                1u64,
+                1_010u64,
+                .Some("run_dc_unrelated"),
+                .Some(TEST_TRACE_B),
+                .Some(TEST_SPAN_2),
+                .None,
+                "/dc/unrelated",
+            )
+            let w0a = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_dc_base"),
+                    producer_id: .Some("prod_dc_cap"),
+                    sent_unix_ns: 1_000u64,
+                    received_unix_ns: 1_001u64,
+                    records: [.ContractEvent(base_ev)],
+                },
+            )?
+            assert w0a.accepted_count == 1u64
+            let w0b = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_dc_other"),
+                    producer_id: .Some("prod_dc_other"),
+                    sent_unix_ns: 1_010u64,
+                    received_unix_ns: 1_011u64,
+                    records: [.ContractEvent(unrelated_ev)],
+                },
+            )?
+            assert w0b.accepted_count == 1u64
+            assert store.duplicate_conflict_count() == 0u64
+
+            // Flood 12 distinct conflicting events reusing `("prod_dc_cap", 1)`.
+            for i in 0..12u64 {
+                let conf_ev = make_contract_http_event(
+                    "evt_dc_conf_$i",
+                    "prod_dc_cap",
+                    1u64,
+                    2_000u64 + i,
+                    .Some("run_dc_cap"),
+                    .Some(TEST_TRACE_A),
+                    .Some(TEST_SPAN_1),
+                    .None,
+                    "/dc/conflict/$i",
+                )
+                let wc = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_dc_conf_$i"),
+                        producer_id: .Some("prod_dc_cap"),
+                        sent_unix_ns: 2_000u64 + i,
+                        received_unix_ns: 2_001u64 + i,
+                        records: [.ContractEvent(conf_ev)],
+                    },
+                )?
+                assert wc.rejected_count == 1u64
+                assert store.duplicate_conflict_count() <= 4u64
+            }
+            assert store.duplicate_conflict_count() == 4u64
+            assert store.duplicate_conflict_bytes() > 0u64
+
+            // Re-sending an identical conflict under a fresh batch_id MUST deduplicate
+            // without displacing the 4 distinct retained conflicts.
+            let repeat_conf = make_contract_http_event(
+                "evt_dc_conf_11",
+                "prod_dc_cap",
+                1u64,
+                2_011u64,
+                .Some("run_dc_cap"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_1),
+                .None,
+                "/dc/conflict/11",
+            )
+            let wrep = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_dc_conf_repeat_11"),
+                    producer_id: .Some("prod_dc_cap"),
+                    sent_unix_ns: 2_500u64,
+                    received_unix_ns: 2_501u64,
+                    records: [.ContractEvent(repeat_conf)],
+                },
+            )?
+            assert wrep.rejected_count == 1u64
+            assert store.duplicate_conflict_count() == 4u64
+
+            let rv = query_run_view(mut store, "run_dc_cap", .All, .All)?
+            assert rv.duplicate_conflicts.len() == 4u64
+
+            // Verify copy-compaction preserves `duplicate_conflicts` schema (`byte_size`) cleanly.
+            let del_unrel = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_dc_unrelated"),
+                    requested_unix_ns: 3_000u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert del_unrel.copy_compacted
+            assert store.duplicate_conflict_count() == 4u64
+        }
+
+        // Reopen: bounded count persists cleanly and age-cap prunes aged conflict rows.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(3_500u64),
+            max_duplicate_conflicts: 4u64,
+        })?
+        defer SqliteStore.close(move store2)
+
+        assert store2.duplicate_conflict_count() == 4u64
+        let rv2 = query_run_view(mut store2, "run_dc_cap", .All, .All)?
+        assert rv2.duplicate_conflicts.len() == 4u64
+
+        let _ = enforce_age_cap(mut store2, 200_000u64)?
+        assert store2.duplicate_conflict_count() == 0u64
+        assert store2.duplicate_conflict_bytes() == 0u64
+    }
+}

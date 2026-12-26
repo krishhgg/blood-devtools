@@ -36,6 +36,10 @@ pub linear struct SqliteStore {
     priv max_accepted_batch_bytes: u64,
     priv accepted_batches_count: u64,
     priv accepted_batches_bytes: u64,
+    priv max_duplicate_conflicts: u64,
+    priv max_duplicate_conflict_bytes: u64,
+    priv duplicate_conflicts_count: u64,
+    priv duplicate_conflicts_bytes: u64,
     priv trusted_project_id: Option<str>,
     priv require_trusted_project_for_synthetic_opt_in: bool,
 }
@@ -58,6 +62,9 @@ pub fn SqliteStore.open(
     }
     if options.max_accepted_batches == 0u64 || options.max_accepted_batch_bytes == 0u64 {
         fail Error.InvalidQuery { message: "max_accepted_batches and max_accepted_batch_bytes must be > 0" }
+    }
+    if options.max_duplicate_conflicts == 0u64 || options.max_duplicate_conflict_bytes == 0u64 {
+        fail Error.InvalidQuery { message: "max_duplicate_conflicts and max_duplicate_conflict_bytes must be > 0" }
     }
 
     let sip_key = options.config.sip_key()
@@ -151,6 +158,10 @@ pub fn SqliteStore.open(
         max_accepted_batch_bytes: options.max_accepted_batch_bytes,
         accepted_batches_count: hyd.accepted_batches_count,
         accepted_batches_bytes: hyd.accepted_batches_bytes,
+        max_duplicate_conflicts: options.max_duplicate_conflicts,
+        max_duplicate_conflict_bytes: options.max_duplicate_conflict_bytes,
+        duplicate_conflicts_count: hyd.duplicate_conflicts_count,
+        duplicate_conflicts_bytes: hyd.duplicate_conflicts_bytes,
         trusted_project_id: options.trusted_project_id.clone(),
         require_trusted_project_for_synthetic_opt_in: options.require_trusted_project_for_synthetic_opt_in,
     }
@@ -244,6 +255,16 @@ pub fn SqliteStore.accepted_batch_count(store: SqliteStore) -> u64 {
 /// Returns the current tracked byte size of persisted `accepted_batches` idempotency rows.
 pub fn SqliteStore.accepted_batch_bytes(store: SqliteStore) -> u64 {
     store.accepted_batches_bytes
+}
+
+/// Returns the current number of persisted `duplicate_conflicts` diagnostic rows.
+pub fn SqliteStore.duplicate_conflict_count(store: SqliteStore) -> u64 {
+    store.duplicate_conflicts_count
+}
+
+/// Returns the current tracked byte size of persisted `duplicate_conflicts` rows.
+pub fn SqliteStore.duplicate_conflict_bytes(store: SqliteStore) -> u64 {
+    store.duplicate_conflicts_bytes
 }
 
 /// Returns the combined authoritative `LossLedger` (matching durable SQLite).
@@ -821,6 +842,17 @@ priv fn process_one_batch_in_tx(
                         event_id: row_opt_str(ex_rs, 0u64, 4u64, "telemetry_records.event_id")?,
                     })
                 }
+                // Track the incoming scope separately so deleting either the existing OR
+                // incoming run/project/fork discovers this batch and scrubs `incoming_id`.
+                if rec_run.is_some() || rec_proj.is_some() || rec_fork.is_some() {
+                    referenced_records.push(BatchRecordRefInsert {
+                        ref_key: "dc:${u64_to_ord_text(i)}",
+                        run_id: rec_run,
+                        project_id: rec_proj,
+                        fork_id: rec_fork,
+                        event_id: .Some(incoming_id.clone()),
+                    })
+                }
                 retry_outcomes.push(.DuplicateConflict {
                     existing_id: existing_id.clone(),
                     incoming_id: incoming_id.clone(),
@@ -1000,6 +1032,7 @@ priv fn ingest_one_record_in_tx(
                     }
                     insert_duplicate_conflict_row(
                         mut tx,
+                        mut store,
                         DuplicateConflictInsert {
                             producer_id: ev.producer_id.clone(),
                             producer_seq: ev.producer_seq,
@@ -1057,6 +1090,7 @@ priv fn ingest_one_record_in_tx(
                 }
                 insert_duplicate_conflict_row(
                     mut tx,
+                    mut store,
                     DuplicateConflictInsert {
                         producer_id: ev.producer_id.clone(),
                         producer_seq: ev.producer_seq,
@@ -1472,11 +1506,66 @@ priv fn insert_telemetry_record_row(
                             [sql_text(cl.value), seq_val.clone()],
                         )?
                     }
+                } else if cc.field == .RequestId {
+                    for cl in cc.claims {
+                        let _ = tx.exec_params(
+                            "INSERT OR IGNORE INTO record_request_refs (ref_request_id, ingest_seq) VALUES (?, ?)",
+                            [sql_text(cl.value), seq_val.clone()],
+                        )?
+                    }
                 }
             }
         }
     } catch {
         e => fail Error.Sqlite(e)
+    }
+
+    // Backfill secondary causal references for any late carrier conflicts recorded
+    // before this event arrived so `record_late_carrier_conflict` stays order-independent.
+    if rec is .ContractEvent(ev) {
+        let lc_rs = try {
+            tx.query_params(
+                "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id ASC",
+                [sql_text(ev.event_id)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        for i in 0..lc_rs.len() {
+            let f_str = row_str(lc_rs, i, 0u64, "late_carrier_conflicts.field")?
+            let c_json = row_str(lc_rs, i, 1u64, "late_carrier_conflicts.claims_json")?
+            if bdev.contract.CarrierField.from_str(f_str) is .Some(cf) {
+                if cf == .RunId || cf == .TraceId || cf == .RequestId {
+                    let claims = decode_carrier_claims_json(c_json, "late_carrier_conflicts.claims_json")?
+                    try {
+                        if cf == .RunId {
+                            for cl in claims {
+                                let _ = tx.exec_params(
+                                    "INSERT OR IGNORE INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)",
+                                    [sql_text(cl.value), seq_val.clone()],
+                                )?
+                            }
+                        } else if cf == .TraceId {
+                            for cl in claims {
+                                let _ = tx.exec_params(
+                                    "INSERT OR IGNORE INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)",
+                                    [sql_text(cl.value), seq_val.clone()],
+                                )?
+                            }
+                        } else if cf == .RequestId {
+                            for cl in claims {
+                                let _ = tx.exec_params(
+                                    "INSERT OR IGNORE INTO record_request_refs (ref_request_id, ingest_seq) VALUES (?, ?)",
+                                    [sql_text(cl.value), seq_val.clone()],
+                                )?
+                            }
+                        }
+                    } catch {
+                        e => fail Error.Sqlite(e)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1499,11 +1588,38 @@ priv struct DuplicateConflictInsert {
 
 priv fn insert_duplicate_conflict_row(
     mut tx: bsqlite.Database,
+    mut store: SqliteStore,
     rec: DuplicateConflictInsert,
 ) needs { std.sys.Fs } fails { Error } {
+    // Deduplicate identical conflict records so repeated conflict retries never
+    // append redundant diagnostic rows.
+    let existing_rs = try {
+        tx.query_params(
+            "SELECT id FROM duplicate_conflicts WHERE producer_id = ? AND producer_seq = ? AND existing_event_id = ? AND incoming_event_id = ? AND incoming_content_digest = ? LIMIT 1",
+            [
+                sql_text(rec.producer_id),
+                sql_u64_ord(rec.producer_seq),
+                sql_text(rec.existing_event_id),
+                sql_text(rec.incoming_event_id),
+                sql_text(rec.incoming_content_digest),
+            ],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if !existing_rs.is_empty() {
+        return
+    }
+
+    let row_bytes = estimate_duplicate_conflict_bytes(rec)
+    let row_bytes_i64 = if row_bytes > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        row_bytes.to_i64()
+    }
     try {
         let _ = tx.exec_params(
-            "INSERT INTO duplicate_conflicts (producer_id, producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id, created_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO duplicate_conflicts (producer_id, producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id, created_unix_ns, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 sql_text(rec.producer_id),
                 sql_u64_ord(rec.producer_seq),
@@ -1519,11 +1635,15 @@ priv fn insert_duplicate_conflict_row(
                 sql_opt_text(rec.incoming_fork_id),
                 sql_opt_text(rec.incoming_project_id),
                 sql_u64_ord(rec.created_unix_ns),
+                bsqlite.OwnedVal.Int(row_bytes_i64),
             ],
         )?
     } catch {
         e => fail Error.Sqlite(e)
     }
+    store.duplicate_conflicts_count = bdev.linkage.saturating_add_u64(store.duplicate_conflicts_count, 1u64)
+    store.duplicate_conflicts_bytes = bdev.linkage.saturating_add_u64(store.duplicate_conflicts_bytes, row_bytes)
+    prune_duplicate_conflicts_in_tx(mut tx, mut store, rec.created_unix_ns)?
 }
 
 /// Records late-arriving contradictory carrier evidence for an event atomically
@@ -1582,6 +1702,13 @@ pub fn record_late_carrier_conflict(
                         for cl in clean_claims {
                             let _ = tx.exec_params(
                                 "INSERT OR IGNORE INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)",
+                                [sql_text(cl.value), owned_seq.clone()],
+                            )?
+                        }
+                    } else if field == .RequestId {
+                        for cl in clean_claims {
+                            let _ = tx.exec_params(
+                                "INSERT OR IGNORE INTO record_request_refs (ref_request_id, ingest_seq) VALUES (?, ?)",
                                 [sql_text(cl.value), owned_seq.clone()],
                             )?
                         }
@@ -1748,6 +1875,7 @@ pub fn expire_tombstones(
             e => fail Error.Sqlite(e)
         }
         prune_expired_evicted_batches_in_tx(mut tx, mut store, now_unix_ns)?
+        prune_duplicate_conflicts_in_tx(mut tx, mut store, now_unix_ns)?
         flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
         out_res
     }
@@ -1893,11 +2021,13 @@ priv fn run_eviction_cycle(
                         save_producer_persist_row(mut tx, prow, now_unix_ns)?
                     }
                 }
+                refresh_duplicate_conflicts_stats_in_tx(mut tx, mut store)?
                 flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
             }
         }
         if reason == .AgeCap {
             prune_accepted_batches_in_tx(mut tx, mut store, now_unix_ns)?
+            prune_duplicate_conflicts_in_tx(mut tx, mut store, now_unix_ns)?
             flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
         }
         res
@@ -1943,6 +2073,7 @@ priv fn delete_telemetry_rows_for_unit_in_tx(
             // records' outcomes inside `accepted_batches`.
             if eid_opt is .Some(eid) {
                 let _ = tx.exec_params("DELETE FROM late_carrier_conflicts WHERE event_id = ?", [sql_text(eid)])?
+                let _ = tx.exec_params("DELETE FROM duplicate_conflicts WHERE existing_event_id = ?", [sql_text(eid)])?
             }
         } catch {
             e => fail Error.Sqlite(e)
@@ -2203,6 +2334,8 @@ priv fn rehydrate_from_writer(mut store: SqliteStore) needs { std.sys.Fs } fails
     store.user_deleted_records_extra = hyd.user_deleted_records_extra
     store.accepted_batches_count = hyd.accepted_batches_count
     store.accepted_batches_bytes = hyd.accepted_batches_bytes
+    store.duplicate_conflicts_count = hyd.duplicate_conflicts_count
+    store.duplicate_conflicts_bytes = hyd.duplicate_conflicts_bytes
 }
 
 priv fn effective_ingest_redaction_policy(
@@ -2252,6 +2385,122 @@ priv fn refresh_accepted_batches_stats_in_tx(
     let (cnt, bytes) = query_accepted_batches_stats(mut tx)?
     store.accepted_batches_count = cnt
     store.accepted_batches_bytes = bytes
+}
+
+priv fn refresh_duplicate_conflicts_stats_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+) needs { std.sys.Fs } fails { Error } {
+    let (cnt, bytes) = query_duplicate_conflicts_stats(mut tx)?
+    store.duplicate_conflicts_count = cnt
+    store.duplicate_conflicts_bytes = bytes
+}
+
+priv fn opt_str_len(v: Option<str>) -> u64 {
+    match v {
+        .Some(s) => s.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn estimate_duplicate_conflict_bytes(rec: DuplicateConflictInsert) -> u64 {
+    let b: u64 = 128u64
+    b = bdev.linkage.saturating_add_u64(b, rec.producer_id.len())
+    b = bdev.linkage.saturating_add_u64(b, rec.existing_event_id.len())
+    b = bdev.linkage.saturating_add_u64(b, rec.incoming_event_id.len())
+    b = bdev.linkage.saturating_add_u64(b, rec.existing_content_digest.len())
+    b = bdev.linkage.saturating_add_u64(b, rec.incoming_content_digest.len())
+    b = bdev.linkage.saturating_add_u64(b, rec.reason.len())
+    b = bdev.linkage.saturating_add_u64(b, opt_str_len(rec.existing_run_id))
+    b = bdev.linkage.saturating_add_u64(b, opt_str_len(rec.existing_fork_id))
+    b = bdev.linkage.saturating_add_u64(b, opt_str_len(rec.existing_project_id))
+    b = bdev.linkage.saturating_add_u64(b, opt_str_len(rec.incoming_run_id))
+    b = bdev.linkage.saturating_add_u64(b, opt_str_len(rec.incoming_fork_id))
+    b = bdev.linkage.saturating_add_u64(b, opt_str_len(rec.incoming_project_id))
+    b
+}
+
+/// Enforces age, row-count, and byte-budget caps on `duplicate_conflicts` so
+/// repeated conflicting events reusing one `(producer_id, producer_seq)` can
+/// never grow SQLite disk or query memory unboundedly.
+priv fn prune_duplicate_conflicts_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    // 1. Age-out expired duplicate conflict diagnostics older than `max_age_ns`.
+    if store.config.max_age_ns > 0u64 && now_unix_ns > store.config.max_age_ns {
+        let cutoff = now_unix_ns - store.config.max_age_ns
+        loop {
+            let aged_rs = try {
+                tx.query_params(
+                    "SELECT id, byte_size FROM duplicate_conflicts WHERE created_unix_ns < ? ORDER BY created_unix_ns ASC, id ASC LIMIT 64",
+                    [sql_u64_ord(cutoff)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if aged_rs.is_empty() {
+                break
+            }
+            for i in 0..aged_rs.len() {
+                let row_id = row_i64(aged_rs, i, 0u64, "duplicate_conflicts.id")?
+                let bs_i = row_i64(aged_rs, i, 1u64, "duplicate_conflicts.byte_size")?
+                let bs = if bs_i > 0i64 { bs_i.to_u64() } else { 0u64 }
+                try {
+                    let _ = tx.exec_params(
+                        "DELETE FROM duplicate_conflicts WHERE id = ?",
+                        [bsqlite.OwnedVal.Int(row_id)],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                store.duplicate_conflicts_count = bdev.linkage.saturating_sub_u64(store.duplicate_conflicts_count, 1u64)
+                store.duplicate_conflicts_bytes = bdev.linkage.saturating_sub_u64(store.duplicate_conflicts_bytes, bs)
+            }
+            if aged_rs.len() < 64u64 {
+                break
+            }
+        }
+    }
+
+    // 2. Enforce FIFO count and byte caps (`max_duplicate_conflicts` / `max_duplicate_conflict_bytes`).
+    while store.duplicate_conflicts_count > store.max_duplicate_conflicts
+        || (store.duplicate_conflicts_bytes > store.max_duplicate_conflict_bytes && store.duplicate_conflicts_count > 1u64)
+    {
+        let ev_rs = try {
+            tx.query(
+                "SELECT id, byte_size FROM duplicate_conflicts ORDER BY created_unix_ns ASC, id ASC LIMIT 64",
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        if ev_rs.is_empty() {
+            store.duplicate_conflicts_count = 0u64
+            store.duplicate_conflicts_bytes = 0u64
+            break
+        }
+        for i in 0..ev_rs.len() {
+            if store.duplicate_conflicts_count <= store.max_duplicate_conflicts
+                && (store.duplicate_conflicts_bytes <= store.max_duplicate_conflict_bytes || store.duplicate_conflicts_count <= 1u64)
+            {
+                break
+            }
+            let row_id = row_i64(ev_rs, i, 0u64, "duplicate_conflicts.id")?
+            let bs_i = row_i64(ev_rs, i, 1u64, "duplicate_conflicts.byte_size")?
+            let bs = if bs_i > 0i64 { bs_i.to_u64() } else { 0u64 }
+            try {
+                let _ = tx.exec_params(
+                    "DELETE FROM duplicate_conflicts WHERE id = ?",
+                    [bsqlite.OwnedVal.Int(row_id)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            store.duplicate_conflicts_count = bdev.linkage.saturating_sub_u64(store.duplicate_conflicts_count, 1u64)
+            store.duplicate_conflicts_bytes = bdev.linkage.saturating_sub_u64(store.duplicate_conflicts_bytes, bs)
+        }
+    }
 }
 
 /// Enforces age, row-count, and byte-budget caps on `accepted_batches` (cascading
