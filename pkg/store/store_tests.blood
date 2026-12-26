@@ -2537,3 +2537,920 @@ test "query_run_view_with_limit bounds SQLite row materialization at the SQL LIM
         assert !res_b_full.truncated_by_slice_limit
     }
 }
+
+// ============================================================================
+// 20. Regression: Crash-safe copy-compaction swap preserves WAL and recovers
+// ============================================================================
+
+test "copy-compaction preserves uncheckpointed WAL under external reader and recovers interrupted swaps" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("swaprec")?
+        defer cleanup_test_temp_dir(dir)
+        let cfg = new_runtime_store_config()?
+
+        // Part A: Active external snapshot reader pins WAL while uncheckpointed writes
+        // sit in `-wal`. Copy-compaction fallback must copy surviving uncheckpointed WAL
+        // writes into the replacement DB and clean up all canary/backup files.
+        let db_a = std.path.join(dir, "swap_a.db")
+        let canary_a = "BDEV_SWAP_WAL_CANARY_8f2e4c6a1b9d7053"
+        let canary_a_bytes = std.bytes.of_str(canary_a)
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_a.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            let scratch_a = store.scratch_dir()
+            defer SqliteStore.close(move store)
+
+            let seed = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_seed"),
+                    producer_id: .Some("prod_swap"),
+                    sent_unix_ns: 1_001u64,
+                    received_unix_ns: 1_002u64,
+                    records: [.GenericLog(bdev.store_api.NormalizedLog {
+                        time_unix_ns: 1_000u64,
+                        observed_unix_ns: 1_000u64,
+                        body_summary: .Some("initial_baseline"),
+                        ids: .Some(bdev.contract.CorrelationIds {
+                            project_id: .Some("proj_sw"),
+                            run_id: .Some("run_sw_keep"),
+                        }),
+                    })],
+                },
+            )?
+            assert seed.accepted_count == 1u64
+            let _ = checkpoint_wal_truncate(mut store)?
+
+            // Pin WAL snapshot via external reader BEFORE committing new writes to `-wal`.
+            let ext_reader = store.open_snapshot_reader()?
+            defer bsqlite.Database.close(move ext_reader)
+            let _ = ext_reader.exec("BEGIN")?
+            let _ = ext_reader.query("SELECT COUNT(*) FROM telemetry_records")?
+
+            let wal_only_w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_wal_only"),
+                    producer_id: .Some("prod_swap"),
+                    sent_unix_ns: 2_000u64,
+                    received_unix_ns: 2_001u64,
+                    records: [
+                        .GenericLog(bdev.store_api.NormalizedLog {
+                            time_unix_ns: 2_000u64,
+                            observed_unix_ns: 2_000u64,
+                            body_summary: .Some("delete_me_${canary_a}"),
+                            ids: .Some(bdev.contract.CorrelationIds {
+                                project_id: .Some("proj_sw"),
+                                run_id: .Some("run_sw_del"),
+                            }),
+                        }),
+                        .GenericLog(bdev.store_api.NormalizedLog {
+                            time_unix_ns: 2_001u64,
+                            observed_unix_ns: 2_001u64,
+                            body_summary: .Some("wal_only_survivor_payload"),
+                            ids: .Some(bdev.contract.CorrelationIds {
+                                project_id: .Some("proj_sw"),
+                                run_id: .Some("run_sw_keep"),
+                            }),
+                        }),
+                    ],
+                },
+            )?
+            assert wal_only_w.accepted_count == 2u64
+            // Confirm uncheckpointed writes currently live in `-wal` (blocked by ext_reader).
+            assert raw_file_contains_bytes("${db_a}-wal", canary_a_bytes.view_of())
+
+            let del = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_sw_del"),
+                    requested_unix_ns: 3_000u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert del.status == .Completed
+            assert del.deleted_records == 1u64
+            assert del.copy_compacted
+            assert del.wal_truncated
+
+            // Zero canary bytes, zero leftover swap_backup or ready marker files.
+            assert scan_store_files_for_bytes(db_a, scratch_a, canary_a_bytes.view_of()).len() == 0u64
+            assert !path_exists("${db_a}.compact.ready")
+            assert !path_exists("${db_a}.swap_backup")
+            assert !path_exists("${db_a}.swap_backup-wal")
+
+            // Both baseline AND uncheckpointed WAL survivor MUST survive!
+            let pg = query_records(
+                mut store,
+                bdev.store_api.QueryScope { run_id: .Some("run_sw_keep") },
+                bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+            )?
+            assert pg.items.len() == 2u64
+            let _ = ext_reader.exec("COMMIT")?
+        }
+
+        // Part B: Simulate crash AFTER `db_path` + uncheckpointed `db_path-wal` were moved
+        // to `.swap_backup*` (while an external reader pinned WAL) AND `staging_path` is
+        // absent -> `SqliteStore.open` MUST restore `.swap_backup` + `.swap_backup-wal`
+        // and recover 100% of the uncheckpointed WAL writes!
+        let db_b = std.path.join(dir, "swap_b.db")
+        let wal_only_marker = std.bytes.of_str("evt_wal_recover_only_in_wal_1")
+        // Initialize schema first so an outer snapshot reader can pin WAL while the writer closes.
+        {
+            let init_s = SqliteStore.open(OpenOptions {
+                db_path: db_b.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move init_s)
+        }
+        {
+            let ext_reader = bsqlite.Database.open_with_key(db_b, cfg.sip_key())?
+            defer bsqlite.Database.close(move ext_reader)
+            let _ = ext_reader.exec("BEGIN")?
+            let _ = ext_reader.query("SELECT COUNT(*) FROM telemetry_records")?
+
+            {
+                let store = SqliteStore.open(OpenOptions {
+                    db_path: db_b.clone(),
+                    config: cfg.clone(),
+                    initial_unix_ns: .Some(1_500u64),
+                })?
+                defer SqliteStore.close(move store)
+
+                let ev_wal = make_contract_http_event(
+                    "evt_wal_recover_only_in_wal_1",
+                    "prod_wal_rec",
+                    1u64,
+                    2_000u64,
+                    .Some("run_wal_rec"),
+                    .Some(TEST_TRACE_A),
+                    .Some(TEST_SPAN_1),
+                    .None,
+                    "/wal/recover",
+                )
+                let w = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_wal_rec"),
+                        producer_id: .Some("prod_wal_rec"),
+                        sent_unix_ns: 2_001u64,
+                        received_unix_ns: 2_002u64,
+                        records: [.ContractEvent(ev_wal)],
+                    },
+                )?
+                assert w.accepted_count == 1u64
+            }
+            // Writer has closed while `ext_reader` still pins WAL so the committed write
+            // stays strictly in `${db_b}-wal` (NOT checkpointed into `${db_b}`).
+            assert path_exists("${db_b}-wal")
+            assert raw_file_contains_bytes("${db_b}-wal", wal_only_marker.view_of())
+            assert !raw_file_contains_bytes(db_b, wal_only_marker.view_of())
+
+            move_db_set_to_backup(db_b, "${db_b}.swap_backup")?
+            std.sys.Fs.write("${db_b}.compact.ready", std.bytes.of_str("${db_b}.compact.999"))?
+            let _ = ext_reader.exec("COMMIT")?
+        }
+        assert !path_exists(db_b)
+        assert path_exists("${db_b}.swap_backup")
+        assert path_exists("${db_b}.swap_backup-wal")
+        assert raw_file_contains_bytes("${db_b}.swap_backup-wal", wal_only_marker.view_of())
+
+        {
+            let recovered = SqliteStore.open(OpenOptions {
+                db_path: db_b.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(5_000u64),
+            })?
+            defer SqliteStore.close(move recovered)
+
+            assert !path_exists("${db_b}.compact.ready")
+            assert !path_exists("${db_b}.swap_backup")
+            let pg = query_records(
+                mut recovered,
+                bdev.store_api.QueryScope { run_id: .Some("run_wal_rec") },
+                bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+            )?
+            assert pg.items.len() == 1u64
+        }
+
+        // Part C: Simulate crash AFTER `ready_marker` + sealed `staging_path` were written AND
+        // `db_path` + `db_path-wal` were moved to `.swap_backup*` (before `rename(staging, db)`).
+        // `SqliteStore.open` MUST finish installing `staging_path` and clean all backup/marker files.
+        let db_c = std.path.join(dir, "swap_c.db")
+        let staging_c = "${db_c}.compact.2"
+        {
+            let store_orig = SqliteStore.open(OpenOptions {
+                db_path: db_c.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store_orig)
+            let ev_old = make_contract_http_event(
+                "evt_old_c",
+                "prod_c",
+                1u64,
+                1_000u64,
+                .Some("run_old_c"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_1),
+                .None,
+                "/old/c",
+            )
+            let _ = write_batch(
+                mut store_orig,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_old_c"),
+                    producer_id: .Some("prod_c"),
+                    sent_unix_ns: 1_001u64,
+                    received_unix_ns: 1_002u64,
+                    records: [.ContractEvent(ev_old)],
+                },
+            )?
+        }
+        {
+            let store_new = SqliteStore.open(OpenOptions {
+                db_path: staging_c.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(2_000u64),
+            })?
+            defer SqliteStore.close(move store_new)
+            let ev_new = make_contract_http_event(
+                "evt_new_c",
+                "prod_c_new",
+                1u64,
+                2_000u64,
+                .Some("run_new_c"),
+                .Some(TEST_TRACE_B),
+                .Some(TEST_SPAN_2),
+                .None,
+                "/new/c",
+            )
+            let _ = write_batch(
+                mut store_new,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_new_c"),
+                    producer_id: .Some("prod_c_new"),
+                    sent_unix_ns: 2_001u64,
+                    received_unix_ns: 2_002u64,
+                    records: [.ContractEvent(ev_new)],
+                },
+            )?
+            let _ = checkpoint_wal_truncate(mut store_new)?
+        }
+        remove_file_if_exists("${staging_c}-wal")
+        remove_file_if_exists("${staging_c}-shm")
+        remove_file_if_exists("${staging_c}-journal")
+        move_db_set_to_backup(db_c, "${db_c}.swap_backup")?
+        std.sys.Fs.write("${db_c}.compact.ready", std.bytes.of_str(staging_c))?
+        assert !path_exists(db_c)
+
+        let reopened_c = SqliteStore.open(OpenOptions {
+            db_path: db_c.clone(),
+            config: cfg,
+            initial_unix_ns: .Some(6_000u64),
+        })?
+        defer SqliteStore.close(move reopened_c)
+        assert !path_exists("${db_c}.compact.ready")
+        assert !path_exists("${db_c}.swap_backup")
+        assert !path_exists(staging_c)
+        let pg_new = query_records(
+            mut reopened_c,
+            bdev.store_api.QueryScope { run_id: .Some("run_new_c") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        assert pg_new.items.len() == 1u64
+        let pg_old = query_records(
+            mut reopened_c,
+            bdev.store_api.QueryScope { run_id: .Some("run_old_c") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        assert pg_old.items.len() == 0u64
+    }
+}
+
+// ============================================================================
+// 21. Regression: Durable evicted_seqs_json survives tombstone expiry & delete
+// ============================================================================
+
+test "reopening after expire_tombstones or delete_scope preserves evicted sequence accounting and refusal" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("evseq")?
+        defer cleanup_test_temp_dir(dir)
+        let base_cfg = new_runtime_store_config()?
+
+        let ev1 = make_contract_http_event(
+            "evt_pf_1",
+            "prod_parity_formal",
+            1u64,
+            1_000u64,
+            .Some("run_bp_evict"),
+            .Some(TEST_TRACE_A),
+            .Some(TEST_SPAN_1),
+            .None,
+            "/parity/evict",
+        )
+        let ev2 = make_contract_http_event(
+            "evt_pf_2",
+            "prod_parity_formal",
+            2u64,
+            2_000u64,
+            .Some("run_bp_keep"),
+            .Some(TEST_TRACE_B),
+            .Some(TEST_SPAN_2),
+            .None,
+            "/parity/keep",
+        )
+        let ev2_sz = sanitize_telemetry_record(
+            .ContractEvent(ev2.clone()),
+            bdev.redact.RedactionPolicy.from_runtime_words(base_cfg.sip_key_lo, base_cfg.sip_key_hi),
+            .PrePersistence,
+        ).byte_size
+
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: ev2_sz,
+            max_age_ns: 604_800_000_000_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: 1_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        // Scenario A: Evict ev1 -> expire_tombstones -> close & reopen -> zero phantom gap
+        // AND retrying ev1 is still refused without breaking seq disjointness!
+        let db_a = std.path.join(dir, "evseq_expire.db")
+        let pre_ledger_a = bdev.store_api.LossLedger.zero()
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_a.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let _ = pin_active_run(mut store, "run_bp_keep", 1_000u64)?
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_pf_init"),
+                    producer_id: .Some("prod_parity_formal"),
+                    sent_unix_ns: 2_000u64,
+                    received_unix_ns: 2_001u64,
+                    records: [.ContractEvent(ev1.clone()), .ContractEvent(ev2.clone())],
+                },
+            )?
+            assert w.accepted_count == 2u64
+
+            let ev_out = enforce_size_cap(mut store, 5_000u64)?
+            match ev_out {
+                .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+                _ => assert false,
+            }
+            assert store.loss_ledger().sequence_gaps == 0u64
+
+            let exp_out = expire_tombstones(mut store, 6_000u64)?
+            match exp_out {
+                .TombstonesExpired { expired_count, remaining_count } => {
+                    assert expired_count > 0u64
+                    assert remaining_count == 0u64
+                },
+                _ => assert false,
+            }
+            assert store.loss_ledger().sequence_gaps == 0u64
+            pre_ledger_a = store.loss_ledger()
+        }
+
+        {
+            let store2 = SqliteStore.open(OpenOptions {
+                db_path: db_a,
+                config: cfg.clone(),
+                initial_unix_ns: .Some(7_000u64),
+            })?
+            defer SqliteStore.close(move store2)
+
+            let post_ledger = store2.loss_ledger()
+            assert post_ledger.sequence_gaps == 0u64
+            assert post_ledger.evicted_events == pre_ledger_a.evicted_events
+            assert post_ledger.evicted_runs == pre_ledger_a.evicted_runs
+            assert post_ledger.evicted_traces == pre_ledger_a.evicted_traces
+
+            // Retry ev1 at t=7_000 (after tombstone expiry AND reopen): MUST still be refused!
+            let retry_res = write_batch(
+                mut store2,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_pf_retry_after_reopen"),
+                    producer_id: .Some("prod_parity_formal"),
+                    sent_unix_ns: 7_000u64,
+                    received_unix_ns: 7_001u64,
+                    records: [.ContractEvent(ev1.clone())],
+                },
+            )?
+            assert retry_res.accepted_count == 0u64
+            assert retry_res.rejected_count == 1u64
+            match retry_res.member_outcomes[0] {
+                .RejectedEvicted { .. } => (),
+                _ => assert false,
+            }
+            assert store2.loss_ledger().sequence_gaps == 0u64
+        }
+
+        // Scenario B: Evict ev1 -> delete_scope(.ByRunId("run_bp_evict")) on the already-evicted
+        // run -> close & reopen -> zero phantom gap and exact ledger parity!
+        let db_b = std.path.join(dir, "evseq_del.db")
+        let pre_ledger_b = bdev.store_api.LossLedger.zero()
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_b.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let _ = pin_active_run(mut store, "run_bp_keep", 1_000u64)?
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_pf_del_init"),
+                    producer_id: .Some("prod_parity_formal"),
+                    sent_unix_ns: 2_000u64,
+                    received_unix_ns: 2_001u64,
+                    records: [.ContractEvent(ev1.clone()), .ContractEvent(ev2.clone())],
+                },
+            )?
+            assert w.accepted_count == 2u64
+            let _ = enforce_size_cap(mut store, 5_000u64)?
+            let _ = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_bp_evict"),
+                    requested_unix_ns: 5_500u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert store.loss_ledger().sequence_gaps == 0u64
+            pre_ledger_b = store.loss_ledger()
+        }
+
+        let store_b2 = SqliteStore.open(OpenOptions {
+            db_path: db_b,
+            config: cfg,
+            initial_unix_ns: .Some(6_000u64),
+        })?
+        defer SqliteStore.close(move store_b2)
+        assert store_b2.loss_ledger().sequence_gaps == 0u64
+        assert store_b2.loss_ledger().evicted_events == pre_ledger_b.evicted_events
+        assert store_b2.loss_ledger().evicted_runs == pre_ledger_b.evicted_runs
+        assert store_b2.loss_ledger().evicted_traces == pre_ledger_b.evicted_traces
+    }
+}
+
+// ============================================================================
+// 22. Regression: Scoped delete_scope scrubs batches of previously evicted rows
+// ============================================================================
+
+test "delete_scope after retention eviction scrubs accepted_batches and raw canary bytes" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("evdelbatch")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "evdelbatch.db")
+        let base_cfg = new_runtime_store_config()?
+
+        let canary_trace = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
+        let canary_bytes = std.bytes.of_str(canary_trace)
+        let span_ev = bdev.store_api.NormalizedSpan {
+            trace_id: canary_trace.clone(),
+            span_id: TEST_SPAN_1,
+            name: "evict.then.delete.span",
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 1_500u64,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_evdel"),
+                run_id: .Some("run_evdel_target"),
+            }),
+        }
+        let span_keep = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_B,
+            span_id: TEST_SPAN_2,
+            name: "surviving.keep.span",
+            start_unix_ns: 2_000u64,
+            end_unix_ns: 2_500u64,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_evdel"),
+                run_id: .Some("run_evdel_keep"),
+            }),
+        }
+        let keep_sz = sanitize_telemetry_record(
+            .GenericSpan(span_keep.clone()),
+            bdev.redact.RedactionPolicy.from_runtime_words(base_cfg.sip_key_lo, base_cfg.sip_key_hi),
+            .PrePersistence,
+        ).byte_size
+
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: keep_sz,
+            max_age_ns: 604_800_000_000_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: 100_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        let scratch_dir = store.scratch_dir()
+        defer SqliteStore.close(move store)
+
+        let _ = pin_active_run(mut store, "run_evdel_keep", 1_000u64)?
+
+        // Batch A: single-scope batch accepting `span_ev` (embeds `canary_trace` in dedup_key).
+        let batch_a = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_evdel_A"),
+            producer_id: .Some("prod_evdel"),
+            sent_unix_ns: 2_000u64,
+            received_unix_ns: 2_001u64,
+            records: [.GenericSpan(span_ev.clone())],
+        }
+        let wa = write_batch(mut store, batch_a)?
+        assert wa.accepted_count == 1u64
+
+        // Batch M: mixed-scope batch duplicating `span_ev` AND accepting `span_keep`.
+        let batch_m = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_evdel_M"),
+            producer_id: .Some("prod_evdel"),
+            sent_unix_ns: 2_100u64,
+            received_unix_ns: 2_101u64,
+            records: [.GenericSpan(span_ev.clone()), .GenericSpan(span_keep)],
+        }
+        let wm = write_batch(mut store, batch_m)?
+        assert wm.duplicate_count == 1u64
+        assert wm.accepted_count == 1u64
+
+        // Evict `run_evdel_target` BEFORE calling `delete_scope`.
+        let ev_out = enforce_size_cap(mut store, 5_000u64)?
+        match ev_out {
+            .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+            _ => assert false,
+        }
+        let _ = checkpoint_wal_truncate(mut store)?
+        // Before `delete_scope`, the canary still sits inside `accepted_batches` / tombstones.
+        assert raw_file_contains_bytes(db_path, canary_bytes.view_of())
+
+        // Now run `delete_scope(.ByRunId("run_evdel_target"))` AFTER eviction!
+        let del = delete_scope(
+            mut store,
+            bdev.store_api.DeletionRequest {
+                scope: .ByRunId("run_evdel_target"),
+                requested_unix_ns: 6_000u64,
+                force_unpin: true,
+                compact_storage: true,
+            },
+        )?
+        assert del.status == .Completed
+        assert del.deleted_records == 0u64
+
+        // Raw byte scan MUST find ZERO occurrences of `canary_trace` across all store files!
+        assert scan_store_files_for_bytes(db_path, scratch_dir, canary_bytes.view_of()).len() == 0u64
+
+        // Retrying mixed Batch M preserves idempotent status with deleted evicted member scrubbed.
+        let wm_retry = write_batch(mut store, batch_m)?
+        assert wm_retry.status == .DuplicateIdempotent
+        match wm_retry.member_outcomes[0] {
+            .DuplicateIdempotent { dedup_key, .. } => assert dedup_key == "[DELETED]",
+            _ => assert false,
+        }
+
+        // Retrying Batch A MUST NOT return a stale `BatchDurabilityStatus.DuplicateIdempotent`!
+        let wa_retry = write_batch(mut store, batch_a)?
+        assert wa_retry.status == .Committed
+        assert wa_retry.accepted_count == 1u64
+        assert wa_retry.duplicate_count == 0u64
+    }
+}
+
+// ============================================================================
+// 23. Regression: Multi-fork / multi-project records sharing (run_id, trace_id)
+// ============================================================================
+
+test "deleting one fork preserves surviving fork retention accounting and evictability on shared run and trace" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("multifork")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "multifork.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: 100u64,
+            max_age_ns: 604_800_000_000_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: base_cfg.tombstone_ttl_ns,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        let fork_b_expected_bytes: u64 = 0u64
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            // Two forks sharing the EXACT same `(run_id, trace_id)`.
+            let span_fork_a = bdev.store_api.NormalizedSpan {
+                trace_id: TEST_TRACE_A,
+                span_id: TEST_SPAN_1,
+                name: "fork.a.span",
+                start_unix_ns: 1_000u64,
+                end_unix_ns: 1_500u64,
+                ids: .Some(bdev.contract.CorrelationIds {
+                    project_id: .Some("proj_mf"),
+                    fork_id: .Some("fork_A"),
+                    run_id: .Some("run_shared_mf"),
+                }),
+            }
+            let span_fork_b = bdev.store_api.NormalizedSpan {
+                trace_id: TEST_TRACE_A,
+                span_id: TEST_SPAN_2,
+                name: "fork.b.span",
+                start_unix_ns: 1_600u64,
+                end_unix_ns: 2_000u64,
+                ids: .Some(bdev.contract.CorrelationIds {
+                    project_id: .Some("proj_mf"),
+                    fork_id: .Some("fork_B"),
+                    run_id: .Some("run_shared_mf"),
+                }),
+            }
+            fork_b_expected_bytes = sanitize_telemetry_record(
+                .GenericSpan(span_fork_b.clone()),
+                bdev.redact.RedactionPolicy.from_runtime_words(cfg.sip_key_lo, cfg.sip_key_hi),
+                .PrePersistence,
+            ).byte_size
+
+            // Pinning `run_shared_mf` must protect BOTH fork units.
+            let _ = pin_active_run(mut store, "run_shared_mf", 1_000u64)?
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_mf_1"),
+                    producer_id: .Some("prod_mf"),
+                    sent_unix_ns: 2_000u64,
+                    received_unix_ns: 2_001u64,
+                    records: [.GenericSpan(span_fork_a), .GenericSpan(span_fork_b)],
+                },
+            )?
+            assert w.accepted_count == 2u64
+            assert store.retained_records() == 2u64
+
+            // Size cap must evict 0 units while `run_shared_mf` is pinned.
+            let pinned_ev = enforce_size_cap(mut store, 2_500u64)?
+            match pinned_ev {
+                .EvictionApplied { evicted_records, .. } => assert evicted_records == 0u64,
+                _ => assert false,
+            }
+
+            // Delete ONLY `fork_A`: `fork_B` MUST retain exact record & byte accounting!
+            let del = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByForkId("fork_A"),
+                    requested_unix_ns: 3_000u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert del.deleted_records == 1u64
+            assert del.deleted_units == 1u64
+            assert store.retained_records() == 1u64
+            assert store.live_bytes() == fork_b_expected_bytes
+
+            // `run_shared_mf` pin MUST still protect surviving `fork_B`!
+            let still_pinned = enforce_size_cap(mut store, 3_500u64)?
+            match still_pinned {
+                .EvictionApplied { evicted_records, .. } => assert evicted_records == 0u64,
+                _ => assert false,
+            }
+        }
+
+        // Reopen from disk: verify `fork_B` accounting survives reopen AND evicts cleanly
+        // once `run_shared_mf` is unpinned.
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(4_000u64),
+        })?
+        defer SqliteStore.close(move store2)
+
+        assert store2.retained_records() == 1u64
+        assert store2.live_bytes() == fork_b_expected_bytes
+
+        let still_pinned2 = enforce_size_cap(mut store2, 4_500u64)?
+        match still_pinned2 {
+            .EvictionApplied { evicted_records, .. } => assert evicted_records == 0u64,
+            _ => assert false,
+        }
+
+        let _ = unpin_active_run(mut store2, "run_shared_mf", 5_000u64)?
+        let evicted_b = enforce_size_cap(mut store2, 5_500u64)?
+        match evicted_b {
+            .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+            _ => assert false,
+        }
+        assert store2.retained_records() == 0u64
+        assert store2.live_bytes() == 0u64
+    }
+}
+
+// ============================================================================
+// 24. Regression: GenAI content-bearing semantic attributes redacted on persist & export
+// ============================================================================
+
+test "GenAI system_instructions and content-bearing OTLP attributes are redacted on persistence and export" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("genai")?
+        defer cleanup_test_temp_dir(dir)
+        let cfg = new_runtime_store_config()?
+
+        // Part A: Default policy denies GenAI content attributes at PrePersistence and PreExport,
+        // while keeping non-content GenAI metadata (model, operation name) intact.
+        let db_a = std.path.join(dir, "genai_default.db")
+        let store_a = SqliteStore.open(OpenOptions {
+            db_path: db_a.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        let scratch_a = store_a.scratch_dir()
+        defer SqliteStore.close(move store_a)
+
+        let sp = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_1,
+            name: "gen_ai.chat",
+            start_unix_ns: 1_000u64,
+            end_unix_ns: 2_000u64,
+            attributes: [
+                bdev.store_api.TelemetryAttribute {
+                    key: "gen_ai.system_instructions",
+                    value: .Str("SYSTEM_PROMPT_SECRET_CANARY_a1b2c3"),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "gen_ai.tool.call.arguments",
+                    value: .Str("TOOL_ARGS_SECRET_CANARY_d4e5f6"),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "gen_ai.tool.call.result",
+                    value: .Str("TOOL_RESULT_SECRET_CANARY_7890ab"),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "gen_ai.input.messages",
+                    value: .StrArray(["INPUT_MSG_SECRET_CANARY_cdef12"]),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "gen_ai.request.model",
+                    value: .Str("gemini-2.5-pro"),
+                },
+                bdev.store_api.TelemetryAttribute {
+                    key: "gen_ai.operation.name",
+                    value: .Str("chat"),
+                },
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_ai_synth"),
+                run_id: .Some("run_ai"),
+            }),
+        }
+
+        let wa = write_batch(
+            mut store_a,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ai_1"),
+                producer_id: .Some("prod_ai"),
+                sent_unix_ns: 2_001u64,
+                received_unix_ns: 2_002u64,
+                records: [.GenericSpan(sp.clone())],
+            },
+        )?
+        assert wa.accepted_count == 1u64
+        let _ = checkpoint_wal_truncate(mut store_a)?
+
+        let pg = query_records(
+            mut store_a,
+            bdev.store_api.QueryScope { run_id: .Some("run_ai") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        assert pg.items.len() == 1u64
+        match pg.items[0].record {
+            .GenericSpan(got) => {
+                assert got.attributes.len() == 6u64
+                assert got.attributes[0].value == .Redacted
+                assert got.attributes[1].value == .Redacted
+                assert got.attributes[2].value == .Redacted
+                assert got.attributes[3].value == .Redacted
+                assert got.attributes[4].value == .Str("gemini-2.5-pro")
+                assert got.attributes[5].value == .Str("chat")
+            },
+            _ => assert false,
+        }
+
+        let forbidden: Vec<str> = [
+            "SYSTEM_PROMPT_SECRET_CANARY_a1b2c3",
+            "TOOL_ARGS_SECRET_CANARY_d4e5f6",
+            "TOOL_RESULT_SECRET_CANARY_7890ab",
+            "INPUT_MSG_SECRET_CANARY_cdef12",
+        ]
+        for secret in forbidden {
+            let needle = std.bytes.of_str(secret)
+            assert scan_store_files_for_bytes(db_a, scratch_a, needle.view_of()).len() == 0u64
+        }
+
+        let exp_a = export_sanitized_json(
+            mut store_a,
+            bdev.store_api.ExportRequest {
+                scope: bdev.store_api.QueryScope { run_id: .Some("run_ai") },
+                format: .EvidenceBundleJson,
+            },
+        )?
+        for secret in forbidden {
+            assert !exp_a.payload.contains(secret)
+        }
+        assert exp_a.payload.contains("gemini-2.5-pro")
+
+        // Part B: Even with project-scoped synthetic AiContent opt-in enabled at PrePersistence,
+        // PreExport MUST strip `gen_ai.system_instructions` and tool call content before export!
+        let db_b = std.path.join(dir, "genai_synth.db")
+        let opt_in = bdev.redact.SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_ai_content: true,
+        }
+        let pol_synth = bdev.redact.RedactionPolicy
+            .from_runtime_words(cfg.sip_key_lo, cfg.sip_key_hi)
+            .with_synthetic_opt_in("proj_ai_synth", opt_in)
+        let store_b = SqliteStore.open(OpenOptions {
+            db_path: db_b,
+            config: cfg,
+            redaction_policy: pol_synth,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store_b)
+
+        let wb = write_batch(
+            mut store_b,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ai_synth"),
+                producer_id: .Some("prod_ai"),
+                sent_unix_ns: 2_001u64,
+                received_unix_ns: 2_002u64,
+                records: [.GenericSpan(sp)],
+            },
+        )?
+        assert wb.accepted_count == 1u64
+
+        // Stored record retains synthetic content under project opt-in...
+        let pg_b = query_records(
+            mut store_b,
+            bdev.store_api.QueryScope { run_id: .Some("run_ai") },
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        match pg_b.items[0].record {
+            .GenericSpan(got) => {
+                assert got.attributes[0].value == .Str("SYSTEM_PROMPT_SECRET_CANARY_a1b2c3")
+            },
+            _ => assert false,
+        }
+
+        // ...but `export_sanitized_json` (`PreExport`) strips all GenAI content unconditionally!
+        let exp_b = export_sanitized_json(
+            mut store_b,
+            bdev.store_api.ExportRequest {
+                scope: bdev.store_api.QueryScope { run_id: .Some("run_ai") },
+                format: .EvidenceBundleJson,
+            },
+        )?
+        for secret in forbidden {
+            assert !exp_b.payload.contains(secret)
+        }
+        assert exp_b.outcome.redacted_fields_count > 0u64
+    }
+}

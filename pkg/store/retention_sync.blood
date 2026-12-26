@@ -484,27 +484,33 @@ priv fn hydrate_store_state(
 
     let state = bdev.store_api.RetentionState.with_config(config.clone())
 
-    // 1. Hydrate producer windows: batch drops, rejected sequences, deleted sequences.
+    // 1. Hydrate producer windows: batch drops, rejected sequences, deleted sequences,
+    //    and collect durable evicted sequences (restored independently of tombstone TTL).
     let pw_rs = try {
         db.query(
-            "SELECT producer_id, deleted_seqs_json, rejected_seqs_json, accepted_batches_json FROM producer_windows ORDER BY producer_id ASC",
+            "SELECT producer_id, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, accepted_batches_json FROM producer_windows ORDER BY producer_id ASC",
         )?
     } catch {
         e => fail Error.Sqlite(e)
     }
+    let all_evicted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
     let all_deleted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
     for i in 0..pw_rs.len() {
         let pid = row_str(pw_rs, i, 0u64, "producer_windows.producer_id")?
+        let ev_seqs = decode_u64_vec_json(
+            row_str(pw_rs, i, 1u64, "producer_windows.evicted_seqs_json")?,
+            "producer_windows.evicted_seqs_json",
+        )?
         let del_seqs = decode_u64_vec_json(
-            row_str(pw_rs, i, 1u64, "producer_windows.deleted_seqs_json")?,
+            row_str(pw_rs, i, 2u64, "producer_windows.deleted_seqs_json")?,
             "producer_windows.deleted_seqs_json",
         )?
         let rej_seqs = decode_u64_vec_json(
-            row_str(pw_rs, i, 2u64, "producer_windows.rejected_seqs_json")?,
+            row_str(pw_rs, i, 3u64, "producer_windows.rejected_seqs_json")?,
             "producer_windows.rejected_seqs_json",
         )?
         let bdrops = decode_batch_drop_entries_json(
-            row_str(pw_rs, i, 3u64, "producer_windows.accepted_batches_json")?,
+            row_str(pw_rs, i, 4u64, "producer_windows.accepted_batches_json")?,
             "producer_windows.accepted_batches_json",
         )?
         for bd in bdrops {
@@ -527,6 +533,12 @@ priv fn hydrate_store_state(
                     rejected: true,
                 },
             )
+        }
+        for s in ev_seqs {
+            all_evicted_refs.push(bdev.store_api.ProducerSeqRef {
+                producer_id: pid.clone(),
+                producer_seq: s,
+            })
         }
         for s in del_seqs {
             all_deleted_refs.push(bdev.store_api.ProducerSeqRef {
@@ -569,11 +581,15 @@ priv fn hydrate_store_state(
         e => fail Error.Sqlite(e)
     }
     let live_unit_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(config.sip_key())
+    let covered_seq_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(config.sip_key())
     let temp_pinned_unit_ids: Vec<str> = []
     for i in 0..unit_rs.len() {
         let u = parse_retention_unit_row(unit_rs, i)?
         let uid = u.unit_id.clone()
         live_unit_ids.insert(uid.clone(), true)
+        for sr in u.seq_refs {
+            covered_seq_ids.insert(bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq), true)
+        }
         let base_u = bdev.store_api.RetentionUnit {
             unit_id: u.unit_id,
             project_id: u.project_id,
@@ -649,6 +665,9 @@ priv fn hydrate_store_state(
         if !use_age {
             last_size_cap_idx = .Some(idx)
         }
+        for sr in seq_refs {
+            covered_seq_ids.insert(bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq), true)
+        }
         staged_units.push(bdev.store_api.RetentionUnit {
             unit_id: uid,
             project_id: proj,
@@ -664,6 +683,83 @@ priv fn hydrate_store_state(
         })
         staged_evicted_at.push(evicted_at)
         staged_use_age_cap.push(use_age)
+    }
+
+    // Stage 2b: Restore durable evicted sequences from `producer_windows.evicted_seqs_json`
+    // whose `evicted_units_meta` rows were previously removed by `expire_tombstones` or
+    // scoped `delete_scope`. Uses a zero-record, scopeless synthetic unit evicted via
+    // `EnforceSizeCap(0)` followed immediately by `ExpireTombstones`, so `evicted_events`,
+    // `evicted_runs`, `evicted_traces`, and active tombstones remain untouched while
+    // permanent evicted-sequence accounting and resurrection refusal stay intact.
+    let orphan_evicted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
+    for sr in all_evicted_refs {
+        let skey = bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq)
+        if !covered_seq_ids.contains_str(skey) {
+            covered_seq_ids.insert(move skey, true)
+            orphan_evicted_refs.push(sr.clone())
+        }
+    }
+    if orphan_evicted_refs.len() > 0u64 {
+        let synth_ev_unit = bdev.store_api.RetentionUnit {
+            unit_id: "__bdev_hydrate_evicted_seqs__",
+            project_id: .None,
+            fork_id: .None,
+            run_id: .None,
+            trace_id: .None,
+            oldest_unix_ns: 0u64,
+            newest_unix_ns: 0u64,
+            byte_size: bdev.linkage.saturating_add_u64(config.max_live_bytes, 1u64),
+            record_count: 0u64,
+            span_ids: [],
+            seq_refs: orphan_evicted_refs,
+        }
+        let synth_ing = bdev.store_api.apply_retention_action(
+            mut state,
+            make_ingest_unit_action(synth_ev_unit, 0u64),
+        )
+        if !(synth_ing is .UnitIngested { .. }) {
+            fail Error.CorruptData {
+                field: "producer_windows.evicted_seqs_json",
+                message: "failed to stage durable evicted sequences during hydration",
+            }
+        }
+        let synth_use_age = config.max_live_bytes == std.u64.MAX
+        let synth_ev_ts = if synth_use_age {
+            bdev.linkage.saturating_add_u64(config.max_age_ns, 1u64)
+        } else {
+            0u64
+        }
+        let synth_ev = if synth_use_age {
+            bdev.store_api.apply_retention_action(
+                mut state,
+                .EnforceAgeCap { now_unix_ns: synth_ev_ts },
+            )
+        } else {
+            bdev.store_api.apply_retention_action(
+                mut state,
+                .EnforceSizeCap { now_unix_ns: 0u64 },
+            )
+        }
+        let synth_ev_ok = match synth_ev {
+            .EvictionApplied { evicted_unit_ids, .. } => {
+                vec_has_str(evicted_unit_ids, "__bdev_hydrate_evicted_seqs__")
+            },
+            _ => false,
+        }
+        if !synth_ev_ok {
+            fail Error.CorruptData {
+                field: "producer_windows.evicted_seqs_json",
+                message: "failed to transition durable evicted sequences during hydration",
+            }
+        }
+        let expire_at = bdev.linkage.saturating_add_u64(
+            bdev.linkage.saturating_add_u64(synth_ev_ts, config.tombstone_ttl_ns),
+            1u64,
+        )
+        let _ = bdev.store_api.apply_retention_action(
+            mut state,
+            .ExpireTombstones { now_unix_ns: expire_at },
+        )
     }
 
     // Stage 3a: Ingest and temporarily pin all historical evicted units.

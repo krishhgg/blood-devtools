@@ -69,6 +69,7 @@ pub fn SqliteStore.open(
 
     ensure_dir_exists_for_path(options.db_path)?
     ensure_dir_exists(scratch_dir)?
+    recover_interrupted_swap_on_open(options.db_path)?
     cleanup_abandoned_compaction_files(options.db_path, scratch_dir)
 
     let w_db = try {
@@ -607,13 +608,18 @@ priv fn process_one_batch_in_tx(
 
     let member_outcomes: Vec<bdev.store_api.RecordIngestOutcome> = []
     let retry_outcomes: Vec<bdev.store_api.RecordIngestOutcome> = []
-    let referenced_seqs: Vec<u64> = []
+    let referenced_records: Vec<BatchRecordRefInsert> = []
     let accepted_count: u64 = 0u64
     let duplicate_count: u64 = 0u64
     let rejected_count: u64 = 0u64
 
     for i in 0..sanitized.len() {
         let san = sanitized[i]
+        let rec_ref = san.record
+        let rec_run = rec_ref.run_id()
+        let rec_proj = rec_ref.project_id()
+        let rec_fork = rec_ref.fork_id()
+        let rec_eid = telemetry_record_event_id_opt(rec_ref)
         let out = ingest_one_record_in_tx(
             mut tx,
             mut store,
@@ -627,7 +633,13 @@ priv fn process_one_batch_in_tx(
         match out {
             .Accepted { ingest_seq, dedup_key } => {
                 accepted_count = bdev.linkage.saturating_add_u64(accepted_count, 1u64)
-                referenced_seqs.push(ingest_seq)
+                referenced_records.push(BatchRecordRefInsert {
+                    ref_key: u64_to_ord_text(ingest_seq),
+                    run_id: rec_run,
+                    project_id: rec_proj,
+                    fork_id: rec_fork,
+                    event_id: rec_eid,
+                })
                 retry_outcomes.push(.DuplicateIdempotent {
                     existing_ingest_seq: ingest_seq,
                     dedup_key: dedup_key.clone(),
@@ -635,7 +647,31 @@ priv fn process_one_batch_in_tx(
             },
             .DuplicateIdempotent { existing_ingest_seq, dedup_key } => {
                 duplicate_count = bdev.linkage.saturating_add_u64(duplicate_count, 1u64)
-                referenced_seqs.push(existing_ingest_seq)
+                let ex_rs = try {
+                    tx.query_params(
+                        "SELECT run_id, project_id, fork_id, event_id FROM telemetry_records WHERE ingest_seq = ?",
+                        [sql_u64_ord(existing_ingest_seq)],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                if !ex_rs.is_empty() {
+                    referenced_records.push(BatchRecordRefInsert {
+                        ref_key: u64_to_ord_text(existing_ingest_seq),
+                        run_id: row_opt_str(ex_rs, 0u64, 0u64, "telemetry_records.run_id")?,
+                        project_id: row_opt_str(ex_rs, 0u64, 1u64, "telemetry_records.project_id")?,
+                        fork_id: row_opt_str(ex_rs, 0u64, 2u64, "telemetry_records.fork_id")?,
+                        event_id: row_opt_str(ex_rs, 0u64, 3u64, "telemetry_records.event_id")?,
+                    })
+                } else {
+                    referenced_records.push(BatchRecordRefInsert {
+                        ref_key: u64_to_ord_text(existing_ingest_seq),
+                        run_id: rec_run,
+                        project_id: rec_proj,
+                        fork_id: rec_fork,
+                        event_id: rec_eid,
+                    })
+                }
                 retry_outcomes.push(.DuplicateIdempotent {
                     existing_ingest_seq,
                     dedup_key: dedup_key.clone(),
@@ -645,7 +681,7 @@ priv fn process_one_batch_in_tx(
                 rejected_count = bdev.linkage.saturating_add_u64(rejected_count, 1u64)
                 let ex_rs = try {
                     tx.query_params(
-                        "SELECT ingest_seq FROM telemetry_records WHERE event_id = ?",
+                        "SELECT ingest_seq, run_id, project_id, fork_id, event_id FROM telemetry_records WHERE event_id = ?",
                         [sql_text(existing_id)],
                     )?
                 } catch {
@@ -653,7 +689,13 @@ priv fn process_one_batch_in_tx(
                 }
                 if !ex_rs.is_empty() {
                     let ex_seq = row_u64_ord(ex_rs, 0u64, 0u64, "telemetry_records.ingest_seq")?
-                    referenced_seqs.push(ex_seq)
+                    referenced_records.push(BatchRecordRefInsert {
+                        ref_key: u64_to_ord_text(ex_seq),
+                        run_id: row_opt_str(ex_rs, 0u64, 1u64, "telemetry_records.run_id")?,
+                        project_id: row_opt_str(ex_rs, 0u64, 2u64, "telemetry_records.project_id")?,
+                        fork_id: row_opt_str(ex_rs, 0u64, 3u64, "telemetry_records.fork_id")?,
+                        event_id: row_opt_str(ex_rs, 0u64, 4u64, "telemetry_records.event_id")?,
+                    })
                 }
                 retry_outcomes.push(.DuplicateConflict {
                     existing_id: existing_id.clone(),
@@ -663,6 +705,15 @@ priv fn process_one_batch_in_tx(
             },
             .RejectedEvicted { target_id, reason } => {
                 rejected_count = bdev.linkage.saturating_add_u64(rejected_count, 1u64)
+                if rec_run.is_some() || rec_proj.is_some() || rec_fork.is_some() {
+                    referenced_records.push(BatchRecordRefInsert {
+                        ref_key: "re:${u64_to_ord_text(i)}",
+                        run_id: rec_run,
+                        project_id: rec_proj,
+                        fork_id: rec_fork,
+                        event_id: rec_eid,
+                    })
+                }
                 retry_outcomes.push(.RejectedEvicted {
                     target_id: target_id.clone(),
                     reason: reason.clone(),
@@ -696,10 +747,18 @@ priv fn process_one_batch_in_tx(
                             sql_u64_ord(commit_ts),
                         ],
                     )?
-                    for rseq in referenced_seqs {
+                    for rref in referenced_records {
                         let _ = tx.exec_params(
-                            "INSERT OR IGNORE INTO batch_record_refs (producer_id, batch_id, ingest_seq) VALUES (?, ?, ?)",
-                            [sql_text(b_pid), sql_text(b_id), sql_u64_ord(rseq)],
+                            "INSERT OR IGNORE INTO batch_record_refs (producer_id, batch_id, ingest_seq, run_id, project_id, fork_id, event_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                sql_text(b_pid),
+                                sql_text(b_id),
+                                sql_text(rref.ref_key),
+                                sql_opt_text(rref.run_id),
+                                sql_opt_text(rref.project_id),
+                                sql_opt_text(rref.fork_id),
+                                sql_opt_text(rref.event_id),
+                            ],
                         )?
                     }
                 } catch {
@@ -1692,7 +1751,9 @@ priv fn delete_telemetry_rows_for_unit_in_tx(
             let _ = tx.exec_params("DELETE FROM record_trace_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
             let _ = tx.exec_params("DELETE FROM record_event_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
             let _ = tx.exec_params("DELETE FROM foreign_span_index WHERE ingest_seq = ?", [sql_text(seq_s)])?
-            let _ = tx.exec_params("DELETE FROM batch_record_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            // Retain scope-tagged `batch_record_refs` across retention eviction so a
+            // subsequent scoped `delete_scope` still discovers and scrubs evicted
+            // records' outcomes inside `accepted_batches`.
             if eid_opt is .Some(eid) {
                 let _ = tx.exec_params("DELETE FROM late_carrier_conflicts WHERE event_id = ?", [sql_text(eid)])?
             }
@@ -1974,8 +2035,25 @@ priv fn ensure_dir_exists_for_path(path: str) needs { std.sys.Fs } fails { Error
     }
 }
 
+priv struct BatchRecordRefInsert {
+    pub ref_key: str,
+    pub run_id: Option<str>,
+    pub project_id: Option<str>,
+    pub fork_id: Option<str>,
+    pub event_id: Option<str>,
+}
+
+priv fn telemetry_record_event_id_opt(rec: bdev.store_api.TelemetryRecord) -> Option<str> {
+    match rec {
+        .ContractEvent(ev) => .Some(ev.event_id.clone()),
+        .GenericSpan(sp) => .Some(sp.event_id.clone()),
+        .GenericLog(_) | .GenericMetric(_) => .None,
+    }
+}
+
 /// Removes abandoned copy-compaction staging files, abandoned previous-generation
-/// files, and scratch temp files without touching the active database files.
+/// files, completed swap backups, and scratch temp files without touching active
+/// database files. Must be called ONLY after `recover_interrupted_swap_on_open`.
 priv fn cleanup_abandoned_compaction_files(db_path: str, scratch_dir: str) needs { std.sys.Fs } {
     let parent = match (try std.path.parent(db_path)) {
         .Ok(p) => p,
@@ -1984,10 +2062,14 @@ priv fn cleanup_abandoned_compaction_files(db_path: str, scratch_dir: str) needs
     let base = file_basename(db_path)
     let compact_prefix = "${base}.compact."
     let abandoned_prefix = "${base}.abandoned."
+    let backup_prefix = "${base}.swap_backup"
 
     if (try std.sys.Fs.list(parent)) is .Ok(entries) {
         for entry in entries {
-            if entry.name.starts_with(compact_prefix) || entry.name.starts_with(abandoned_prefix) {
+            if entry.name.starts_with(compact_prefix)
+                || entry.name.starts_with(abandoned_prefix)
+                || entry.name.starts_with(backup_prefix)
+            {
                 let full = std.path.join(parent, entry.name)
                 match (try std.sys.Fs.remove(full)) {
                     .Ok(_) | .Err(_) => (),
