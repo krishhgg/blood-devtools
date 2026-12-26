@@ -90,7 +90,7 @@ Direct CLI check against a known URL and admin token file:
 
 `doctor.mjs` performs no mutations and confirms:
 
-1. The PID recorded in `$SCRATCH_DIR/instance.json` is alive and its command line matches `bdev-devtools` and `serve`.
+1. The PID recorded in `$SCRATCH_DIR/instance.json` is alive and its command line matches the recorded binary path, `serve`, and `--data-dir`.
 2. `producer.token` and `admin.token` exist with mode `0600`, 64 hex characters, and distinct values.
 3. `GET /healthz` returns HTTP `200` with exactly `{ "ok": true, "service": "bdev-devtools", "schema_version": "1.0.0-rc1" }` and zero paths, counts, or tokens.
 4. `bdev-devtools doctor --json` exits `0` with `ok: true`, `healthz_ok: true`, `admin_auth_ok: true`, `store_ready: true`, matching `version`, and `redaction_mode: "default_deny"`.
@@ -195,7 +195,7 @@ Stop only the exact PIDs started by this run, delete `$SCRATCH_DIR`, and keep `$
 
 Cleanup rules:
 
-1. Never run `pkill`, `killall`, or any pattern-based process kill. Signal only the exact PIDs recorded in `$SCRATCH_DIR/instance.json` after verifying their command line matches `bdev-devtools` and `serve`.
+1. Never run `pkill`, `killall`, or any pattern-based process kill. Signal only the exact PIDs recorded in `$SCRATCH_DIR/instance.json` after verifying their command line matches the recorded binary path, `serve`, and `--data-dir`.
 2. Attempt graceful `bdev-devtools shutdown --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json` first, wait for the recorded PID to exit, and fall back to `SIGTERM` then `SIGKILL` strictly on that recorded PID only if graceful shutdown does not complete.
 3. Verify every PID in `pid_history` has exited (`kill -0` fails with `ESRCH`).
 4. Remove `$SCRATCH_DIR` (including `--data-dir`, ready files, logs, temporary build database, and `instance.json`).

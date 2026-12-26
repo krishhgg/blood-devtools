@@ -90,23 +90,33 @@ function canonicalizePathForCompare(rawPath) {
   return suffix.length > 0 ? path.join(realBase, ...suffix) : realBase;
 }
 
+function isInsideOrEqual(parentDir, childDir) {
+  const rel = path.relative(parentDir, childDir);
+  if (rel === "") {
+    return true;
+  }
+  if (path.isAbsolute(rel)) {
+    return false;
+  }
+  const firstSeg = rel.split(path.sep)[0];
+  return firstSeg !== "..";
+}
+
 export function assertSeparateDirectories(scratchDir, evidenceDir) {
   const scratchNorm = canonicalizePathForCompare(scratchDir);
   const evidenceNorm = canonicalizePathForCompare(evidenceDir);
-  const relEvidenceInScratch = path.relative(scratchNorm, evidenceNorm);
-  const relScratchInEvidence = path.relative(evidenceNorm, scratchNorm);
 
   if (scratchNorm === evidenceNorm) {
     throw new Error(
       `--evidence-dir (${evidenceNorm}) must be separate from --scratch-dir (${scratchNorm}) so cleanup never removes proof artifacts`,
     );
   }
-  if (!relEvidenceInScratch.startsWith("..") && !path.isAbsolute(relEvidenceInScratch)) {
+  if (isInsideOrEqual(scratchNorm, evidenceNorm)) {
     throw new Error(
       `--evidence-dir (${evidenceNorm}) must not live inside --scratch-dir (${scratchNorm}) so cleanup never removes proof artifacts`,
     );
   }
-  if (!relScratchInEvidence.startsWith("..") && !path.isAbsolute(relScratchInEvidence)) {
+  if (isInsideOrEqual(evidenceNorm, scratchNorm)) {
     throw new Error(
       `--scratch-dir (${scratchNorm}) must not live inside --evidence-dir (${evidenceNorm})`,
     );
@@ -141,6 +151,7 @@ export async function runCli(
   args,
   { expectExitCode = 0, env = process.env, cwd = REPO_ROOT, timeoutMs = 30_000 } = {},
 ) {
+  let result;
   try {
     const { stdout, stderr } = await execFileAsync(binPath, args, {
       cwd,
@@ -148,27 +159,19 @@ export async function runCli(
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
     });
-    if (expectExitCode !== null) {
-      assert.equal(
-        0,
-        expectExitCode,
-        `Expected exit code ${expectExitCode}, got 0 for [${args.join(" ")}]\nstdout: ${stdout}\nstderr: ${stderr}`,
-      );
-    }
-    return { code: 0, stdout, stderr };
+    result = { code: 0, stdout, stderr };
   } catch (err) {
     const code = typeof err.code === "number" ? err.code : 1;
-    const stdout = err.stdout ?? "";
-    const stderr = err.stderr ?? "";
-    if (expectExitCode !== null) {
-      assert.equal(
-        code,
-        expectExitCode,
-        `CLI failed for [${args.join(" ")}] (expected exit ${expectExitCode}, got ${code})\nstdout: ${stdout}\nstderr: ${stderr}`,
-      );
-    }
-    return { code, stdout, stderr };
+    result = { code, stdout: err.stdout ?? "", stderr: err.stderr ?? "" };
   }
+  if (expectExitCode !== null) {
+    assert.equal(
+      result.code,
+      expectExitCode,
+      `CLI failed for [${args.join(" ")}] (expected exit ${expectExitCode}, got ${result.code})\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+  }
+  return result;
 }
 
 export async function runCliJson(binPath, args, opts = {}) {
@@ -268,11 +271,48 @@ export async function readPidCommand(pid) {
   }
 }
 
-export function looksLikeCollectorCommand(cmdLine) {
+export function looksLikeCollectorCommand(cmdLine, expectedBinary = null, expectedDataDir = null) {
   if (typeof cmdLine !== "string" || cmdLine.length === 0) {
     return false;
   }
-  return cmdLine.includes("bdev-devtools") && cmdLine.includes("serve");
+  if (!/\bserve\b/.test(cmdLine)) {
+    return false;
+  }
+  if (expectedDataDir) {
+    const dataNorm = canonicalizePathForCompare(expectedDataDir);
+    if (!cmdLine.includes(expectedDataDir) && !cmdLine.includes(dataNorm)) {
+      return false;
+    }
+  }
+  if (expectedBinary) {
+    const binAbs = path.resolve(expectedBinary);
+    const binReal = canonicalizePathForCompare(expectedBinary);
+    return (
+      cmdLine.includes(expectedBinary) ||
+      cmdLine.includes(binAbs) ||
+      cmdLine.includes(binReal)
+    );
+  }
+  return cmdLine.includes("bdev-devtools");
+}
+
+function redactCollectorLogText(text, dataDir) {
+  let out = String(text ?? "");
+  for (const name of ["producer.token", "admin.token"]) {
+    const tokPath = path.join(dataDir, name);
+    try {
+      if (fs.existsSync(tokPath)) {
+        const tok = fs.readFileSync(tokPath, "utf8").trim();
+        if (tok.length > 0) {
+          out = out.split(tok).join("[REDACTED_TOKEN]");
+        }
+      }
+    } catch {
+      // Ignore token read failures during error redaction.
+    }
+  }
+  out = out.replace(/Bearer\s+[^\s"']+/gi, "Bearer [REDACTED_TOKEN]");
+  return out;
 }
 
 export async function waitForPidExit(pid, timeoutMs = 5_000) {
@@ -461,21 +501,25 @@ export async function startCollectorDetached({
       zeroTokenLeaks: true,
     };
   } catch (err) {
-    const outText = fs.existsSync(stdoutLogPath) ? fs.readFileSync(stdoutLogPath, "utf8") : "";
-    const errText = fs.existsSync(stderrLogPath) ? fs.readFileSync(stderrLogPath, "utf8") : "";
-    await forceStopPidIfCollector(pid).catch(() => {});
+    const outText = fs.existsSync(stdoutLogPath)
+      ? redactCollectorLogText(fs.readFileSync(stdoutLogPath, "utf8"), dataDir)
+      : "";
+    const errText = fs.existsSync(stderrLogPath)
+      ? redactCollectorLogText(fs.readFileSync(stderrLogPath, "utf8"), dataDir)
+      : "";
+    await forceStopPidIfCollector(pid, binPath, dataDir).catch(() => {});
     throw new Error(`${err.message}\nstdout: ${outText}\nstderr: ${errText}`);
   }
 }
 
-export async function forceStopPidIfCollector(pid) {
+export async function forceStopPidIfCollector(pid, expectedBinary = null, expectedDataDir = null) {
   if (!isPidAlive(pid)) {
     return { stopped: true, method: "already_exited" };
   }
   const cmd = await readPidCommand(pid);
-  if (!looksLikeCollectorCommand(cmd)) {
+  if (!looksLikeCollectorCommand(cmd, expectedBinary, expectedDataDir)) {
     throw new Error(
-      `Refusing to signal PID ${pid}: command line (${cmd ?? "unavailable"}) does not match bdev-devtools serve`,
+      `Refusing to signal PID ${pid}: command line (${cmd ?? "unavailable"}) does not match collector serve instance`,
     );
   }
   try {
@@ -490,7 +534,7 @@ export async function forceStopPidIfCollector(pid) {
     return { stopped: true, method: "sigterm" };
   }
   const cmdBeforeKill = await readPidCommand(pid);
-  if (!looksLikeCollectorCommand(cmdBeforeKill)) {
+  if (!looksLikeCollectorCommand(cmdBeforeKill, expectedBinary, expectedDataDir)) {
     return { stopped: true, method: "already_exited" };
   }
   try {
@@ -506,7 +550,7 @@ export async function forceStopPidIfCollector(pid) {
   return { stopped: true, method: "sigkill" };
 }
 
-export async function stopCollectorGracefully({ binPath, url, adminTokenFile, pid }) {
+export async function stopCollectorGracefully({ binPath, dataDir = null, url, adminTokenFile, pid }) {
   if (!isPidAlive(pid)) {
     return { stopped: true, method: "already_exited", shutdown_json: null };
   }
@@ -530,7 +574,7 @@ export async function stopCollectorGracefully({ binPath, url, adminTokenFile, pi
     }
   }
 
-  const fallback = await forceStopPidIfCollector(pid);
+  const fallback = await forceStopPidIfCollector(pid, binPath, dataDir);
   return { ...fallback, shutdown_json: shutdownJson };
 }
 

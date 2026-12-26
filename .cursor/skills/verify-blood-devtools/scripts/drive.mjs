@@ -38,13 +38,16 @@ const ALL_FEATURES = [
   "fail-open-node-sdk",
 ];
 
-function startInstrumentedAppServer(client) {
+function startInstrumentedAppServer(client, { onItemsRequestEnter = null } = {}) {
   return new Promise((resolve, reject) => {
     const handler = wrapHttpHandler(client, async (req, res) => {
       const url = new URL(req.url, "http://127.0.0.1");
       if (url.pathname === "/api/items") {
         const delayMs = Number(url.searchParams.get("delay_ms") ?? "0");
         const runTag = String(req.headers["x-bdev-run-id"] ?? "none");
+        if (typeof onItemsRequestEnter === "function") {
+          await onItemsRequestEnter(runTag);
+        }
         if (delayMs > 0) {
           await new Promise((r) => setTimeout(r, delayMs));
         }
@@ -331,6 +334,7 @@ async function driveCollectorLifecycleAndAuth(statePath, state, evidenceDir) {
   const oldPid = state.pid;
   const stopRes = await stopCollectorGracefully({
     binPath: state.binary,
+    dataDir: state.data_dir,
     url: state.url,
     adminTokenFile: state.admin_token_file,
     pid: oldPid,
@@ -426,12 +430,30 @@ async function driveIngestAndAttribution(state, evidenceDir) {
     requestTimeoutMs: 2_000,
   });
   let appServer = null;
+  let releaseBarrier = null;
   try {
-    appServer = await startInstrumentedAppServer(sdkClient);
+    let enteredCount = 0;
+    let resolveBothActive;
+    const bothActivePromise = new Promise((resolve) => {
+      resolveBothActive = resolve;
+    });
+    const barrierPromise = new Promise((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    appServer = await startInstrumentedAppServer(sdkClient, {
+      onItemsRequestEnter: async () => {
+        enteredCount += 1;
+        if (enteredCount === 2) {
+          resolveBothActive();
+        }
+        await barrierPromise;
+      },
+    });
 
     // Known-good: overlapping concurrent requests to the exact same route never cross-contaminate.
-    const [respA, respB] = await Promise.all([
-      httpRequest(`${appServer.baseUrl}/api/items?delay_ms=40`, {
+    const concurrentRequests = Promise.all([
+      httpRequest(`${appServer.baseUrl}/api/items?delay_ms=25`, {
         method: "GET",
         headers: {
           "x-bdev-run-id": "run_verify_a",
@@ -441,7 +463,7 @@ async function driveIngestAndAttribution(state, evidenceDir) {
           cookie: "session=CANARY_VERIFY_COOKIE_HEADER_222",
         },
       }),
-      httpRequest(`${appServer.baseUrl}/api/items?delay_ms=15`, {
+      httpRequest(`${appServer.baseUrl}/api/items?delay_ms=10`, {
         method: "GET",
         headers: {
           "x-bdev-run-id": "run_verify_b",
@@ -452,10 +474,11 @@ async function driveIngestAndAttribution(state, evidenceDir) {
         },
       }),
     ]);
-    assert.equal(respA.status, 200);
-    assert.equal(respB.status, 200);
 
-    // Known-broken / negative control: unscoped concurrent DB query outside request context.
+    // Known-broken / negative control: emit unscoped background DB query outside request context
+    // WHILE both concurrent HTTP requests are actively in flight.
+    await bothActivePromise;
+    assert.equal(sdkClient.getContext(), null, "Unscoped control must run outside active request context");
     const unscopedEventId = "evt_verify_unscoped_bg_01";
     sdkClient.recordDbQuery({
       event_id: unscopedEventId,
@@ -465,6 +488,12 @@ async function driveIngestAndAttribution(state, evidenceDir) {
       table: "background_jobs",
       row_count: 3,
     });
+    releaseBarrier();
+    releaseBarrier = null;
+
+    const [respA, respB] = await concurrentRequests;
+    assert.equal(respA.status, 200);
+    assert.equal(respB.status, 200);
 
     await sdkClient.flush();
 
@@ -661,6 +690,9 @@ async function driveIngestAndAttribution(state, evidenceDir) {
       ],
     };
   } finally {
+    if (releaseBarrier) {
+      releaseBarrier();
+    }
     await sdkClient.shutdown();
     await closeServer(appServer?.server);
   }
@@ -1213,6 +1245,7 @@ async function driveFailOpenNodeSdk(statePath, state, evidenceDir) {
     const stoppedPid = state.pid;
     const stopRes = await stopCollectorGracefully({
       binPath: state.binary,
+      dataDir: state.data_dir,
       url: state.url,
       adminTokenFile: state.admin_token_file,
       pid: stoppedPid,
@@ -1291,7 +1324,10 @@ async function main() {
 
   assert.equal(isPidAlive(state.pid), true, `Recorded collector PID ${state.pid} is not running`);
   const cmd = await readPidCommand(state.pid);
-  assert.ok(looksLikeCollectorCommand(cmd), `PID ${state.pid} is not bdev-devtools serve`);
+  assert.ok(
+    looksLikeCollectorCommand(cmd, state.binary, state.data_dir),
+    `PID ${state.pid} does not match recorded collector serve instance`,
+  );
 
   const selected = featureArg === "all" ? ALL_FEATURES : [featureArg];
   for (const name of selected) {

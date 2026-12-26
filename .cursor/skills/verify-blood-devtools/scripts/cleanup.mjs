@@ -34,6 +34,7 @@ async function main() {
 
   const primaryStop = await stopCollectorGracefully({
     binPath: state.binary,
+    dataDir: state.data_dir,
     url: state.url,
     adminTokenFile: state.admin_token_file,
     pid: state.pid,
@@ -43,7 +44,7 @@ async function main() {
   const historyChecks = [];
   for (const pid of pidHistory) {
     if (isPidAlive(pid)) {
-      const extraStop = await forceStopPidIfCollector(pid);
+      const extraStop = await forceStopPidIfCollector(pid, state.binary, state.data_dir);
       historyChecks.push({ pid, alive_after: isPidAlive(pid), action: extraStop.method });
     } else {
       historyChecks.push({ pid, alive_after: false, action: "already_exited" });

@@ -41,8 +41,8 @@ async function main() {
 
   const pidCmd = await readPidCommand(state.pid);
   assert.ok(
-    looksLikeCollectorCommand(pidCmd),
-    `PID ${state.pid} command (${pidCmd ?? "unavailable"}) does not match bdev-devtools serve`,
+    looksLikeCollectorCommand(pidCmd, state.binary, state.data_dir),
+    `PID ${state.pid} command (${pidCmd ?? "unavailable"}) does not match recorded collector serve instance`,
   );
 
   const tokens = checkTokenFiles(state.data_dir);
