@@ -6,6 +6,21 @@ pub struct SanitizedEvent {
     pub report: RedactionReport,
 }
 
+@derive(Eq, Show)
+pub struct SanitizedStoredEvent {
+    pub stored: bdev.contract.StoredEvent,
+    pub report: RedactionReport,
+}
+
+@derive(Eq, Show)
+pub struct SanitizedContractJson {
+    pub event: Option<bdev.contract.ValidatedEvent>,
+    pub json: str,
+    pub valid_contract: bool,
+    pub diagnostic: Option<SafeDiagnostic> = .None,
+    pub report: RedactionReport,
+}
+
 /// Export boundary scrubber for JSON payloads and evidence bundles.
 ///
 /// Unconditionally enforces strict default-deny redaction (ignoring any
@@ -21,6 +36,90 @@ pub fn sanitize_text_for_export(raw_text: str, policy: RedactionPolicy) -> Redac
     redact_error_text_at(raw_text, policy, .PreExport)
 }
 
+/// Authoritative contract-event JSON sanitizer (default `PrePersistence` boundary).
+///
+/// Validates `raw_json` through `bdev.contract`, enforces project-scoped typed
+/// sanitization over all 11 event payload variants, and re-encodes canonical
+/// contract JSON. Invalid or overly nested inputs fail closed with zero raw
+/// payload bytes leaked in either JSON or diagnostic output.
+pub fn sanitize_contract_event_json(
+    raw_json: str,
+    policy: RedactionPolicy,
+) -> SanitizedContractJson {
+    sanitize_contract_event_json_at(raw_json, policy, .PrePersistence)
+}
+
+pub fn sanitize_contract_event_json_at(
+    raw_json: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> SanitizedContractJson {
+    let raw_len = raw_json.len()
+    let eff = policy.for_boundary(boundary)
+    let max_depth = eff.effective_max_json_depth()
+
+    if json_nesting_exceeds_parser_limit(raw_json, std.json.MAX_DEPTH) {
+        let report = RedactionReport.new(raw_len)
+        report.record_omitted("$$depth_exceeded")
+        let placeholder = format_depth_exceeded_placeholder(max_depth, .Some(raw_len))
+        let diag = redact_diagnostic_from_raw(boundary, .DepthExceeded, raw_json, .None)
+        return SanitizedContractJson {
+            event: .None,
+            json: placeholder,
+            valid_contract: false,
+            diagnostic: .Some(diag),
+            report,
+        }
+    }
+
+    match bdev.contract.validate_ingest_event_json(raw_json) {
+        .Err(ve) => {
+            let report = RedactionReport.new(raw_len)
+            report.record_omitted("$$invalid_contract_event")
+            let code_str = ve.code.as_str()
+            let diag_code = if ve.code is .MalformedJson | .TrailingTokens {
+                DiagnosticCode.MalformedJson
+            } else {
+                DiagnosticCode.ValidationFailed
+            }
+            // Emit ONLY static error code and input byte length: never raw field/input bytes.
+            let diag = redact_diagnostic(
+                boundary,
+                diag_code,
+                raw_len,
+                .None,
+                .Some("contract validation error: $code_str"),
+            )
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("redacted_invalid_contract_event", true)
+            w.field_str("error_code", code_str)
+            w.field_u64("original_byte_len", raw_len)
+            w.end_object()
+            SanitizedContractJson {
+                event: .None,
+                json: w.finish(),
+                valid_contract: false,
+                diagnostic: .Some(diag),
+                report,
+            }
+        },
+        .Ok(validated) => {
+            let sanitized = sanitize_event_at(validated, policy, boundary)
+            let encoded = encode_validated_event_json(sanitized.event)
+            let report = sanitized.report
+            report.original_byte_len = raw_len
+            SanitizedContractJson {
+                event: .Some(sanitized.event),
+                json: encoded,
+                valid_contract: true,
+                diagnostic: .None,
+                report,
+            }
+        },
+    }
+}
+
 /// Sanitizes a typed `bdev.contract.ValidatedEvent` unconditionally for export.
 pub fn sanitize_event_for_export(
     event: bdev.contract.ValidatedEvent,
@@ -29,7 +128,8 @@ pub fn sanitize_event_for_export(
     sanitize_event_at(event, policy, .PreExport)
 }
 
-/// Sanitizes a typed `bdev.contract.ValidatedEvent` at a specified boundary.
+/// Sanitizes a typed `bdev.contract.ValidatedEvent` at a specified boundary,
+/// enforcing project-scoped synthetic opt-in against `event.ids.project_id`.
 pub fn sanitize_event_at(
     event: bdev.contract.ValidatedEvent,
     policy: RedactionPolicy,
@@ -64,6 +164,8 @@ pub fn sanitize_event_at(
             job_id: link.job_id.clone(),
             checkpoint_id: link.checkpoint_id.clone(),
             fork_id: link.fork_id.clone(),
+            verification_id: link.verification_id.clone(),
+            scenario_id: link.scenario_id.clone(),
             label: sanitize_opt_text(link.label, "links.label", eff, boundary, mut report),
         })
     }
@@ -95,7 +197,13 @@ pub fn sanitize_event_at(
         })
     }
 
-    let clean_payload = sanitize_event_payload(event.payload, eff, boundary, mut report)
+    let clean_payload = sanitize_event_payload(
+        event.payload,
+        eff,
+        boundary,
+        event.ids.project_id,
+        mut report,
+    )
 
     let clean_completeness = if report.truncated {
         bdev.contract.Completeness.Truncated
@@ -131,29 +239,108 @@ pub fn sanitize_event_at(
     }
 }
 
+/// Sanitizes a typed `bdev.contract.StoredEvent` (including read-side
+/// `DerivedConflict` claims) unconditionally for export.
+pub fn sanitize_stored_event_for_export(
+    stored: bdev.contract.StoredEvent,
+    policy: RedactionPolicy,
+) -> SanitizedStoredEvent {
+    sanitize_stored_event_at(stored, policy, .PreExport)
+}
+
+pub fn sanitize_stored_event_at(
+    stored: bdev.contract.StoredEvent,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> SanitizedStoredEvent {
+    let eff = policy.for_boundary(boundary)
+    let ev_san = sanitize_event_at(stored.event, eff, boundary)
+    let report = ev_san.report
+
+    let clean_attr_conflicts: Vec<bdev.contract.DerivedConflict> = []
+    for conflict in stored.derived.attribution_conflicts {
+        let clean_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+        for claim in conflict.claims {
+            clean_claims.push(bdev.contract.DerivedConflictClaim {
+                carrier: sanitize_text_field(
+                    claim.carrier,
+                    "attribution_conflicts.claims.carrier",
+                    eff,
+                    boundary,
+                    mut report,
+                ),
+                value: sanitize_text_field(
+                    claim.value,
+                    "attribution_conflicts.claims.value",
+                    eff,
+                    boundary,
+                    mut report,
+                ),
+            })
+        }
+        clean_attr_conflicts.push(bdev.contract.DerivedConflict {
+            field: conflict.field,
+            claims: move clean_claims,
+            claims_truncated: conflict.claims_truncated,
+        })
+    }
+
+    let clean_derived = bdev.contract.DerivedAttribution {
+        attribution: stored.derived.attribution,
+        link_state: stored.derived.link_state,
+        attribution_conflicts: move clean_attr_conflicts,
+    }
+
+    SanitizedStoredEvent {
+        stored: bdev.contract.StoredEvent {
+            ingest_seq: stored.ingest_seq,
+            event: ev_san.event,
+            derived: clean_derived,
+        },
+        report,
+    }
+}
+
 priv fn sanitize_event_payload(
     payload: bdev.contract.EventPayload,
     policy: RedactionPolicy,
     boundary: RedactionBoundary,
+    event_project_id: Option<str>,
     mut report: RedactionReport,
 ) -> bdev.contract.EventPayload {
     match payload {
         .HttpRequest(h) => {
             let red_u = redact_url_at(h.route, policy, boundary)
             report.merge(red_u.report)
-            let clean_host = sanitize_opt_text(
-                h.target_host,
-                "payload.target_host",
-                policy,
-                boundary,
-                mut report,
-            )
-            let body_omitted = if policy.allows_category(.HttpBody) {
-                h.body_omitted
+            let clean_host: Option<str> = if h.target_host is .Some(raw_h) {
+                let stripped = strip_host_userinfo(raw_h)
+                if stripped.redacted {
+                    report.record_redacted("payload.target_host")
+                }
+                .Some(sanitize_text_field(
+                    stripped.text,
+                    "payload.target_host",
+                    policy,
+                    boundary,
+                    mut report,
+                ))
             } else {
-                true
+                .None
             }
-            let synth_flag: Option<bool> = if policy.allows_category(.HttpBody) {
+            let clean_header_names: Vec<str> = []
+            for hname in h.redacted_header_names {
+                let scrubbed = sanitize_text_field(
+                    hname,
+                    "payload.redacted_header_names",
+                    policy,
+                    boundary,
+                    mut report,
+                )
+                clean_header_names.push(normalize_contract_header_name(to_ascii_lower(scrubbed.trim())))
+            }
+            let allow_body = policy.allows_category_for_project(.HttpBody, event_project_id)
+            let body_omitted = if allow_body { h.body_omitted } else { true }
+            let synth_flag: Option<bool> = if allow_body {
                 h.synthetic_payload_allowed
             } else {
                 .Some(false)
@@ -164,7 +351,7 @@ priv fn sanitize_event_payload(
                 status_code: h.status_code,
                 body_omitted,
                 target_host: clean_host,
-                redacted_header_names: h.redacted_header_names.clone(),
+                redacted_header_names: move clean_header_names,
                 synthetic_payload_allowed: synth_flag,
             })
         },
@@ -185,7 +372,7 @@ priv fn sanitize_event_payload(
                 boundary,
                 mut report,
             )
-            let params_omitted = if policy.allows_category(.SqlParams) {
+            let params_omitted = if policy.allows_category_for_project(.SqlParams, event_project_id) {
                 q.params_omitted
             } else {
                 true
@@ -210,6 +397,7 @@ priv fn sanitize_event_payload(
                     mut report,
                 ))
             }
+            let allow_rows = policy.allows_category_for_project(.RowValues, event_project_id)
             .DbChange(bdev.contract.DbChangePayload {
                 engine: c.engine,
                 table: sanitize_text_field(c.table, "payload.table", policy, boundary, mut report),
@@ -221,32 +409,44 @@ priv fn sanitize_event_payload(
                     boundary,
                     mut report,
                 ),
-                values_omitted: if policy.allows_category(.RowValues) { c.values_omitted } else { true },
+                values_omitted: if allow_rows { c.values_omitted } else { true },
                 changed_columns: move clean_cols,
                 row_count: c.row_count,
             })
         },
-        .DbSnapshotDiff(d) => .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
-            engine: d.engine,
-            before_ref: d.before_ref.clone(),
-            after_ref: d.after_ref.clone(),
-            table: sanitize_text_field(d.table, "payload.table", policy, boundary, mut report),
-            rows_added: d.rows_added,
-            rows_updated: d.rows_updated,
-            rows_deleted: d.rows_deleted,
-            values_omitted: if policy.allows_category(.RowValues) { d.values_omitted } else { true },
-        }),
+        .DbSnapshotDiff(d) => {
+            let allow_rows = policy.allows_category_for_project(.RowValues, event_project_id)
+            .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
+                engine: d.engine,
+                before_ref: d.before_ref.clone(),
+                after_ref: d.after_ref.clone(),
+                table: sanitize_text_field(d.table, "payload.table", policy, boundary, mut report),
+                rows_added: d.rows_added,
+                rows_updated: d.rows_updated,
+                rows_deleted: d.rows_deleted,
+                values_omitted: if allow_rows { d.values_omitted } else { true },
+            })
+        },
         .RedisCommand(r) => {
-            let clean_kp = sanitize_opt_text(
-                r.key_pattern,
-                "payload.key_pattern",
-                policy,
-                boundary,
-                mut report,
-            )
+            let clean_kp: Option<str> = if r.key_pattern is .Some(raw_kp) {
+                let norm = normalize_redis_key_pattern(raw_kp)
+                if norm.report.has_redactions() {
+                    report.record_redacted("payload.key_pattern")
+                }
+                .Some(sanitize_text_field(
+                    norm.text,
+                    "payload.key_pattern",
+                    policy,
+                    boundary,
+                    mut report,
+                ))
+            } else {
+                .None
+            }
+            let allow_redis = policy.allows_category_for_project(.RedisValue, event_project_id)
             .RedisCommand(bdev.contract.RedisCommandPayload {
                 command: sanitize_text_field(r.command, "payload.command", policy, boundary, mut report),
-                value_omitted: if policy.allows_category(.RedisValue) { r.value_omitted } else { true },
+                value_omitted: if allow_redis { r.value_omitted } else { true },
                 key_pattern: clean_kp,
                 db_index: r.db_index,
                 hit: r.hit,
@@ -260,17 +460,20 @@ priv fn sanitize_event_payload(
             attempt_number: j.attempt_number,
             max_attempts: j.max_attempts,
         }),
-        .AiCall(a) => .AiCall(bdev.contract.AiCallPayload {
-            provider: sanitize_text_field(a.provider, "payload.provider", policy, boundary, mut report),
-            model: sanitize_text_field(a.model, "payload.model", policy, boundary, mut report),
-            price_source: a.price_source,
-            prompt_omitted: if policy.allows_category(.AiContent) { a.prompt_omitted } else { true },
-            output_omitted: if policy.allows_category(.AiContent) { a.output_omitted } else { true },
-            input_tokens: a.input_tokens,
-            output_tokens: a.output_tokens,
-            cached_tokens: a.cached_tokens,
-            cost_nano_usd: a.cost_nano_usd,
-        }),
+        .AiCall(a) => {
+            let allow_ai = policy.allows_category_for_project(.AiContent, event_project_id)
+            .AiCall(bdev.contract.AiCallPayload {
+                provider: sanitize_text_field(a.provider, "payload.provider", policy, boundary, mut report),
+                model: sanitize_text_field(a.model, "payload.model", policy, boundary, mut report),
+                price_source: a.price_source,
+                prompt_omitted: if allow_ai { a.prompt_omitted } else { true },
+                output_omitted: if allow_ai { a.output_omitted } else { true },
+                input_tokens: a.input_tokens,
+                output_tokens: a.output_tokens,
+                cached_tokens: a.cached_tokens,
+                cost_nano_usd: a.cost_nano_usd,
+            })
+        },
         .ErrorException(e) => {
             let clean_type = sanitize_text_field(
                 e.error_type,
@@ -322,6 +525,7 @@ priv fn sanitize_event_payload(
                 boundary,
                 mut report,
             ),
+            check_kind: ci.check_kind,
             target_key: sanitize_text_field(
                 ci.target_key,
                 "payload.target_key",
@@ -377,6 +581,338 @@ priv fn sanitize_event_payload(
                 http_status_code: re.http_status_code,
             })
         },
+    }
+}
+
+/// Encodes a sanitized `bdev.contract.ValidatedEvent` back into canonical
+/// contract JSON matching `contracts/run-trace-linkage.schema.json`.
+pub fn encode_validated_event_json(ev: bdev.contract.ValidatedEvent) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("contract_id", ev.contract_id)
+    w.field_str("schema_version", ev.schema_version)
+    w.field_str("event_id", ev.event_id)
+    w.field_str("producer_id", ev.producer_id)
+    w.field_str("producer_seq", u64_to_decimal(ev.producer_seq))
+    w.field_str("kind", ev.kind.as_str())
+    w.field_str("evidence_source", ev.evidence_source.as_str())
+    w.field_str("completeness", ev.completeness.as_str())
+    if ev.durability is .Some(d) {
+        w.field_str("durability", d.as_str())
+    }
+    w.field_str("time_unix_ns", u64_to_decimal(ev.time_unix_ns))
+    if ev.end_unix_ns is .Some(v) {
+        w.field_str("end_unix_ns", u64_to_decimal(v))
+    }
+    if ev.duration_ns is .Some(v) {
+        w.field_str("duration_ns", u64_to_decimal(v))
+    }
+    if ev.mono_ns is .Some(v) {
+        w.field_str("mono_ns", u64_to_decimal(v))
+    }
+
+    write_opt_str(mut w, "trace_id", ev.trace.trace_id)
+    write_opt_str(mut w, "span_id", ev.trace.span_id)
+    write_opt_str(mut w, "parent_span_id", ev.trace.parent_span_id)
+    write_opt_str(mut w, "trace_flags", ev.trace.trace_flags)
+    write_opt_str(mut w, "tracestate", ev.trace.tracestate)
+
+    write_opt_str(mut w, "project_id", ev.ids.project_id)
+    write_opt_str(mut w, "worktree_id", ev.ids.worktree_id)
+    write_opt_str(mut w, "preview_id", ev.ids.preview_id)
+    write_opt_str(mut w, "group_id", ev.ids.group_id)
+    write_opt_str(mut w, "service_id", ev.ids.service_id)
+    write_opt_str(mut w, "scenario_id", ev.ids.scenario_id)
+    write_opt_str(mut w, "checkpoint_id", ev.ids.checkpoint_id)
+    write_opt_str(mut w, "fork_id", ev.ids.fork_id)
+    write_opt_str(mut w, "verification_id", ev.ids.verification_id)
+    write_opt_str(mut w, "run_id", ev.ids.run_id)
+    write_opt_str(mut w, "process_run_id", ev.ids.process_run_id)
+    write_opt_str(mut w, "action_id", ev.ids.action_id)
+    write_opt_str(mut w, "request_id", ev.ids.request_id)
+    write_opt_str(mut w, "connection_id", ev.ids.connection_id)
+    write_opt_str(mut w, "tx_id", ev.ids.tx_id)
+    write_opt_str(mut w, "statement_id", ev.ids.statement_id)
+    write_opt_str(mut w, "job_id", ev.ids.job_id)
+    write_opt_str(mut w, "model_call_id", ev.ids.model_call_id)
+    write_opt_str(mut w, "attempt_id", ev.ids.attempt_id)
+
+    if ev.replay is .Some(r) {
+        write_opt_str(mut w, "replay_id", r.replay_id)
+        write_opt_str(mut w, "replay_of_run_id", r.replay_of_run_id)
+        write_opt_str(mut w, "replay_of_trace_id", r.replay_of_trace_id)
+        write_opt_str(mut w, "replay_of_request_id", r.replay_of_request_id)
+        write_opt_str(mut w, "replay_of_event_id", r.replay_of_event_id)
+    }
+
+    if ev.links.len() > 0u64 {
+        w.key("links")
+        w.begin_array()
+        for link in ev.links {
+            w.begin_object()
+            w.field_str("kind", link.kind.as_str())
+            write_opt_str(mut w, "trace_id", link.trace_id)
+            write_opt_str(mut w, "span_id", link.span_id)
+            write_opt_str(mut w, "run_id", link.run_id)
+            write_opt_str(mut w, "request_id", link.request_id)
+            write_opt_str(mut w, "event_id", link.event_id)
+            write_opt_str(mut w, "job_id", link.job_id)
+            write_opt_str(mut w, "checkpoint_id", link.checkpoint_id)
+            write_opt_str(mut w, "fork_id", link.fork_id)
+            write_opt_str(mut w, "verification_id", link.verification_id)
+            write_opt_str(mut w, "scenario_id", link.scenario_id)
+            write_opt_str(mut w, "label", link.label)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    if ev.carrier_conflicts.len() > 0u64 {
+        w.key("carrier_conflicts")
+        w.begin_array()
+        for conflict in ev.carrier_conflicts {
+            w.begin_object()
+            w.field_str("field", conflict.field.as_str())
+            w.key("claims")
+            w.begin_array()
+            for claim in conflict.claims {
+                w.begin_object()
+                w.field_str("carrier", claim.carrier)
+                w.field_str("value", claim.value)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("payload")
+    encode_event_payload_json(mut w, ev.payload)
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_event_payload_json(mut w: std.json.Writer, payload: bdev.contract.EventPayload) {
+    w.begin_object()
+    match payload {
+        .HttpRequest(h) => {
+            w.field_str("method", http_method_str(h.method))
+            w.field_str("route", h.route)
+            w.field_u64("status_code", h.status_code)
+            w.field_bool("body_omitted", h.body_omitted)
+            write_opt_str(mut w, "target_host", h.target_host)
+            if h.redacted_header_names.len() > 0u64 {
+                w.key("redacted_header_names")
+                w.begin_array()
+                for name in h.redacted_header_names {
+                    w.str(name)
+                }
+                w.end_array()
+            }
+            if h.synthetic_payload_allowed is .Some(b) {
+                w.field_bool("synthetic_payload_allowed", b)
+            }
+        },
+        .DbQuery(q) => {
+            w.field_str("engine", db_engine_str(q.engine))
+            w.field_str("operation", db_query_op_str(q.operation))
+            w.field_str("statement_fingerprint", q.statement_fingerprint)
+            w.field_bool("params_omitted", q.params_omitted)
+            write_opt_str(mut w, "table", q.table)
+            if q.row_count is .Some(rc) {
+                w.field_u64("row_count", rc)
+            }
+        },
+        .DbChange(c) => {
+            w.field_str("engine", db_engine_str(c.engine))
+            w.field_str("table", c.table)
+            w.field_str("operation", db_change_op_str(c.operation))
+            w.field_str("primary_key_digest", c.primary_key_digest)
+            w.field_bool("values_omitted", c.values_omitted)
+            if c.changed_columns.len() > 0u64 {
+                w.key("changed_columns")
+                w.begin_array()
+                for col in c.changed_columns {
+                    w.str(col)
+                }
+                w.end_array()
+            }
+            if c.row_count is .Some(rc) {
+                w.field_u64("row_count", rc)
+            }
+        },
+        .DbSnapshotDiff(d) => {
+            w.field_str("engine", db_engine_str(d.engine))
+            w.field_str("before_ref", d.before_ref)
+            w.field_str("after_ref", d.after_ref)
+            w.field_str("table", d.table)
+            w.field_u64("rows_added", d.rows_added)
+            w.field_u64("rows_updated", d.rows_updated)
+            w.field_u64("rows_deleted", d.rows_deleted)
+            w.field_bool("values_omitted", d.values_omitted)
+        },
+        .RedisCommand(r) => {
+            w.field_str("command", r.command)
+            w.field_bool("value_omitted", r.value_omitted)
+            write_opt_str(mut w, "key_pattern", r.key_pattern)
+            if r.db_index is .Some(db) {
+                w.field_u64("db_index", db)
+            }
+            if r.hit is .Some(h) {
+                w.field_bool("hit", h)
+            }
+            if r.pipeline_length is .Some(pl) {
+                w.field_u64("pipeline_length", pl)
+            }
+        },
+        .JobExecution(j) => {
+            w.field_str("queue", j.queue)
+            w.field_str("job_name", j.job_name)
+            w.field_str("status", job_status_str(j.status))
+            w.field_u64("attempt_number", j.attempt_number)
+            if j.max_attempts is .Some(ma) {
+                w.field_u64("max_attempts", ma)
+            }
+        },
+        .AiCall(a) => {
+            w.field_str("provider", a.provider)
+            w.field_str("model", a.model)
+            w.field_str("price_source", a.price_source.as_str())
+            w.field_bool("prompt_omitted", a.prompt_omitted)
+            w.field_bool("output_omitted", a.output_omitted)
+            if a.input_tokens is .Some(t) {
+                w.field_u64("input_tokens", t)
+            }
+            if a.output_tokens is .Some(t) {
+                w.field_u64("output_tokens", t)
+            }
+            if a.cached_tokens is .Some(t) {
+                w.field_u64("cached_tokens", t)
+            }
+            if a.cost_nano_usd is .Some(c) {
+                w.field_str("cost_nano_usd", u64_to_decimal(c))
+            }
+        },
+        .ErrorException(e) => {
+            w.field_str("error_type", e.error_type)
+            w.field_str("fingerprint", e.fingerprint)
+            w.field_bool("handled", e.handled)
+            write_opt_str(mut w, "message_redacted", e.message_redacted)
+            write_opt_str(mut w, "top_frame", e.top_frame)
+        },
+        .ProfilerSpan(p) => {
+            w.field_str("name", p.name)
+            w.field_str("category", p.category)
+            w.field_str("self_time_ns", u64_to_decimal(p.self_time_ns))
+            if p.alloc_bytes is .Some(ab) {
+                w.field_str("alloc_bytes", u64_to_decimal(ab))
+            }
+        },
+        .CheckInvariant(ci) => {
+            w.field_str("check_name", ci.check_name)
+            w.field_str("check_kind", ci.check_kind.as_str())
+            w.field_str("target_key", ci.target_key)
+            w.field_str("outcome", ci.outcome.as_str())
+            w.field_bool("before_observed", ci.before_observed)
+            w.field_bool("after_observed", ci.after_observed)
+            write_opt_str(mut w, "before_digest", ci.before_digest)
+            write_opt_str(mut w, "after_digest", ci.after_digest)
+            write_opt_str(mut w, "reason", ci.reason)
+        },
+        .ReplayExecution(re) => {
+            w.field_str("replay_mode", replay_mode_str(re.replay_mode))
+            w.field_str("status", replay_status_str(re.status))
+            w.field_str("auth_token_class", re.auth_token_class)
+            w.field_bool("synthetic_session_used", re.synthetic_session_used)
+            write_opt_str(mut w, "target_route", re.target_route)
+            if re.http_status_code is .Some(sc) {
+                w.field_u64("http_status_code", sc)
+            }
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_opt_str(mut w: std.json.Writer, key: str, opt: Option<str>) {
+    if opt is .Some(v) {
+        w.field_str(key, v)
+    }
+}
+
+priv fn u64_to_decimal(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(n)
+    b.into_str_lossy()
+}
+
+priv fn http_method_str(m: bdev.contract.HttpMethod) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
+        .Trace => "TRACE",
+        .Connect => "CONNECT",
+    }
+}
+
+priv fn db_engine_str(e: bdev.contract.DbEngine) -> str {
+    match e {
+        .Postgres => "postgres",
+        .Sqlite => "sqlite",
+    }
+}
+
+priv fn db_query_op_str(op: bdev.contract.DbQueryOp) -> str {
+    match op {
+        .Select => "select",
+        .Insert => "insert",
+        .Update => "update",
+        .Delete => "delete",
+        .Ddl => "ddl",
+        .TxControl => "tx_control",
+        .Other => "other",
+    }
+}
+
+priv fn db_change_op_str(op: bdev.contract.DbChangeOp) -> str {
+    match op {
+        .Insert => "insert",
+        .Update => "update",
+        .Delete => "delete",
+    }
+}
+
+priv fn job_status_str(s: bdev.contract.JobStatus) -> str {
+    match s {
+        .Queued => "queued",
+        .Started => "started",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Retrying => "retrying",
+        .DeadLettered => "dead_lettered",
+    }
+}
+
+priv fn replay_mode_str(m: bdev.contract.ReplayMode) -> str {
+    match m {
+        .DryRun => "dry_run",
+        .SyntheticSession => "synthetic_session",
+        .IsolatedFork => "isolated_fork",
+    }
+}
+
+priv fn replay_status_str(s: bdev.contract.ReplayStatus) -> str {
+    match s {
+        .Started => "started",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Blocked => "blocked",
     }
 }
 
