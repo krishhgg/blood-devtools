@@ -22,18 +22,19 @@ pub fn compute_record_dedup_key(
 }
 
 /// Companion per-producer sequence-state record persisted in `producer_windows`
-/// so exact disjoint sequence sets survive restarts.
+/// as maximally coalesced inclusive `SeqRange` intervals so exact disjoint
+/// sequence accounting and drop-ledger idempotence survive restarts at any scale.
 priv struct ProducerPersistRow {
     pub producer_id: str,
-    pub stored_seqs: Vec<u64>,
-    pub evicted_seqs: Vec<u64>,
-    pub deleted_seqs: Vec<u64>,
-    pub rejected_seqs: Vec<u64>,
+    pub stored_ranges: Vec<SeqRange>,
+    pub evicted_ranges: Vec<SeqRange>,
+    pub deleted_ranges: Vec<SeqRange>,
+    pub rejected_ranges: Vec<SeqRange>,
+    pub drop_credited_ranges: Vec<SeqRange>,
     pub highest_seq: u64,
     pub has_any_seq: bool,
     pub known_gaps: Vec<bdev.linkage.ProducerGap>,
     pub reported_drops: u64,
-    pub accepted_batches: Vec<BatchDropEntry>,
 }
 
 /// Hydrated metadata loaded from SQLite on store open or rollback recovery.
@@ -43,6 +44,8 @@ priv struct HydratedStoreMeta {
     pub pending_deletion: bool,
     pub retention: bdev.store_api.RetentionState,
     pub persisted_ledger: bdev.store_api.LossLedger,
+    pub producer_gap_counts: std.SecureMap<str, u64>,
+    pub sequence_gaps_total: u64,
     pub truncated_fields_total: u64,
     pub foreign_otlp_unknown_total: u64,
     pub extra_rejected_events: u64,
@@ -340,7 +343,7 @@ priv fn load_producer_persist_row(
 ) -> ProducerPersistRow needs { std.sys.Fs } fails { Error } {
     let rs = try {
         db.query_params(
-            "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json FROM producer_windows WHERE producer_id = ?",
+            "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, drop_credited_ranges_json, highest_seq, has_any_seq, known_gaps_json, reported_drops FROM producer_windows WHERE producer_id = ?",
             [sql_text(producer_id)],
         )?
     } catch {
@@ -349,52 +352,56 @@ priv fn load_producer_persist_row(
     if rs.is_empty() {
         return ProducerPersistRow {
             producer_id: producer_id.clone(),
-            stored_seqs: [],
-            evicted_seqs: [],
-            deleted_seqs: [],
-            rejected_seqs: [],
+            stored_ranges: [],
+            evicted_ranges: [],
+            deleted_ranges: [],
+            rejected_ranges: [],
+            drop_credited_ranges: [],
             highest_seq: 0u64,
             has_any_seq: false,
             known_gaps: [],
             reported_drops: 0u64,
-            accepted_batches: [],
         }
     }
     ProducerPersistRow {
         producer_id: producer_id.clone(),
-        stored_seqs: decode_u64_ranges_json(
+        stored_ranges: decode_seq_ranges_json(
             row_str(rs, 0u64, 0u64, "producer_windows.stored_seqs_json")?,
             "producer_windows.stored_seqs_json",
-            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?,
-        evicted_seqs: decode_u64_ranges_json(
+        evicted_ranges: decode_seq_ranges_json(
             row_str(rs, 0u64, 1u64, "producer_windows.evicted_seqs_json")?,
             "producer_windows.evicted_seqs_json",
-            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?,
-        deleted_seqs: decode_u64_ranges_json(
+        deleted_ranges: decode_seq_ranges_json(
             row_str(rs, 0u64, 2u64, "producer_windows.deleted_seqs_json")?,
             "producer_windows.deleted_seqs_json",
-            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?,
-        rejected_seqs: decode_u64_ranges_json(
+        rejected_ranges: decode_seq_ranges_json(
             row_str(rs, 0u64, 3u64, "producer_windows.rejected_seqs_json")?,
             "producer_windows.rejected_seqs_json",
-            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?,
-        highest_seq: row_u64_ord(rs, 0u64, 4u64, "producer_windows.highest_seq")?,
-        has_any_seq: row_bool(rs, 0u64, 5u64, "producer_windows.has_any_seq")?,
+        drop_credited_ranges: decode_seq_ranges_json(
+            row_str(rs, 0u64, 4u64, "producer_windows.drop_credited_ranges_json")?,
+            "producer_windows.drop_credited_ranges_json",
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+        )?,
+        highest_seq: row_u64_ord(rs, 0u64, 5u64, "producer_windows.highest_seq")?,
+        has_any_seq: row_bool(rs, 0u64, 6u64, "producer_windows.has_any_seq")?,
         known_gaps: decode_producer_gaps_json(
-            row_str(rs, 0u64, 6u64, "producer_windows.known_gaps_json")?,
+            row_str(rs, 0u64, 7u64, "producer_windows.known_gaps_json")?,
             "producer_windows.known_gaps_json",
         )?,
-        reported_drops: row_u64_ord(rs, 0u64, 7u64, "producer_windows.reported_drops")?,
-        accepted_batches: [],
+        reported_drops: row_u64_ord(rs, 0u64, 8u64, "producer_windows.reported_drops")?,
     }
 }
 
 /// Writes one `producer_windows` row atomically inside an active transaction.
-/// Sequence arrays are encoded as compact inclusive ranges (`[["lo","hi"],...]`)
+/// Sequence sets are encoded directly as compact inclusive ranges (`[["lo","hi"],...]`)
 /// and `accepted_batches_json` stays `"[]"` because batch idempotency lives in
 /// the bounded `accepted_batches` table.
 priv fn save_producer_persist_row(
@@ -404,13 +411,14 @@ priv fn save_producer_persist_row(
 ) needs { std.sys.Fs } fails { Error } {
     try {
         let _ = db.exec_params(
-            "INSERT OR REPLACE INTO producer_windows (producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO producer_windows (producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, drop_credited_ranges_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 sql_text(row.producer_id),
-                sql_text(encode_u64_ranges_json(row.stored_seqs)),
-                sql_text(encode_u64_ranges_json(row.evicted_seqs)),
-                sql_text(encode_u64_ranges_json(row.deleted_seqs)),
-                sql_text(encode_u64_ranges_json(row.rejected_seqs)),
+                sql_text(encode_seq_ranges_json(row.stored_ranges)),
+                sql_text(encode_seq_ranges_json(row.evicted_ranges)),
+                sql_text(encode_seq_ranges_json(row.deleted_ranges)),
+                sql_text(encode_seq_ranges_json(row.rejected_ranges)),
+                sql_text(encode_seq_ranges_json(row.drop_credited_ranges)),
                 sql_u64_ord(row.highest_seq),
                 sql_bool(row.has_any_seq),
                 sql_text(encode_producer_gaps_json(row.known_gaps)),
@@ -424,53 +432,24 @@ priv fn save_producer_persist_row(
     }
 }
 
-/// Syncs `highest_seq` and `known_gaps` on a `ProducerPersistRow` directly from
-/// `bdev.store_api.RetentionState` while preserving cumulative `reported_drops`.
-priv fn sync_producer_row_from_retention(
-    state: bdev.store_api.RetentionState,
-    mut row: ProducerPersistRow,
-) {
-    if state.producer_window(row.producer_id) is .Some(pw) {
-        row.highest_seq = pw.highest_seq
-        row.has_any_seq = pw.seen_seqs.len() > 0u64
-        row.known_gaps = pw.known_gaps
-        if pw.reported_drops > row.reported_drops {
-            row.reported_drops = pw.reported_drops
-        }
+/// Recomputes `highest_seq`, `has_any_seq`, and `known_gaps` directly from the
+/// O(R) coalesced union `stored ∪ evicted ∪ deleted ∪ rejected` and returns the
+/// total missing sequence count for this producer.
+priv fn recompute_producer_row_stats(mut row: ProducerPersistRow) -> u64 {
+    let u1 = seq_ranges_union(row.stored_ranges, row.evicted_ranges)
+    let u2 = seq_ranges_union(row.deleted_ranges, row.rejected_ranges)
+    let all = seq_ranges_union(u1, u2)
+    if all.len() == 0u64 {
+        row.highest_seq = 0u64
+        row.has_any_seq = false
+        row.known_gaps = []
+        return 0u64
     }
-}
-
-priv fn add_unique_u64(mut xs: Vec<u64>, val: u64) {
-    for x in xs {
-        if x == val { return }
-    }
-    xs.push(val)
-    xs.sort_by { (a: u64, b: u64) -> Ordering =>
-        if a < b { .Less } else if a > b { .Greater } else { .Equal }
-    }
-}
-
-priv fn remove_u64_val(mut xs: Vec<u64>, val: u64) -> bool {
-    let found = false
-    let kept: Vec<u64> = []
-    for x in xs {
-        if !found && x == val {
-            found = true
-        } else {
-            kept.push(x)
-        }
-    }
-    if found {
-        xs = kept
-    }
-    found
-}
-
-priv fn add_unique_batch_drop(mut xs: Vec<BatchDropEntry>, batch_id: str, drops: u64) {
-    for x in xs {
-        if x.batch_id == batch_id { return }
-    }
-    xs.push(BatchDropEntry { batch_id: batch_id.clone(), drops })
+    row.highest_seq = all[all.len() - 1u64].hi
+    row.has_any_seq = true
+    let (gaps, missing_total) = compute_gaps_from_seq_ranges(row.producer_id, all)
+    row.known_gaps = gaps
+    missing_total
 }
 
 priv fn eviction_reason_from_str(s: str) -> bdev.store_api.EvictionReason {
@@ -479,9 +458,11 @@ priv fn eviction_reason_from_str(s: str) -> bdev.store_api.EvictionReason {
     .SizeCap
 }
 
-/// Hydrates `bdev.store_api.RetentionState` and durable store metadata directly
-/// from SQLite tables (`store_meta`, `loss_ledger`, `retention_units`,
-/// `retention_pins`, `evicted_units_meta`, `producer_windows`).
+/// Hydrates `bdev.store_api.RetentionState`, coalesced per-producer gap state,
+/// and durable store metadata directly from SQLite tables (`store_meta`,
+/// `loss_ledger`, `retention_units`, `retention_pins`, `evicted_units_meta`,
+/// `producer_windows`) in O(units + producers + ranges) time without expanding
+/// contiguous sequence intervals.
 priv fn hydrate_store_state(
     mut db: bsqlite.Database,
     config: bdev.store_api.StoreConfig,
@@ -497,86 +478,55 @@ priv fn hydrate_store_state(
 
     let state = bdev.store_api.RetentionState.with_config(config.clone())
 
-    // 1. Hydrate producer windows: rejected sequences, deleted sequences, and
-    //    durable evicted sequences (restored independently of tombstone TTL).
-    //    Batch-level drop deduplication lives in the bounded `accepted_batches`
-    //    table and total SDK drops are restored in O(1) via `loss_ledger`.
+    // 1. Hydrate coalesced per-producer sequence-window gap counts directly
+    //    from `producer_windows` in O(R) per producer without expanding ranges.
+    let producer_gap_counts: std.SecureMap<str, u64> = std.SecureMap.with_key(config.sip_key())
+    let sequence_gaps_total: u64 = 0u64
     let pw_rs = try {
         db.query(
-            "SELECT producer_id, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json FROM producer_windows ORDER BY producer_id ASC",
+            "SELECT producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json FROM producer_windows ORDER BY producer_id ASC",
         )?
     } catch {
         e => fail Error.Sqlite(e)
     }
-    let all_evicted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
-    let all_deleted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
     for i in 0..pw_rs.len() {
         let pid = row_str(pw_rs, i, 0u64, "producer_windows.producer_id")?
-        let ev_seqs = decode_u64_ranges_json(
-            row_str(pw_rs, i, 1u64, "producer_windows.evicted_seqs_json")?,
+        let stored_r = decode_seq_ranges_json(
+            row_str(pw_rs, i, 1u64, "producer_windows.stored_seqs_json")?,
+            "producer_windows.stored_seqs_json",
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+        )?
+        let evicted_r = decode_seq_ranges_json(
+            row_str(pw_rs, i, 2u64, "producer_windows.evicted_seqs_json")?,
             "producer_windows.evicted_seqs_json",
-            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?
-        let del_seqs = decode_u64_ranges_json(
-            row_str(pw_rs, i, 2u64, "producer_windows.deleted_seqs_json")?,
+        let deleted_r = decode_seq_ranges_json(
+            row_str(pw_rs, i, 3u64, "producer_windows.deleted_seqs_json")?,
             "producer_windows.deleted_seqs_json",
-            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?
-        let rej_seqs = decode_u64_ranges_json(
-            row_str(pw_rs, i, 3u64, "producer_windows.rejected_seqs_json")?,
+        let rejected_r = decode_seq_ranges_json(
+            row_str(pw_rs, i, 4u64, "producer_windows.rejected_seqs_json")?,
             "producer_windows.rejected_seqs_json",
-            MAX_DECODED_SEQS_PER_PRODUCER_FIELD,
+            MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?
-        for s in rej_seqs {
-            let _ = bdev.store_api.apply_retention_action(
-                mut state,
-                .RecordSeq {
-                    producer_id: pid.clone(),
-                    producer_seq: s,
-                    unit_id: .None,
-                    rejected: true,
-                },
-            )
+        let u1 = seq_ranges_union(stored_r, evicted_r)
+        let u2 = seq_ranges_union(deleted_r, rejected_r)
+        let all = seq_ranges_union(u1, u2)
+        let (_, missing) = compute_gaps_from_seq_ranges(pid, all)
+        if missing > 0u64 {
+            producer_gap_counts.insert(pid.clone(), missing)
+            sequence_gaps_total = bdev.linkage.saturating_add_u64(sequence_gaps_total, missing)
         }
-        for s in ev_seqs {
-            all_evicted_refs.push(bdev.store_api.ProducerSeqRef {
-                producer_id: pid.clone(),
-                producer_seq: s,
-            })
-        }
-        for s in del_seqs {
-            all_deleted_refs.push(bdev.store_api.ProducerSeqRef {
-                producer_id: pid.clone(),
-                producer_seq: s,
-            })
-        }
-    }
-    if all_deleted_refs.len() > 0u64 {
-        let synth_del_unit = bdev.store_api.RetentionUnit {
-            unit_id: "__bdev_hydrate_deleted__",
-            run_id: .Some("__bdev_hydrate_deleted__"),
-            oldest_unix_ns: 0u64,
-            newest_unix_ns: 0u64,
-            byte_size: 0u64,
-            record_count: 0u64,
-            seq_refs: all_deleted_refs,
-        }
-        let _ = bdev.store_api.apply_retention_action(
-            mut state,
-            make_ingest_unit_action(synth_del_unit, 0u64),
-        )
-        let _ = bdev.store_api.apply_retention_action(
-            mut state,
-            .UserDelete {
-                scope: .ByRunId("__bdev_hydrate_deleted__"),
-                now_unix_ns: 0u64,
-            },
-        )
     }
 
     // 2. Hydrate live retention units FIRST (temporarily pinned so replaying
     //    evicted units never evicts live units AND `any_live_unit_has_run` /
     //    `any_live_unit_has_trace` match exact pre-restart reality!).
+    //    `seq_refs` stays empty inside `RetentionState` because `SqliteStore`
+    //    enforces exact O(R) sequence accounting and eviction refusal via
+    //    coalesced `SeqRange` intervals in `producer_windows`.
     let unit_rs = try {
         db.query(
             "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json FROM retention_units ORDER BY oldest_unix_ns ASC, unit_id ASC",
@@ -585,15 +535,11 @@ priv fn hydrate_store_state(
         e => fail Error.Sqlite(e)
     }
     let live_unit_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(config.sip_key())
-    let covered_seq_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(config.sip_key())
     let temp_pinned_unit_ids: Vec<str> = []
     for i in 0..unit_rs.len() {
         let u = parse_retention_unit_row(unit_rs, i)?
         let uid = u.unit_id.clone()
         live_unit_ids.insert(uid.clone(), true)
-        for sr in u.seq_refs {
-            covered_seq_ids.insert(bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq), true)
-        }
         let base_u = bdev.store_api.RetentionUnit {
             unit_id: u.unit_id,
             project_id: u.project_id,
@@ -607,7 +553,7 @@ priv fn hydrate_store_state(
             pinned_active_run: false,
             pinned_replay_original: false,
             span_ids: u.span_ids,
-            seq_refs: u.seq_refs,
+            seq_refs: [],
         }
         let live_res = bdev.store_api.apply_retention_action(
             mut state,
@@ -634,7 +580,7 @@ priv fn hydrate_store_state(
     //    order, asserting every stage succeeds without silent drops.
     let ev_rs = try {
         db.query(
-            "SELECT unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, seq_refs_json, evicted_at_unix_ns, reason FROM evicted_units_meta ORDER BY evicted_at_unix_ns ASC, unit_id ASC",
+            "SELECT unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, evicted_at_unix_ns, reason FROM evicted_units_meta ORDER BY evicted_at_unix_ns ASC, unit_id ASC",
         )?
     } catch {
         e => fail Error.Sqlite(e)
@@ -658,19 +604,12 @@ priv fn hydrate_store_state(
             row_str(ev_rs, i, 7u64, "evicted_units_meta.span_ids_json")?,
             "evicted_units_meta.span_ids_json",
         )?
-        let seq_refs = decode_seq_refs_json(
-            row_str(ev_rs, i, 8u64, "evicted_units_meta.seq_refs_json")?,
-            "evicted_units_meta.seq_refs_json",
-        )?
-        let evicted_at = row_u64_ord(ev_rs, i, 9u64, "evicted_units_meta.evicted_at_unix_ns")?
-        let reason = eviction_reason_from_str(row_str(ev_rs, i, 10u64, "evicted_units_meta.reason")?)
+        let evicted_at = row_u64_ord(ev_rs, i, 8u64, "evicted_units_meta.evicted_at_unix_ns")?
+        let reason = eviction_reason_from_str(row_str(ev_rs, i, 9u64, "evicted_units_meta.reason")?)
         let use_age = reason == .AgeCap && evicted_at > config.max_age_ns
         let idx = staged_units.len()
         if !use_age {
             last_size_cap_idx = .Some(idx)
-        }
-        for sr in seq_refs {
-            covered_seq_ids.insert(bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq), true)
         }
         staged_units.push(bdev.store_api.RetentionUnit {
             unit_id: uid,
@@ -683,87 +622,10 @@ priv fn hydrate_store_state(
             byte_size: 1u64,
             record_count: rec_count,
             span_ids,
-            seq_refs,
+            seq_refs: [],
         })
         staged_evicted_at.push(evicted_at)
         staged_use_age_cap.push(use_age)
-    }
-
-    // Stage 2b: Restore durable evicted sequences from `producer_windows.evicted_seqs_json`
-    // whose `evicted_units_meta` rows were previously removed by `expire_tombstones` or
-    // scoped `delete_scope`. Uses a zero-record, scopeless synthetic unit evicted via
-    // `EnforceSizeCap(0)` followed immediately by `ExpireTombstones`, so `evicted_events`,
-    // `evicted_runs`, `evicted_traces`, and active tombstones remain untouched while
-    // permanent evicted-sequence accounting and resurrection refusal stay intact.
-    let orphan_evicted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
-    for sr in all_evicted_refs {
-        let skey = bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq)
-        if !covered_seq_ids.contains_str(skey) {
-            covered_seq_ids.insert(move skey, true)
-            orphan_evicted_refs.push(sr.clone())
-        }
-    }
-    if orphan_evicted_refs.len() > 0u64 {
-        let synth_ev_unit = bdev.store_api.RetentionUnit {
-            unit_id: "__bdev_hydrate_evicted_seqs__",
-            project_id: .None,
-            fork_id: .None,
-            run_id: .None,
-            trace_id: .None,
-            oldest_unix_ns: 0u64,
-            newest_unix_ns: 0u64,
-            byte_size: bdev.linkage.saturating_add_u64(config.max_live_bytes, 1u64),
-            record_count: 0u64,
-            span_ids: [],
-            seq_refs: orphan_evicted_refs,
-        }
-        let synth_ing = bdev.store_api.apply_retention_action(
-            mut state,
-            make_ingest_unit_action(synth_ev_unit, 0u64),
-        )
-        if !(synth_ing is .UnitIngested { .. }) {
-            fail Error.CorruptData {
-                field: "producer_windows.evicted_seqs_json",
-                message: "failed to stage durable evicted sequences during hydration",
-            }
-        }
-        let synth_use_age = config.max_live_bytes == std.u64.MAX
-        let synth_ev_ts = if synth_use_age {
-            bdev.linkage.saturating_add_u64(config.max_age_ns, 1u64)
-        } else {
-            0u64
-        }
-        let synth_ev = if synth_use_age {
-            bdev.store_api.apply_retention_action(
-                mut state,
-                .EnforceAgeCap { now_unix_ns: synth_ev_ts },
-            )
-        } else {
-            bdev.store_api.apply_retention_action(
-                mut state,
-                .EnforceSizeCap { now_unix_ns: 0u64 },
-            )
-        }
-        let synth_ev_ok = match synth_ev {
-            .EvictionApplied { evicted_unit_ids, .. } => {
-                vec_has_str(evicted_unit_ids, "__bdev_hydrate_evicted_seqs__")
-            },
-            _ => false,
-        }
-        if !synth_ev_ok {
-            fail Error.CorruptData {
-                field: "producer_windows.evicted_seqs_json",
-                message: "failed to transition durable evicted sequences during hydration",
-            }
-        }
-        let expire_at = bdev.linkage.saturating_add_u64(
-            bdev.linkage.saturating_add_u64(synth_ev_ts, config.tombstone_ttl_ns),
-            1u64,
-        )
-        let _ = bdev.store_api.apply_retention_action(
-            mut state,
-            .ExpireTombstones { now_unix_ns: expire_at },
-        )
     }
 
     // Stage 3a: Ingest and temporarily pin all historical evicted units.
@@ -792,7 +654,7 @@ priv fn hydrate_store_state(
             byte_size: staged_bytes,
             record_count: base_u.record_count,
             span_ids: base_u.span_ids.clone(),
-            seq_refs: base_u.seq_refs.clone(),
+            seq_refs: [],
         }
         let ing_res = bdev.store_api.apply_retention_action(
             mut state,
@@ -887,6 +749,8 @@ priv fn hydrate_store_state(
         pending_deletion,
         retention: state,
         persisted_ledger,
+        producer_gap_counts,
+        sequence_gaps_total,
         truncated_fields_total: persisted_ledger.truncated_fields,
         foreign_otlp_unknown_total: persisted_ledger.foreign_otlp_unknown_completeness_records,
         extra_rejected_events: extra_rejected,
@@ -976,54 +840,57 @@ priv fn query_producer_windows_count(
     if cnt_i > 0i64 { cnt_i.to_u64() } else { 0u64 }
 }
 
-priv fn vec_contains_u64_val(xs: Vec<u64>, target: u64) -> bool {
-    for x in xs {
-        if x == target { return true }
-    }
-    false
-}
-
-/// Bounds durable per-producer evicted+deleted history sequences by dropping
-/// the oldest (lowest) entries whenever combined length exceeds `max_history`.
-priv fn trim_producer_history_seqs(mut row: ProducerPersistRow, max_history: u64) {
-    let total = bdev.linkage.saturating_add_u64(row.evicted_seqs.len(), row.deleted_seqs.len())
-    if total <= max_history {
-        return
-    }
-    let drop_n = total - max_history
-    let ev_idx: u64 = 0u64
-    let del_idx: u64 = 0u64
-    let dropped: u64 = 0u64
-    while dropped < drop_n {
-        let has_ev = ev_idx < row.evicted_seqs.len()
-        let has_del = del_idx < row.deleted_seqs.len()
-        if has_ev && has_del {
-            if row.evicted_seqs[ev_idx] <= row.deleted_seqs[del_idx] {
+/// Bounds durable per-producer evicted+deleted history and drop-credited
+/// metadata by **interval count** (`max_history_ranges`), never trimming
+/// contiguous intervals of any length (e.g. `[[1, 4430]]` is 1 interval)
+/// while bounding adversarial sparse non-contiguous holes in O(R).
+priv fn trim_producer_history_ranges(mut row: ProducerPersistRow, max_history_ranges: u64) {
+    let total = bdev.linkage.saturating_add_u64(row.evicted_ranges.len(), row.deleted_ranges.len())
+    if total > max_history_ranges {
+        let drop_n = total - max_history_ranges
+        let ev_idx: u64 = 0u64
+        let del_idx: u64 = 0u64
+        let dropped: u64 = 0u64
+        while dropped < drop_n {
+            let has_ev = ev_idx < row.evicted_ranges.len()
+            let has_del = del_idx < row.deleted_ranges.len()
+            if has_ev && has_del {
+                if row.evicted_ranges[ev_idx].lo <= row.deleted_ranges[del_idx].lo {
+                    ev_idx = ev_idx + 1u64
+                } else {
+                    del_idx = del_idx + 1u64
+                }
+            } else if has_ev {
                 ev_idx = ev_idx + 1u64
-            } else {
+            } else if has_del {
                 del_idx = del_idx + 1u64
+            } else {
+                break
             }
-        } else if has_ev {
-            ev_idx = ev_idx + 1u64
-        } else if has_del {
-            del_idx = del_idx + 1u64
-        } else {
-            break
+            dropped = dropped + 1u64
         }
-        dropped = dropped + 1u64
+        if ev_idx > 0u64 {
+            let next_ev: Vec<SeqRange> = []
+            for i in ev_idx..row.evicted_ranges.len() {
+                next_ev.push(row.evicted_ranges[i])
+            }
+            row.evicted_ranges = next_ev
+        }
+        if del_idx > 0u64 {
+            let next_del: Vec<SeqRange> = []
+            for i in del_idx..row.deleted_ranges.len() {
+                next_del.push(row.deleted_ranges[i])
+            }
+            row.deleted_ranges = next_del
+        }
     }
-    if ev_idx > 0u64 {
-        let next_ev: Vec<u64> = []
-        for i in ev_idx..row.evicted_seqs.len() {
-            next_ev.push(row.evicted_seqs[i])
+
+    if row.drop_credited_ranges.len() > max_history_ranges {
+        let start = row.drop_credited_ranges.len() - max_history_ranges
+        let next_dc: Vec<SeqRange> = []
+        for i in start..row.drop_credited_ranges.len() {
+            next_dc.push(row.drop_credited_ranges[i])
         }
-        row.evicted_seqs = next_ev
-    }
-    if del_idx > 0u64 {
-        let next_del: Vec<u64> = []
-        for i in del_idx..row.deleted_seqs.len() {
-            next_del.push(row.deleted_seqs[i])
-        }
-        row.deleted_seqs = next_del
+        row.drop_credited_ranges = next_dc
     }
 }

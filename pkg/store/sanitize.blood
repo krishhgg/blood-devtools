@@ -26,13 +26,20 @@ pub fn sanitize_telemetry_record(
     match rec {
         .ContractEvent(ev) => {
             let san = bdev.redact.sanitize_event_at(ev, eff, boundary)
-            let normalized_ev = normalize_contract_event_replay(san.event)
+            let report = san.report
+            let hardened_ev = harden_contract_event_sanitization(
+                san.event,
+                eff,
+                boundary,
+                mut report,
+            )
+            let normalized_ev = normalize_contract_event_replay(hardened_ev)
             let clean_rec = bdev.store_api.TelemetryRecord.ContractEvent(normalized_ev)
             let json = encode_telemetry_record_json(clean_rec)
             let sz = bdev.linkage.saturating_add_u64(json.len(), 64u64)
             SanitizedTelemetryRecord {
                 record: clean_rec,
-                report: san.report,
+                report,
                 payload_json: json,
                 byte_size: sz,
             }
@@ -444,7 +451,35 @@ priv fn sanitize_url_str(
     if ru.report.truncated {
         report.record_truncated(field)
     }
-    ru.url
+    let (clean_url, path_redacted) = scrub_single_url_or_path(ru.url, false)
+    if path_redacted {
+        report.record_redacted(field)
+    }
+    clean_url
+}
+
+priv fn sanitize_route_str(
+    raw: str,
+    field: str,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    mut report: bdev.redact.RedactionReport,
+) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let ru = bdev.redact.redact_url_at(raw, eff, boundary)
+    if ru.report.has_redactions() {
+        report.record_redacted(field)
+    }
+    if ru.report.truncated {
+        report.record_truncated(field)
+    }
+    let (clean_route, path_redacted) = scrub_single_url_or_path(ru.route, false)
+    if path_redacted {
+        report.record_redacted(field)
+    }
+    clean_route
 }
 
 priv fn sanitize_opt_url_str(
@@ -474,7 +509,15 @@ priv fn sanitize_plain_str(
     if red.report.truncated {
         report.record_truncated(field)
     }
-    red.text
+    let (after_pg, pg_redacted) = scrub_pg_diagnostic_values(red.text)
+    if pg_redacted {
+        report.record_redacted(field)
+    }
+    let (after_urls, url_redacted) = scrub_credential_urls_in_text(after_pg)
+    if url_redacted {
+        report.record_redacted(field)
+    }
+    after_urls
 }
 
 priv fn sanitize_opt_plain_str(
@@ -488,6 +531,772 @@ priv fn sanitize_opt_plain_str(
         .Some(s) => .Some(sanitize_plain_str(s, field, eff, boundary, mut report)),
         .None => .None,
     }
+}
+
+/// Applies collector-side defense-in-depth scrubbing to `ContractEvent` payload
+/// text/route fields after `bdev.redact.sanitize_event_at` so embedded-quote
+/// PostgreSQL diagnostics and free-text credential-bearing relative URLs fail
+/// closed before persistence, indexing, and export.
+priv fn harden_contract_event_sanitization(
+    ev: bdev.contract.ValidatedEvent,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    mut report: bdev.redact.RedactionReport,
+) -> bdev.contract.ValidatedEvent {
+    let clean_payload: bdev.contract.EventPayload = match ev.payload {
+        .ErrorException(p) => {
+            let clean_type = sanitize_plain_str(
+                p.error_type,
+                "payload.error_type",
+                eff,
+                boundary,
+                mut report,
+            )
+            let clean_msg = sanitize_opt_plain_str(
+                p.message_redacted,
+                "payload.message_redacted",
+                eff,
+                boundary,
+                mut report,
+            )
+            let clean_frame = sanitize_opt_plain_str(
+                p.top_frame,
+                "payload.top_frame",
+                eff,
+                boundary,
+                mut report,
+            )
+            .ErrorException(bdev.contract.ErrorExceptionPayload {
+                error_type: clean_type,
+                fingerprint: p.fingerprint.clone(),
+                handled: p.handled,
+                message_redacted: clean_msg,
+                top_frame: clean_frame,
+            })
+        },
+        .HttpRequest(p) => {
+            let (clean_route, route_red) = scrub_single_url_or_path(p.route, false)
+            if route_red {
+                report.record_redacted("payload.route")
+            }
+            .HttpRequest(bdev.contract.HttpRequestPayload {
+                method: p.method,
+                route: clean_route,
+                status_code: p.status_code,
+                body_omitted: p.body_omitted,
+                target_host: p.target_host.clone(),
+                redacted_header_names: p.redacted_header_names.clone(),
+                synthetic_payload_allowed: p.synthetic_payload_allowed,
+            })
+        },
+        .ReplayExecution(p) => {
+            let clean_target: Option<str> = match p.target_route {
+                .Some(rt) => {
+                    let (cr, red) = scrub_single_url_or_path(rt, false)
+                    if red {
+                        report.record_redacted("payload.target_route")
+                    }
+                    .Some(cr)
+                },
+                .None => .None,
+            }
+            .ReplayExecution(bdev.contract.ReplayExecutionPayload {
+                replay_mode: p.replay_mode,
+                status: p.status,
+                auth_token_class: p.auth_token_class.clone(),
+                synthetic_session_used: p.synthetic_session_used,
+                target_route: clean_target,
+                http_status_code: p.http_status_code,
+            })
+        },
+        .CheckInvariant(p) => {
+            let clean_reason = sanitize_opt_plain_str(
+                p.reason,
+                "payload.reason",
+                eff,
+                boundary,
+                mut report,
+            )
+            .CheckInvariant(bdev.contract.CheckInvariantPayload {
+                check_name: p.check_name.clone(),
+                check_kind: p.check_kind,
+                target_key: p.target_key.clone(),
+                outcome: p.outcome,
+                before_observed: p.before_observed,
+                after_observed: p.after_observed,
+                before_digest: p.before_digest.clone(),
+                after_digest: p.after_digest.clone(),
+                reason: clean_reason,
+            })
+        },
+        .DbQuery(p) => {
+            let (after_pg, pg_red) = scrub_pg_diagnostic_values(p.statement_fingerprint)
+            if pg_red {
+                report.record_redacted("payload.statement_fingerprint")
+            }
+            let (after_url, url_red) = scrub_credential_urls_in_text(after_pg)
+            if url_red {
+                report.record_redacted("payload.statement_fingerprint")
+            }
+            .DbQuery(bdev.contract.DbQueryPayload {
+                engine: p.engine,
+                operation: p.operation,
+                statement_fingerprint: after_url,
+                params_omitted: p.params_omitted,
+                table: p.table.clone(),
+                row_count: p.row_count,
+            })
+        },
+        .ProfilerSpan(p) => {
+            let (after_url, url_red) = scrub_credential_urls_in_text(p.name)
+            if url_red {
+                report.record_redacted("payload.name")
+            }
+            .ProfilerSpan(bdev.contract.ProfilerSpanPayload {
+                name: after_url,
+                category: p.category.clone(),
+                self_time_ns: p.self_time_ns,
+                alloc_bytes: p.alloc_bytes,
+            })
+        },
+        other => other.clone(),
+    }
+    let clean_comp = if report.truncated {
+        bdev.contract.Completeness.Truncated
+    } else {
+        ev.completeness
+    }
+    bdev.contract.ValidatedEvent {
+        completeness: clean_comp,
+        payload: clean_payload,
+        ..ev.clone()
+    }
+}
+
+/// Fail-closed scrubber for value-bearing PostgreSQL diagnostic messages,
+/// including values containing embedded quotes (such as
+/// `invalid input syntax for type integer: "a"synthetic-private-row-canary"`).
+priv fn scrub_pg_diagnostic_values(raw: str) -> (str, bool) {
+    let n = raw.len()
+    if n == 0u64 {
+        return ("", false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let any_redacted = false
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let line_end = pos
+        while line_end < n && raw.byte(line_end) != '\n' && raw.byte(line_end) != '\r' {
+            line_end = line_end + 1u64
+        }
+        let line_slice: view str = raw[pos..line_end]
+        let line_str = line_slice.to_owned()
+        let (clean_line, line_red) = scrub_pg_diagnostic_line(line_str)
+        out.push_str(clean_line)
+        if line_red {
+            any_redacted = true
+        }
+        pos = line_end
+        while pos < n && (raw.byte(pos) == '\n' || raw.byte(pos) == '\r') {
+            out.push_byte(raw.byte(pos))
+            pos = pos + 1u64
+        }
+    }
+    (out.into_str_lossy(), any_redacted)
+}
+
+priv fn scrub_pg_diagnostic_line(line: str) -> (str, bool) {
+    let n = line.len()
+    if n == 0u64 {
+        return ("", false)
+    }
+    let lower = bdev.redact.to_ascii_lower(line)
+
+    // 1. Value-after-colon PostgreSQL diagnostic phrases: redact from the first
+    //    colon at or after the phrase through end-of-line so embedded double
+    //    quotes or trailing literals cannot escape redaction.
+    let colon_triggers: Vec<str> = [
+        "invalid input syntax for ",
+        "invalid input value for ",
+        "malformed array literal",
+        "malformed record literal",
+        "invalid value for parameter",
+        "date/time field value out of range",
+        "out of range for type ",
+        "value too long for type ",
+        "invalid byte sequence for encoding",
+        "cannot cast ",
+    ]
+    for trig in colon_triggers {
+        if find_substr_pos(lower, trig, 0u64) is .Some(tpos) {
+            let after_trig = bdev.linkage.saturating_add_u64(tpos, trig.len())
+            match find_byte_from(line, after_trig, ':') {
+                .Some(cpos) => {
+                    let keep_end = bdev.linkage.saturating_add_u64(cpos, 1u64)
+                    let rest_slice: view str = line[keep_end..n]
+                    if rest_slice.to_owned().trim() == "[REDACTED]" {
+                        return (line.clone(), false)
+                    }
+                    let buf = std.bytes.Bytes.with_capacity(keep_end + 16u64)
+                    buf.push_str_range(line, 0u64, keep_end)
+                    buf.push_str(" [REDACTED]")
+                    return (buf.into_str_lossy(), true)
+                },
+                .None => {
+                    let buf = std.bytes.Bytes.with_capacity(after_trig + 16u64)
+                    buf.push_str_range(line, 0u64, after_trig)
+                    buf.push_str("[REDACTED]")
+                    return (buf.into_str_lossy(), true)
+                },
+            }
+        }
+    }
+
+    // 2. PostgreSQL parser diagnostics (`syntax error at or near ...`,
+    //    `unterminated quoted string at or near ...`): redact through EOL.
+    if find_substr_pos(lower, "at or near ", 0u64) is .Some(apos) {
+        let keep_end = bdev.linkage.saturating_add_u64(apos, 11u64)
+        let rest_slice: view str = line[keep_end..n]
+        if rest_slice.to_owned().trim() == "[REDACTED]" {
+            return (line.clone(), false)
+        }
+        let buf = std.bytes.Bytes.with_capacity(keep_end + 16u64)
+        buf.push_str_range(line, 0u64, keep_end)
+        buf.push_str("[REDACTED]")
+        return (buf.into_str_lossy(), true)
+    }
+
+    // 3. PostgreSQL constraint detail fragments (`Key (col)=(val) already exists`)
+    //    appearing without a leading `DETAIL:` prefix: redact through EOL.
+    let search_from: u64 = 0u64
+    while search_from < n {
+        let .Some(kpos) = find_substr_pos(lower, "key (", search_from) else { break }
+        let at_boundary = kpos == 0u64 || is_pg_diag_boundary_byte(line.byte(kpos - 1u64))
+        let after_key = bdev.linkage.saturating_add_u64(kpos, 5u64)
+        if at_boundary && find_byte_from(line, after_key, '=').is_some() {
+            let buf = std.bytes.Bytes.with_capacity(kpos + 24u64)
+            if kpos > 0u64 {
+                buf.push_str_range(line, 0u64, kpos)
+            }
+            buf.push_str("Key ([REDACTED])")
+            return (buf.into_str_lossy(), true)
+        }
+        search_from = bdev.linkage.saturating_add_u64(kpos, 5u64)
+    }
+
+    (line.clone(), false)
+}
+
+priv fn is_pg_diag_boundary_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == ':' || b == ';' || b == ',' || b == '|' || b == '(' || b == '['
+}
+
+/// Scans free-text strings for full URLs (`scheme://...`) and relative URLs
+/// (`/segment/...`, even without query strings or HTTP methods) and redacts
+/// credential-bearing path tokens, opaque high-entropy path tokens, userinfo,
+/// query strings, and fragments.
+priv fn scrub_credential_urls_in_text(raw: str) -> (str, bool) {
+    let n = raw.len()
+    if n == 0u64 {
+        return ("", false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let any_redacted = false
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = raw.byte(i)
+
+        // Check for full URL `scheme://...` starting at a token boundary.
+        if is_ascii_alpha_byte(b) && (i == 0u64 || is_url_token_boundary(raw.byte(i - 1u64))) {
+            if scan_scheme_prefix(raw, i) is .Some(_) {
+                let tok_end = scan_url_token_end(raw, i)
+                if tok_end > i {
+                    let tok_slice: view str = raw[i..tok_end]
+                    let (clean_tok, red) = scrub_single_url_or_path(tok_slice.to_owned(), true)
+                    out.push_str(clean_tok)
+                    if red {
+                        any_redacted = true
+                    }
+                    i = tok_end
+                    continue
+                }
+            }
+        }
+
+        // Check for relative URL `/seg1/seg2...` starting at a token boundary.
+        if b == '/' && (i == 0u64 || is_url_token_boundary(raw.byte(i - 1u64))) {
+            let next_i = bdev.linkage.saturating_add_u64(i, 1u64)
+            if next_i < n && is_rel_url_start_byte(raw.byte(next_i)) {
+                let tok_end = scan_url_token_end(raw, i)
+                if tok_end > next_i {
+                    let tok_slice: view str = raw[i..tok_end]
+                    let (clean_tok, red) = scrub_single_url_or_path(tok_slice.to_owned(), true)
+                    out.push_str(clean_tok)
+                    if red {
+                        any_redacted = true
+                    }
+                    i = tok_end
+                    continue
+                }
+            }
+        }
+
+        out.push_byte(b)
+        i = bdev.linkage.saturating_add_u64(i, 1u64)
+    }
+
+    (out.into_str_lossy(), any_redacted)
+}
+
+priv fn scrub_single_url_or_path(tok: str, strip_query_and_frag: bool) -> (str, bool) {
+    let n = tok.len()
+    if n == 0u64 {
+        return ("", false)
+    }
+    let changed = false
+    let limit = n
+
+    if strip_query_and_frag {
+        if find_byte_from(tok, 0u64, '#') is .Some(fpos) {
+            limit = fpos
+            changed = true
+        }
+        if find_byte_in(tok, 0u64, limit, '?') is .Some(qpos) {
+            limit = qpos
+            changed = true
+        }
+    }
+
+    let head_slice: view str = tok[0u64..limit]
+    let head = head_slice.to_owned()
+    let suffix_slice: view str = tok[limit..n]
+    let suffix = suffix_slice.to_owned()
+
+    // Full URL: `scheme://authority/path`
+    if scan_scheme_prefix(head, 0u64) is .Some(scheme_end) {
+        let auth_start = bdev.linkage.saturating_add_u64(scheme_end, 3u64)
+        let path_start = match find_byte_from(head, auth_start, '/') {
+            .Some(p) => p,
+            .None => head.len(),
+        }
+        let out = std.bytes.Bytes.with_capacity(head.len() + suffix.len())
+        out.push_str_range(head, 0u64, auth_start)
+
+        // Strip `user:pass@` userinfo if present in authority.
+        let last_at: Option<u64> = .None
+        for j in auth_start..path_start {
+            if head.byte(j) == '@' {
+                last_at = .Some(j)
+            }
+        }
+        match last_at {
+            .Some(at_pos) => {
+                changed = true
+                let host_start = bdev.linkage.saturating_add_u64(at_pos, 1u64)
+                if host_start < path_start {
+                    out.push_str_range(head, host_start, path_start - host_start)
+                }
+            },
+            .None => {
+                if path_start > auth_start {
+                    out.push_str_range(head, auth_start, path_start - auth_start)
+                }
+            },
+        }
+        if path_start < head.len() {
+            let p_slice: view str = head[path_start..head.len()]
+            let (clean_path, p_red) = scrub_path_segments(p_slice.to_owned())
+            if p_red {
+                changed = true
+            }
+            out.push_str(clean_path)
+        }
+        if !strip_query_and_frag && !suffix.is_empty() {
+            out.push_str(suffix)
+        }
+        return (out.into_str_lossy(), changed)
+    }
+
+    // Relative path: `/seg1/seg2...`
+    if head.len() > 0u64 && head.byte(0u64) == '/' {
+        let (clean_path, p_red) = scrub_path_segments(head)
+        if p_red {
+            changed = true
+        }
+        if !strip_query_and_frag && !suffix.is_empty() {
+            let out = std.bytes.Bytes.with_capacity(clean_path.len() + suffix.len())
+            out.push_str(clean_path)
+            out.push_str(suffix)
+            return (out.into_str_lossy(), changed)
+        }
+        return (clean_path, changed)
+    }
+
+    (tok.clone(), changed)
+}
+
+priv fn scrub_path_segments(path: str) -> (str, bool) {
+    let n = path.len()
+    if n == 0u64 {
+        return ("", false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let changed = false
+    let redact_following = false
+    let i: u64 = 0u64
+
+    while i < n {
+        if path.byte(i) == '/' {
+            out.push_byte('/')
+            i = bdev.linkage.saturating_add_u64(i, 1u64)
+            continue
+        }
+        let seg_start = i
+        while i < n && path.byte(i) != '/' {
+            i = bdev.linkage.saturating_add_u64(i, 1u64)
+        }
+        let seg_slice: view str = path[seg_start..i]
+        let seg = seg_slice.to_owned()
+        let lseg = bdev.redact.to_ascii_lower(seg)
+
+        if seg == "[REDACTED]" {
+            out.push_str(seg)
+            continue
+        }
+
+        if redact_following {
+            if is_safe_credential_subroute_verb(lseg) {
+                out.push_str(seg)
+            } else {
+                out.push_str("[REDACTED]")
+                changed = true
+            }
+            continue
+        }
+
+        if is_credential_path_segment(lseg) {
+            out.push_str(seg)
+            redact_following = true
+            continue
+        }
+
+        if is_opaque_secret_path_segment(seg) {
+            out.push_str("[REDACTED]")
+            changed = true
+            continue
+        }
+
+        out.push_str(seg)
+    }
+
+    (out.into_str_lossy(), changed)
+}
+
+priv fn is_credential_path_segment(lseg: str) -> bool {
+    lseg == "reset"
+        || lseg == "reset-password"
+        || lseg == "reset_password"
+        || lseg == "password-reset"
+        || lseg == "password_reset"
+        || lseg == "forgot-password"
+        || lseg == "forgot_password"
+        || lseg == "recover"
+        || lseg == "recovery"
+        || lseg == "verify"
+        || lseg == "verification"
+        || lseg == "confirm"
+        || lseg == "confirmation"
+        || lseg == "activate"
+        || lseg == "activation"
+        || lseg == "invite"
+        || lseg == "invitation"
+        || lseg == "accept-invite"
+        || lseg == "accept_invite"
+        || lseg == "magic"
+        || lseg == "magic-link"
+        || lseg == "magic_link"
+        || lseg == "signin"
+        || lseg == "sign-in"
+        || lseg == "login"
+        || lseg == "auth"
+        || lseg == "oauth"
+        || lseg == "sso"
+        || lseg == "callback"
+        || lseg == "token"
+        || lseg == "tokens"
+        || lseg == "secret"
+        || lseg == "secrets"
+        || lseg == "apikey"
+        || lseg == "api-key"
+        || lseg == "api_key"
+        || lseg == "key"
+        || lseg == "keys"
+        || lseg == "session"
+        || lseg == "sessions"
+        || lseg == "unsubscribe"
+        || lseg == "redeem"
+        || lseg == "claim"
+        || lseg == "share"
+        || lseg == "signed"
+        || lseg == "presigned"
+        || lseg == "download-token"
+        || lseg == "download_token"
+        || lseg == "access"
+        || lseg == "bearer"
+        || lseg == "jwt"
+        || lseg == "otp"
+        || lseg == "mfa"
+        || lseg == "code"
+        || lseg == "credential"
+        || lseg == "credentials"
+        || lseg == "passwd"
+        || lseg == "password"
+        || lseg == "pwd"
+        || lseg == "webhook"
+        || lseg == "hook"
+}
+
+priv fn is_safe_credential_subroute_verb(lseg: str) -> bool {
+    lseg == "request"
+        || lseg == "send"
+        || lseg == "start"
+        || lseg == "new"
+        || lseg == "form"
+        || lseg == "status"
+        || lseg == "resend"
+        || lseg == "complete"
+        || lseg == "done"
+        || lseg == "error"
+        || lseg == "success"
+        || lseg == "expired"
+        || lseg == "invalid"
+        || lseg == "password"
+        || lseg == "email"
+        || lseg == "phone"
+        || lseg == "callback"
+        || lseg == "refresh"
+        || lseg == "revoke"
+        || lseg == "login"
+        || lseg == "logout"
+        || lseg == "signin"
+        || lseg == "signup"
+        || lseg == "authorize"
+        || lseg == "exchange"
+        || lseg == "introspect"
+        || lseg == "jwks"
+        || lseg == "metadata"
+}
+
+priv fn is_opaque_secret_path_segment(seg: str) -> bool {
+    let n = seg.len()
+    if n == 0u64 {
+        return false
+    }
+    // Inline key=value secret inside a path segment (e.g. `/token=secret`).
+    if find_byte_from(seg, 0u64, '=').is_some() {
+        return true
+    }
+    if n < 16u64 {
+        return false
+    }
+    let has_upper = false
+    let has_lower = false
+    let has_digit = false
+    let has_sep = false
+    let all_alnum = true
+    let letter_mask: u32 = 0u32
+    let digit_mask: u32 = 0u32
+
+    for i in 0..n {
+        let b = seg.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            let bit: u32 = 1u32 << (b - 'A').to_u32()
+            letter_mask = letter_mask | bit
+        } else if b >= 'a' && b <= 'z' {
+            has_lower = true
+            let bit: u32 = 1u32 << (b - 'a').to_u32()
+            letter_mask = letter_mask | bit
+        } else if b >= '0' && b <= '9' {
+            has_digit = true
+            let bit: u32 = 1u32 << (b - '0').to_u32()
+            digit_mask = digit_mask | bit
+        } else if b == '-' || b == '_' || b == '.' {
+            all_alnum = false
+            has_sep = true
+        } else {
+            return false
+        }
+    }
+
+    let distinct_letters = popcount_u32(letter_mask)
+    let distinct_digits = popcount_u32(digit_mask)
+    let distinct_total = bdev.linkage.saturating_add_u64(distinct_letters, distinct_digits)
+
+    // High-entropy pure-letter opaque token (e.g. `qmwzptlskavhxrneubjfcio`).
+    if all_alnum && !has_digit && distinct_letters >= 12u64 {
+        return true
+    }
+    // High-entropy alphanumeric token (mixed letters + digits, no separators).
+    if all_alnum && has_digit && (has_lower || has_upper) && n >= 20u64 && distinct_total >= 10u64 {
+        return true
+    }
+    // Base64url / hyphenated mixed-case+digit secret token >= 24 bytes without dots.
+    if has_sep && has_upper && has_lower && has_digit && n >= 24u64 && distinct_total >= 12u64
+        && find_byte_from(seg, 0u64, '.').is_none()
+        && find_byte_from(seg, 0u64, '_').is_none()
+    {
+        return true
+    }
+    false
+}
+
+priv fn popcount_u32(mask: u32) -> u64 {
+    let v = mask
+    let cnt: u64 = 0u64
+    while v != 0u32 {
+        if (v & 1u32) != 0u32 {
+            cnt = cnt + 1u64
+        }
+        v = v >> 1u32
+    }
+    cnt
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_url_token_boundary(b: u8) -> bool {
+    b == ' '
+        || b == '\t'
+        || b == '\n'
+        || b == '\r'
+        || b == '('
+        || b == '['
+        || b == '{'
+        || b == '"'
+        || b == '\''
+        || b == '`'
+        || b == '='
+        || b == ':'
+        || b == ','
+        || b == ';'
+        || b == '<'
+}
+
+priv fn is_rel_url_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '~'
+}
+
+priv fn is_url_token_end_byte(b: u8) -> bool {
+    b <= 0x20u8
+        || b == 0x7fu8
+        || b == '"'
+        || b == '\''
+        || b == '`'
+        || b == ')'
+        || b == ']'
+        || b == '}'
+        || b == '>'
+        || b == ','
+        || b == ';'
+        || b == '\\'
+}
+
+priv fn scan_url_token_end(raw: str, start: u64) -> u64 {
+    let n = raw.len()
+    let end = start
+    while end < n && !is_url_token_end_byte(raw.byte(end)) {
+        end = bdev.linkage.saturating_add_u64(end, 1u64)
+    }
+    // Trim trailing sentence punctuation (`.`, `:`, `!`) without breaking path content.
+    while end > start {
+        let last = raw.byte(end - 1u64)
+        if last == '.' || last == ':' || last == '!' {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn scan_scheme_prefix(raw: str, start: u64) -> Option<u64> {
+    let n = raw.len()
+    if start >= n || !is_ascii_alpha_byte(raw.byte(start)) {
+        return .None
+    }
+    let max_end = bdev.linkage.saturating_add_u64(start, 24u64)
+    let limit = if max_end < n { max_end } else { n }
+    let i = bdev.linkage.saturating_add_u64(start, 1u64)
+    while i < limit {
+        let b = raw.byte(i)
+        if b == ':' {
+            if bdev.linkage.saturating_add_u64(i, 2u64) < n
+                && raw.byte(i + 1u64) == '/'
+                && raw.byte(i + 2u64) == '/'
+            {
+                return .Some(i)
+            }
+            return .None
+        }
+        let ok = is_ascii_alpha_byte(b) || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok {
+            return .None
+        }
+        i = bdev.linkage.saturating_add_u64(i, 1u64)
+    }
+    .None
+}
+
+priv fn find_byte_from(s: str, start: u64, target: u8) -> Option<u64> {
+    find_byte_in(s, start, s.len(), target)
+}
+
+priv fn find_byte_in(s: str, start: u64, end: u64, target: u8) -> Option<u64> {
+    let lim = if end < s.len() { end } else { s.len() }
+    let i = start
+    while i < lim {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i = bdev.linkage.saturating_add_u64(i, 1u64)
+    }
+    .None
+}
+
+priv fn find_substr_pos(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 || start > hlen || hlen - start < nlen {
+        return .None
+    }
+    let last = hlen - nlen
+    let i = start
+    while i <= last {
+        let matched = true
+        let j: u64 = 0u64
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = bdev.linkage.saturating_add_u64(i, 1u64)
+    }
+    .None
 }
 
 priv fn is_otlp_header_attr(lower_key: str) -> Option<str> {
@@ -811,16 +1620,10 @@ priv fn sanitize_attr_str_elem(
     mut report: bdev.redact.RedactionReport,
 ) -> str {
     if is_otlp_url_attr(lower_key) {
-        let ru = bdev.redact.redact_url_at(s, eff, boundary)
-        if ru.report.has_redactions() { report.record_redacted(field_path) }
-        if ru.report.truncated { report.record_truncated(field_path) }
-        return ru.url
+        return sanitize_url_str(s, field_path, eff, boundary, mut report)
     }
     if is_otlp_route_attr(lower_key) {
-        let ru = bdev.redact.redact_url_at(s, eff, boundary)
-        if ru.report.has_redactions() { report.record_redacted(field_path) }
-        if ru.report.truncated { report.record_truncated(field_path) }
-        return ru.route
+        return sanitize_route_str(s, field_path, eff, boundary, mut report)
     }
     if is_otlp_sql_attr(lower_key) {
         let allow_sql = match db_system {

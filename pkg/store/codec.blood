@@ -393,6 +393,368 @@ pub fn decode_u64_vec_json(raw_json: str, field: str) -> Vec<u64> fails { Error 
     out
 }
 
+/// Inclusive coalesced sequence interval `[lo, hi]` (`lo <= hi`).
+/// A `Vec<SeqRange>` maintained by the helpers below is always sorted ascending,
+/// disjoint, and maximally coalesced (no adjacent intervals).
+@derive(Copy, Eq, Show)
+pub struct SeqRange {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// Encodes a coalesced `Vec<SeqRange>` directly as JSON `[["lo","hi"],...]`
+/// without expanding ranges into individual sequence entries.
+pub fn encode_seq_ranges_json(ranges: Vec<SeqRange>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in ranges {
+        w.begin_array()
+        w.str(u64_to_dec(r.lo))
+        w.str(u64_to_dec(r.hi))
+        w.end_array()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Decodes compact inclusive ranges `[["lo","hi"],...]` (or flat legacy `["seq",...]`)
+/// directly into a sorted coalesced `Vec<SeqRange>` in O(R) time and O(R) memory,
+/// never expanding large contiguous intervals into flat element vectors.
+pub fn decode_seq_ranges_json(
+    raw_json: str,
+    field: str,
+    max_ranges: u64,
+) -> Vec<SeqRange> fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        parse_seq_ranges_array(mut c, field, max_ranges)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData {
+            field: field.clone(),
+            message: "malformed JSON at byte $at",
+        },
+        e => fail e,
+    }
+}
+
+priv fn parse_seq_ranges_array(
+    mut c: std.json.Cursor,
+    field: str,
+    max_ranges: u64,
+) -> Vec<SeqRange> fails { std.json.Bad, Error } {
+    let k = c.kind()?
+    if !(k is .Array) {
+        fail Error.CorruptData { field: field.clone(), message: "expected JSON array" }
+    }
+    let out: Vec<SeqRange> = []
+    let parsed_items: u64 = 0u64
+    let max_items = bdev.linkage.saturating_add_u64(max_ranges, max_ranges)
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        if parsed_items >= max_items && out.len() >= max_ranges {
+            fail Error.CorruptData { field: field.clone(), message: "sequence range list exceeds decode limit" }
+        }
+        parsed_items = bdev.linkage.saturating_add_u64(parsed_items, 1u64)
+        let ek = elem.kind()?
+        if ek is .Array {
+            let .Some(lo_el) = elem.next_elem()? else {
+                fail Error.CorruptData { field: field.clone(), message: "empty sequence range" }
+            }
+            let lo = parse_u64_exact(lo_el.as_str()?, field)?
+            let .Some(hi_el) = elem.next_elem()? else {
+                fail Error.CorruptData { field: field.clone(), message: "truncated sequence range" }
+            }
+            let hi = parse_u64_exact(hi_el.as_str()?, field)?
+            if elem.next_elem()?.is_some() {
+                fail Error.CorruptData { field: field.clone(), message: "extra element in sequence range" }
+            }
+            if hi < lo {
+                fail Error.CorruptData { field: field.clone(), message: "inverted sequence range" }
+            }
+            seq_ranges_insert_range(mut out, lo, hi)
+        } else if ek is .Str {
+            let v = parse_u64_exact(elem.as_str()?, field)?
+            let _ = seq_ranges_insert_one(mut out, v)
+        } else {
+            fail Error.CorruptData { field: field.clone(), message: "expected range pair or u64 string" }
+        }
+        if out.len() > max_ranges {
+            fail Error.CorruptData { field: field.clone(), message: "coalesced sequence ranges exceed decode limit" }
+        }
+    }
+    out
+}
+
+/// Checks membership in a sorted coalesced `Vec<SeqRange>` via binary search in O(log R).
+pub fn seq_ranges_contains(ranges: Vec<SeqRange>, val: u64) -> bool {
+    let n = ranges.len()
+    if n == 0u64 {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = ranges[mid]
+        if val < r.lo {
+            hi = mid
+        } else if val > r.hi {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if inserting `val` into `ranges` would either be a no-op or
+/// merge into an existing interval without increasing `ranges.len()`.
+pub fn seq_ranges_can_coalesce_without_growth(ranges: Vec<SeqRange>, val: u64) -> bool {
+    let n = ranges.len()
+    if n == 0u64 {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = ranges[mid]
+        if val < r.lo {
+            hi = mid
+        } else if val > r.hi {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    if lo > 0u64 {
+        let prev = ranges[lo - 1u64]
+        if prev.hi < std.u64.MAX && val == prev.hi + 1u64 {
+            return true
+        }
+    }
+    if lo < n {
+        let nxt = ranges[lo]
+        if nxt.lo > 0u64 && val == nxt.lo - 1u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Inserts a single sequence number into a sorted coalesced `Vec<SeqRange>`.
+/// Uses an O(1) tail fast-path for monotonic appends; returns `true` if newly added.
+pub fn seq_ranges_insert_one(mut ranges: Vec<SeqRange>, val: u64) -> bool {
+    let n = ranges.len()
+    if n == 0u64 {
+        ranges.push(SeqRange { lo: val, hi: val })
+        return true
+    }
+    let last_idx = n - 1u64
+    let last = ranges[last_idx]
+    if val >= last.lo && val <= last.hi {
+        return false
+    }
+    if last.hi < std.u64.MAX && val == last.hi + 1u64 {
+        ranges[last_idx] = SeqRange { lo: last.lo, hi: val }
+        return true
+    }
+    if val > last.hi {
+        ranges.push(SeqRange { lo: val, hi: val })
+        return true
+    }
+    if seq_ranges_contains(ranges, val) {
+        return false
+    }
+    seq_ranges_insert_range(mut ranges, val, val)
+    true
+}
+
+/// Inserts `[new_lo, new_hi]` (`new_lo <= new_hi`) and maintains sorted disjoint coalescing.
+pub fn seq_ranges_insert_range(mut ranges: Vec<SeqRange>, new_lo: u64, new_hi: u64) {
+    if new_hi < new_lo {
+        return
+    }
+    let n = ranges.len()
+    if n == 0u64 {
+        ranges.push(SeqRange { lo: new_lo, hi: new_hi })
+        return
+    }
+    // Tail fast-path when inserting after or adjacent to the last interval.
+    let last_idx = n - 1u64
+    let last = ranges[last_idx]
+    if new_lo > last.hi {
+        if last.hi < std.u64.MAX && new_lo == last.hi + 1u64 {
+            ranges[last_idx] = SeqRange { lo: last.lo, hi: new_hi }
+        } else {
+            ranges.push(SeqRange { lo: new_lo, hi: new_hi })
+        }
+        return
+    }
+    let out: Vec<SeqRange> = []
+    let cur_lo = new_lo
+    let cur_hi = new_hi
+    let placed = false
+    for r in ranges {
+        if !placed {
+            let r_strictly_before = r.hi < cur_lo && (r.hi < std.u64.MAX && r.hi + 1u64 < cur_lo)
+            let r_strictly_after = cur_hi < r.lo && (cur_hi < std.u64.MAX && cur_hi + 1u64 < r.lo)
+            if r_strictly_before {
+                out.push(r)
+            } else if r_strictly_after {
+                out.push(SeqRange { lo: cur_lo, hi: cur_hi })
+                out.push(r)
+                placed = true
+            } else {
+                if r.lo < cur_lo { cur_lo = r.lo }
+                if r.hi > cur_hi { cur_hi = r.hi }
+            }
+        } else {
+            out.push(r)
+        }
+    }
+    if !placed {
+        out.push(SeqRange { lo: cur_lo, hi: cur_hi })
+    }
+    ranges = out
+}
+
+/// Removes one sequence number from a sorted coalesced `Vec<SeqRange>`.
+/// Uses an O(1) front fast-path for FIFO eviction; returns `true` if removed.
+pub fn seq_ranges_remove_one(mut ranges: Vec<SeqRange>, val: u64) -> bool {
+    let n = ranges.len()
+    if n == 0u64 {
+        return false
+    }
+    let first = ranges[0]
+    if first.lo == val && first.hi > val {
+        ranges[0] = SeqRange { lo: val + 1u64, hi: first.hi }
+        return true
+    }
+    if !seq_ranges_contains(ranges, val) {
+        return false
+    }
+    let out: Vec<SeqRange> = []
+    for r in ranges {
+        if val < r.lo || val > r.hi {
+            out.push(r)
+        } else if r.lo == r.hi {
+            // Drop singleton interval.
+        } else if val == r.lo {
+            out.push(SeqRange { lo: r.lo + 1u64, hi: r.hi })
+        } else if val == r.hi {
+            out.push(SeqRange { lo: r.lo, hi: r.hi - 1u64 })
+        } else {
+            out.push(SeqRange { lo: r.lo, hi: val - 1u64 })
+            out.push(SeqRange { lo: val + 1u64, hi: r.hi })
+        }
+    }
+    ranges = out
+    true
+}
+
+/// Linear-time O(R_a + R_b) union and coalescing of two sorted `Vec<SeqRange>` lists.
+pub fn seq_ranges_union(a: Vec<SeqRange>, b: Vec<SeqRange>) -> Vec<SeqRange> {
+    if a.len() == 0u64 {
+        return b.clone()
+    }
+    if b.len() == 0u64 {
+        return a.clone()
+    }
+    let out: Vec<SeqRange> = []
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < a.len() || ib < b.len() {
+        let next_r: SeqRange = if ia < a.len() && ib < b.len() {
+            if a[ia].lo <= b[ib].lo {
+                let r = a[ia]
+                ia = ia + 1u64
+                r
+            } else {
+                let r = b[ib]
+                ib = ib + 1u64
+                r
+            }
+        } else if ia < a.len() {
+            let r = a[ia]
+            ia = ia + 1u64
+            r
+        } else {
+            let r = b[ib]
+            ib = ib + 1u64
+            r
+        }
+        if out.len() == 0u64 {
+            out.push(next_r)
+        } else {
+            let last_idx = out.len() - 1u64
+            let last = out[last_idx]
+            let adjacent_or_overlap = next_r.lo <= last.hi
+                || (last.hi < std.u64.MAX && next_r.lo == last.hi + 1u64)
+            if adjacent_or_overlap {
+                let merged_hi = if next_r.hi > last.hi { next_r.hi } else { last.hi }
+                out[last_idx] = SeqRange { lo: last.lo, hi: merged_hi }
+            } else {
+                out.push(next_r)
+            }
+        }
+    }
+    out
+}
+
+/// Computes exact `ProducerGap` intervals and total missing sequence count directly
+/// from a sorted coalesced union of accounted sequence ranges in O(R) time, matching
+/// `bdev.store_api` gap semantics (`1..min-1` leading gap + interior gaps).
+pub fn compute_gaps_from_seq_ranges(
+    producer_id: str,
+    all_ranges: Vec<SeqRange>,
+) -> (Vec<bdev.linkage.ProducerGap>, u64) {
+    if all_ranges.len() == 0u64 {
+        return ([], 0u64)
+    }
+    let gaps: Vec<bdev.linkage.ProducerGap> = []
+    let total_missing: u64 = 0u64
+    let first_lo = all_ranges[0].lo
+    if first_lo > 1u64 {
+        let lead_end = first_lo - 1u64
+        gaps.push(bdev.linkage.ProducerGap {
+            producer_id: producer_id.clone(),
+            start_seq: 1u64,
+            end_seq: lead_end,
+            missing_count: lead_end,
+        })
+        total_missing = bdev.linkage.saturating_add_u64(total_missing, lead_end)
+    }
+    if all_ranges.len() < 2u64 {
+        return (gaps, total_missing)
+    }
+    let last_pair = all_ranges.len() - 1u64
+    for i in 0..last_pair {
+        let cur_hi = all_ranges[i].hi
+        let nxt_lo = all_ranges[i + 1u64].lo
+        if cur_hi < std.u64.MAX {
+            let expected_next = cur_hi + 1u64
+            if nxt_lo > expected_next {
+                let gap_start = expected_next
+                let gap_end = nxt_lo - 1u64
+                let missing = bdev.linkage.saturating_add_u64(
+                    bdev.linkage.saturating_sub_u64(gap_end, gap_start),
+                    1u64,
+                )
+                gaps.push(bdev.linkage.ProducerGap {
+                    producer_id: producer_id.clone(),
+                    start_seq: gap_start,
+                    end_seq: gap_end,
+                    missing_count: missing,
+                })
+                total_missing = bdev.linkage.saturating_add_u64(total_missing, missing)
+            }
+        }
+    }
+    (gaps, total_missing)
+}
+
 /// Encodes a sorted `Vec<u64>` as compact inclusive `[start, end]` decimal-string
 /// ranges (e.g. `[["1","5"],["10","12"]]`, or `"[]"` when empty) so contiguous
 /// sequence runs take O(1) storage on disk.

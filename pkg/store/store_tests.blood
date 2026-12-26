@@ -5156,7 +5156,8 @@ test "producer drop ledger stays O(1) without growing producer_windows across fr
             assert w0.accepted_count == 2u64
             assert store.loss_ledger().sdk_reported_drops == 5u64
 
-            // Replay stored span under 20 distinct fake producer_ids with non-zero drops.
+            // Replay stored span under 20 distinct fake producer_ids with non-zero drops:
+            // ZERO new records accepted -> MUST NOT inflate `sdk_reported_drops` or create producer_windows rows.
             for i in 0..20u64 {
                 let wf = write_batch(
                     mut store,
@@ -5170,10 +5171,13 @@ test "producer drop ledger stays O(1) without growing producer_windows across fr
                     },
                 )?
                 assert wf.status == .Committed
+                assert wf.accepted_count == 0u64
                 assert store.accepted_batch_count() <= 3u64
             }
+            assert store.loss_ledger().sdk_reported_drops == 5u64
 
-            // Replay stored contract event under 20 fresh batch_ids on the real producer.
+            // Replay stored contract event under 20 fresh batch_ids on the real producer:
+            // duplicate-only replays MUST NOT inflate `sdk_reported_drops`.
             for i in 0..20u64 {
                 let wr = write_batch(
                     mut store,
@@ -5187,21 +5191,55 @@ test "producer drop ledger stays O(1) without growing producer_windows across fr
                     },
                 )?
                 assert wr.status == .Committed
+                assert wr.accepted_count == 0u64
+                assert store.accepted_batch_count() <= 3u64
+            }
+            assert store.loss_ledger().sdk_reported_drops == 5u64
+
+            // Genuine new batches with fresh sequences DO credit drops once each and
+            // keep `producer_windows` compact with `accepted_batches_json == "[]"`.
+            for i in 0..20u64 {
+                let seq = 2u64 + i
+                let ev_new = make_contract_http_event(
+                    "evt_dl_new_$seq",
+                    "prod_dl_real",
+                    seq,
+                    2_500u64 + i,
+                    .Some("run_dl"),
+                    .Some(TEST_TRACE_A),
+                    .Some(make_span_hex_for_index(100u64 + i)),
+                    .None,
+                    "/dl/new/$seq",
+                )
+                let wn = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_dl_fresh_$i"),
+                        producer_id: .Some("prod_dl_real"),
+                        sent_unix_ns: 2_500u64 + i,
+                        received_unix_ns: 2_501u64 + i,
+                        dropped_before_batch: .Some(2u64),
+                        records: [.ContractEvent(ev_new)],
+                    },
+                )?
+                assert wn.status == .Committed
+                assert wn.accepted_count == 1u64
                 assert store.accepted_batch_count() <= 3u64
             }
 
             expected_drops = store.loss_ledger().sdk_reported_drops
-            assert expected_drops == 65u64
+            assert expected_drops == 45u64
 
             // Inspect SQLite directly: `producer_windows` must have ONLY the real
-            // producer row (0 rows for the 20 fake producers) and `accepted_batches_json == "[]"`.
+            // producer row (0 rows for the 20 fake producers), `accepted_batches_json == "[]"`,
+            // and `drop_credited_ranges_json` coalesced into a single range `[["1","21"]]`.
             let snap = store.open_snapshot_reader()?
             defer bsqlite.Database.close(move snap)
             let cnt_rs = try { snap.query("SELECT COUNT(*) FROM producer_windows")? } catch { e => fail Error.Sqlite(e) }
             assert row_i64(cnt_rs, 0u64, 0u64, "count")? == 1i64
             let ab_rs = try {
                 snap.query_params(
-                    "SELECT accepted_batches_json, reported_drops FROM producer_windows WHERE producer_id = ?",
+                    "SELECT accepted_batches_json, reported_drops, drop_credited_ranges_json FROM producer_windows WHERE producer_id = ?",
                     [sql_text("prod_dl_real")],
                 )?
             } catch {
@@ -5209,10 +5247,30 @@ test "producer drop ledger stays O(1) without growing producer_windows across fr
             }
             assert row_str(ab_rs, 0u64, 0u64, "accepted_batches_json")? == "[]"
             assert row_u64_ord(ab_rs, 0u64, 1u64, "reported_drops")? == 45u64
+            assert row_str(ab_rs, 0u64, 2u64, "drop_credited_ranges_json")? == "[[\"1\",\"21\"]]"
         }
 
         // Reopen: exact drop total persists, and retrying the retained batch does
         // not double-count drops while conflicting drop counts are still rejected.
+        let last_fresh_ev = make_contract_http_event(
+            "evt_dl_new_21",
+            "prod_dl_real",
+            21u64,
+            2_519u64,
+            .Some("run_dl"),
+            .Some(TEST_TRACE_A),
+            .Some(make_span_hex_for_index(119u64)),
+            .None,
+            "/dl/new/21",
+        )
+        let last_fresh_batch = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_dl_fresh_19"),
+            producer_id: .Some("prod_dl_real"),
+            sent_unix_ns: 2_519u64,
+            received_unix_ns: 2_520u64,
+            dropped_before_batch: .Some(2u64),
+            records: [.ContractEvent(last_fresh_ev.clone())],
+        }
         let store2 = SqliteStore.open(OpenOptions {
             db_path,
             config: cfg,
@@ -5222,19 +5280,24 @@ test "producer drop ledger stays O(1) without growing producer_windows across fr
         defer SqliteStore.close(move store2)
 
         assert store2.loss_ledger().sdk_reported_drops == expected_drops
-        let retry_ok = write_batch(mut store2, last_real_batch)?
+        let retry_ok = write_batch(mut store2, last_fresh_batch)?
         assert retry_ok.status == .DuplicateIdempotent
+        assert store2.loss_ledger().sdk_reported_drops == expected_drops
+
+        // Retrying a pruned earlier batch (`b_dl_replay_19`) also does NOT inflate drops.
+        let retry_pruned = write_batch(mut store2, last_real_batch)?
+        assert retry_pruned.accepted_count == 0u64
         assert store2.loss_ledger().sdk_reported_drops == expected_drops
 
         let conflict_drops = write_batch(
             mut store2,
             bdev.store_api.BatchWriteRequest {
-                batch_id: .Some("b_dl_replay_19"),
+                batch_id: .Some("b_dl_fresh_19"),
                 producer_id: .Some("prod_dl_real"),
-                sent_unix_ns: 2_019u64,
+                sent_unix_ns: 2_519u64,
                 received_unix_ns: 3_100u64,
                 dropped_before_batch: .Some(99u64),
-                records: [.ContractEvent(base_ev)],
+                records: [.ContractEvent(last_fresh_ev)],
             },
         )?
         assert conflict_drops.status is .ConflictBatchReuse { .. }
@@ -5544,8 +5607,9 @@ test "producer sequence ledgers use compact ranges and bound unknown, rejected, 
                 assert rej.len() == 4u64
             }
 
-            // 4. Delete `run_real`: `deleted_seqs_json` trims to `max_history_seqs_per_producer == 4`
-            //    and encodes compactly as `[["2","5"]]`.
+            // 4. Delete `run_real`: contiguous range `1..5` coalesces into ONE interval
+            //    `[["1","5"]]` (never trimmed when `1 <= max_history_seqs_per_producer`),
+            //    while sparse non-contiguous history intervals are strictly capped at 4!
             let del_real = delete_scope(
                 mut store,
                 bdev.store_api.DeletionRequest {
@@ -5568,7 +5632,62 @@ test "producer sequence ledgers use compact ranges and bound unknown, rejected, 
                     e => fail Error.Sqlite(e)
                 }
                 assert row_str(rs, 0u64, 0u64, "stored_seqs_json")? == "[]"
-                assert row_str(rs, 0u64, 1u64, "deleted_seqs_json")? == "[[\"2\",\"5\"]]"
+                assert row_str(rs, 0u64, 1u64, "deleted_seqs_json")? == "[[\"1\",\"5\"]]"
+            }
+            // Add 5 sparse non-contiguous deleted seqs (50, 52, 54, 56, 58) on `prod_real`:
+            // total 6 disjoint intervals trim down to `max_history_seqs_per_producer == 4`!
+            let sparse_recs: Vec<bdev.store_api.TelemetryRecord> = []
+            for k in 0..5u64 {
+                let s = 50u64 + k * 2u64
+                sparse_recs.push(.ContractEvent(make_contract_http_event(
+                    "evt_sparse_del_$s",
+                    "prod_real",
+                    s,
+                    4_100u64 + k,
+                    .Some("run_real_sparse"),
+                    .Some(TEST_TRACE_A),
+                    .Some(make_span_hex_for_index(60u64 + k)),
+                    .None,
+                    "/sparse_del/$s",
+                )))
+            }
+            let ws = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_real_sparse"),
+                    producer_id: .Some("prod_real"),
+                    sent_unix_ns: 4_200u64,
+                    received_unix_ns: 4_201u64,
+                    records: sparse_recs,
+                },
+            )?
+            assert ws.accepted_count == 5u64
+            let _ = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_real_sparse"),
+                    requested_unix_ns: 4_300u64,
+                    force_unpin: true,
+                    compact_storage: false,
+                },
+            )?
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let rs = try {
+                    snap.query_params(
+                        "SELECT deleted_seqs_json FROM producer_windows WHERE producer_id = ?",
+                        [sql_text("prod_real")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                let del_ranges = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 0u64, "deleted_seqs_json")?,
+                    "deleted_seqs_json",
+                    64u64,
+                )?
+                assert del_ranges.len() == 4u64
             }
 
             // 5. Create and delete 5 more producers so they become inactive; global cap
@@ -5868,15 +5987,20 @@ test "pruned late conflicts reclaim causal refs and query loader honors configur
             }
             assert row_i64(pruned_rs, 0u64, 0u64, "count")? == 0i64
 
+            // `record_run_refs` stores only secondary refs (`run_late_3`, `run_late_4`),
+            // while `run_base_pr` is indexed directly on `telemetry_records.run_id`.
             let kept_rs = try {
-                snap.query("SELECT COUNT(*) FROM record_run_refs WHERE ref_run_id IN ('run_base_pr', 'run_late_3', 'run_late_4')")?
+                snap.query("SELECT COUNT(*) FROM record_run_refs WHERE ref_run_id IN ('run_late_3', 'run_late_4')")?
             } catch {
                 e => fail Error.Sqlite(e)
             }
-            assert row_i64(kept_rs, 0u64, 0u64, "count")? == 3i64
+            assert row_i64(kept_rs, 0u64, 0u64, "count")? == 2i64
 
             let rv_pruned = query_run_view(mut store, "run_late_1", .All, .All)?
             assert rv_pruned.conflicting_events.len() == 0u64
+            let rv_base = query_run_view(mut store, "run_base_pr", .All, .All)?
+            assert rv_base.conflicting_events.len() == 1u64
+            assert rv_base.conflicting_events[0].event_id == "evt_lcc_prune_refs"
             let rv_kept = query_run_view(mut store, "run_late_3", .All, .All)?
             assert rv_kept.conflicting_events.len() == 1u64
             assert rv_kept.conflicting_events[0].event_id == "evt_lcc_prune_refs"
@@ -6134,5 +6258,1350 @@ test "generic scope IDs are validated and batch_record_refs charge actual string
         }
         assert store.accepted_batch_count() <= 2u64
         assert store.retained_records() == 1u64
+    }
+}
+
+// ============================================================================
+// 41. P1.1: Collector-side defense-in-depth redaction for embedded-quote PG
+//     diagnostics and credential-bearing relative URLs in free-text errors
+// ============================================================================
+
+test "P1.1 redacts embedded-quote PG diagnostics and credential relative URLs before persistence and export" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p11_redact")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p11_redact.db")
+        let cfg = new_runtime_store_config()?
+
+        let pg_canary = "synthetic-private-row-canary"
+        let url_canary = "qmwzptlskavhxrneubjfcio"
+        let pg_err_msg = "invalid input syntax for type integer: \"a\"${pg_canary}\""
+        let rel_url_msg = "request failed for /account/reset/${url_canary}"
+        let scratch_dir = ""
+
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+            scratch_dir = store.scratch_dir()
+
+            // ContractEvent ErrorException carrying both Astra canaries.
+            let err_ev_1 = bdev.contract.ValidatedEvent {
+                contract_id: bdev.contract.CONTRACT_ID,
+                schema_version: bdev.contract.SCHEMA_VERSION,
+                event_id: "evt_p11_pg_err",
+                producer_id: "prod_p11",
+                producer_seq: 1u64,
+                kind: .ErrorException,
+                evidence_source: .InstrumentedSpan,
+                completeness: .Complete,
+                durability: .None,
+                time_unix_ns: 2_000u64,
+                end_unix_ns: .None,
+                duration_ns: .None,
+                mono_ns: .None,
+                trace: bdev.contract.TraceContext {
+                    trace_id: .Some(TEST_TRACE_A),
+                    span_id: .Some(TEST_SPAN_1),
+                },
+                ids: bdev.contract.CorrelationIds {
+                    project_id: .Some("proj_p11"),
+                    run_id: .Some("run_p11"),
+                },
+                replay: .None,
+                links: [],
+                carrier_conflicts: [],
+                payload: .ErrorException(bdev.contract.ErrorExceptionPayload {
+                    error_type: "PostgresError: ${pg_err_msg}",
+                    fingerprint: "fp_p11_1",
+                    handled: false,
+                    message_redacted: .Some("${pg_err_msg}\n${rel_url_msg}"),
+                    top_frame: .Some("handler /account/reset/${url_canary}"),
+                }),
+            }
+
+            // ContractEvent HttpRequest carrying a credential relative route vs benign route.
+            let http_cred = make_contract_http_event(
+                "evt_p11_http_cred",
+                "prod_p11",
+                2u64,
+                2_001u64,
+                .Some("run_p11"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_2),
+                .None,
+                "/account/reset/${url_canary}",
+            )
+            let http_ok = make_contract_http_event(
+                "evt_p11_http_ok",
+                "prod_p11",
+                3u64,
+                2_002u64,
+                .Some("run_p11"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_3),
+                .None,
+                "/api/v1/orders",
+            )
+
+            // GenericSpan & GenericLog carrying both canaries across attributes, status, and body.
+            let g_span = bdev.store_api.NormalizedSpan {
+                trace_id: TEST_TRACE_B,
+                span_id: TEST_SPAN_1,
+                name: rel_url_msg.clone(),
+                start_unix_ns: 2_003u64,
+                end_unix_ns: 2_010u64,
+                status_message: .Some(pg_err_msg.clone()),
+                attributes: [
+                    bdev.store_api.TelemetryAttribute.str("exception.message", pg_err_msg),
+                    bdev.store_api.TelemetryAttribute.str("error.detail", rel_url_msg),
+                    bdev.store_api.TelemetryAttribute {
+                        key: "http.route",
+                        value: .StrArray(["/account/reset/${url_canary}", "/auth/login"]),
+                    },
+                ],
+                ids: .Some(bdev.contract.CorrelationIds {
+                    project_id: .Some("proj_p11"),
+                    run_id: .Some("run_p11"),
+                }),
+            }.with_derived_event_id()
+
+            let g_log = bdev.store_api.NormalizedLog {
+                time_unix_ns: 2_004u64,
+                observed_unix_ns: 2_004u64,
+                severity_number: 17u32,
+                severity_text: .Some("ERROR"),
+                body_summary: .Some("${pg_err_msg} | ${rel_url_msg}"),
+                body_omitted: true,
+                attributes: [
+                    bdev.store_api.TelemetryAttribute.str("msg", rel_url_msg),
+                ],
+                ids: .Some(bdev.contract.CorrelationIds {
+                    project_id: .Some("proj_p11"),
+                    run_id: .Some("run_p11"),
+                }),
+            }
+
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_p11"),
+                    producer_id: .Some("prod_p11"),
+                    sent_unix_ns: 2_100u64,
+                    received_unix_ns: 2_101u64,
+                    records: [
+                        .ContractEvent(err_ev_1),
+                        .ContractEvent(http_cred),
+                        .ContractEvent(http_ok),
+                        .GenericSpan(g_span),
+                        .GenericLog(g_log),
+                    ],
+                },
+            )?
+            assert w.accepted_count == 5u64
+
+            // 1. Verify query_records returns zero canary bytes and preserves benign routes.
+            let page = query_records(
+                mut store,
+                bdev.store_api.QueryScope { run_id: .Some("run_p11") },
+                bdev.store_api.PageRequest { limit: 20u64 },
+            )?
+            assert page.items.len() == 5u64
+            let saw_ok_route = false
+            for item in page.items {
+                let encoded = encode_telemetry_record_json(item.record)
+                assert !encoded.contains(pg_canary)
+                assert !encoded.contains(url_canary)
+                if item.record is .ContractEvent(ev) {
+                    if ev.event_id == "evt_p11_http_ok" {
+                        if ev.payload is .HttpRequest(hp) {
+                            assert hp.route == "/api/v1/orders"
+                            saw_ok_route = true
+                        }
+                    }
+                    if ev.event_id == "evt_p11_http_cred" {
+                        if ev.payload is .HttpRequest(hp) {
+                            assert hp.route == "/account/reset/[REDACTED]"
+                        }
+                    }
+                }
+            }
+            assert saw_ok_route
+
+            // 2. Verify sanitized export (JSON bundle & JSONL) contains zero canary bytes.
+            let exp_json = export_sanitized_json(
+                mut store,
+                bdev.store_api.ExportRequest {
+                    scope: bdev.store_api.QueryScope { run_id: .Some("run_p11") },
+                    format: .EvidenceBundleJson,
+                },
+            )?
+            assert !exp_json.payload.contains(pg_canary)
+            assert !exp_json.payload.contains(url_canary)
+
+            let exp_jsonl = export_sanitized_page(
+                mut store,
+                bdev.store_api.ExportRequest {
+                    scope: bdev.store_api.QueryScope { run_id: .Some("run_p11") },
+                    format: .JsonLines,
+                },
+                .None,
+            )?
+            assert !exp_jsonl.payload.contains(pg_canary)
+            assert !exp_jsonl.payload.contains(url_canary)
+            let _ = checkpoint_wal_truncate(mut store)?
+        }
+
+        // 3. Raw byte scan of closed SQLite DB + WAL/SHM/scratch MUST find ZERO canary bytes!
+        let pg_bytes = std.bytes.of_str(pg_canary)
+        let url_bytes = std.bytes.of_str(url_canary)
+        assert scan_store_files_for_bytes(db_path, scratch_dir, pg_bytes.view_of()).len() == 0u64
+        assert scan_store_files_for_bytes(db_path, scratch_dir, url_bytes.view_of()).len() == 0u64
+    }
+}
+
+// ============================================================================
+// 42. P1.2: Coalesced durable eviction sequence accounting beyond 4,096 seqs
+// ============================================================================
+
+test "P1.2 preserves evicted sequence accounting beyond 4,096 events across delete_scope and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p12_4600")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p12_4600.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: 200_000u64,
+            max_age_ns: base_cfg.max_age_ns,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: 64u64,
+            tombstone_ttl_ns: 50_000u64,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        // Build first 100-event batch (`run_p12_0`, seq 1..100) for later retry after reopen.
+        let first_batch_recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for j in 0..100u64 {
+            let seq = j + 1u64
+            first_batch_recs.push(.ContractEvent(make_contract_http_event(
+                "evt_p12_$seq",
+                "prod_p12",
+                seq,
+                10_000u64 + seq,
+                .Some("run_p12_0"),
+                .Some(make_trace_hex_for_index(1u64)),
+                .Some(make_span_hex_for_index(seq)),
+                .None,
+                "/p12/$seq",
+            )))
+        }
+        let first_batch = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_p12_0"),
+            producer_id: .Some("prod_p12"),
+            sent_unix_ns: 20_000u64,
+            received_unix_ns: 20_001u64,
+            records: first_batch_recs,
+        }
+
+        let evicted_before_restart: u64 = 0u64
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            // 1. Ingest 4,600 sequential events (46 runs x 100 events) under a 200,000-byte cap.
+            let w0 = write_batch(mut store, first_batch)?
+            assert w0.accepted_count == 100u64
+
+            for r in 1..46u64 {
+                let recs: Vec<bdev.store_api.TelemetryRecord> = []
+                for j in 0..100u64 {
+                    let seq = r * 100u64 + j + 1u64
+                    recs.push(.ContractEvent(make_contract_http_event(
+                        "evt_p12_$seq",
+                        "prod_p12",
+                        seq,
+                        10_000u64 + seq,
+                        .Some("run_p12_$r"),
+                        .Some(make_trace_hex_for_index(r + 1u64)),
+                        .Some(make_span_hex_for_index(seq)),
+                        .None,
+                        "/p12/$seq",
+                    )))
+                }
+                let wr = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_p12_$r"),
+                        producer_id: .Some("prod_p12"),
+                        sent_unix_ns: 20_000u64 + r * 10u64,
+                        received_unix_ns: 20_001u64 + r * 10u64,
+                        records: recs,
+                    },
+                )?
+                assert wr.accepted_count == 100u64
+            }
+
+            // 2. Enforce size cap -> >4,100 events evicted, live_bytes <= 200,000, 0 gaps.
+            let ev_res = enforce_size_cap(mut store, 50_000u64)?
+            assert ev_res is .EvictionApplied { .. }
+            assert store.live_bytes() <= 200_000u64
+            evicted_before_restart = store.loss_ledger().evicted_events
+            assert evicted_before_restart >= 4_100u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+
+            // 3. Delete the first already-evicted 100-event run -> STILL 0 gaps!
+            let del = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_p12_0"),
+                    requested_unix_ns: 60_000u64,
+                    force_unpin: true,
+                    compact_storage: false,
+                },
+            )?
+            assert del.deleted_records == 0u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+        }
+
+        // 4. Reopen SqliteStore: MUST report 0 phantom gaps and refuse retrying batch 0!
+        {
+            let store2 = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(70_000u64),
+            })?
+            defer SqliteStore.close(move store2)
+
+            assert store2.loss_ledger().sequence_gaps == 0u64
+            assert store2.loss_ledger().evicted_events == evicted_before_restart
+
+            let retry = write_batch(mut store2, first_batch)?
+            assert retry.accepted_count == 0u64
+            assert retry.rejected_count == 100u64
+            for mo in retry.member_outcomes {
+                assert mo is .RejectedEvicted { .. }
+            }
+            assert store2.loss_ledger().sequence_gaps == 0u64
+
+            // 5. Out-of-order gap + TTL expiry + reopen + late arrival test on a second producer.
+            let ooo_1 = make_contract_http_event(
+                "evt_ooo_1",
+                "prod_p12_ooo",
+                1u64,
+                71_000u64,
+                .Some("run_ooo_1"),
+                .Some(TEST_TRACE_A),
+                .Some(TEST_SPAN_1),
+                .None,
+                "/ooo/1",
+            )
+            let ooo_3 = make_contract_http_event(
+                "evt_ooo_3",
+                "prod_p12_ooo",
+                3u64,
+                71_002u64,
+                .Some("run_ooo_2"),
+                .Some(TEST_TRACE_B),
+                .Some(TEST_SPAN_2),
+                .None,
+                "/ooo/3",
+            )
+            let _ = pin_active_run(mut store2, "run_ooo_2", 71_000u64)?
+            let w_ooo = write_batch(
+                mut store2,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_ooo_1"),
+                    producer_id: .Some("prod_p12_ooo"),
+                    sent_unix_ns: 71_010u64,
+                    received_unix_ns: 71_011u64,
+                    records: [.ContractEvent(ooo_1), .ContractEvent(ooo_3)],
+                },
+            )?
+            assert w_ooo.accepted_count == 2u64
+            assert store2.loss_ledger().sequence_gaps == 1u64
+
+            // Expire tombstones well past TTL (`tombstone_ttl_ns = 50_000`).
+            let _ = expire_tombstones(mut store2, 200_000u64)?
+            assert store2.loss_ledger().sequence_gaps == 1u64
+        }
+
+        // Reopen after tombstone TTL expiry: gap stays 1, evicted seq 1..100 STILL refused,
+        // and late-arriving missing seq 2 closes the out-of-order gap cleanly to 0!
+        let store3 = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(210_000u64),
+        })?
+        defer SqliteStore.close(move store3)
+
+        assert store3.loss_ledger().sequence_gaps == 1u64
+        let retry_after_ttl = write_batch(mut store3, first_batch)?
+        assert retry_after_ttl.accepted_count == 0u64
+        assert retry_after_ttl.rejected_count == 100u64
+
+        let ooo_2 = make_contract_http_event(
+            "evt_ooo_2",
+            "prod_p12_ooo",
+            2u64,
+            71_001u64,
+            .Some("run_ooo_2"),
+            .Some(TEST_TRACE_B),
+            .Some(TEST_SPAN_3),
+            .None,
+            "/ooo/2",
+        )
+        let w_fill = write_batch(
+            mut store3,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ooo_fill"),
+                producer_id: .Some("prod_p12_ooo"),
+                sent_unix_ns: 210_010u64,
+                received_unix_ns: 210_011u64,
+                records: [.ContractEvent(ooo_2)],
+            },
+        )?
+        assert w_fill.accepted_count == 1u64
+        assert store3.loss_ledger().sequence_gaps == 0u64
+    }
+}
+
+// ============================================================================
+// 43. P1.3: Durable dropped_before_batch idempotence across batch-cache pruning
+// ============================================================================
+
+test "P1.3 keeps sdk_reported_drops idempotent across count-cap, byte-cap, age-expiry pruning, and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p13_drops")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p13_drops.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: base_cfg.max_live_bytes,
+            max_age_ns: 100_000u64,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: base_cfg.eviction_batch_units,
+            tombstone_ttl_ns: base_cfg.tombstone_ttl_ns,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        // Batch #1 carries 1,000 events (`seq = 2..1001`, leaving 1 missing seq -> gap == 1)
+        // and `dropped_before_batch: Some(1)`.
+        let b1_recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for i in 0..1_000u64 {
+            let seq = 2u64 + i
+            b1_recs.push(.ContractEvent(make_contract_http_event(
+                "evt_p13_b1_$seq",
+                "prod_p13",
+                seq,
+                10_000u64 + seq,
+                .Some("run_p13_1"),
+                .Some(make_trace_hex_for_index(1u64)),
+                .Some(make_span_hex_for_index(seq)),
+                .None,
+                "/p13/1/$seq",
+            )))
+        }
+        let batch_1 = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_p13_1"),
+            producer_id: .Some("prod_p13"),
+            sent_unix_ns: 15_000u64,
+            received_unix_ns: 15_001u64,
+            dropped_before_batch: .Some(1u64),
+            records: b1_recs,
+        }
+
+        // Part A: 49 batches where batch #1 is pruned from `accepted_batches` by count cap.
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+                max_accepted_batches: 32u64,
+            })?
+            defer SqliteStore.close(move store)
+
+            let w1 = write_batch(mut store, batch_1)?
+            assert w1.accepted_count == 1_000u64
+            assert store.loss_ledger().sdk_reported_drops == 1u64
+            assert store.loss_ledger().sequence_gaps == 1u64
+
+            for b in 2..50u64 {
+                let seq_base = 1_002u64 + (b - 2u64) * 10u64
+                let recs: Vec<bdev.store_api.TelemetryRecord> = []
+                for k in 0..10u64 {
+                    let seq = seq_base + k
+                    recs.push(.ContractEvent(make_contract_http_event(
+                        "evt_p13_b${b}_$seq",
+                        "prod_p13",
+                        seq,
+                        15_000u64 + b * 10u64 + k,
+                        .Some("run_p13_$b"),
+                        .Some(make_trace_hex_for_index(b)),
+                        .Some(make_span_hex_for_index(seq)),
+                        .None,
+                        "/p13/$b/$seq",
+                    )))
+                }
+                let wb = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("batch_p13_$b"),
+                        producer_id: .Some("prod_p13"),
+                        sent_unix_ns: 15_000u64 + b * 10u64,
+                        received_unix_ns: 15_001u64 + b * 10u64,
+                        records: recs,
+                    },
+                )?
+                assert wb.accepted_count == 10u64
+            }
+
+            // Confirm `batch_p13_1` was actually pruned from `accepted_batches`!
+            assert store.accepted_batch_count() == 32u64
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let chk = try {
+                    snap.query_params(
+                        "SELECT batch_id FROM accepted_batches WHERE producer_id = ? AND batch_id = ?",
+                        [sql_text("prod_p13"), sql_text("batch_p13_1")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                assert chk.is_empty()
+            }
+
+            // Retry identical batch #1 before reopen -> 0 accepted, 1000 duplicates, drops STAY 1!
+            let retry1 = write_batch(mut store, batch_1)?
+            assert retry1.accepted_count == 0u64
+            assert retry1.duplicate_count == 1_000u64
+            assert store.loss_ledger().sdk_reported_drops == 1u64
+            assert store.loss_ledger().sequence_gaps == 1u64
+        }
+
+        // Reopen & retry batch #1 again after pruning -> drops STILL 1!
+        {
+            let store2 = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                initial_unix_ns: .Some(20_000u64),
+                max_accepted_batches: 32u64,
+                max_accepted_batch_bytes: 512u64,
+            })?
+            defer SqliteStore.close(move store2)
+
+            assert store2.loss_ledger().sdk_reported_drops == 1u64
+            assert store2.loss_ledger().sequence_gaps == 1u64
+
+            // Part B: Byte-cap pruning + out-of-order arrival on a fresh producer `prod_p13_byte`.
+            let ooo_b2 = bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ooo_2"),
+                producer_id: .Some("prod_p13_byte"),
+                sent_unix_ns: 21_000u64,
+                received_unix_ns: 21_001u64,
+                records: [.ContractEvent(make_contract_http_event(
+                    "evt_byte_3",
+                    "prod_p13_byte",
+                    3u64,
+                    21_000u64,
+                    .Some("run_byte"),
+                    .Some(TEST_TRACE_A),
+                    .Some(TEST_SPAN_2),
+                    .None,
+                    "/byte/3",
+                ))],
+            }
+            let ooo_b1 = bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ooo_1"),
+                producer_id: .Some("prod_p13_byte"),
+                sent_unix_ns: 22_000u64,
+                received_unix_ns: 22_001u64,
+                dropped_before_batch: .Some(1u64),
+                records: [.ContractEvent(make_contract_http_event(
+                    "evt_byte_2",
+                    "prod_p13_byte",
+                    2u64,
+                    22_000u64,
+                    .Some("run_byte"),
+                    .Some(TEST_TRACE_A),
+                    .Some(TEST_SPAN_1),
+                    .None,
+                    "/byte/2",
+                ))],
+            }
+            let _ = write_batch(mut store2, ooo_b2)?
+            let w_ooo1 = write_batch(mut store2, ooo_b1)?
+            assert w_ooo1.accepted_count == 1u64
+            assert store2.loss_ledger().sdk_reported_drops == 2u64
+
+            // Push another batch to trigger byte-cap pruning of `b_ooo_1`.
+            let _ = write_batch(
+                mut store2,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_ooo_pad"),
+                    producer_id: .Some("prod_p13_byte"),
+                    sent_unix_ns: 23_000u64,
+                    received_unix_ns: 23_001u64,
+                    records: [.ContractEvent(make_contract_http_event(
+                        "evt_byte_4",
+                        "prod_p13_byte",
+                        4u64,
+                        23_000u64,
+                        .Some("run_byte"),
+                        .Some(TEST_TRACE_A),
+                        .Some(TEST_SPAN_3),
+                        .None,
+                        "/byte/4",
+                    ))],
+                },
+            )?
+            let retry_ooo1 = write_batch(mut store2, ooo_b1)?
+            assert retry_ooo1.accepted_count == 0u64
+            assert retry_ooo1.duplicate_count == 1u64
+            assert store2.loss_ledger().sdk_reported_drops == 2u64
+
+            // Part C: Age-expiry pruning (`enforce_age_cap`) -> retrying batch #1 STILL keeps drops == 2!
+            let _ = enforce_age_cap(mut store2, 300_000u64)?
+            let retry_aged = write_batch(mut store2, batch_1)?
+            assert retry_aged.accepted_count == 0u64
+            assert store2.loss_ledger().sdk_reported_drops == 2u64
+        }
+    }
+}
+
+// ============================================================================
+// 44. P1.5: Fast indexed query_run_view (<50ms on 5,000-row shared-process DB)
+//     and concurrent WAL SqliteReadOnlyStore with automatic generation reopen
+// ============================================================================
+
+test "P1.5 query_run_view executes under 50ms on 5,000-row store and SqliteReadOnlyStore tracks live writes and generation swaps" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p15_perf_ro")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p15_perf_ro.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            force_copy_compact_on_delete: true,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        // Seed 50 runs x 100 events = 5,000 rows ALL sharing one `process_run_id`
+        // (the exact worst-case shape that triggered multi-second scans previously!).
+        // Run 25 uses 1 shared trace across 100 spans; run 26 uses 100 distinct trace_ids.
+        let oracle = bdev.linkage.State.with_key(cfg.sip_key())
+        let target_run_idx: u64 = 25u64
+        for r in 0..50u64 {
+            let recs: Vec<bdev.store_api.TelemetryRecord> = []
+            let tr_hex = make_trace_hex_for_index(r + 1u64)
+            let root_span = make_span_hex_for_index(r * 100u64 + 1u64)
+            for j in 0..100u64 {
+                let seq = r * 100u64 + j + 1u64
+                let ev_trace = if r == 26u64 {
+                    make_trace_hex_for_index(10_000u64 + j)
+                } else {
+                    tr_hex.clone()
+                }
+                let ev_parent: Option<str> = if r == 26u64 || j == 0u64 {
+                    .None
+                } else {
+                    .Some(root_span.clone())
+                }
+                let ev = bdev.contract.ValidatedEvent {
+                    contract_id: bdev.contract.CONTRACT_ID,
+                    schema_version: bdev.contract.SCHEMA_VERSION,
+                    event_id: "evt_perf_$seq",
+                    producer_id: "prod_perf",
+                    producer_seq: seq,
+                    kind: .HttpRequest,
+                    evidence_source: .LocalhostRequest,
+                    completeness: .Complete,
+                    durability: .None,
+                    time_unix_ns: 100_000u64 + seq,
+                    end_unix_ns: .None,
+                    duration_ns: .None,
+                    mono_ns: .None,
+                    trace: bdev.contract.TraceContext {
+                        trace_id: .Some(ev_trace),
+                        span_id: .Some(make_span_hex_for_index(seq)),
+                        parent_span_id: ev_parent,
+                    },
+                    ids: bdev.contract.CorrelationIds {
+                        project_id: .Some("proj_perf"),
+                        run_id: .Some("run_perf_$r"),
+                        process_run_id: .Some("proc_shared_server"),
+                    },
+                    replay: .None,
+                    links: [],
+                    carrier_conflicts: [],
+                    payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                        method: .Get,
+                        route: "/perf/$r/$j",
+                        status_code: 200u64,
+                        body_omitted: true,
+                    }),
+                }
+                if r == target_run_idx {
+                    let _ = bdev.linkage.ingest_event(mut oracle, ev)
+                }
+                recs.push(.ContractEvent(ev))
+            }
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_perf_$r"),
+                    producer_id: .Some("prod_perf"),
+                    sent_unix_ns: 200_000u64 + r,
+                    received_unix_ns: 200_001u64 + r,
+                    records: recs,
+                },
+            )?
+            assert w.accepted_count == 100u64
+        }
+
+        // Open independent concurrent WAL read-only store handle (no writer lock).
+        let ro = store.open_readonly_store()?
+        defer SqliteReadOnlyStore.close(move ro)
+
+        // Benchmark `query_run_view_detailed` and `query_run_view_detailed_ro` on
+        // both single-trace (run 25) and 100-distinct-trace (run 26) 100-event runs.
+        let t0 = std.perf.now_ns()
+        let detailed = query_run_view_detailed(mut store, "run_perf_25", .All, .All)?
+        let elapsed_rw_ns = bdev.linkage.saturating_sub_u64(std.perf.now_ns(), t0)
+
+        let t1 = std.perf.now_ns()
+        let detailed_ro = query_run_view_detailed_ro(mut ro, "run_perf_25", .All, .All)?
+        let elapsed_ro_ns = bdev.linkage.saturating_sub_u64(std.perf.now_ns(), t1)
+
+        let t2 = std.perf.now_ns()
+        let detailed_multi = query_run_view_detailed_ro(mut ro, "run_perf_26", .All, .All)?
+        let elapsed_multi_ns = bdev.linkage.saturating_sub_u64(std.perf.now_ns(), t2)
+
+        assert detailed.loaded_record_count == 100u64
+        assert detailed.sql_rows_fetched <= 250u64
+        assert !detailed.truncated_by_slice_limit
+        assert elapsed_rw_ns < 50_000_000u64
+        assert elapsed_ro_ns < 50_000_000u64
+        assert detailed_multi.loaded_record_count == 100u64
+        assert detailed_multi.sql_rows_fetched <= 250u64
+        assert !detailed_multi.truncated_by_slice_limit
+        assert elapsed_multi_ns < 50_000_000u64
+
+        // Semantic parity with linkage oracle and between RW and RO handles.
+        let expected_view = bdev.linkage.query_run_scoped(oracle, "run_perf_25", .All, .All)
+        assert bdev.linkage.RunView.semantic_eq(detailed.run_view, expected_view)
+        assert detailed.run_view == detailed_ro.run_view
+
+        // Write a brand-new run to `store` while `ro` stays open -> `ro` sees it immediately!
+        let live_ev = make_contract_http_event(
+            "evt_ro_live",
+            "prod_ro_live",
+            1u64,
+            300_000u64,
+            .Some("run_ro_live"),
+            .Some(TEST_TRACE_A),
+            .Some(TEST_SPAN_1),
+            .None,
+            "/ro/live",
+        )
+        let wlive = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_ro_live"),
+                producer_id: .Some("prod_ro_live"),
+                sent_unix_ns: 300_000u64,
+                received_unix_ns: 300_001u64,
+                records: [.ContractEvent(live_ev)],
+            },
+        )?
+        assert wlive.accepted_count == 1u64
+
+        let ro_page = query_records_ro(
+            mut ro,
+            bdev.store_api.QueryScope { run_id: .Some("run_ro_live") },
+            bdev.store_api.PageRequest { limit: 10u64 },
+        )?
+        assert ro_page.items.len() == 1u64
+        let ro_health = health_snapshot_ro(mut ro)?
+        assert ro_health.retained_records == 5_001u64
+        assert ro_health.db_generation == 1u64
+
+        // Delete `run_ro_live` with copy-compaction swap (replacing DB inode & bumping generation):
+        // `ro` MUST automatically reopen onto the new inode and report `db_generation == 2`!
+        let del = delete_scope(
+            mut store,
+            bdev.store_api.DeletionRequest {
+                scope: .ByRunId("run_ro_live"),
+                requested_unix_ns: 310_000u64,
+                force_unpin: true,
+                compact_storage: true,
+            },
+        )?
+        assert del.copy_compacted
+        assert del.db_generation == 2u64
+
+        let ro_after = query_records_ro(
+            mut ro,
+            bdev.store_api.QueryScope { run_id: .Some("run_ro_live") },
+            bdev.store_api.PageRequest { limit: 10u64 },
+        )?
+        assert ro_after.items.len() == 0u64
+        assert ro_after.db_generation == 2u64
+        assert ro.db_generation() == 2u64
+    }
+}
+
+// ============================================================================
+// 45. P2.1: query_run_view preserves durable SQLite ingest_seq (incl. trees)
+// ============================================================================
+
+test "P2.1 query_run_view returns durable ingest_seq 11..20 for second 10-event run matching query_records" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p21_seq")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p21_seq.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let recs_1: Vec<bdev.store_api.TelemetryRecord> = []
+        for i in 0..10u64 {
+            let seq = i + 1u64
+            recs_1.push(.ContractEvent(make_contract_http_event(
+                "evt_r1_$seq",
+                "prod_p21",
+                seq,
+                10_000u64 + seq,
+                .Some("run_p21_1"),
+                .Some(TEST_TRACE_A),
+                .Some(make_span_hex_for_index(seq)),
+                if i == 0u64 { .None } else { .Some(make_span_hex_for_index(1u64)) },
+                "/r1/$seq",
+            )))
+        }
+        let w1 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_p21_1"),
+                producer_id: .Some("prod_p21"),
+                sent_unix_ns: 11_000u64,
+                received_unix_ns: 11_001u64,
+                records: recs_1,
+            },
+        )?
+        assert w1.accepted_count == 10u64
+
+        let recs_2: Vec<bdev.store_api.TelemetryRecord> = []
+        for i in 0..10u64 {
+            let seq = 11u64 + i
+            recs_2.push(.ContractEvent(make_contract_http_event(
+                "evt_r2_$seq",
+                "prod_p21",
+                seq,
+                20_000u64 + seq,
+                .Some("run_p21_2"),
+                .Some(TEST_TRACE_B),
+                .Some(make_span_hex_for_index(seq)),
+                if i == 0u64 { .None } else { .Some(make_span_hex_for_index(11u64)) },
+                "/r2/$seq",
+            )))
+        }
+        let w2 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_p21_2"),
+                producer_id: .Some("prod_p21"),
+                sent_unix_ns: 21_000u64,
+                received_unix_ns: 21_001u64,
+                records: recs_2,
+            },
+        )?
+        assert w2.accepted_count == 10u64
+
+        let qr = query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_p21_2") },
+            bdev.store_api.PageRequest { limit: 20u64 },
+        )?
+        assert qr.items.len() == 10u64
+        for i in 0..10u64 {
+            assert qr.items[i].ingest_seq == 11u64 + i
+        }
+
+        let rv = query_run_view(mut store, "run_p21_2", .All, .All)?
+        assert rv.attributed_events.len() == 10u64
+        for i in 0..10u64 {
+            assert rv.attributed_events[i].ingest_seq == 11u64 + i
+        }
+        assert rv.causal_trees.len() == 1u64
+        assert rv.causal_trees[0].resolved.ingest_seq == 11u64
+        assert rv.causal_trees[0].children.len() == 9u64
+        for j in 0..9u64 {
+            assert rv.causal_trees[0].children[j].resolved.ingest_seq == 12u64 + j
+        }
+    }
+}
+
+// ============================================================================
+// 46. P2.2: Hop-limit exhaustion marks truncated_by_slice_limit & Inconclusive
+// ============================================================================
+
+test "P2.2 7-event reference chain reports hop exhaustion and downgrades invariant proof to Inconclusive" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p22_hops")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p22_hops.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        // 7-event reference chain `e1 -> e2 -> e3 -> e4 -> e5 -> e6 -> e7` across 7 runs,
+        // where `e1` is an explicit CheckInvariant(.RowUnchanged, .Passed).
+        let recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for idx in 1..8u64 {
+            let links: Vec<bdev.contract.EventLink> = if idx < 7u64 {
+                let next_idx = idx + 1u64
+                [bdev.contract.EventLink {
+                    kind: .References,
+                    event_id: .Some("evt_chain_$next_idx"),
+                }]
+            } else {
+                []
+            }
+            let ev = if idx == 1u64 {
+                bdev.contract.ValidatedEvent {
+                    contract_id: bdev.contract.CONTRACT_ID,
+                    schema_version: bdev.contract.SCHEMA_VERSION,
+                    event_id: "evt_chain_1",
+                    producer_id: "prod_chain",
+                    producer_seq: 1u64,
+                    kind: .CheckInvariant,
+                    evidence_source: .ExplicitCheck,
+                    completeness: .Complete,
+                    durability: .None,
+                    time_unix_ns: 10_001u64,
+                    end_unix_ns: .None,
+                    duration_ns: .None,
+                    mono_ns: .None,
+                    trace: bdev.contract.TraceContext {},
+                    ids: bdev.contract.CorrelationIds {
+                        project_id: .Some("proj_chain"),
+                        run_id: .Some("run_chain_1"),
+                    },
+                    replay: .None,
+                    links,
+                    carrier_conflicts: [],
+                    payload: .CheckInvariant(bdev.contract.CheckInvariantPayload {
+                        check_name: "row_unchanged_chain",
+                        check_kind: .RowUnchanged,
+                        target_key: "orders:99",
+                        outcome: .Passed,
+                        before_observed: true,
+                        after_observed: true,
+                        before_digest: .Some("sha256:aaa"),
+                        after_digest: .Some("sha256:aaa"),
+                    }),
+                }
+            } else {
+                bdev.contract.ValidatedEvent {
+                    contract_id: bdev.contract.CONTRACT_ID,
+                    schema_version: bdev.contract.SCHEMA_VERSION,
+                    event_id: "evt_chain_$idx",
+                    producer_id: "prod_chain",
+                    producer_seq: idx,
+                    kind: .HttpRequest,
+                    evidence_source: .LocalhostRequest,
+                    completeness: .Complete,
+                    durability: .None,
+                    time_unix_ns: 10_000u64 + idx,
+                    end_unix_ns: .None,
+                    duration_ns: .None,
+                    mono_ns: .None,
+                    trace: bdev.contract.TraceContext {},
+                    ids: bdev.contract.CorrelationIds {
+                        project_id: .Some("proj_chain"),
+                        run_id: .Some("run_chain_$idx"),
+                    },
+                    replay: .None,
+                    links,
+                    carrier_conflicts: [],
+                    payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                        method: .Get,
+                        route: "/chain/$idx",
+                        status_code: 200u64,
+                        body_omitted: true,
+                    }),
+                }
+            }
+            recs.push(.ContractEvent(ev))
+        }
+
+        let w = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_chain"),
+                producer_id: .Some("prod_chain"),
+                sent_unix_ns: 11_000u64,
+                received_unix_ns: 11_001u64,
+                records: recs,
+            },
+        )?
+        assert w.accepted_count == 7u64
+
+        // With `MAX_CAUSAL_SLICE_HOPS == 4`, Seed loads e1 and 4 hops load e2..e5
+        // leaving e6 unexpanded -> MUST set `truncated_by_slice_limit = true`!
+        let det = query_run_view_detailed(mut store, "run_chain_1", .All, .All)?
+        assert det.loaded_record_count == 5u64
+        assert det.truncated_by_slice_limit
+
+        // Definitive proof MUST be downgraded to `Inconclusive` due to hop exhaustion!
+        let proof = query_row_invariant_proof(mut store, "run_chain_1", .All, .All, "orders:99")?
+        assert proof.status == .Inconclusive
+
+        // A short complete 2-event chain MUST report `truncated_by_slice_limit == false` and `.ProvenUnchanged`.
+        let short_chk = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_short_1",
+            producer_id: "prod_short",
+            producer_seq: 1u64,
+            kind: .CheckInvariant,
+            evidence_source: .ExplicitCheck,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 20_001u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_chain"),
+                run_id: .Some("run_short_1"),
+            },
+            replay: .None,
+            links: [bdev.contract.EventLink { kind: .References, event_id: .Some("evt_short_2") }],
+            carrier_conflicts: [],
+            payload: .CheckInvariant(bdev.contract.CheckInvariantPayload {
+                check_name: "row_unchanged_short",
+                check_kind: .RowUnchanged,
+                target_key: "orders:100",
+                outcome: .Passed,
+                before_observed: true,
+                after_observed: true,
+                before_digest: .Some("sha256:bbb"),
+                after_digest: .Some("sha256:bbb"),
+            }),
+        }
+        let short_end = bdev.contract.ValidatedEvent {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: "evt_short_2",
+            producer_id: "prod_short",
+            producer_seq: 2u64,
+            kind: .HttpRequest,
+            evidence_source: .LocalhostRequest,
+            completeness: .Complete,
+            durability: .None,
+            time_unix_ns: 20_002u64,
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                project_id: .Some("proj_chain"),
+                run_id: .Some("run_short_2"),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                method: .Get,
+                route: "/short/2",
+                status_code: 200u64,
+                body_omitted: true,
+            }),
+        }
+        let ws = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_short"),
+                producer_id: .Some("prod_short"),
+                sent_unix_ns: 21_000u64,
+                received_unix_ns: 21_001u64,
+                records: [.ContractEvent(short_chk), .ContractEvent(short_end)],
+            },
+        )?
+        assert ws.accepted_count == 2u64
+        let det_short = query_run_view_detailed(mut store, "run_short_1", .All, .All)?
+        assert det_short.loaded_record_count == 2u64
+        assert !det_short.truncated_by_slice_limit
+        let proof_short = query_row_invariant_proof(mut store, "run_short_1", .All, .All, "orders:100")?
+        assert proof_short.status == .ProvenUnchanged
+    }
+}
+
+// ============================================================================
+// 47. P2.4: OTLP-only runs expose bounded generic_records honoring filters
+// ============================================================================
+
+test "P2.4 query_run_view_detailed exposes OTLP-only generic_records with fork and project filters" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p24_otlp")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p24_otlp.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let sp_a = bdev.store_api.NormalizedSpan {
+            trace_id: TEST_TRACE_A,
+            span_id: TEST_SPAN_1,
+            name: "otlp.span.a",
+            start_unix_ns: 5_001u64,
+            end_unix_ns: 5_010u64,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_a"),
+                fork_id: .Some("fork_a"),
+                run_id: .Some("run_otlp_only"),
+            }),
+        }.with_derived_event_id()
+        let lg_a = bdev.store_api.NormalizedLog {
+            time_unix_ns: 5_002u64,
+            observed_unix_ns: 5_002u64,
+            severity_number: 9u32,
+            severity_text: .Some("INFO"),
+            body_omitted: true,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_a"),
+                fork_id: .Some("fork_a"),
+                run_id: .Some("run_otlp_only"),
+            }),
+        }
+        let mp_b = bdev.store_api.NormalizedMetricPoint {
+            metric_name: "http.server.duration",
+            metric_kind: .Gauge,
+            temporality: .Cumulative,
+            start_unix_ns: 5_000u64,
+            time_unix_ns: 5_003u64,
+            value: .Int64(42i64),
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_b"),
+                fork_id: .Some("fork_b"),
+                run_id: .Some("run_otlp_only"),
+            }),
+        }
+        let lg_b = bdev.store_api.NormalizedLog {
+            time_unix_ns: 5_004u64,
+            observed_unix_ns: 5_004u64,
+            severity_number: 13u32,
+            severity_text: .Some("WARN"),
+            body_omitted: true,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_b"),
+                fork_id: .Some("fork_b"),
+                run_id: .Some("run_otlp_only"),
+            }),
+        }
+
+        let w = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_otlp_only"),
+                producer_id: .Some("prod_otlp"),
+                sent_unix_ns: 6_000u64,
+                received_unix_ns: 6_001u64,
+                records: [
+                    .GenericSpan(sp_a),
+                    .GenericLog(lg_a),
+                    .GenericMetric(mp_b),
+                    .GenericLog(lg_b),
+                ],
+            },
+        )?
+        assert w.accepted_count == 4u64
+
+        // Unfiltered query shows all 4 generic records while keeping ContractEvent attribution empty.
+        let det_all = query_run_view_detailed(mut store, "run_otlp_only", .All, .All)?
+        assert det_all.run_view.attributed_events.len() == 0u64
+        assert det_all.generic_records.len() == 4u64
+        assert !det_all.generic_records_truncated
+
+        // Fork + project scoped query returns only matching records.
+        let det_a = query_run_view_detailed(
+            mut store,
+            "run_otlp_only",
+            .OnlyFork("fork_a"),
+            .OnlyProject("proj_a"),
+        )?
+        assert det_a.run_view.attributed_events.len() == 0u64
+        assert det_a.generic_records.len() == 2u64
+        assert !det_a.generic_records_truncated
+
+        // Bounded limit sets `generic_records_truncated = true` cleanly.
+        let det_cap = query_run_view_with_limit(mut store, "run_otlp_only", .All, .All, 2u64)?
+        assert det_cap.generic_records.len() == 2u64
+        assert det_cap.generic_records_truncated
+    }
+}
+
+// ============================================================================
+// 48. P2.5: Export pagination (>1,000 records) for JSON bundle and JSONL
+// ============================================================================
+
+test "P2.5 export_sanitized_page and export_sanitized_page_ro paginate >1,000 records for JSON and JSONL" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("p25_exp")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "p25_exp.db")
+        let cfg = new_runtime_store_config()?
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path,
+            config: cfg,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        // Ingest 1,250 records (exceeding the 1,000-record single-page ceiling).
+        for b in 0..5u64 {
+            let recs: Vec<bdev.store_api.TelemetryRecord> = []
+            for j in 0..250u64 {
+                let seq = b * 250u64 + j + 1u64
+                recs.push(.ContractEvent(make_contract_http_event(
+                    "evt_exp_$seq",
+                    "prod_exp",
+                    seq,
+                    10_000u64 + seq,
+                    .Some("run_exp_pag"),
+                    .Some(TEST_TRACE_A),
+                    .Some(make_span_hex_for_index(seq)),
+                    .None,
+                    "/exp/$seq",
+                )))
+            }
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_exp_$b"),
+                    producer_id: .Some("prod_exp"),
+                    sent_unix_ns: 20_000u64 + b,
+                    received_unix_ns: 20_001u64 + b,
+                    records: recs,
+                },
+            )?
+            assert w.accepted_count == 250u64
+        }
+
+        // 1. EvidenceBundleJson pagination via `export_sanitized_page` (1000 + 250 = 1250).
+        let json_req = bdev.store_api.ExportRequest {
+            scope: bdev.store_api.QueryScope { run_id: .Some("run_exp_pag") },
+            format: .EvidenceBundleJson,
+            max_records: 1_000u64,
+            include_loss_ledger: true,
+        }
+        let jp1 = export_sanitized_page(mut store, json_req, .None)?
+        assert jp1.format == .EvidenceBundleJson
+        assert jp1.exported_count == 1_000u64
+        assert jp1.truncated
+        assert jp1.next_cursor.is_some()
+        {
+            let b1 = std.bytes.of_str(jp1.payload)
+            let c1 = std.json.Cursor.new(b1)
+            c1.skip_value()?
+        }
+        assert jp1.payload.contains("\"truncated_by_limit\":true")
+        assert jp1.payload.contains("\"next_cursor\":\"v1:")
+        assert jp1.payload.contains("evt_exp_1")
+        assert !jp1.payload.contains("evt_exp_1250")
+
+        let jp2 = export_sanitized_page(mut store, json_req, jp1.next_cursor)?
+        assert jp2.format == .EvidenceBundleJson
+        assert jp2.exported_count == 250u64
+        assert !jp2.truncated
+        assert jp2.next_cursor.is_none()
+        {
+            let b2 = std.bytes.of_str(jp2.payload)
+            let c2 = std.json.Cursor.new(b2)
+            c2.skip_value()?
+        }
+        assert jp2.payload.contains("\"truncated_by_limit\":false")
+        assert jp2.payload.contains("\"next_cursor\":null")
+        assert jp2.payload.contains("evt_exp_1001")
+        assert jp2.payload.contains("evt_exp_1250")
+        assert jp1.exported_count + jp2.exported_count == 1_250u64
+
+        // 2. JsonLines pagination via concurrent `export_sanitized_page_ro` (500 + 500 + 250 = 1250).
+        let ro = store.open_readonly_store()?
+        defer SqliteReadOnlyStore.close(move ro)
+
+        let jsonl_req = bdev.store_api.ExportRequest {
+            scope: bdev.store_api.QueryScope { run_id: .Some("run_exp_pag") },
+            format: .JsonLines,
+            max_records: 500u64,
+            include_loss_ledger: false,
+        }
+        let cursor: Option<str> = .None
+        let pages: u64 = 0u64
+        let total_exported: u64 = 0u64
+        let total_lines: u64 = 0u64
+        loop {
+            let p = export_sanitized_page_ro(mut ro, jsonl_req, cursor)?
+            assert p.format == .JsonLines
+            pages = pages + 1u64
+            total_exported = total_exported + p.exported_count
+            // Count newline-delimited JSON objects on this non-empty page.
+            let nl_count: u64 = 1u64
+            for k in 0..p.payload.len() {
+                if p.payload.byte(k) == '\n' {
+                    nl_count = nl_count + 1u64
+                }
+            }
+            assert nl_count == p.exported_count
+            total_lines = total_lines + nl_count
+            if !p.truncated {
+                assert p.next_cursor.is_none()
+                break
+            }
+            assert p.next_cursor.is_some()
+            cursor = p.next_cursor
+        }
+        assert pages == 3u64
+        assert total_exported == 1_250u64
+        assert total_lines == 1_250u64
     }
 }
