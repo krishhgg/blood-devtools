@@ -810,7 +810,11 @@ export function scrubInlineSecrets(input) {
                   }
 
                   const lowerKey = keyStr.toLowerCase();
-                  if (lowerKey === "authorization" || lowerKey === "proxy-authorization") {
+                  if (
+                    lowerKey === "authorization" ||
+                    lowerKey === "proxy-authorization" ||
+                    ((lowerKey === "cookie" || lowerKey === "set-cookie") && sepCode === 58)
+                  ) {
                     const prevCh = i > 0 ? s.charCodeAt(i - 1) : 0;
                     const outerQuote = prevCh === 34 || prevCh === 39 ? prevCh : 0;
                     const valEnd = scanAuthorizationHeaderValueEnd(s, valStart, outerQuote);
@@ -820,28 +824,6 @@ export function scrubInlineSecrets(input) {
                     if (!already) {
                       redacted = true;
                     }
-                    i = valEnd;
-                    continue;
-                  }
-
-                  if ((lowerKey === "cookie" || lowerKey === "set-cookie") && sepCode === 58) {
-                    let valEnd = valStart;
-                    while (valEnd < n) {
-                      const cb = s.charCodeAt(valEnd);
-                      if (
-                        cb === 10 ||
-                        cb === 13 ||
-                        cb === 34 ||
-                        cb === 39 ||
-                        cb === 125 ||
-                        cb === 93
-                      ) {
-                        break;
-                      }
-                      valEnd += 1;
-                    }
-                    out += s.slice(i, valStart) + REDACTED_MARKER;
-                    redacted = true;
                     i = valEnd;
                     continue;
                   }
@@ -1953,7 +1935,7 @@ function scanSqlBlockCommentEnd(sql, start, nested) {
   return depth === 0 ? i : -1;
 }
 
-function ansiSqlQuotesBalancedFrom(sql, start, nestedComments = true) {
+function ansiSqlQuotesBalancedFrom(sql, start, nestedComments = true, bracketIdentifiers = false) {
   const n = sql.length;
   let i = start;
   while (i < n) {
@@ -1971,6 +1953,14 @@ function ansiSqlQuotesBalancedFrom(sql, start, nestedComments = true) {
         return false;
       }
       i = end;
+      continue;
+    }
+    if (bracketIdentifiers && b === 91) {
+      const closeBracket = sql.indexOf("]", i + 1);
+      if (closeBracket === -1) {
+        return false;
+      }
+      i = closeBracket + 1;
       continue;
     }
     if (b === 34 || b === 96) {
@@ -2025,7 +2015,13 @@ function ansiSqlQuotesBalancedFrom(sql, start, nestedComments = true) {
   return true;
 }
 
-function scanStandardSqlLiteralFailClosed(sql, quotePos, sqlState, nestedComments = true) {
+function scanStandardSqlLiteralFailClosed(
+  sql,
+  quotePos,
+  sqlState,
+  nestedComments = true,
+  bracketIdentifiers = false,
+) {
   const n = sql.length;
   const endAnsi = findClosedSingleQuote(sql, quotePos, false);
   if (endAnsi === -1 || endAnsi >= n) {
@@ -2044,7 +2040,7 @@ function scanStandardSqlLiteralFailClosed(sql, quotePos, sqlState, nestedComment
     if (sqlState && endAnsi >= sqlState.verifiedBalancedFrom) {
       return endAnsi;
     }
-    if (!ansiSqlQuotesBalancedFrom(sql, endAnsi, nestedComments)) {
+    if (!ansiSqlQuotesBalancedFrom(sql, endAnsi, nestedComments, bracketIdentifiers)) {
       return n;
     }
     if (sqlState) {
@@ -2103,6 +2099,7 @@ export function redactSqlLiteral(sql, options = {}) {
   const treatDoubleQuotesAsLiteral = engine !== "postgres";
   const allowDoubleQuoteBackslash = engine === "mysql" || engine === "mariadb";
   const nestedBlockComments = engine === "postgres";
+  const bracketIdentifiers = engine === "sqlite" || engine === "sqlite3";
   const n = s.length;
   const sqlState = { verifiedBalancedFrom: Infinity };
   let out = "";
@@ -2135,6 +2132,19 @@ export function redactSqlLiteral(sql, options = {}) {
         redacted = true;
       }
       i = endPos;
+      continue;
+    }
+
+    if (bracketIdentifiers && b === 91) {
+      const closeBracket = s.indexOf("]", i + 1);
+      if (closeBracket === -1) {
+        out += "?";
+        redacted = true;
+        i = n;
+        continue;
+      }
+      out += s.slice(i, closeBracket + 1);
+      i = closeBracket + 1;
       continue;
     }
 
@@ -2206,7 +2216,13 @@ export function redactSqlLiteral(sql, options = {}) {
     }
 
     if (b === 39) {
-      const endLit = scanStandardSqlLiteralFailClosed(s, i, sqlState, nestedBlockComments);
+      const endLit = scanStandardSqlLiteralFailClosed(
+        s,
+        i,
+        sqlState,
+        nestedBlockComments,
+        bracketIdentifiers,
+      );
       out += "?";
       redacted = true;
       i = endLit;

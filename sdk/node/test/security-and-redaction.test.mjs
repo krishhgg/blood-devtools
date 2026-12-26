@@ -1996,6 +1996,10 @@ test("PostgreSQL nested block comments, embedded URLs in error messages, and sam
     "amber-cedar-river",
     "coral_flint_maple_spark",
     "MintWolfEchoFrog",
+    "synthetic-sqlite-bracket-row-canary",
+    "synthetic-pg-subscript-key-canary",
+    "synthetic-cookie-credential-canary",
+    "synthetic-set-cookie-credential-canary",
   ];
 
   const collector = await startMockCollector();
@@ -2041,14 +2045,31 @@ test("PostgreSQL nested block comments, embedded URLs in error messages, and sam
       gzip: false,
     });
 
-    // 1. PostgreSQL nested block comments containing an apostrophe must NOT expose trailing SQL literal.
+    // 1. PostgreSQL nested block comments containing an apostrophe must NOT expose trailing SQL literal,
+    //    SQLite bracketed identifiers containing apostrophes must NOT expose trailing SQL literals,
+    //    and PostgreSQL subscript literals inside [...] must still redact to ?.
     client.recordDbQuery({
       engine: "postgres",
       sql: "SELECT /* outer /* nested */ user's comment */ 'synthetic-nested-comment-row-canary'",
     });
+    client.recordDbQuery({
+      engine: "sqlite",
+      sql: "SELECT [user's column], 'synthetic-sqlite-bracket-row-canary' FROM notes",
+    });
+    client.recordDbQuery({
+      engine: "postgres",
+      sql: "SELECT payload['synthetic-pg-subscript-key-canary'] FROM events",
+    });
 
-    // 2. Embedded URLs in recordError() and check.invariant message redact paths, queries, and userinfo
-    //    while preserving file:// stack-frame scrubbing cleanly.
+    // 2. Embedded URLs and quoted Cookie/Set-Cookie headers in recordError() and check.invariant.
+    client.recordError(
+      new Error('Cookie: sid="synthetic-cookie-credential-canary"; theme=dark\nHost: api.local'),
+    );
+    client.recordError(
+      new Error(
+        'Set-Cookie: sid="synthetic-set-cookie-credential-canary"; Path=/; HttpOnly',
+      ),
+    );
     client.recordError(
       new Error(
         "GET https://example.test/reset/synthetic-reset-session-canary?email=synthetic-private-address@example.test failed with 500",
@@ -2165,23 +2186,39 @@ test("PostgreSQL nested block comments, embedded URLs in error messages, and sam
     }
 
     const allEvents = collector.allEvents();
-    const dbEv = allEvents.find((e) => e.kind === "db.query");
+    const dbEvents = allEvents.filter((e) => e.kind === "db.query");
     assert.equal(
-      dbEv.payload.statement_fingerprint,
+      dbEvents[0].payload.statement_fingerprint,
       "SELECT /* outer /* nested */ user's comment */ ?",
+    );
+    assert.equal(
+      dbEvents[1].payload.statement_fingerprint,
+      "SELECT [user's column], ? FROM notes",
+    );
+    assert.equal(
+      dbEvents[2].payload.statement_fingerprint,
+      "SELECT payload[?] FROM events",
     );
 
     const errEvents = allEvents.filter((e) => e.kind === "error.exception");
     assert.equal(
       errEvents[0].payload.message_redacted,
-      "GET https://example.test/reset/[REDACTED] failed with 500",
+      "Cookie: [REDACTED]\nHost: api.local",
     );
     assert.equal(
       errEvents[1].payload.message_redacted,
-      "GET /reset/[REDACTED] failed with 502",
+      "Set-Cookie: [REDACTED]",
     );
     assert.equal(
       errEvents[2].payload.message_redacted,
+      "GET https://example.test/reset/[REDACTED] failed with 500",
+    );
+    assert.equal(
+      errEvents[3].payload.message_redacted,
+      "GET /reset/[REDACTED] failed with 502",
+    );
+    assert.equal(
+      errEvents[4].payload.message_redacted,
       "dial postgres://127.0.0.1:5432/appdb failed.",
     );
 
