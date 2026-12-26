@@ -5607,9 +5607,10 @@ test "producer sequence ledgers use compact ranges and bound unknown, rejected, 
                 assert rej.len() == 4u64
             }
 
-            // 4. Delete `run_real`: contiguous range `1..5` coalesces into ONE interval
-            //    `[["1","5"]]` (never trimmed when `1 <= max_history_seqs_per_producer`),
-            //    while sparse non-contiguous history intervals are strictly capped at 4!
+            // 4. Delete `run_real`: `deleted_ranges` (`[[1,5]]`) plus the 4 `rejected_ranges`
+            //    (`10,12,14,16`) totals 5 > `max_history_seqs_per_producer == 4`, triggering
+            //    monotonic watermark compaction to `<= 2` intervals while sealing exact missing
+            //    gaps (`6,7,8,9,11` = 5 sealed + `13,15` = 2 above = 7 total gaps, zero phantom!).
             let del_real = delete_scope(
                 mut store,
                 bdev.store_api.DeletionRequest {
@@ -5620,22 +5621,38 @@ test "producer sequence ledgers use compact ranges and bound unknown, rejected, 
                 },
             )?
             assert del_real.deleted_records == 5u64
+            assert store.loss_ledger().sequence_gaps == 7u64
             {
                 let snap = store.open_snapshot_reader()?
                 defer bsqlite.Database.close(move snap)
                 let rs = try {
                     snap.query_params(
-                        "SELECT stored_seqs_json, deleted_seqs_json FROM producer_windows WHERE producer_id = ?",
+                        "SELECT stored_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count FROM producer_windows WHERE producer_id = ?",
                         [sql_text("prod_real")],
                     )?
                 } catch {
                     e => fail Error.Sqlite(e)
                 }
                 assert row_str(rs, 0u64, 0u64, "stored_seqs_json")? == "[]"
-                assert row_str(rs, 0u64, 1u64, "deleted_seqs_json")? == "[[\"1\",\"5\"]]"
+                let del_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 1u64, "deleted_seqs_json")?,
+                    "deleted_seqs_json",
+                    64u64,
+                )?
+                let rej_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 2u64, "rejected_seqs_json")?,
+                    "rejected_seqs_json",
+                    64u64,
+                )?
+                let term_w = row_u64_ord(rs, 0u64, 3u64, "terminal_watermark_seq")?
+                let sealed_g = row_u64_ord(rs, 0u64, 4u64, "sealed_gap_count")?
+                assert del_r.len() + rej_r.len() <= 4u64
+                assert term_w == 12u64
+                assert sealed_g == 5u64
             }
             // Add 5 sparse non-contiguous deleted seqs (50, 52, 54, 56, 58) on `prod_real`:
-            // total 6 disjoint intervals trim down to `max_history_seqs_per_producer == 4`!
+            // compaction keeps total terminal intervals `<= max_history_seqs_per_producer == 4`,
+            // advances `terminal_watermark_seq`, and preserves exact missing gap count (44)!
             let sparse_recs: Vec<bdev.store_api.TelemetryRecord> = []
             for k in 0..5u64 {
                 let s = 50u64 + k * 2u64
@@ -5671,12 +5688,13 @@ test "producer sequence ledgers use compact ranges and bound unknown, rejected, 
                     compact_storage: false,
                 },
             )?
+            assert store.loss_ledger().sequence_gaps == 44u64
             {
                 let snap = store.open_snapshot_reader()?
                 defer bsqlite.Database.close(move snap)
                 let rs = try {
                     snap.query_params(
-                        "SELECT deleted_seqs_json FROM producer_windows WHERE producer_id = ?",
+                        "SELECT deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq FROM producer_windows WHERE producer_id = ?",
                         [sql_text("prod_real")],
                     )?
                 } catch {
@@ -5687,7 +5705,14 @@ test "producer sequence ledgers use compact ranges and bound unknown, rejected, 
                     "deleted_seqs_json",
                     64u64,
                 )?
-                assert del_ranges.len() == 4u64
+                let rej_ranges = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 1u64, "rejected_seqs_json")?,
+                    "rejected_seqs_json",
+                    64u64,
+                )?
+                let term_w = row_u64_ord(rs, 0u64, 2u64, "terminal_watermark_seq")?
+                assert del_ranges.len() + rej_ranges.len() <= 4u64
+                assert term_w >= 54u64
             }
 
             // 5. Create and delete 5 more producers so they become inactive; global cap
@@ -7603,5 +7628,737 @@ test "P2.5 export_sanitized_page and export_sanitized_page_ro paginate >1,000 re
         assert pages == 3u64
         assert total_exported == 1_250u64
         assert total_lines == 1_250u64
+    }
+}
+
+// ============================================================================
+// 49. Monotonic watermark compaction: Astra 8,410-event alternating delete +
+//     eviction + reopen + retry counterexample (zero phantom gaps or resurrection)
+// ============================================================================
+
+test "watermark compaction eliminates phantom gaps and silent resurrection across 8,410 alternating events" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("wm_astra")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "wm_astra.db")
+        let base_cfg = new_runtime_store_config()?
+
+        // Build identical first 10-event batch (`seq 1..10`, `run_astra_first`) for final retry check.
+        let first_batch_recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for s in 1..11u64 {
+            first_batch_recs.push(.ContractEvent(bdev.contract.ValidatedEvent {
+                contract_id: bdev.contract.CONTRACT_ID,
+                schema_version: bdev.contract.SCHEMA_VERSION,
+                event_id: "evt_astra_$s",
+                producer_id: "prod_astra",
+                producer_seq: s,
+                kind: .HttpRequest,
+                evidence_source: .LocalhostRequest,
+                completeness: .Complete,
+                durability: .None,
+                time_unix_ns: 10_000u64 + s,
+                end_unix_ns: .None,
+                duration_ns: .None,
+                mono_ns: .None,
+                trace: bdev.contract.TraceContext {
+                    trace_id: .Some(make_trace_hex_for_index(1u64)),
+                    span_id: .Some(make_span_hex_for_index(s)),
+                },
+                ids: bdev.contract.CorrelationIds {
+                    project_id: .Some("proj_astra"),
+                    run_id: .Some("run_astra_first"),
+                    tx_id: .Some("tx_first_$s"),
+                },
+                replay: .None,
+                links: [],
+                carrier_conflicts: [],
+                payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                    method: .Get,
+                    route: "/astra/first/$s",
+                    status_code: 200u64,
+                    body_omitted: true,
+                }),
+            }))
+        }
+        let first_batch = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_astra_first"),
+            producer_id: .Some("prod_astra"),
+            sent_unix_ns: 20_000u64,
+            received_unix_ns: 20_001u64,
+            records: first_batch_recs,
+        }
+
+        // Phase 1: Deliver 8,410 contiguous events (`seq 1..8410`) with 1 producer,
+        // 0 missing sequences, and 0 SDK drops; `11..8410` alternate every sequence
+        // between `run_astra_odd` (4,200 alternating seqs) and `run_astra_even` (4,200 seqs)
+        // with distinct `trace_id`s and `tx_id`s.
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: base_cfg.clone(),
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let w0 = write_batch(mut store, first_batch)?
+            assert w0.accepted_count == 10u64
+
+            let total_alt: u64 = 8_400u64
+            let batch_sz: u64 = 600u64
+            let num_batches = total_alt / batch_sz
+            for b in 0..num_batches {
+                let recs: Vec<bdev.store_api.TelemetryRecord> = []
+                for k in 0..batch_sz {
+                    let offset = b * batch_sz + k
+                    let seq = 11u64 + offset
+                    let is_odd = (offset % 2u64) == 0u64
+                    let run_name = if is_odd { "run_astra_odd" } else { "run_astra_even" }
+                    // Group ~50 events per trace within each run while keeping
+                    // odd vs even runs on completely distinct traces and tx_ids.
+                    let trace_bucket = offset / 100u64
+                    let trace_idx = if is_odd {
+                        100u64 + trace_bucket
+                    } else {
+                        2_000u64 + trace_bucket
+                    }
+                    recs.push(.ContractEvent(bdev.contract.ValidatedEvent {
+                        contract_id: bdev.contract.CONTRACT_ID,
+                        schema_version: bdev.contract.SCHEMA_VERSION,
+                        event_id: "evt_astra_$seq",
+                        producer_id: "prod_astra",
+                        producer_seq: seq,
+                        kind: .HttpRequest,
+                        evidence_source: .LocalhostRequest,
+                        completeness: .Complete,
+                        durability: .None,
+                        time_unix_ns: 10_000u64 + seq,
+                        end_unix_ns: .None,
+                        duration_ns: .None,
+                        mono_ns: .None,
+                        trace: bdev.contract.TraceContext {
+                            trace_id: .Some(make_trace_hex_for_index(trace_idx)),
+                            span_id: .Some(make_span_hex_for_index(seq)),
+                        },
+                        ids: bdev.contract.CorrelationIds {
+                            project_id: .Some("proj_astra"),
+                            run_id: .Some(run_name.clone()),
+                            tx_id: .Some("tx_astra_$seq"),
+                        },
+                        replay: .None,
+                        links: [],
+                        carrier_conflicts: [],
+                        payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+                            method: .Get,
+                            route: "/astra/$run_name/$seq",
+                            status_code: 200u64,
+                            body_omitted: true,
+                        }),
+                    }))
+                }
+                let wb = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_astra_alt_$b"),
+                        producer_id: .Some("prod_astra"),
+                        sent_unix_ns: 30_000u64 + b * 10u64,
+                        received_unix_ns: 30_001u64 + b * 10u64,
+                        records: recs,
+                    },
+                )?
+                assert wb.accepted_count == batch_sz
+            }
+            assert store.retained_records() == 8_410u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+
+            // Phase 2: Delete `run_astra_odd` (4,200 alternating disjoint seqs > 4,096):
+            // MUST compact via monotonic watermark with ZERO phantom gaps!
+            let del_odd = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_astra_odd"),
+                    requested_unix_ns: 50_000u64,
+                    force_unpin: true,
+                    compact_storage: false,
+                },
+            )?
+            assert del_odd.deleted_records == 4_200u64
+            assert store.loss_ledger().sequence_gaps == 0u64
+
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let rs = try {
+                    snap.query_params(
+                        "SELECT evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count FROM producer_windows WHERE producer_id = ?",
+                        [sql_text("prod_astra")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                let ev_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 0u64, "evicted_seqs_json")?,
+                    "evicted_seqs_json",
+                    MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+                )?
+                let del_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 1u64, "deleted_seqs_json")?,
+                    "deleted_seqs_json",
+                    MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+                )?
+                let rej_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 2u64, "rejected_seqs_json")?,
+                    "rejected_seqs_json",
+                    MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+                )?
+                let term_w = row_u64_ord(rs, 0u64, 3u64, "terminal_watermark_seq")?
+                let sealed_g = row_u64_ord(rs, 0u64, 4u64, "sealed_gap_count")?
+                assert ev_r.len() + del_r.len() + rej_r.len() <= DEFAULT_MAX_HISTORY_SEQS_PER_PRODUCER
+                assert term_w > 4_000u64
+                assert sealed_g == 0u64
+            }
+        }
+
+        // Phase 3: Restart under a 200,000-byte live cap triggering ~4,000 evictions:
+        // ZERO phantom gaps before, during, and after eviction + delete of already-evicted first run!
+        let cap_cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: 200_000u64,
+            max_age_ns: base_cfg.max_age_ns,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: 256u64,
+            tombstone_ttl_ns: base_cfg.tombstone_ttl_ns,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+        {
+            let store2 = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cap_cfg.clone(),
+                force_copy_compact_on_delete: true,
+                initial_unix_ns: .Some(60_000u64),
+            })?
+            defer SqliteStore.close(move store2)
+
+            assert store2.loss_ledger().sequence_gaps == 0u64
+            let rounds: u64 = 0u64
+            while store2.live_bytes() > 200_000u64 && rounds < 32u64 {
+                let _ = enforce_size_cap(mut store2, 61_000u64 + rounds)?
+                rounds = rounds + 1u64
+            }
+            assert store2.live_bytes() <= 200_000u64
+            assert store2.loss_ledger().evicted_events >= 3_800u64
+            assert store2.loss_ledger().sequence_gaps == 0u64
+
+            // Phase 4: Delete the first already-evicted run (`run_astra_first`) with copy-compaction:
+            // STILL zero phantom gaps and compacted interval count remains bounded!
+            let del_first = delete_scope(
+                mut store2,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_astra_first"),
+                    requested_unix_ns: 70_000u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert del_first.deleted_records == 0u64
+            assert del_first.copy_compacted
+            assert store2.loss_ledger().sequence_gaps == 0u64
+        }
+
+        // Phase 5: Reopen & retransmit identical first 10-event batch (`seq 1..10`):
+        // MUST report 0 phantom gaps AND 0 accepted, 10 RejectedEvicted (zero resurrection)!
+        {
+            let store3 = SqliteStore.open(OpenOptions {
+                db_path,
+                config: cap_cfg,
+                initial_unix_ns: .Some(80_000u64),
+            })?
+            defer SqliteStore.close(move store3)
+
+            assert store3.loss_ledger().sequence_gaps == 0u64
+            let retry = write_batch(mut store3, first_batch)?
+            assert retry.accepted_count == 0u64
+            assert retry.duplicate_count == 0u64
+            assert retry.rejected_count == 10u64
+            for mo in retry.member_outcomes {
+                assert mo is .RejectedEvicted { .. }
+            }
+            assert store3.loss_ledger().sequence_gaps == 0u64
+
+            // Compacted history intervals stay bounded after reopen too.
+            let snap = store3.open_snapshot_reader()?
+            defer bsqlite.Database.close(move snap)
+            let rs = try {
+                snap.query_params(
+                    "SELECT evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count FROM producer_windows WHERE producer_id = ?",
+                    [sql_text("prod_astra")],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            let ev_r = decode_seq_ranges_json(
+                row_str(rs, 0u64, 0u64, "evicted_seqs_json")?,
+                "evicted_seqs_json",
+                MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+            )?
+            let del_r = decode_seq_ranges_json(
+                row_str(rs, 0u64, 1u64, "deleted_seqs_json")?,
+                "deleted_seqs_json",
+                MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+            )?
+            let rej_r = decode_seq_ranges_json(
+                row_str(rs, 0u64, 2u64, "rejected_seqs_json")?,
+                "rejected_seqs_json",
+                MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+            )?
+            assert ev_r.len() + del_r.len() + rej_r.len() <= DEFAULT_MAX_HISTORY_SEQS_PER_PRODUCER
+            assert row_u64_ord(rs, 0u64, 3u64, "terminal_watermark_seq")? > 4_000u64
+            assert row_u64_ord(rs, 0u64, 4u64, "sealed_gap_count")? == 0u64
+        }
+    }
+}
+
+// ============================================================================
+// 50. Monotonic drop-credit watermark compaction beyond 4,096 disjoint batches
+// ============================================================================
+
+test "drop_credited_watermark_seq prevents drop double-counting beyond 4,096 disjoint batches across compaction and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("wm_drops")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "wm_drops.db")
+        let cfg = new_runtime_store_config()?
+
+        let first_drop_batch = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_dc_0"),
+            producer_id: .Some("prod_dc"),
+            sent_unix_ns: 10_000u64,
+            received_unix_ns: 10_001u64,
+            dropped_before_batch: .Some(1u64),
+            records: [.ContractEvent(make_contract_http_event(
+                "evt_dc_2",
+                "prod_dc",
+                2u64,
+                10_002u64,
+                .Some("run_dc"),
+                .Some(TEST_TRACE_A),
+                .Some(make_span_hex_for_index(2u64)),
+                .None,
+                "/dc/2",
+            ))],
+        }
+
+        // Deliver 4,250 disjoint batches (`seq = 2, 4, 6, ..., 8500`), each with
+        // `dropped_before_batch = 1`, exceeding `DEFAULT_MAX_HISTORY_SEQS_PER_PRODUCER` (4,096)
+        // AND `DEFAULT_MAX_ACCEPTED_BATCHES` (4,096).
+        let total_batches: u64 = 4_250u64
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                force_copy_compact_on_delete: true,
+                max_accepted_batches: 64u64,
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let group_sz: u64 = 250u64
+            let groups = total_batches / group_sz
+            for g in 0..groups {
+                let reqs: Vec<bdev.store_api.BatchWriteRequest> = []
+                for k in 0..group_sz {
+                    let idx = g * group_sz + k
+                    let seq = (idx + 1u64) * 2u64
+                    reqs.push(bdev.store_api.BatchWriteRequest {
+                        batch_id: .Some("b_dc_$idx"),
+                        producer_id: .Some("prod_dc"),
+                        sent_unix_ns: 10_000u64 + idx,
+                        received_unix_ns: 10_001u64 + idx,
+                        dropped_before_batch: .Some(1u64),
+                        records: [.ContractEvent(make_contract_http_event(
+                            "evt_dc_$seq",
+                            "prod_dc",
+                            seq,
+                            10_000u64 + seq,
+                            .Some("run_dc"),
+                            .Some(TEST_TRACE_A),
+                            .Some(make_span_hex_for_index(seq)),
+                            .None,
+                            "/dc/$seq",
+                        ))],
+                    })
+                }
+                let gr = write_batches_group(mut store, reqs)?
+                assert gr.total_accepted == group_sz
+            }
+
+            assert store.loss_ledger().sdk_reported_drops == total_batches
+
+            // Verify `drop_credited_ranges` compacted to `<= 4,096` and `drop_credited_watermark_seq > 0`,
+            // AND `b_dc_0` was evicted from `accepted_batches`.
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let rs = try {
+                    snap.query_params(
+                        "SELECT drop_credited_ranges_json, drop_credited_watermark_seq FROM producer_windows WHERE producer_id = ?",
+                        [sql_text("prod_dc")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                let dc_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 0u64, "drop_credited_ranges_json")?,
+                    "drop_credited_ranges_json",
+                    MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+                )?
+                let dc_w = row_u64_ord(rs, 0u64, 1u64, "drop_credited_watermark_seq")?
+                assert dc_r.len() <= DEFAULT_MAX_HISTORY_SEQS_PER_PRODUCER
+                assert dc_w >= 4_000u64
+
+                let ab = try {
+                    snap.query_params(
+                        "SELECT batch_id FROM accepted_batches WHERE producer_id = ? AND batch_id = ?",
+                        [sql_text("prod_dc"), sql_text("b_dc_0")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                assert ab.is_empty()
+            }
+
+            // Retry batch #1 (`seq = 2`, `dropped_before_batch = 1`) before reopen -> ZERO double-count!
+            let retry_before = write_batch(mut store, first_drop_batch)?
+            assert retry_before.accepted_count == 0u64
+            assert retry_before.duplicate_count == 1u64
+            assert store.loss_ledger().sdk_reported_drops == total_batches
+
+            // Exercise copy-compaction via an unrelated dummy run so `copy_all_live_tables`
+            // is proven to preserve `drop_credited_watermark_seq`.
+            let _ = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_dc_dummy"),
+                    producer_id: .Some("prod_dc_dummy"),
+                    sent_unix_ns: 20_000u64,
+                    received_unix_ns: 20_001u64,
+                    records: [.ContractEvent(make_contract_http_event(
+                        "evt_dc_dummy",
+                        "prod_dc_dummy",
+                        1u64,
+                        20_000u64,
+                        .Some("run_dc_dummy"),
+                        .Some(TEST_TRACE_B),
+                        .Some(TEST_SPAN_1),
+                        .None,
+                        "/dc/dummy",
+                    ))],
+                },
+            )?
+            let del_dummy = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_dc_dummy"),
+                    requested_unix_ns: 20_100u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert del_dummy.copy_compacted
+        }
+
+        // Reopen: retry batch #1 (`seq = 2`) MUST still keep `sdk_reported_drops == 4,250`,
+        // and one new batch (`seq = 8502`, `dropped_before_batch = 1`) MUST increment by exact 1!
+        {
+            let store2 = SqliteStore.open(OpenOptions {
+                db_path,
+                config: cfg,
+                max_accepted_batches: 64u64,
+                initial_unix_ns: .Some(30_000u64),
+            })?
+            defer SqliteStore.close(move store2)
+
+            assert store2.loss_ledger().sdk_reported_drops == total_batches
+            let retry_after = write_batch(mut store2, first_drop_batch)?
+            assert retry_after.accepted_count == 0u64
+            assert retry_after.duplicate_count == 1u64
+            assert store2.loss_ledger().sdk_reported_drops == total_batches
+
+            let fresh_batch = bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("b_dc_fresh"),
+                producer_id: .Some("prod_dc"),
+                sent_unix_ns: 30_100u64,
+                received_unix_ns: 30_101u64,
+                dropped_before_batch: .Some(1u64),
+                records: [.ContractEvent(make_contract_http_event(
+                    "evt_dc_8502",
+                    "prod_dc",
+                    8_502u64,
+                    30_102u64,
+                    .Some("run_dc"),
+                    .Some(TEST_TRACE_A),
+                    .Some(make_span_hex_for_index(8_502u64)),
+                    .None,
+                    "/dc/8502",
+                ))],
+            }
+            let wf = write_batch(mut store2, fresh_batch)?
+            assert wf.accepted_count == 1u64
+            assert store2.loss_ledger().sdk_reported_drops == total_batches + 1u64
+        }
+    }
+}
+
+// ============================================================================
+// 51. Genuine gap preservation across watermark compaction, eviction,
+//     copy-compaction deletion, and reopen
+// ============================================================================
+
+test "sealed_gap_count preserves genuine missing sequences across watermark compaction, eviction, copy-compact, and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("wm_gaps")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "wm_gaps.db")
+        let base_cfg = new_runtime_store_config()?
+        let cfg = bdev.store_api.StoreConfig {
+            max_live_bytes: 12_000u64,
+            max_age_ns: base_cfg.max_age_ns,
+            max_batch_bytes: base_cfg.max_batch_bytes,
+            max_batch_events: base_cfg.max_batch_events,
+            max_queue_bytes: base_cfg.max_queue_bytes,
+            max_queue_events: base_cfg.max_queue_events,
+            wal_checkpoint_frames: base_cfg.wal_checkpoint_frames,
+            eviction_batch_units: 64u64,
+            tombstone_ttl_ns: base_cfg.tombstone_ttl_ns,
+            sip_key_lo: base_cfg.sip_key_lo,
+            sip_key_hi: base_cfg.sip_key_hi,
+        }
+
+        // Ingest alternating sequences `1..200` EXCEPT 2 genuine missing sequences (`13` and `27`).
+        // With `max_history_seqs_per_producer: 32`, deleting `run_gap_odd` (~93 disjoint intervals)
+        // triggers watermark compaction past both `13` and `27`, sealing `sealed_gap_count == 2`.
+        {
+            let store = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                force_copy_compact_on_delete: true,
+                max_history_seqs_per_producer: 32u64,
+                initial_unix_ns: .Some(1_000u64),
+            })?
+            defer SqliteStore.close(move store)
+
+            let recs: Vec<bdev.store_api.TelemetryRecord> = []
+            for s in 1..201u64 {
+                if s == 13u64 || s == 27u64 {
+                    continue
+                }
+                let run_name = if s <= 10u64 {
+                    "run_gap_head"
+                } else if (s % 2u64) == 1u64 {
+                    "run_gap_odd"
+                } else {
+                    "run_gap_even"
+                }
+                let tr_idx = if s <= 10u64 {
+                    1u64
+                } else if (s % 2u64) == 1u64 {
+                    100u64 + (s / 20u64)
+                } else {
+                    500u64 + (s / 10u64)
+                }
+                recs.push(.ContractEvent(make_contract_http_event(
+                    "evt_gap_$s",
+                    "prod_gap",
+                    s,
+                    10_000u64 + s,
+                    .Some(run_name),
+                    .Some(make_trace_hex_for_index(tr_idx)),
+                    .Some(make_span_hex_for_index(s)),
+                    .None,
+                    "/gap/$s",
+                )))
+            }
+            let w = write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_gap_init"),
+                    producer_id: .Some("prod_gap"),
+                    sent_unix_ns: 11_000u64,
+                    received_unix_ns: 11_001u64,
+                    records: recs,
+                },
+            )?
+            assert w.accepted_count == 198u64
+            assert store.loss_ledger().sequence_gaps == 2u64
+
+            // 1. Delete `run_gap_odd` -> watermark compacts well past `13` and `27`, sealing exact 2 gaps!
+            let del_odd = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_gap_odd"),
+                    requested_unix_ns: 12_000u64,
+                    force_unpin: true,
+                    compact_storage: false,
+                },
+            )?
+            assert del_odd.deleted_records == 93u64
+            assert store.loss_ledger().sequence_gaps == 2u64
+
+            {
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let rs = try {
+                    snap.query_params(
+                        "SELECT evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count FROM producer_windows WHERE producer_id = ?",
+                        [sql_text("prod_gap")],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                let ev_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 0u64, "evicted_seqs_json")?,
+                    "evicted_seqs_json",
+                    64u64,
+                )?
+                let del_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 1u64, "deleted_seqs_json")?,
+                    "deleted_seqs_json",
+                    64u64,
+                )?
+                let rej_r = decode_seq_ranges_json(
+                    row_str(rs, 0u64, 2u64, "rejected_seqs_json")?,
+                    "rejected_seqs_json",
+                    64u64,
+                )?
+                let term_w = row_u64_ord(rs, 0u64, 3u64, "terminal_watermark_seq")?
+                let sealed_g = row_u64_ord(rs, 0u64, 4u64, "sealed_gap_count")?
+                assert ev_r.len() + del_r.len() + rej_r.len() <= 32u64
+                assert term_w >= 27u64
+                assert sealed_g == 2u64
+            }
+
+            // 2. Enforce tight 12,000-byte cap (triggering a second compaction wave under eviction):
+            //    `sequence_gaps` stays exact 2!
+            let _ = enforce_size_cap(mut store, 13_000u64)?
+            assert store.live_bytes() <= 12_000u64
+            assert store.loss_ledger().evicted_events >= 50u64
+            assert store.loss_ledger().sequence_gaps == 2u64
+
+            // 3. Copy-compact delete of `run_gap_head` preserves `sealed_gap_count == 2` and `sequence_gaps == 2`!
+            let del_head = delete_scope(
+                mut store,
+                bdev.store_api.DeletionRequest {
+                    scope: .ByRunId("run_gap_head"),
+                    requested_unix_ns: 14_000u64,
+                    force_unpin: true,
+                    compact_storage: true,
+                },
+            )?
+            assert del_head.copy_compacted
+            assert store.loss_ledger().sequence_gaps == 2u64
+        }
+
+        // 4. Reopen: `sealed_gap_count == 2` and `sequence_gaps == 2`; a sealed sequence
+        //    below watermark (`seq = 13`) is refused cleanly; a new live gap above watermark
+        //    (`seq = 202` skipping `201`) reports `3` across reopen and closes back to `2` when `201` arrives!
+        {
+            let store2 = SqliteStore.open(OpenOptions {
+                db_path: db_path.clone(),
+                config: cfg.clone(),
+                max_history_seqs_per_producer: 32u64,
+                initial_unix_ns: .Some(15_000u64),
+            })?
+            defer SqliteStore.close(move store2)
+
+            assert store2.loss_ledger().sequence_gaps == 2u64
+
+            // Sealed horizon below watermark refuses late `seq = 13` without mutating gap count.
+            let late_sealed = write_batch(
+                mut store2,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_gap_sealed_13"),
+                    producer_id: .Some("prod_gap"),
+                    sent_unix_ns: 15_010u64,
+                    received_unix_ns: 15_011u64,
+                    records: [.ContractEvent(make_contract_http_event(
+                        "evt_gap_13",
+                        "prod_gap",
+                        13u64,
+                        15_010u64,
+                        .Some("run_gap_late"),
+                        .Some(TEST_TRACE_B),
+                        .Some(TEST_SPAN_1),
+                        .None,
+                        "/gap/13",
+                    ))],
+                },
+            )?
+            assert late_sealed.accepted_count == 0u64
+            assert late_sealed.rejected_count == 1u64
+            assert late_sealed.member_outcomes[0] is .RejectedEvicted { .. }
+            assert store2.loss_ledger().sequence_gaps == 2u64
+
+            // New live gap above watermark (`seq = 202`, missing `201`) -> total gaps == 3.
+            let w202 = write_batch(
+                mut store2,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_gap_202"),
+                    producer_id: .Some("prod_gap"),
+                    sent_unix_ns: 15_020u64,
+                    received_unix_ns: 15_021u64,
+                    records: [.ContractEvent(make_contract_http_event(
+                        "evt_gap_202",
+                        "prod_gap",
+                        202u64,
+                        15_020u64,
+                        .Some("run_gap_tail"),
+                        .Some(TEST_TRACE_B),
+                        .Some(TEST_SPAN_2),
+                        .None,
+                        "/gap/202",
+                    ))],
+                },
+            )?
+            assert w202.accepted_count == 1u64
+            assert store2.loss_ledger().sequence_gaps == 3u64
+        }
+
+        // Reopen again: `sequence_gaps == 3`, then filling `201` restores exact `2`!
+        {
+            let store3 = SqliteStore.open(OpenOptions {
+                db_path,
+                config: cfg,
+                max_history_seqs_per_producer: 32u64,
+                initial_unix_ns: .Some(16_000u64),
+            })?
+            defer SqliteStore.close(move store3)
+
+            assert store3.loss_ledger().sequence_gaps == 3u64
+            let w201 = write_batch(
+                mut store3,
+                bdev.store_api.BatchWriteRequest {
+                    batch_id: .Some("b_gap_201"),
+                    producer_id: .Some("prod_gap"),
+                    sent_unix_ns: 16_010u64,
+                    received_unix_ns: 16_011u64,
+                    records: [.ContractEvent(make_contract_http_event(
+                        "evt_gap_201",
+                        "prod_gap",
+                        201u64,
+                        16_010u64,
+                        .Some("run_gap_tail"),
+                        .Some(TEST_TRACE_B),
+                        .Some(TEST_SPAN_3),
+                        .None,
+                        "/gap/201",
+                    ))],
+                },
+            )?
+            assert w201.accepted_count == 1u64
+            assert store3.loss_ledger().sequence_gaps == 2u64
+        }
     }
 }

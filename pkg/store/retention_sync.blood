@@ -31,6 +31,9 @@ priv struct ProducerPersistRow {
     pub deleted_ranges: Vec<SeqRange>,
     pub rejected_ranges: Vec<SeqRange>,
     pub drop_credited_ranges: Vec<SeqRange>,
+    pub terminal_watermark_seq: u64 = 0,
+    pub sealed_gap_count: u64 = 0,
+    pub drop_credited_watermark_seq: u64 = 0,
     pub highest_seq: u64,
     pub has_any_seq: bool,
     pub known_gaps: Vec<bdev.linkage.ProducerGap>,
@@ -343,7 +346,7 @@ priv fn load_producer_persist_row(
 ) -> ProducerPersistRow needs { std.sys.Fs } fails { Error } {
     let rs = try {
         db.query_params(
-            "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, drop_credited_ranges_json, highest_seq, has_any_seq, known_gaps_json, reported_drops FROM producer_windows WHERE producer_id = ?",
+            "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, drop_credited_ranges_json, terminal_watermark_seq, sealed_gap_count, drop_credited_watermark_seq, highest_seq, has_any_seq, known_gaps_json, reported_drops FROM producer_windows WHERE producer_id = ?",
             [sql_text(producer_id)],
         )?
     } catch {
@@ -357,6 +360,9 @@ priv fn load_producer_persist_row(
             deleted_ranges: [],
             rejected_ranges: [],
             drop_credited_ranges: [],
+            terminal_watermark_seq: 0u64,
+            sealed_gap_count: 0u64,
+            drop_credited_watermark_seq: 0u64,
             highest_seq: 0u64,
             has_any_seq: false,
             known_gaps: [],
@@ -390,20 +396,24 @@ priv fn load_producer_persist_row(
             "producer_windows.drop_credited_ranges_json",
             MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?,
-        highest_seq: row_u64_ord(rs, 0u64, 5u64, "producer_windows.highest_seq")?,
-        has_any_seq: row_bool(rs, 0u64, 6u64, "producer_windows.has_any_seq")?,
+        terminal_watermark_seq: row_u64_ord(rs, 0u64, 5u64, "producer_windows.terminal_watermark_seq")?,
+        sealed_gap_count: row_u64_ord(rs, 0u64, 6u64, "producer_windows.sealed_gap_count")?,
+        drop_credited_watermark_seq: row_u64_ord(rs, 0u64, 7u64, "producer_windows.drop_credited_watermark_seq")?,
+        highest_seq: row_u64_ord(rs, 0u64, 8u64, "producer_windows.highest_seq")?,
+        has_any_seq: row_bool(rs, 0u64, 9u64, "producer_windows.has_any_seq")?,
         known_gaps: decode_producer_gaps_json(
-            row_str(rs, 0u64, 7u64, "producer_windows.known_gaps_json")?,
+            row_str(rs, 0u64, 10u64, "producer_windows.known_gaps_json")?,
             "producer_windows.known_gaps_json",
         )?,
-        reported_drops: row_u64_ord(rs, 0u64, 8u64, "producer_windows.reported_drops")?,
+        reported_drops: row_u64_ord(rs, 0u64, 11u64, "producer_windows.reported_drops")?,
     }
 }
 
 /// Writes one `producer_windows` row atomically inside an active transaction.
 /// Sequence sets are encoded directly as compact inclusive ranges (`[["lo","hi"],...]`)
-/// and `accepted_batches_json` stays `"[]"` because batch idempotency lives in
-/// the bounded `accepted_batches` table.
+/// paired with monotonic watermarks (`terminal_watermark_seq`, `sealed_gap_count`,
+/// `drop_credited_watermark_seq`); `accepted_batches_json` stays `"[]"` because
+/// batch idempotency lives in the bounded `accepted_batches` table.
 priv fn save_producer_persist_row(
     mut db: bsqlite.Database,
     row: ProducerPersistRow,
@@ -411,7 +421,7 @@ priv fn save_producer_persist_row(
 ) needs { std.sys.Fs } fails { Error } {
     try {
         let _ = db.exec_params(
-            "INSERT OR REPLACE INTO producer_windows (producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, drop_credited_ranges_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO producer_windows (producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, drop_credited_ranges_json, terminal_watermark_seq, sealed_gap_count, drop_credited_watermark_seq, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 sql_text(row.producer_id),
                 sql_text(encode_seq_ranges_json(row.stored_ranges)),
@@ -419,6 +429,9 @@ priv fn save_producer_persist_row(
                 sql_text(encode_seq_ranges_json(row.deleted_ranges)),
                 sql_text(encode_seq_ranges_json(row.rejected_ranges)),
                 sql_text(encode_seq_ranges_json(row.drop_credited_ranges)),
+                sql_u64_ord(row.terminal_watermark_seq),
+                sql_u64_ord(row.sealed_gap_count),
+                sql_u64_ord(row.drop_credited_watermark_seq),
                 sql_u64_ord(row.highest_seq),
                 sql_bool(row.has_any_seq),
                 sql_text(encode_producer_gaps_json(row.known_gaps)),
@@ -432,24 +445,101 @@ priv fn save_producer_persist_row(
     }
 }
 
+/// Returns `true` if `seq` has already had `dropped_before_batch` durably credited
+/// (either covered by `drop_credited_watermark_seq` or present in `drop_credited_ranges`).
+priv fn is_drop_credited(row: ProducerPersistRow, seq: u64) -> bool {
+    (seq > 0u64 && seq <= row.drop_credited_watermark_seq)
+        || seq_ranges_contains(row.drop_credited_ranges, seq)
+}
+
+/// Records `seq` as durably drop-credited without adding redundant intervals at
+/// or below `drop_credited_watermark_seq`.
+priv fn mark_drop_credited(mut row: ProducerPersistRow, seq: u64) {
+    if seq > 0u64 && seq <= row.drop_credited_watermark_seq {
+        return
+    }
+    let _ = seq_ranges_insert_one(mut row.drop_credited_ranges, seq)
+}
+
+/// Returns `true` when `seq` is durably terminal via eviction or compacted history
+/// watermark (never resurrecting evicted or watermark-compacted sequences, while
+/// preserving live dedup for sequences still present in `stored_ranges`).
+priv fn is_terminal_evicted_or_compacted_seq(row: ProducerPersistRow, seq: u64) -> bool {
+    seq_ranges_contains(row.evicted_ranges, seq)
+        || (seq > 0u64
+            && seq <= row.terminal_watermark_seq
+            && !seq_ranges_contains(row.stored_ranges, seq))
+}
+
+/// Transitions `seq` from live `stored_ranges` to evicted history, avoiding
+/// redundant range insertions when `seq` is already sealed by `terminal_watermark_seq`.
+priv fn record_terminal_evicted_seq(mut row: ProducerPersistRow, seq: u64) {
+    let _ = seq_ranges_remove_one(mut row.stored_ranges, seq)
+    if seq == 0u64 || seq > row.terminal_watermark_seq {
+        let _ = seq_ranges_insert_one(mut row.evicted_ranges, seq)
+    }
+}
+
+/// Transitions `seq` from live `stored_ranges` to deleted history, avoiding
+/// redundant range insertions when `seq` is already sealed by `terminal_watermark_seq`.
+priv fn record_terminal_deleted_seq(mut row: ProducerPersistRow, seq: u64) {
+    let _ = seq_ranges_remove_one(mut row.stored_ranges, seq)
+    if seq == 0u64 || seq > row.terminal_watermark_seq {
+        let _ = seq_ranges_insert_one(mut row.deleted_ranges, seq)
+    }
+}
+
+/// Shared O(R) gap computation combining `sealed_gap_count` for `[1..=terminal_watermark_seq]`
+/// with exact gaps strictly above `terminal_watermark_seq`.
+priv fn compute_producer_window_stats(
+    producer_id: str,
+    stored_ranges: Vec<SeqRange>,
+    evicted_ranges: Vec<SeqRange>,
+    deleted_ranges: Vec<SeqRange>,
+    rejected_ranges: Vec<SeqRange>,
+    terminal_watermark_seq: u64,
+    sealed_gap_count: u64,
+) -> (Vec<bdev.linkage.ProducerGap>, u64, u64, bool) {
+    let u1 = seq_ranges_union(stored_ranges, evicted_ranges)
+    let u2 = seq_ranges_union(deleted_ranges, rejected_ranges)
+    let all = seq_ranges_union(u1, u2)
+    let highest_all: u64 = if all.len() > 0u64 { all[all.len() - 1u64].hi } else { 0u64 }
+    let highest = if terminal_watermark_seq > highest_all {
+        terminal_watermark_seq
+    } else {
+        highest_all
+    }
+    let has_any = terminal_watermark_seq > 0u64 || all.len() > 0u64
+    if !has_any {
+        return ([], sealed_gap_count, 0u64, false)
+    }
+    let covered = all
+    if terminal_watermark_seq > 0u64 {
+        seq_ranges_insert_range(mut covered, 1u64, terminal_watermark_seq)
+    }
+    let (gaps_above, missing_above) = compute_gaps_from_seq_ranges(producer_id, covered)
+    let total_missing = bdev.linkage.saturating_add_u64(sealed_gap_count, missing_above)
+    (gaps_above, total_missing, highest, true)
+}
+
 /// Recomputes `highest_seq`, `has_any_seq`, and `known_gaps` directly from the
-/// O(R) coalesced union `stored ∪ evicted ∪ deleted ∪ rejected` and returns the
+/// O(R) coalesced union `stored ∪ evicted ∪ deleted ∪ rejected` plus
+/// `[1..=terminal_watermark_seq]` and `sealed_gap_count`, returning the exact
 /// total missing sequence count for this producer.
 priv fn recompute_producer_row_stats(mut row: ProducerPersistRow) -> u64 {
-    let u1 = seq_ranges_union(row.stored_ranges, row.evicted_ranges)
-    let u2 = seq_ranges_union(row.deleted_ranges, row.rejected_ranges)
-    let all = seq_ranges_union(u1, u2)
-    if all.len() == 0u64 {
-        row.highest_seq = 0u64
-        row.has_any_seq = false
-        row.known_gaps = []
-        return 0u64
-    }
-    row.highest_seq = all[all.len() - 1u64].hi
-    row.has_any_seq = true
-    let (gaps, missing_total) = compute_gaps_from_seq_ranges(row.producer_id, all)
-    row.known_gaps = gaps
-    missing_total
+    let (gaps_above, total_missing, highest, has_any) = compute_producer_window_stats(
+        row.producer_id,
+        row.stored_ranges,
+        row.evicted_ranges,
+        row.deleted_ranges,
+        row.rejected_ranges,
+        row.terminal_watermark_seq,
+        row.sealed_gap_count,
+    )
+    row.highest_seq = highest
+    row.has_any_seq = has_any
+    row.known_gaps = gaps_above
+    total_missing
 }
 
 priv fn eviction_reason_from_str(s: str) -> bdev.store_api.EvictionReason {
@@ -484,7 +574,7 @@ priv fn hydrate_store_state(
     let sequence_gaps_total: u64 = 0u64
     let pw_rs = try {
         db.query(
-            "SELECT producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json FROM producer_windows ORDER BY producer_id ASC",
+            "SELECT producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count FROM producer_windows ORDER BY producer_id ASC",
         )?
     } catch {
         e => fail Error.Sqlite(e)
@@ -511,10 +601,17 @@ priv fn hydrate_store_state(
             "producer_windows.rejected_seqs_json",
             MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?
-        let u1 = seq_ranges_union(stored_r, evicted_r)
-        let u2 = seq_ranges_union(deleted_r, rejected_r)
-        let all = seq_ranges_union(u1, u2)
-        let (_, missing) = compute_gaps_from_seq_ranges(pid, all)
+        let term_w = row_u64_ord(pw_rs, i, 5u64, "producer_windows.terminal_watermark_seq")?
+        let sealed_gaps = row_u64_ord(pw_rs, i, 6u64, "producer_windows.sealed_gap_count")?
+        let (_, missing, _, _) = compute_producer_window_stats(
+            pid,
+            stored_r,
+            evicted_r,
+            deleted_r,
+            rejected_r,
+            term_w,
+            sealed_gaps,
+        )
         if missing > 0u64 {
             producer_gap_counts.insert(pid.clone(), missing)
             sequence_gaps_total = bdev.linkage.saturating_add_u64(sequence_gaps_total, missing)
@@ -840,57 +937,109 @@ priv fn query_producer_windows_count(
     if cnt_i > 0i64 { cnt_i.to_u64() } else { 0u64 }
 }
 
-/// Bounds durable per-producer evicted+deleted history and drop-credited
-/// metadata by **interval count** (`max_history_ranges`), never trimming
-/// contiguous intervals of any length (e.g. `[[1, 4430]]` is 1 interval)
-/// while bounding adversarial sparse non-contiguous holes in O(R).
-priv fn trim_producer_history_ranges(mut row: ProducerPersistRow, max_history_ranges: u64) {
-    let total = bdev.linkage.saturating_add_u64(row.evicted_ranges.len(), row.deleted_ranges.len())
-    if total > max_history_ranges {
-        let drop_n = total - max_history_ranges
+/// Compacts durable per-producer terminal history (`evicted_ranges`,
+/// `deleted_ranges`, `rejected_ranges`) and `drop_credited_ranges` into monotonic
+/// watermarks whenever disjoint interval count exceeds `max_history_ranges`.
+///
+/// Invariants preserved across compaction:
+/// - Terminal interval count stays `<= max_history_ranges` (compacting to `<= max_history_ranges / 2`).
+/// - Exact genuinely missing sequences in `[old_w + 1 ..= new_w]` are counted from
+///   `stored ∪ evicted ∪ deleted ∪ rejected` BEFORE trimming and accumulated into
+///   `sealed_gap_count` so zero phantom gaps are introduced and zero real gaps are lost.
+/// - Every non-live sequence `1 <= s <= terminal_watermark_seq` remains durably
+///   terminal and refused on retransmission (`RejectedEvicted`).
+/// - `drop_credited_ranges` compacts oldest intervals into `drop_credited_watermark_seq`
+///   so retried batches at or below the watermark never double-count `sdk_reported_drops`.
+priv fn compact_producer_history_ranges(mut row: ProducerPersistRow, max_history_ranges: u64) {
+    let total_term = bdev.linkage.saturating_add_u64(
+        bdev.linkage.saturating_add_u64(row.evicted_ranges.len(), row.deleted_ranges.len()),
+        row.rejected_ranges.len(),
+    )
+    if total_term > max_history_ranges {
+        let target_keep = max_history_ranges / 2u64
+        let need_drop = total_term - target_keep
         let ev_idx: u64 = 0u64
         let del_idx: u64 = 0u64
+        let rej_idx: u64 = 0u64
         let dropped: u64 = 0u64
-        while dropped < drop_n {
-            let has_ev = ev_idx < row.evicted_ranges.len()
-            let has_del = del_idx < row.deleted_ranges.len()
-            if has_ev && has_del {
-                if row.evicted_ranges[ev_idx].lo <= row.deleted_ranges[del_idx].lo {
-                    ev_idx = ev_idx + 1u64
-                } else {
-                    del_idx = del_idx + 1u64
+        let max_compacted_hi: u64 = row.terminal_watermark_seq
+
+        while dropped < need_drop {
+            let pick: u64 = 0u64
+            let best_hi: u64 = std.u64.MAX
+            let best_lo: u64 = std.u64.MAX
+            if ev_idx < row.evicted_ranges.len() {
+                let r = row.evicted_ranges[ev_idx]
+                pick = 1u64
+                best_hi = r.hi
+                best_lo = r.lo
+            }
+            if del_idx < row.deleted_ranges.len() {
+                let r = row.deleted_ranges[del_idx]
+                if pick == 0u64 || r.hi < best_hi || (r.hi == best_hi && r.lo < best_lo) {
+                    pick = 2u64
+                    best_hi = r.hi
+                    best_lo = r.lo
                 }
-            } else if has_ev {
+            }
+            if rej_idx < row.rejected_ranges.len() {
+                let r = row.rejected_ranges[rej_idx]
+                if pick == 0u64 || r.hi < best_hi || (r.hi == best_hi && r.lo < best_lo) {
+                    pick = 3u64
+                    best_hi = r.hi
+                    best_lo = r.lo
+                }
+            }
+            if pick == 0u64 {
+                break
+            }
+            if pick == 1u64 {
                 ev_idx = ev_idx + 1u64
-            } else if has_del {
+            } else if pick == 2u64 {
                 del_idx = del_idx + 1u64
             } else {
-                break
+                rej_idx = rej_idx + 1u64
+            }
+            if best_hi > max_compacted_hi {
+                max_compacted_hi = best_hi
             }
             dropped = dropped + 1u64
         }
-        if ev_idx > 0u64 {
-            let next_ev: Vec<SeqRange> = []
-            for i in ev_idx..row.evicted_ranges.len() {
-                next_ev.push(row.evicted_ranges[i])
+
+        let old_w = row.terminal_watermark_seq
+        let new_w = max_compacted_hi
+        if new_w > old_w {
+            let u1 = seq_ranges_union(row.stored_ranges, row.evicted_ranges)
+            let u2 = seq_ranges_union(row.deleted_ranges, row.rejected_ranges)
+            let covered = seq_ranges_union(u1, u2)
+            if old_w < std.u64.MAX {
+                let newly_sealed_missing = count_missing_in_interval(covered, old_w + 1u64, new_w)
+                row.sealed_gap_count = bdev.linkage.saturating_add_u64(
+                    row.sealed_gap_count,
+                    newly_sealed_missing,
+                )
             }
-            row.evicted_ranges = next_ev
+            row.terminal_watermark_seq = new_w
         }
-        if del_idx > 0u64 {
-            let next_del: Vec<SeqRange> = []
-            for i in del_idx..row.deleted_ranges.len() {
-                next_del.push(row.deleted_ranges[i])
-            }
-            row.deleted_ranges = next_del
+        if row.terminal_watermark_seq > 0u64 {
+            row.evicted_ranges = seq_ranges_after(row.evicted_ranges, row.terminal_watermark_seq)
+            row.deleted_ranges = seq_ranges_after(row.deleted_ranges, row.terminal_watermark_seq)
+            row.rejected_ranges = seq_ranges_after(row.rejected_ranges, row.terminal_watermark_seq)
         }
     }
 
     if row.drop_credited_ranges.len() > max_history_ranges {
-        let start = row.drop_credited_ranges.len() - max_history_ranges
-        let next_dc: Vec<SeqRange> = []
-        for i in start..row.drop_credited_ranges.len() {
-            next_dc.push(row.drop_credited_ranges[i])
+        let target_keep = max_history_ranges / 2u64
+        let drop_n = row.drop_credited_ranges.len() - target_keep
+        if drop_n > 0u64 {
+            let compacted_hi = row.drop_credited_ranges[drop_n - 1u64].hi
+            if compacted_hi > row.drop_credited_watermark_seq {
+                row.drop_credited_watermark_seq = compacted_hi
+            }
+            row.drop_credited_ranges = seq_ranges_after(
+                row.drop_credited_ranges,
+                row.drop_credited_watermark_seq,
+            )
         }
-        row.drop_credited_ranges = next_dc
     }
 }
