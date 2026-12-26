@@ -246,8 +246,12 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
         }
 
         // Standard single-quoted string literal `'...'`.
+        // SQLite and ANSI/modern PostgreSQL escape single quotes via `''` only
+        // (never `\'`); only explicit Postgres `E'...'` uses backslash escapes.
+        // When an ordinary literal ends with an odd run of `\` before `'`, verify
+        // that closing there yields valid ANSI quoting; otherwise fail closed.
         if b == '\'' {
-            let end_lit = scan_single_quoted_sql_literal(sql, i, true)
+            let end_lit = scan_standard_sql_literal_fail_closed(sql, i)
             out.push_byte('?')
             report.record_redacted("sql.string_literal")
             i = end_lit
@@ -313,7 +317,135 @@ priv fn is_sql_str_prefix(b: u8) -> bool {
     b == 'E' || b == 'e' || b == 'N' || b == 'n' || b == 'X' || b == 'x' || b == 'B' || b == 'b'
 }
 
-priv fn scan_single_quoted_sql_literal(sql: str, quote_pos: u64, allow_backslash: bool) -> u64 {
+priv fn scan_standard_sql_literal_fail_closed(sql: str, quote_pos: u64) -> u64 {
+    let n = sql.len()
+    let end_ansi = scan_single_quoted_sql_literal(sql, quote_pos, false)
+    if end_ansi >= n {
+        return n
+    }
+    // Check whether an odd run of backslashes immediately preceded the closing quote.
+    let close_quote_pos = end_ansi - 1u64
+    let bs_count: u64 = 0
+    let p = close_quote_pos
+    while p > quote_pos + 1u64 && sql.byte(p - 1u64) == '\\' {
+        bs_count = bs_count + 1u64
+        p = p - 1u64
+    }
+    if (bs_count & 1u64) == 1u64 {
+        let next_b = sql.byte(end_ansi)
+        if !is_valid_post_sql_literal_byte(next_b) || !ansi_sql_quotes_balanced_from(sql, end_ansi) {
+            // Ambiguous backslash-quote sequence (e.g. legacy MySQL/Postgres `\'` inside
+            // ordinary quotes): fail closed and redact through the end of the statement.
+            return n
+        }
+    }
+    end_ansi
+}
+
+priv fn is_valid_post_sql_literal_byte(b: u8) -> bool {
+    b == ' '
+        || b == '\t'
+        || b == '\n'
+        || b == '\r'
+        || b == ','
+        || b == ')'
+        || b == ';'
+        || b == '|'
+        || b == '+'
+        || b == '-'
+        || b == '*'
+        || b == '/'
+        || b == '='
+        || b == '<'
+        || b == '>'
+        || b == '!'
+        || b == ':'
+        || b == ']'
+}
+
+priv fn ansi_sql_quotes_balanced_from(sql: str, start: u64) -> bool {
+    let n = sql.len()
+    let i = start
+    while i < n {
+        let b = sql.byte(i)
+        // Skip single-line comment `-- ...`
+        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            i = i + 2u64
+            while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' {
+                i = i + 1u64
+            }
+            continue
+        }
+        // Skip block comment `/* ... */`
+        if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            i = i + 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if sql.byte(i) == '*' && sql.byte(i + 1u64) == '/' {
+                    i = i + 2u64
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed {
+                return false
+            }
+            continue
+        }
+        // Skip quoted identifier `"..."` or `` `...` ``
+        if b == '"' || b == '`' {
+            let q = b
+            i = i + 1u64
+            let closed = false
+            while i < n {
+                let cb = sql.byte(i)
+                i = i + 1u64
+                if cb == q {
+                    if i < n && sql.byte(i) == q {
+                        i = i + 1u64
+                    } else {
+                        closed = true
+                        break
+                    }
+                }
+            }
+            if !closed {
+                return false
+            }
+            continue
+        }
+        // Explicit Postgres E'...' escape literal
+        if (b == 'E' || b == 'e') && i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+            let prev_ok = i == 0 || !is_sql_ident_char(sql.byte(i - 1u64))
+            if prev_ok {
+                let closed_at = find_closed_single_quote(sql, i + 1u64, true)
+                let .Some(next_i) = closed_at else { return false }
+                i = next_i
+                continue
+            }
+        }
+        // Standard ANSI/SQLite `'...'` literal
+        if b == '\'' {
+            let closed_at = find_closed_single_quote(sql, i, false)
+            let .Some(next_i) = closed_at else { return false }
+            i = next_i
+            continue
+        }
+        // Dollar-quoted literal `$$...$$` or `$tag$...$tag$`
+        if b == '$' {
+            let dq_end = scan_dollar_quoted_sql_literal(sql, i)
+            if dq_end is .Some(end_pos) {
+                i = end_pos
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn find_closed_single_quote(sql: str, quote_pos: u64, allow_backslash: bool) -> Option<u64> {
     let n = sql.len()
     let i = quote_pos + 1u64
     while i < n {
@@ -327,11 +459,18 @@ priv fn scan_single_quoted_sql_literal(sql: str, quote_pos: u64, allow_backslash
                 i = i + 2u64
                 continue
             }
-            return i + 1u64
+            return .Some(i + 1u64)
         }
         i = i + 1u64
     }
-    n
+    .None
+}
+
+priv fn scan_single_quoted_sql_literal(sql: str, quote_pos: u64, allow_backslash: bool) -> u64 {
+    match find_closed_single_quote(sql, quote_pos, allow_backslash) {
+        .Some(end_pos) => end_pos,
+        .None => sql.len(),
+    }
 }
 
 priv fn scan_dollar_quoted_sql_literal(sql: str, start: u64) -> Option<u64> {
