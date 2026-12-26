@@ -829,7 +829,12 @@ priv fn sanitize_wire_str_with_modes(
 
     // 3. SQL fingerprint (unconditional) or SQL/Redis statement sanitization.
     if modes.sql_fingerprint {
-        let red_sql = bdev.redact.redact_sql_literal(cur)
+        let prepared = if has_sql_credential_keyword_or_ddl(cur) {
+            redact_sql_double_quoted_after_cred(cur, field_name, mut report)
+        } else {
+            cur
+        }
+        let red_sql = bdev.redact.redact_sql_literal(prepared)
         if red_sql.report.has_redactions() {
             record_redacted_bounded(mut report, field_name)
         }
@@ -840,7 +845,11 @@ priv fn sanitize_wire_str_with_modes(
             cur = sanitize_redis_statement(cur, field_name, eff, project_id, mut report)
             ran_plain_scrub = true
         } else {
-            if !eff.allows_category_for_project(.SqlParams, project_id) {
+            let has_cred_sql = has_sql_credential_keyword_or_ddl(cur)
+            if has_cred_sql {
+                cur = redact_sql_double_quoted_after_cred(cur, field_name, mut report)
+            }
+            if has_cred_sql || !eff.allows_category_for_project(.SqlParams, project_id) {
                 let red_sql = bdev.redact.redact_sql_literal(cur)
                 if red_sql.report.has_redactions() {
                     record_redacted_bounded(mut report, field_name)
@@ -1519,6 +1528,152 @@ priv fn sanitize_redis_statement(
     }
 
     sanitize_otlp_text(out.into_str_lossy(), field_name, eff, false, mut report)
+}
+
+priv fn is_sql_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+}
+
+priv fn is_sql_unconditional_cred_word(w: str) -> bool {
+    bdev.redact.eq_ascii_icase(w, "password")
+        || bdev.redact.eq_ascii_icase(w, "passwd")
+        || bdev.redact.eq_ascii_icase(w, "passphrase")
+        || bdev.redact.eq_ascii_icase(w, "secret")
+        || bdev.redact.eq_ascii_icase(w, "secret_key")
+        || bdev.redact.eq_ascii_icase(w, "access_key")
+        || bdev.redact.eq_ascii_icase(w, "api_key")
+        || bdev.redact.eq_ascii_icase(w, "apikey")
+        || bdev.redact.eq_ascii_icase(w, "auth_token")
+        || bdev.redact.eq_ascii_icase(w, "access_token")
+        || bdev.redact.eq_ascii_icase(w, "refresh_token")
+        || bdev.redact.eq_ascii_icase(w, "private_key")
+        || bdev.redact.eq_ascii_icase(w, "client_secret")
+        || bdev.redact.eq_ascii_icase(w, "credential")
+        || bdev.redact.eq_ascii_icase(w, "credentials")
+        || bdev.redact.eq_ascii_icase(w, "master_key")
+        || bdev.redact.eq_ascii_icase(w, "rekey")
+}
+
+/// Detects SQL credential clauses and role/user/credential DDL statements whose
+/// string literals must be redacted unconditionally even under trusted
+/// `allow_sql_params` synthetic opt-in.
+priv fn has_sql_credential_keyword_or_ddl(sql: str) -> bool {
+    let n = sql.len()
+    let i: u64 = 0u64
+    let prev: str = ""
+    while i < n {
+        let b = sql.byte(i)
+        if !is_sql_word_byte(b) {
+            i = i + 1u64
+            continue
+        }
+        let start = i
+        while i < n && is_sql_word_byte(sql.byte(i)) {
+            i = i + 1u64
+        }
+        let wbuf = std.bytes.Bytes.with_capacity(i - start)
+        wbuf.push_str_range(sql, start, i - start)
+        let tok = wbuf.into_str_lossy()
+
+        if is_sql_unconditional_cred_word(tok) {
+            return true
+        }
+        if (bdev.redact.eq_ascii_icase(tok, "by") || bdev.redact.eq_ascii_icase(tok, "with"))
+            && bdev.redact.eq_ascii_icase(prev, "identified")
+        {
+            return true
+        }
+        if (bdev.redact.eq_ascii_icase(tok, "role")
+            || bdev.redact.eq_ascii_icase(tok, "user")
+            || bdev.redact.eq_ascii_icase(tok, "server"))
+            && (bdev.redact.eq_ascii_icase(prev, "create") || bdev.redact.eq_ascii_icase(prev, "alter"))
+        {
+            return true
+        }
+        if bdev.redact.eq_ascii_icase(tok, "mapping") && bdev.redact.eq_ascii_icase(prev, "user") {
+            return true
+        }
+        if bdev.redact.eq_ascii_icase(tok, "key")
+            && (bdev.redact.eq_ascii_icase(prev, "pragma")
+                || bdev.redact.eq_ascii_icase(prev, "attach")
+                || bdev.redact.eq_ascii_icase(prev, "master")
+                || bdev.redact.eq_ascii_icase(prev, "encryption"))
+        {
+            return true
+        }
+        prev = tok
+    }
+    false
+}
+
+/// Redacts double-quoted credential string literals (e.g., MySQL
+/// `IDENTIFIED BY "secret"` or `PASSWORD "secret"`) before `redact_sql_literal`
+/// handles single-quoted and dollar-quoted literals.
+priv fn redact_sql_double_quoted_after_cred(
+    sql: str,
+    field_name: str,
+    mut report: bdev.redact.RedactionReport,
+) -> str {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let expect_cred_val = false
+
+    while i < n {
+        let b = sql.byte(i)
+        if is_ascii_ws_byte(b) || b == '=' || b == ':' {
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == '"' {
+            let start = i
+            i = i + 1u64
+            while i < n {
+                let cb = sql.byte(i)
+                i = i + 1u64
+                if cb == '\\' && i < n {
+                    i = i + 1u64
+                } else if cb == '"' {
+                    if i < n && sql.byte(i) == '"' {
+                        i = i + 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            if expect_cred_val {
+                out.push_byte('?')
+                record_redacted_bounded(mut report, field_name)
+                expect_cred_val = false
+            } else {
+                out.push_str_range(sql, start, i - start)
+            }
+            continue
+        }
+        if is_sql_word_byte(b) {
+            let start = i
+            while i < n && is_sql_word_byte(sql.byte(i)) {
+                i = i + 1u64
+            }
+            let wbuf = std.bytes.Bytes.with_capacity(i - start)
+            wbuf.push_str_range(sql, start, i - start)
+            let tok = wbuf.into_str_lossy()
+            out.push_str(tok)
+            expect_cred_val = is_sql_unconditional_cred_word(tok)
+                || bdev.redact.eq_ascii_icase(tok, "by")
+                || bdev.redact.eq_ascii_icase(tok, "key")
+            continue
+        }
+        expect_cred_val = false
+        out.push_byte(b)
+        i = i + 1u64
+    }
+
+    out.into_str_lossy()
 }
 
 priv fn redis_first_operand_is_key(cmd_upper: str) -> bool {
