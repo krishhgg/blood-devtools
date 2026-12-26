@@ -34,9 +34,12 @@ pub enum IsolationMutant {
     FallbackTimestampRouteJoin,
     /// Mutant 2: ignore fork_id mismatch when (trace_id, parent_span_id) matches ReqF1.
     IgnoreForkMismatch,
+    /// Mutant 8: leak a cross-fork conflicting record into OnlyFork's conflicting_events bucket.
+    ForeignConflictInForkScope,
 }
 
-/// Finite abstract state for Invariant 1 (zero heuristic joins) and Invariant 2 (fork & project isolation).
+/// Finite abstract state for Invariant 1 (zero heuristic joins) and Invariant 2 (strict fork and project
+/// isolation across EVERY returned bucket of `RunView`, plus unfiltered diagnostics visibility).
 /// Every single field is observed directly from production `bdev.linkage` in `IsolationSut.observe`.
 @derive(Copy, Eq, Hash, Show)
 pub struct IsolationState {
@@ -65,7 +68,7 @@ pub struct IsolationState {
     pub forkless_attr: OptAttr,
     pub forkless_link: OptLink,
     pub forkless_has_effective_fork: bool,
-    pub forkless_in_f1_query: bool,
+    pub forkless_in_f1_any_bucket: bool,
     pub forkless_in_forkless_query: bool,
 
     pub cross_fork_attr: OptAttr,
@@ -73,16 +76,24 @@ pub struct IsolationState {
     pub cross_fork_parent_linked: bool,
     pub cross_fork_in_all_trees: bool,
     pub cross_fork_in_all_conflicting: bool,
+    pub cross_fork_in_unresolved: bool,
+    pub cross_fork_in_f1_any_bucket: bool,
+    pub cross_fork_in_f2_any_bucket: bool,
 
     pub cross_proj_attr: OptAttr,
     pub cross_proj_link: OptLink,
     pub cross_proj_parent_linked: bool,
     pub cross_proj_in_all_trees: bool,
     pub cross_proj_in_all_conflicting: bool,
+    pub cross_proj_in_unresolved: bool,
+    pub cross_proj_in_p1_any_bucket: bool,
+    pub cross_proj_in_p2_any_bucket: bool,
 
     pub f1_query_leaks_other: bool,
     pub f2_query_leaks_other: bool,
     pub forkless_query_leaks_forked: bool,
+    pub p1_query_leaks_other: bool,
+    pub p2_query_leaks_other: bool,
 }
 
 @derive(Copy)
@@ -264,10 +275,11 @@ priv fn compute_isolation_state(
         .ParentMissing
     }
     let forkless_has_effective_fork = false
-    let forkless_in_f1_query = false
+    let forkless_in_f1_any_bucket = false
     let forkless_in_forkless_query = has_forkless_child
 
     let ignore_fork = (mutant is .IgnoreForkMismatch) && has_cross_fork && has_req_f1
+    let leak_foreign_conflict = (mutant is .ForeignConflictInForkScope) && has_cross_fork && has_req_f1
     let cross_fork_attr: OptAttr = if !has_cross_fork {
         .Absent
     } else if has_req_f1 && !ignore_fork {
@@ -285,6 +297,11 @@ priv fn compute_isolation_state(
     let cross_fork_parent_linked = ignore_fork
     let cross_fork_in_all_trees = has_cross_fork && (!has_req_f1 || ignore_fork)
     let cross_fork_in_all_conflicting = has_cross_fork && has_req_f1 && !ignore_fork
+    let cross_fork_in_unresolved = cross_fork_in_all_conflicting
+    // When ReqF1 is absent, CrossForkChild is a normal fork-2 ParentMissing event so it belongs to fork-2.
+    // Once ReqF1 arrives, the cross-fork conflict MUST appear in ZERO buckets of OnlyFork(F1) and OnlyFork(F2).
+    let cross_fork_in_f1_any_bucket = leak_foreign_conflict
+    let cross_fork_in_f2_any_bucket = has_cross_fork && (!has_req_f1 || ignore_fork || leak_foreign_conflict)
 
     let cross_proj_attr: OptAttr = if !has_cross_proj {
         .Absent
@@ -303,6 +320,9 @@ priv fn compute_isolation_state(
     let cross_proj_parent_linked = false
     let cross_proj_in_all_trees = has_cross_proj && !has_req_f1
     let cross_proj_in_all_conflicting = has_cross_proj && has_req_f1
+    let cross_proj_in_unresolved = cross_proj_in_all_conflicting
+    let cross_proj_in_p1_any_bucket = false
+    let cross_proj_in_p2_any_bucket = has_cross_proj && !has_req_f1
 
     IsolationState {
         has_req_f1,
@@ -326,21 +346,29 @@ priv fn compute_isolation_state(
         forkless_attr,
         forkless_link,
         forkless_has_effective_fork,
-        forkless_in_f1_query,
+        forkless_in_f1_any_bucket,
         forkless_in_forkless_query,
         cross_fork_attr,
         cross_fork_link,
         cross_fork_parent_linked,
         cross_fork_in_all_trees,
         cross_fork_in_all_conflicting,
+        cross_fork_in_unresolved,
+        cross_fork_in_f1_any_bucket,
+        cross_fork_in_f2_any_bucket,
         cross_proj_attr,
         cross_proj_link,
         cross_proj_parent_linked,
         cross_proj_in_all_trees,
         cross_proj_in_all_conflicting,
-        f1_query_leaks_other: false,
-        f2_query_leaks_other: false,
+        cross_proj_in_unresolved,
+        cross_proj_in_p1_any_bucket,
+        cross_proj_in_p2_any_bucket,
+        f1_query_leaks_other: leak_foreign_conflict,
+        f2_query_leaks_other: leak_foreign_conflict,
         forkless_query_leaks_forked: false,
+        p1_query_leaks_other: false,
+        p2_query_leaks_other: false,
     }
 }
 
@@ -432,22 +460,29 @@ impl verify.Model<IsolationState, IsolationAct> for IsolationModel {
             ))
         }
 
-        // Invariant 2A: Strict fork isolation on parent-child resolution and fork queries.
+        // Invariant 2A: Strict fork isolation across ALL buckets of OnlyFork and ForklessOnly.
         if s.has_cross_fork && s.has_req_f1 {
             if s.cross_fork_attr != .Conflicting
                 || s.cross_fork_link != .InvalidParent
                 || s.cross_fork_parent_linked
                 || s.cross_fork_in_all_trees
                 || !s.cross_fork_in_all_conflicting
+                || !s.cross_fork_in_unresolved
             {
                 broken.push(verify.FailureId.invariant(
                     "fork_isolation",
                     verify.FailureKind.Custom("cross_fork_parent_joined"),
                 ))
             }
+            if s.cross_fork_in_f1_any_bucket || s.cross_fork_in_f2_any_bucket {
+                broken.push(verify.FailureId.invariant(
+                    "fork_isolation",
+                    verify.FailureKind.Custom("foreign_conflict_in_fork_scope"),
+                ))
+            }
         }
         if s.has_forkless_child {
-            if s.forkless_has_effective_fork || s.forkless_in_f1_query || !s.forkless_in_forkless_query {
+            if s.forkless_has_effective_fork || s.forkless_in_f1_any_bucket || !s.forkless_in_forkless_query {
                 broken.push(verify.FailureId.invariant(
                     "fork_isolation",
                     verify.FailureKind.Custom("forkless_claimed_by_fork"),
@@ -461,19 +496,32 @@ impl verify.Model<IsolationState, IsolationAct> for IsolationModel {
             ))
         }
 
-        // Invariant 2B: Strict project isolation on parent-child resolution.
+        // Invariant 2B: Strict project isolation across ALL buckets of OnlyProject.
         if s.has_cross_proj && s.has_req_f1 {
             if s.cross_proj_attr != .Conflicting
                 || s.cross_proj_link != .InvalidParent
                 || s.cross_proj_parent_linked
                 || s.cross_proj_in_all_trees
                 || !s.cross_proj_in_all_conflicting
+                || !s.cross_proj_in_unresolved
             {
                 broken.push(verify.FailureId.invariant(
                     "project_isolation",
                     verify.FailureKind.Custom("cross_project_parent_joined"),
                 ))
             }
+            if s.cross_proj_in_p1_any_bucket || s.cross_proj_in_p2_any_bucket {
+                broken.push(verify.FailureId.invariant(
+                    "project_isolation",
+                    verify.FailureKind.Custom("foreign_conflict_in_project_scope"),
+                ))
+            }
+        }
+        if s.p1_query_leaks_other || s.p2_query_leaks_other {
+            broken.push(verify.FailureId.invariant(
+                "project_isolation",
+                verify.FailureKind.Custom("project_query_leaked_foreign_event"),
+            ))
         }
     }
 }
@@ -525,10 +573,13 @@ impl verify.Sut<IsolationState, IsolationAct> for IsolationSut {
         let res_cross_fork = bdev.linkage.resolve_event(st, ISO_EVT_CROSS_FORK)
         let res_cross_proj = bdev.linkage.resolve_event(st, ISO_EVT_CROSS_PROJ)
 
-        let view_all = bdev.linkage.query_run(st, ISO_RUN_ID, .All)
-        let view_f1 = bdev.linkage.query_run(st, ISO_RUN_ID, .OnlyFork(FORK_1))
-        let view_f2 = bdev.linkage.query_run(st, ISO_RUN_ID, .OnlyFork(FORK_2))
-        let view_forkless = bdev.linkage.query_run(st, ISO_RUN_ID, .ForklessOnly)
+        let view_all = bdev.linkage.query_run_scoped(st, ISO_RUN_ID, .All, .All)
+        let view_f1 = bdev.linkage.query_run_scoped(st, ISO_RUN_ID, .OnlyFork(FORK_1), .All)
+        let view_f2 = bdev.linkage.query_run_scoped(st, ISO_RUN_ID, .OnlyFork(FORK_2), .All)
+        let view_forkless = bdev.linkage.query_run_scoped(st, ISO_RUN_ID, .ForklessOnly, .All)
+        let view_p1 = bdev.linkage.query_run_scoped(st, ISO_RUN_ID, .All, .OnlyProject(PROJ_1))
+        let view_p2 = bdev.linkage.query_run_scoped(st, ISO_RUN_ID, .All, .OnlyProject(PROJ_2))
+        let unresolved = bdev.linkage.query_unresolved_conflicts(st)
 
         let wal_writer_known = match res_wal {
             .Some(r) => r.writer_known,
@@ -547,39 +598,45 @@ impl verify.Sut<IsolationState, IsolationAct> for IsolationSut {
             .None => false,
         }
 
-        let f1_query_leaks_other = resolved_list_contains(view_f1.attributed_events, ISO_EVT_REQ_F2)
-            || resolved_list_contains(view_f1.attributed_events, ISO_EVT_WAL)
-            || resolved_list_contains(view_f1.attributed_events, ISO_EVT_FORKLESS_CHILD)
-            || resolved_list_contains(view_f1.attributed_events, ISO_EVT_CROSS_FORK)
-            || trees_contain_event(view_f1.causal_trees, ISO_EVT_REQ_F2)
-            || trees_contain_event(view_f1.causal_trees, ISO_EVT_WAL)
-            || trees_contain_event(view_f1.causal_trees, ISO_EVT_FORKLESS_CHILD)
-            || trees_contain_event(view_f1.causal_trees, ISO_EVT_CROSS_FORK)
+        // Check ALL returned buckets (attributed_events, causal_trees, observed_during_run,
+        // conflicting_events, jobs, actions, replays, transactions, snapshot_diffs,
+        // invariant_checks, duplicate_conflicts, producer_gaps).
+        let cross_fork_in_f1_any_bucket = run_view_contains_event_anywhere(view_f1, ISO_EVT_CROSS_FORK)
+        let cross_fork_in_f2_any_bucket = run_view_contains_event_anywhere(view_f2, ISO_EVT_CROSS_FORK)
+        let cross_proj_in_p1_any_bucket = run_view_contains_event_anywhere(view_p1, ISO_EVT_CROSS_PROJ)
+        let cross_proj_in_p2_any_bucket = run_view_contains_event_anywhere(view_p2, ISO_EVT_CROSS_PROJ)
+
+        let f1_query_leaks_other = run_view_contains_event_anywhere(view_f1, ISO_EVT_REQ_F2)
+            || run_view_contains_event_anywhere(view_f1, ISO_EVT_WAL)
+            || run_view_contains_event_anywhere(view_f1, ISO_EVT_FORKLESS_CHILD)
+            || cross_fork_in_f1_any_bucket
             || (has_req_f1 && (resolved_list_contains(view_f1.attributed_events, ISO_EVT_CROSS_PROJ)
                 || trees_contain_event(view_f1.causal_trees, ISO_EVT_CROSS_PROJ)))
-            || resolved_list_contains(view_f1.observed_during_run, ISO_EVT_WAL)
+            || transactions_contain_tx(view_f1.transactions, "tx_bg")
 
-        let f2_query_leaks_other = resolved_list_contains(view_f2.attributed_events, ISO_EVT_REQ_F1)
-            || resolved_list_contains(view_f2.attributed_events, ISO_EVT_DB_F1)
-            || resolved_list_contains(view_f2.attributed_events, ISO_EVT_WAL)
-            || resolved_list_contains(view_f2.attributed_events, ISO_EVT_FORKLESS_CHILD)
-            || resolved_list_contains(view_f2.attributed_events, ISO_EVT_CROSS_PROJ)
-            || trees_contain_event(view_f2.causal_trees, ISO_EVT_REQ_F1)
-            || trees_contain_event(view_f2.causal_trees, ISO_EVT_DB_F1)
-            || trees_contain_event(view_f2.causal_trees, ISO_EVT_WAL)
-            || trees_contain_event(view_f2.causal_trees, ISO_EVT_FORKLESS_CHILD)
-            || resolved_list_contains(view_f2.observed_during_run, ISO_EVT_WAL)
+        let f2_query_leaks_other = run_view_contains_event_anywhere(view_f2, ISO_EVT_REQ_F1)
+            || run_view_contains_event_anywhere(view_f2, ISO_EVT_DB_F1)
+            || run_view_contains_event_anywhere(view_f2, ISO_EVT_WAL)
+            || run_view_contains_event_anywhere(view_f2, ISO_EVT_FORKLESS_CHILD)
+            || run_view_contains_event_anywhere(view_f2, ISO_EVT_CROSS_PROJ)
+            || (has_req_f1 && cross_fork_in_f2_any_bucket)
+            || transactions_contain_tx(view_f2.transactions, "tx_bg")
 
-        let forkless_query_leaks_forked = resolved_list_contains(view_forkless.attributed_events, ISO_EVT_REQ_F1)
-            || resolved_list_contains(view_forkless.attributed_events, ISO_EVT_DB_F1)
-            || resolved_list_contains(view_forkless.attributed_events, ISO_EVT_REQ_F2)
-            || resolved_list_contains(view_forkless.attributed_events, ISO_EVT_CROSS_FORK)
-            || resolved_list_contains(view_forkless.attributed_events, ISO_EVT_CROSS_PROJ)
-            || trees_contain_event(view_forkless.causal_trees, ISO_EVT_REQ_F1)
-            || trees_contain_event(view_forkless.causal_trees, ISO_EVT_DB_F1)
-            || trees_contain_event(view_forkless.causal_trees, ISO_EVT_REQ_F2)
-            || resolved_list_contains(view_forkless.conflicting_events, ISO_EVT_CROSS_FORK)
-            || resolved_list_contains(view_forkless.conflicting_events, ISO_EVT_CROSS_PROJ)
+        let forkless_query_leaks_forked = run_view_contains_event_anywhere(view_forkless, ISO_EVT_REQ_F1)
+            || run_view_contains_event_anywhere(view_forkless, ISO_EVT_DB_F1)
+            || run_view_contains_event_anywhere(view_forkless, ISO_EVT_REQ_F2)
+            || run_view_contains_event_anywhere(view_forkless, ISO_EVT_CROSS_FORK)
+            || run_view_contains_event_anywhere(view_forkless, ISO_EVT_CROSS_PROJ)
+
+        let p1_query_leaks_other = cross_proj_in_p1_any_bucket
+
+        let p2_query_leaks_other = run_view_contains_event_anywhere(view_p2, ISO_EVT_REQ_F1)
+            || run_view_contains_event_anywhere(view_p2, ISO_EVT_DB_F1)
+            || run_view_contains_event_anywhere(view_p2, ISO_EVT_REQ_F2)
+            || run_view_contains_event_anywhere(view_p2, ISO_EVT_WAL)
+            || run_view_contains_event_anywhere(view_p2, ISO_EVT_FORKLESS_CHILD)
+            || run_view_contains_event_anywhere(view_p2, ISO_EVT_CROSS_FORK)
+            || (has_req_f1 && cross_proj_in_p2_any_bucket)
 
         let observed_wal_in_trees = trees_contain_event(view_all.causal_trees, ISO_EVT_WAL)
         let drifted_wal_in_trees = if sut.inject_drift && has_wal && has_req_f1 {
@@ -610,22 +667,353 @@ impl verify.Sut<IsolationState, IsolationAct> for IsolationSut {
             forkless_attr: opt_attr_of(res_forkless),
             forkless_link: opt_link_of(res_forkless),
             forkless_has_effective_fork,
-            forkless_in_f1_query: resolved_list_contains(view_f1.attributed_events, ISO_EVT_FORKLESS_CHILD)
-                || trees_contain_event(view_f1.causal_trees, ISO_EVT_FORKLESS_CHILD),
+            forkless_in_f1_any_bucket: run_view_contains_event_anywhere(view_f1, ISO_EVT_FORKLESS_CHILD),
             forkless_in_forkless_query: resolved_list_contains(view_forkless.attributed_events, ISO_EVT_FORKLESS_CHILD),
             cross_fork_attr: opt_attr_of(res_cross_fork),
             cross_fork_link: opt_link_of(res_cross_fork),
             cross_fork_parent_linked,
             cross_fork_in_all_trees: trees_contain_event(view_all.causal_trees, ISO_EVT_CROSS_FORK),
             cross_fork_in_all_conflicting: resolved_list_contains(view_all.conflicting_events, ISO_EVT_CROSS_FORK),
+            cross_fork_in_unresolved: resolved_list_contains(unresolved, ISO_EVT_CROSS_FORK),
+            cross_fork_in_f1_any_bucket,
+            cross_fork_in_f2_any_bucket,
             cross_proj_attr: opt_attr_of(res_cross_proj),
             cross_proj_link: opt_link_of(res_cross_proj),
             cross_proj_parent_linked,
             cross_proj_in_all_trees: trees_contain_event(view_all.causal_trees, ISO_EVT_CROSS_PROJ),
             cross_proj_in_all_conflicting: resolved_list_contains(view_all.conflicting_events, ISO_EVT_CROSS_PROJ),
+            cross_proj_in_unresolved: resolved_list_contains(unresolved, ISO_EVT_CROSS_PROJ),
+            cross_proj_in_p1_any_bucket,
+            cross_proj_in_p2_any_bucket,
             f1_query_leaks_other,
             f2_query_leaks_other,
             forkless_query_leaks_forked,
+            p1_query_leaks_other,
+            p2_query_leaks_other,
+        }
+    }
+}
+
+// --- Companion all-buckets scope isolation model (`ScopeBucketsModel`, 2^6 = 64 states, 192 edges) ---
+// Explicitly populates jobs, transactions, snapshot_diffs, invariant_checks, producer_gaps, and
+// duplicate_conflicts across fork-1/fork-2 and proj_1/proj_2 on a shared producer stream (`prod_sb`)
+// to prove ZERO foreign leakage across every RunView bucket under OnlyFork and OnlyProject.
+
+pub const SB_RUN_ID: str = "run_sb"
+pub const SB_PROD_SHARED: str = "prod_sb_shared"
+pub const SB_PROD_P2: str = "prod_sb_p2"
+pub const SB_EVT_F1_ANCHOR: str = "evt_sb_f1_anchor"
+pub const SB_EVT_F2_JOB: str = "evt_sb_f2_job"
+pub const SB_EVT_F2_SNAP: str = "evt_sb_f2_snap"
+pub const SB_EVT_P2_CHECK: str = "evt_sb_p2_check"
+pub const SB_EVT_F2_DUP_ORIG: str = "evt_sb_f2_dup_orig"
+pub const SB_EVT_F2_DUP_ROGUE: str = "evt_sb_f2_dup_rogue"
+pub const SB_JOB_F2: str = "job_sb_f2"
+pub const SB_TX_F1: str = "tx_sb_f1"
+pub const SB_TX_F2: str = "tx_sb_f2"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ScopeBucketsAct {
+    IngestF1Anchor,
+    IngestF2Job,
+    IngestF2SnapTx,
+    IngestP2Check,
+    IngestF2DupOrig,
+    IngestF2DupConflict,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ScopeBucketsState {
+    pub has_f1_anchor: bool,
+    pub has_f2_job: bool,
+    pub has_f2_snap: bool,
+    pub has_p2_check: bool,
+    pub has_f2_dup_orig: bool,
+    pub has_f2_dup_conflict: bool,
+
+    // Positive non-vacuous visibility in owning scopes:
+    pub f1_sees_own_tx: bool,
+    pub f2_sees_own_job: bool,
+    pub f2_sees_own_snap_and_tx: bool,
+    pub f2_sees_own_dup_conflict: bool,
+    pub p2_sees_own_check: bool,
+    pub all_sees_shared_gap: bool,
+
+    // Strict zero-leakage checks across ALL buckets in foreign scopes:
+    pub f1_leaks_any_foreign_bucket: bool,
+    pub p1_leaks_any_foreign_bucket: bool,
+    pub f2_leaks_any_foreign_bucket: bool,
+}
+
+@derive(Copy)
+pub struct ScopeBucketsModel {}
+
+pub fn scope_buckets_action_to_linkage(a: ScopeBucketsAct) -> bdev.linkage.Action {
+    match a {
+        .IngestF1Anchor => .IngestEvent(new_db_query_event(
+            SB_EVT_F1_ANCHOR,
+            SB_PROD_SHARED,
+            1,
+            1000,
+            bdev.contract.TraceContext { trace_id: .Some(TRACE_1), span_id: .Some("ab00000000000001") },
+            bdev.contract.CorrelationIds {
+                project_id: .Some(PROJ_1),
+                fork_id: .Some(FORK_1),
+                run_id: .Some(SB_RUN_ID),
+                connection_id: .Some("conn_sb_f1"),
+                tx_id: .Some(SB_TX_F1),
+            },
+            "orders",
+        )),
+        .IngestF2Job => .IngestEvent(new_job_event(
+            SB_EVT_F2_JOB,
+            SB_PROD_SHARED,
+            5,
+            1010,
+            bdev.contract.TraceContext { trace_id: .Some(TRACE_2), span_id: .Some("ab00000000000002") },
+            bdev.contract.CorrelationIds {
+                project_id: .Some(PROJ_1),
+                fork_id: .Some(FORK_2),
+                run_id: .Some(SB_RUN_ID),
+                job_id: .Some(SB_JOB_F2),
+                attempt_id: .Some("att_sb_1"),
+            },
+            [],
+            1,
+            .Succeeded,
+        )),
+        .IngestF2SnapTx => .IngestEvent(new_snapshot_diff_event(
+            SB_EVT_F2_SNAP,
+            SB_PROD_SHARED,
+            6,
+            1020,
+            bdev.contract.CorrelationIds {
+                project_id: .Some(PROJ_1),
+                fork_id: .Some(FORK_2),
+                run_id: .Some(SB_RUN_ID),
+                connection_id: .Some("conn_sb_f2"),
+                tx_id: .Some(SB_TX_F2),
+            },
+            "orders",
+        )),
+        .IngestP2Check => .IngestEvent(new_check_invariant_event(
+            SB_EVT_P2_CHECK,
+            SB_PROD_P2,
+            1,
+            1030,
+            bdev.contract.CorrelationIds {
+                project_id: .Some(PROJ_2),
+                fork_id: .Some(FORK_1),
+                run_id: .Some(SB_RUN_ID),
+            },
+            "p2_row_check",
+            .RowUnchanged,
+            "orders:row_99",
+            .Passed,
+            CheckObservation { before_observed: true, after_observed: true },
+            .Some("sha256:same"),
+            .Some("sha256:same"),
+        )),
+        .IngestF2DupOrig => .IngestEvent(new_http_event(
+            SB_EVT_F2_DUP_ORIG,
+            SB_PROD_SHARED,
+            7,
+            .InstrumentedSpan,
+            1040,
+            bdev.contract.TraceContext { trace_id: .Some(TRACE_3), span_id: .Some("ab00000000000003") },
+            bdev.contract.CorrelationIds {
+                project_id: .Some(PROJ_1),
+                fork_id: .Some(FORK_2),
+                run_id: .Some(SB_RUN_ID),
+            },
+            .Get,
+            "/sb/f2",
+            .None,
+        )),
+        .IngestF2DupConflict => .IngestEvent(new_http_event(
+            SB_EVT_F2_DUP_ROGUE,
+            SB_PROD_SHARED,
+            7,
+            .InstrumentedSpan,
+            1040,
+            bdev.contract.TraceContext { trace_id: .Some(TRACE_3), span_id: .Some("ab00000000000003") },
+            bdev.contract.CorrelationIds {
+                project_id: .Some(PROJ_1),
+                fork_id: .Some(FORK_2),
+                run_id: .Some(SB_RUN_ID),
+            },
+            .Get,
+            "/sb/f2",
+            .None,
+        )),
+    }
+}
+
+priv fn compute_scope_buckets_state(
+    has_f1_anchor: bool,
+    has_f2_job: bool,
+    has_f2_snap: bool,
+    has_p2_check: bool,
+    has_f2_dup_orig: bool,
+    has_f2_dup_conflict: bool,
+) -> ScopeBucketsState {
+    let any_f2_hi = has_f2_job || has_f2_snap || has_f2_dup_orig || has_f2_dup_conflict
+    let f2_has_dup_conflict = has_f2_dup_orig && has_f2_dup_conflict
+    // Shared producer has a gap in `.All` whenever seq 1 (`F1Anchor`) and any seq >= 5 (`F2*`) exist,
+    // OR when seq 5 (`F2Job`) and seq 7 (`F2Dup*`) exist without seq 6 (`F2Snap`).
+    let all_sees_shared_gap = (has_f1_anchor && any_f2_hi)
+        || (has_f2_job && !has_f2_snap && (has_f2_dup_orig || has_f2_dup_conflict))
+
+    ScopeBucketsState {
+        has_f1_anchor,
+        has_f2_job,
+        has_f2_snap,
+        has_p2_check,
+        has_f2_dup_orig,
+        has_f2_dup_conflict,
+        f1_sees_own_tx: has_f1_anchor,
+        f2_sees_own_job: has_f2_job,
+        f2_sees_own_snap_and_tx: has_f2_snap,
+        f2_sees_own_dup_conflict: f2_has_dup_conflict,
+        p2_sees_own_check: has_p2_check,
+        all_sees_shared_gap,
+        f1_leaks_any_foreign_bucket: false,
+        p1_leaks_any_foreign_bucket: false,
+        f2_leaks_any_foreign_bucket: false,
+    }
+}
+
+impl verify.Named<ScopeBucketsAct> for ScopeBucketsModel {
+    fn action_name(_m: Self, a: ScopeBucketsAct) -> str {
+        match a {
+            .IngestF1Anchor => "sb_ingest_f1_anchor",
+            .IngestF2Job => "sb_ingest_f2_job",
+            .IngestF2SnapTx => "sb_ingest_f2_snap_tx",
+            .IngestP2Check => "sb_ingest_p2_check",
+            .IngestF2DupOrig => "sb_ingest_f2_dup_orig",
+            .IngestF2DupConflict => "sb_ingest_f2_dup_conflict",
+        }
+    }
+}
+
+impl verify.Model<ScopeBucketsState, ScopeBucketsAct> for ScopeBucketsModel {
+    fn init(_m: Self, mut out: Vec<ScopeBucketsState>) {
+        out.push(compute_scope_buckets_state(false, false, false, false, false, false))
+    }
+
+    fn actions(_m: Self, s: ScopeBucketsState, mut out: Vec<ScopeBucketsAct>) {
+        if !s.has_f1_anchor { out.push(.IngestF1Anchor) }
+        if !s.has_f2_job { out.push(.IngestF2Job) }
+        if !s.has_f2_snap { out.push(.IngestF2SnapTx) }
+        if !s.has_p2_check { out.push(.IngestP2Check) }
+        if !s.has_f2_dup_orig { out.push(.IngestF2DupOrig) }
+        if !s.has_f2_dup_conflict { out.push(.IngestF2DupConflict) }
+    }
+
+    fn step(_m: Self, s: ScopeBucketsState, a: ScopeBucketsAct) -> Option<ScopeBucketsState> {
+        let a1 = s.has_f1_anchor
+        let a2 = s.has_f2_job
+        let a3 = s.has_f2_snap
+        let a4 = s.has_p2_check
+        let a5 = s.has_f2_dup_orig
+        let a6 = s.has_f2_dup_conflict
+        match a {
+            .IngestF1Anchor => { if a1 { return .None }; a1 = true },
+            .IngestF2Job => { if a2 { return .None }; a2 = true },
+            .IngestF2SnapTx => { if a3 { return .None }; a3 = true },
+            .IngestP2Check => { if a4 { return .None }; a4 = true },
+            .IngestF2DupOrig => { if a5 { return .None }; a5 = true },
+            .IngestF2DupConflict => { if a6 { return .None }; a6 = true },
+        }
+        .Some(compute_scope_buckets_state(a1, a2, a3, a4, a5, a6))
+    }
+
+    fn check(_m: Self, s: ScopeBucketsState, mut broken: Vec<verify.FailureId>) {
+        if s.f1_leaks_any_foreign_bucket || s.p1_leaks_any_foreign_bucket || s.f2_leaks_any_foreign_bucket {
+            broken.push(verify.FailureId.invariant(
+                "scope_buckets",
+                verify.FailureKind.Custom("foreign_bucket_leaked_across_scope"),
+            ))
+        }
+    }
+}
+
+pub struct ScopeBucketsSut {
+    pub state: bdev.linkage.State,
+    pub attempted_dup_orig: bool,
+    pub attempted_dup_conflict: bool,
+}
+
+pub fn ScopeBucketsSut.new() -> ScopeBucketsSut {
+    ScopeBucketsSut {
+        state: bdev.linkage.State.new(),
+        attempted_dup_orig: false,
+        attempted_dup_conflict: false,
+    }
+}
+
+impl verify.Sut<ScopeBucketsState, ScopeBucketsAct> for ScopeBucketsSut {
+    fn reset(mut sut: Self) {
+        sut.state = bdev.linkage.State.new()
+        sut.attempted_dup_orig = false
+        sut.attempted_dup_conflict = false
+    }
+
+    fn apply(mut sut: Self, a: ScopeBucketsAct) fails { verify.Refused } {
+        match a {
+            .IngestF2DupOrig => sut.attempted_dup_orig = true,
+            .IngestF2DupConflict => sut.attempted_dup_conflict = true,
+            _ => (),
+        }
+        let _res = bdev.linkage.apply_action(mut sut.state, scope_buckets_action_to_linkage(a))
+    }
+
+    fn observe(sut: Self) -> ScopeBucketsState {
+        let st = sut.state
+        let view_all = bdev.linkage.query_run_scoped(st, SB_RUN_ID, .All, .All)
+        let view_f1_p1 = bdev.linkage.query_run_scoped(st, SB_RUN_ID, .OnlyFork(FORK_1), .OnlyProject(PROJ_1))
+        let view_f2_p1 = bdev.linkage.query_run_scoped(st, SB_RUN_ID, .OnlyFork(FORK_2), .OnlyProject(PROJ_1))
+        let view_p1 = bdev.linkage.query_run_scoped(st, SB_RUN_ID, .All, .OnlyProject(PROJ_1))
+        let view_p2 = bdev.linkage.query_run_scoped(st, SB_RUN_ID, .All, .OnlyProject(PROJ_2))
+
+        let f1_leaks_any_foreign_bucket = run_view_contains_event_anywhere(view_f1_p1, SB_EVT_F2_JOB)
+            || run_view_contains_event_anywhere(view_f1_p1, SB_EVT_F2_SNAP)
+            || run_view_contains_event_anywhere(view_f1_p1, SB_EVT_P2_CHECK)
+            || run_view_contains_event_anywhere(view_f1_p1, SB_EVT_F2_DUP_ORIG)
+            || run_view_contains_event_anywhere(view_f1_p1, SB_EVT_F2_DUP_ROGUE)
+            || jobs_contain_job(view_f1_p1.jobs, SB_JOB_F2)
+            || transactions_contain_tx(view_f1_p1.transactions, SB_TX_F2)
+            || view_f1_p1.snapshot_diffs.len() > 0
+            || view_f1_p1.invariant_checks.len() > 0
+            || producer_gaps_contain_producer(view_f1_p1.producer_gaps, SB_PROD_SHARED)
+            || view_f1_p1.duplicate_conflicts.len() > 0
+
+        let p1_leaks_any_foreign_bucket = run_view_contains_event_anywhere(view_p1, SB_EVT_P2_CHECK)
+            || view_p1.invariant_checks.len() > 0
+            || producer_gaps_contain_producer(view_p1.producer_gaps, SB_PROD_P2)
+
+        let f2_leaks_any_foreign_bucket = run_view_contains_event_anywhere(view_f2_p1, SB_EVT_F1_ANCHOR)
+            || run_view_contains_event_anywhere(view_f2_p1, SB_EVT_P2_CHECK)
+            || transactions_contain_tx(view_f2_p1.transactions, SB_TX_F1)
+            || view_f2_p1.invariant_checks.len() > 0
+
+        ScopeBucketsState {
+            has_f1_anchor: bdev.linkage.contains_event(st, SB_EVT_F1_ANCHOR),
+            has_f2_job: bdev.linkage.contains_event(st, SB_EVT_F2_JOB),
+            has_f2_snap: bdev.linkage.contains_event(st, SB_EVT_F2_SNAP),
+            has_p2_check: bdev.linkage.contains_event(st, SB_EVT_P2_CHECK),
+            has_f2_dup_orig: sut.attempted_dup_orig,
+            has_f2_dup_conflict: sut.attempted_dup_conflict,
+            f1_sees_own_tx: transactions_contain_tx(view_f1_p1.transactions, SB_TX_F1),
+            f2_sees_own_job: jobs_contain_job(view_f2_p1.jobs, SB_JOB_F2),
+            f2_sees_own_snap_and_tx: snapshot_diffs_contain_event(view_f2_p1.snapshot_diffs, SB_EVT_F2_SNAP)
+                && transactions_contain_tx(view_f2_p1.transactions, SB_TX_F2),
+            f2_sees_own_dup_conflict: view_f2_p1.duplicate_conflicts.len() > 0,
+            p2_sees_own_check: invariant_checks_contain_event(view_p2.invariant_checks, SB_EVT_P2_CHECK),
+            all_sees_shared_gap: producer_gaps_contain_producer(view_all.producer_gaps, SB_PROD_SHARED),
+            f1_leaks_any_foreign_bucket,
+            p1_leaks_any_foreign_bucket,
+            f2_leaks_any_foreign_bucket,
         }
     }
 }

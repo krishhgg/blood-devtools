@@ -16,7 +16,8 @@ usage() {
 usage: scripts/ci/check-workspace.sh [all|lock|check|test|lint] [--db DIR]
 
 Runs the Blood DevTools workspace verification gate:
-  lock   If package.lock exists, fetches dependencies and verifies no lockfile drift.
+  lock   Verifies package.lock with zero drift (fails if package.lock is missing while any
+         workspace package.blood declares non-empty deps or test_deps).
   check  Runs `blood check --json`, verifies `bdev.contract` and every `pkg/*/package.blood`
          manifest are discovered by the workspace, and asserts zero diagnostics.
   test   Runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json` and asserts uncached execution
@@ -123,6 +124,105 @@ parse_manifest_string_field() {
   ' "$manifest"
 }
 
+# Detect whether a package manifest declares a non-empty root-level `deps: [...]`
+# or `test_deps: [...]` list at brace depth 1, ignoring `//` comments and string literals.
+manifest_has_nonempty_deps() {
+  local manifest="$1"
+  awk '
+    BEGIN { depth=0; state=0; bdepth=0; nonempty=0; bad=0; buf="" }
+    function flush_ident(id) {
+      if (bdepth > 0) {
+        nonempty = 1
+        return
+      }
+      if (depth == 1) {
+        if (id == "deps" || id == "test_deps") state = 1
+        else state = 0
+      }
+    }
+    {
+      line = $0
+      n = length(line)
+      i = 1
+      while (i <= n) {
+        c = substr(line, i, 1)
+        nxt = (i < n) ? substr(line, i + 1, 1) : ""
+        if (c == "/" && nxt == "/") {
+          if (buf != "") { flush_ident(buf); buf = "" }
+          break
+        }
+        if (c == "\"") {
+          if (buf != "") { flush_ident(buf); buf = "" }
+          if (bdepth > 0) nonempty = 1
+          i++
+          closed = 0
+          while (i <= n) {
+            sc = substr(line, i, 1)
+            if (sc == "\\" && i < n) { i += 2; continue }
+            if (sc == "\"") { closed = 1; i++; break }
+            i++
+          }
+          if (!closed) { bad = 1; exit }
+          if (depth == 1 && bdepth == 0) state = 0
+          continue
+        }
+        if (c ~ /[A-Za-z0-9_]/) {
+          buf = buf c
+          i++
+          continue
+        }
+        if (buf != "") { flush_ident(buf); buf = "" }
+        if (bdepth > 0) {
+          if (c == "[") {
+            nonempty = 1
+            bdepth++
+          } else if (c == "]") {
+            bdepth--
+            if (bdepth == 0) state = 0
+          } else if (c == "{") {
+            nonempty = 1
+            depth++
+          } else if (c == "}") {
+            nonempty = 1
+            depth--
+            if (depth < 0) { bad = 1; exit }
+          } else if (c !~ /[ \t\r\n]/) {
+            nonempty = 1
+          }
+        } else {
+          if (c == "{") {
+            depth++
+            state = 0
+          } else if (c == "}") {
+            depth--
+            if (depth < 0) { bad = 1; exit }
+            state = 0
+          } else if (c == ":") {
+            if (depth == 1 && state == 1) state = 2
+            else if (depth == 1) state = 0
+          } else if (c == "[") {
+            if (depth == 1 && state == 2) {
+              bdepth = 1
+              state = 3
+            } else if (depth == 1) {
+              state = 0
+            }
+          } else if (c !~ /[ \t\r\n]/) {
+            if (depth == 1) state = 0
+          }
+        }
+        i++
+      }
+      if (buf != "") { flush_ident(buf); buf = "" }
+    }
+    END {
+      if (bad || depth != 0 || bdepth != 0) { print "BAD"; exit }
+      if (nonempty) print "YES"
+      else print "NO"
+    }
+  ' "$manifest"
+}
+
 check_toolchain() {
   [ -f workspace.blood ] || die "workspace.blood not found in $(pwd)"
   local parsed expected actual
@@ -146,7 +246,29 @@ check_toolchain() {
 
 run_lock() {
   if [ ! -f package.lock ]; then
-    printf 'lock: skipped (no package.lock present)\n'
+    local manifests=()
+    local manifest has_deps
+    shopt -s nullglob
+    manifests=(pkg/*/package.blood)
+    shopt -u nullglob
+
+    for manifest in "${manifests[@]+${manifests[@]}}"; do
+      has_deps="$(manifest_has_nonempty_deps "$manifest")"
+      case "$has_deps" in
+        YES)
+          die "package.lock is missing, but $manifest declares non-empty deps (run 'blood pkg lock' and commit package.lock)"
+          ;;
+        NO) ;;
+        BAD)
+          die "malformed dependency declaration in $manifest"
+          ;;
+        *)
+          die "unexpected parser output while checking deps in $manifest: $has_deps"
+          ;;
+      esac
+    done
+
+    printf 'lock: skipped (no package.lock present and no workspace package declares deps)\n'
     return 0
   fi
 
