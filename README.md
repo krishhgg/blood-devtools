@@ -2,17 +2,21 @@
 
 Standalone backend inspector written in [Blood](https://github.com/anomalyco/blood).
 
-Blood DevTools captures what a backend did during a request and shows what changed after a fix. It inspects HTTP traffic and replay, PostgreSQL and SQLite row changes, Redis operations, background jobs, AI model usage and cost, exceptions, and profiling timelines, and compares runs side by side.
+> **Status:** Early workspace baseline. Currently only the `bdev.contract` schema-version stub is implemented and checked in on `main`. The run/trace linkage contract, storage engine, collectors, inspectors, replay engine, CLI, local web UI, MCP server, and benchmarks are being delivered in incremental pull requests.
 
-## Interfaces
+## Planned scope
 
-All interfaces share one Blood core with identical filtering, redaction, retention, and replay safety checks:
+Blood DevTools is designed to capture what a backend did during a request and show what changed after a fix:
 
-- **CLI** with human-readable and `--json` output
-- **Local web UI** served directly by the Blood binary
-- **MCP server** for coding agents
+- HTTP inspection and safe request replay
+- PostgreSQL and SQLite transactional row-change diffs
+- Redis command, cache, and pipeline inspection
+- Cross-process background job lineage and retries
+- AI model call latency, token usage, and cost accounting
+- Exception grouping, correlated logs, and non-overlapping span profiling
+- Side-by-side run comparison and compact failure reports for coding agents
 
-Blood DevTools works on its own against any instrumented app, and exposes a run and trace linkage contract so sibling tools (process runners and state checkpoints) can attach evidence by explicit IDs rather than timestamps or port numbers.
+All planned interfaces (CLI with `--json` output, local web UI, and MCP server) will share one Blood core enforcing identical filtering, redaction, retention, and replay safety boundaries. Blood DevTools runs standalone against instrumented apps and exposes a run/trace linkage contract so sibling tools can attach evidence by explicit IDs rather than timestamps or port numbers.
 
 ## Prerequisites
 

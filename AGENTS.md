@@ -11,7 +11,8 @@ This repository is a Blood `0.0.23` workspace.
 
 - Keep `main` clean; land all feature, CI, and verification changes in small, independently reviewed pull requests.
 - Never commit secrets, credentials, `.env` files, private paths, or local database dumps.
-- Exclude cookies, auth headers, request/response bodies, raw SQL parameters, and Redis values by default unless synthetic test data opt-in is explicitly configured.
+- Exclude credentials (cookies, `Authorization`/`Proxy-Authorization` headers, API keys, tokens, passwords), request/response bodies, raw SQL parameters, Redis values, AI prompts and outputs, and other private values by default.
+- Synthetic test data opt-in may enable approved synthetic payloads on explicitly marked local test targets, but it never authorizes capturing real credentials; credentials must remain excluded and be replaced with synthetic test sessions for replay.
 - Never infer trace, request, or fork attribution from timestamps or port numbers; mark unattributed concurrent activity explicitly as observed during the run.
 
 ## Verification skills
