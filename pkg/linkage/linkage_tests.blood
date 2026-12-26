@@ -3160,3 +3160,333 @@ test "16. P2 cross-source attribution conflicts never pick a silent winner and D
     assert r_tx_member.effective_run_id.is_none()
     assert !r_tx_member.writer_known
 }
+
+test "17. P1 mixed batch retry preserves DuplicateConflict verbatim without double-counting drops or conflicts" {
+    let state = State.new()
+    let tid = "11223344556677889900aabbccddeeff"
+
+    let orig_seq1 = make_http_event(
+        "evt_mb_orig_1",
+        "p1",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(tid.clone()), span_id: .Some("1000000000000001") },
+        bdev.contract.CorrelationIds { run_id: .Some("run_mb") },
+        .Get,
+        "/orig",
+        .None,
+    )
+    assert ingest_event(mut state, orig_seq1) is .Accepted { ingest_seq: 1 }
+
+    // Mixed batch: member 0 conflicts with stored (p1, seq=1); member 1 is fresh (p1, seq=2).
+    let conflict_seq1 = make_http_event(
+        "evt_mb_conflict_1",
+        "p1",
+        1,
+        110,
+        bdev.contract.TraceContext { trace_id: .Some(tid.clone()), span_id: .Some("1000000000000099") },
+        bdev.contract.CorrelationIds { run_id: .Some("run_mb") },
+        .Delete,
+        "/tampered",
+        .None,
+    )
+    let fresh_seq2 = make_http_event(
+        "evt_mb_fresh_2",
+        "p1",
+        2,
+        120,
+        bdev.contract.TraceContext { trace_id: .Some(tid), span_id: .Some("1000000000000002") },
+        bdev.contract.CorrelationIds { run_id: .Some("run_mb") },
+        .Post,
+        "/fresh",
+        .None,
+    )
+    let mixed_batch = bdev.contract.IngestBatch {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        batch_id: "batch_mixed_1",
+        producer_id: "p1",
+        sent_unix_ns: 200,
+        dropped_before_batch: .Some(2),
+        events: [conflict_seq1, fresh_seq2],
+    }
+
+    let first = ingest_batch_detailed(mut state, mixed_batch)
+    assert first.status == .Accepted
+    assert first.event_outcomes.len() == 2
+    assert first.event_outcomes[0] is .DuplicateConflict {
+        existing_event_id: "evt_mb_orig_1",
+        incoming_event_id: "evt_mb_conflict_1",
+        ..
+    }
+    assert first.event_outcomes[1] == .Accepted { ingest_seq: 2 }
+
+    let sum_first = expect_some(producer_stream_summary(state, "p1"))?
+    assert sum_first.reported_dropped == 2
+    assert conflict_duplicate_count(state) == 1
+    assert duplicate_conflicts(state).len() == 1
+    assert event_count(state) == 2
+    assert !contains_event(state, "evt_mb_conflict_1")
+    assert contains_event(state, "evt_mb_fresh_2")
+
+    // Exact retry (and retry with later sent_unix_ns) must preserve DuplicateConflict verbatim on member 0
+    // and return DuplicateIdempotent on member 1 without double-counting drops or conflicts.
+    let retry_same = ingest_batch_detailed(mut state, mixed_batch)
+    assert retry_same.status == .DuplicateIdempotent
+    assert retry_same.event_outcomes.len() == 2
+    assert retry_same.event_outcomes[0] == first.event_outcomes[0]
+    assert !(retry_same.event_outcomes[0] is .DuplicateIdempotent { .. })
+    assert retry_same.event_outcomes[1] == .DuplicateIdempotent { existing_ingest_seq: 2 }
+
+    let retry_later = ingest_batch_detailed(
+        mut state,
+        bdev.contract.IngestBatch { sent_unix_ns: 999, ..mixed_batch },
+    )
+    assert retry_later.status == .DuplicateIdempotent
+    assert retry_later.event_outcomes.len() == 2
+    assert retry_later.event_outcomes[0] == first.event_outcomes[0]
+    assert retry_later.event_outcomes[1] == .DuplicateIdempotent { existing_ingest_seq: 2 }
+
+    let sum_after = expect_some(producer_stream_summary(state, "p1"))?
+    assert sum_after.reported_dropped == 2
+    assert conflict_duplicate_count(state) == 1
+    assert duplicate_conflicts(state).len() == 1
+    assert event_count(state) == 2
+    let stored_orig = expect_some(resolve_stored_event(state, "evt_mb_orig_1"))?
+    assert stored_orig.event == orig_seq1
+}
+
+test "18. P1 run-only replay preserves reference granularity without fabricating cross-paired IDs while enforcing full isolation" {
+    let trace_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let trace_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let trace_replay_ok = "cccccccccccccccccccccccccccccccc"
+    let trace_replay_bad_req = "dddddddddddddddddddddddddddddddd"
+    let trace_replay_trace_a = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    let trace_single = "12121212121212121212121212121212"
+    let trace_single_replay = "34343434343434343434343434343434"
+
+    // Two unrelated requests in orig_run with deliberately inverted sort order:
+    // ev_a carries trace_b + req_b; ev_b carries trace_a + req_a.
+    let ev_a = make_http_event(
+        "ev_a",
+        "prod_orig",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(trace_b.clone()), span_id: .Some("2000000000000001") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("orig_run"),
+            request_id: .Some("req_b"),
+            action_id: .Some("act_shared"),
+        },
+        .Post,
+        "/b",
+        .None,
+    )
+    let ev_b = make_http_event(
+        "ev_b",
+        "prod_orig",
+        2,
+        110,
+        bdev.contract.TraceContext { trace_id: .Some(trace_a.clone()), span_id: .Some("2000000000000002") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("orig_run"),
+            request_id: .Some("req_a"),
+            action_id: .Some("act_shared"),
+        },
+        .Post,
+        "/a",
+        .None,
+    )
+    let run_only_replay = make_replay_event(
+        "ev_replay_run_only",
+        "prod_rep",
+        1,
+        200,
+        bdev.contract.TraceContext { trace_id: .Some(trace_replay_ok), span_id: .Some("3000000000000001") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("replay_run_ok"),
+            request_id: .Some("req_replay_ok"),
+            action_id: .Some("act_shared"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_run_only"),
+            replay_of_run_id: .Some("orig_run"),
+        },
+        [bdev.contract.EventLink { kind: .ReplayOf, run_id: .Some("orig_run") }],
+    )
+
+    // Verify clean run-only replay in both arrival orders (originals-first and replay-first).
+    let s_orig_first = State.new()
+    assert ingest_event(mut s_orig_first, ev_a) is .Accepted { .. }
+    assert ingest_event(mut s_orig_first, ev_b) is .Accepted { .. }
+    assert ingest_event(mut s_orig_first, run_only_replay) is .Accepted { .. }
+
+    let s_replay_first = State.new()
+    assert ingest_event(mut s_replay_first, run_only_replay) is .Accepted { .. }
+    assert ingest_event(mut s_replay_first, ev_b) is .Accepted { .. }
+    assert ingest_event(mut s_replay_first, ev_a) is .Accepted { .. }
+
+    let r_of = expect_some(resolve_event(s_orig_first, "ev_replay_run_only"))?
+    let r_rf = expect_some(resolve_event(s_replay_first, "ev_replay_run_only"))?
+    assert ResolvedAttribution.semantic_eq(r_of, r_rf)
+    assert r_of.attribution == .Direct
+    assert r_of.link_state == .Root
+    let rl_of = expect_some(r_of.replay_lineage)?
+    assert rl_of.isolated
+    assert !rl_of.is_child_of_original_trace
+    assert rl_of.replay_of_run_id == .Some("orig_run")
+    assert rl_of.replay_of_event_id.is_none()
+    assert rl_of.replay_of_trace_id.is_none()
+    assert rl_of.replay_of_request_id.is_none()
+
+    // Trace-scoped replay of trace_a inside orig_run must resolve cleanly to ev_b and never attach to ev_a.
+    let trace_a_replay = make_replay_event(
+        "ev_replay_trace_a",
+        "prod_rep",
+        2,
+        210,
+        bdev.contract.TraceContext { trace_id: .Some(trace_replay_trace_a), span_id: .Some("3000000000000002") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("replay_run_trace_a"),
+            request_id: .Some("req_replay_trace_a"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_trace_a"),
+            replay_of_run_id: .Some("orig_run"),
+            replay_of_trace_id: .Some(trace_a.clone()),
+        },
+        [],
+    )
+    assert ingest_event(mut s_orig_first, trace_a_replay) is .Accepted { .. }
+    let r_ta = expect_some(resolve_event(s_orig_first, "ev_replay_trace_a"))?
+    assert r_ta.attribution == .Direct
+    let rl_ta = expect_some(r_ta.replay_lineage)?
+    assert rl_ta.isolated
+    assert rl_ta.replay_of_run_id == .Some("orig_run")
+    assert rl_ta.replay_of_trace_id == .Some(trace_a.clone())
+    assert rl_ta.replay_of_request_id == .Some("req_a")
+    assert rl_ta.replay_of_event_id == .Some("ev_b")
+    let lin_a = query_replay_lineage(s_orig_first, "ev_a")
+    assert lin_a.len() == 1
+    assert lin_a[0].replay_event_id == "ev_replay_run_only"
+    let lin_b = query_replay_lineage(s_orig_first, "ev_b")
+    assert lin_b.len() == 2
+
+    // Bad run-only replay reusing trace_b (from ev_a) must fail isolation in both arrival orders.
+    let bad_reuse_trace_b = make_replay_event(
+        "ev_replay_bad_trace_b",
+        "prod_rep",
+        3,
+        220,
+        bdev.contract.TraceContext { trace_id: .Some(trace_b.clone()), span_id: .Some("3000000000000003") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("replay_run_bad_tb"),
+            request_id: .Some("req_replay_bad_tb"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_bad_tb"),
+            replay_of_run_id: .Some("orig_run"),
+        },
+        [],
+    )
+    // Bad run-only replay reusing req_a (from ev_b) must fail isolation in both arrival orders.
+    let bad_reuse_req_a = make_replay_event(
+        "ev_replay_bad_req_a",
+        "prod_rep",
+        4,
+        230,
+        bdev.contract.TraceContext { trace_id: .Some(trace_replay_bad_req), span_id: .Some("3000000000000004") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("replay_run_bad_ra"),
+            request_id: .Some("req_a"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_bad_ra"),
+            replay_of_run_id: .Some("orig_run"),
+        },
+        [],
+    )
+
+    let bad_orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [ev_a.clone(), ev_b.clone(), bad_reuse_trace_b.clone(), bad_reuse_req_a.clone()],
+        [bad_reuse_req_a, bad_reuse_trace_b, ev_b, ev_a],
+    ]
+    for seq in bad_orders {
+        let sb = State.new()
+        for e in seq {
+            assert ingest_event(mut sb, e) is .Accepted { .. }
+        }
+        let r_btb = expect_some(resolve_event(sb, "ev_replay_bad_trace_b"))?
+        assert r_btb.attribution == .Conflicting
+        assert r_btb.effective_run_id.is_none()
+        assert r_btb.effective_trace_id.is_none()
+        let rl_btb = expect_some(r_btb.replay_lineage)?
+        assert !rl_btb.isolated
+        assert rl_btb.replay_of_run_id == .Some("orig_run")
+        assert rl_btb.replay_of_event_id.is_none()
+        assert rl_btb.replay_of_trace_id.is_none()
+        assert rl_btb.replay_of_request_id.is_none()
+
+        let r_bra = expect_some(resolve_event(sb, "ev_replay_bad_req_a"))?
+        assert r_bra.attribution == .Conflicting
+        assert r_bra.effective_run_id.is_none()
+        assert r_bra.effective_trace_id.is_none()
+        let rl_bra = expect_some(r_bra.replay_lineage)?
+        assert !rl_bra.isolated
+        assert rl_bra.replay_of_run_id == .Some("orig_run")
+        assert rl_bra.replay_of_event_id.is_none()
+        assert rl_bra.replay_of_trace_id.is_none()
+        assert rl_bra.replay_of_request_id.is_none()
+    }
+
+    // Unambiguous single-request original run still derives the single consistent IDs cleanly in both arrival orders.
+    let single_orig = make_http_event(
+        "ev_single",
+        "prod_single",
+        1,
+        300,
+        bdev.contract.TraceContext { trace_id: .Some(trace_single.clone()), span_id: .Some("4000000000000001") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("orig_single_run"),
+            request_id: .Some("req_single"),
+        },
+        .Post,
+        "/single",
+        .None,
+    )
+    let single_replay = make_replay_event(
+        "ev_single_replay",
+        "prod_single_rep",
+        1,
+        400,
+        bdev.contract.TraceContext { trace_id: .Some(trace_single_replay), span_id: .Some("4000000000000002") },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("replay_single_run"),
+            request_id: .Some("req_single_replay"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_single"),
+            replay_of_run_id: .Some("orig_single_run"),
+        },
+        [],
+    )
+    let single_orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [single_orig.clone(), single_replay.clone()],
+        [single_replay, single_orig],
+    ]
+    for seq in single_orders {
+        let ss = State.new()
+        for e in seq {
+            assert ingest_event(mut ss, e) is .Accepted { .. }
+        }
+        let r_sr = expect_some(resolve_event(ss, "ev_single_replay"))?
+        assert r_sr.attribution == .Direct
+        assert r_sr.link_state == .Root
+        let rl_sr = expect_some(r_sr.replay_lineage)?
+        assert rl_sr.isolated
+        assert rl_sr.replay_of_run_id == .Some("orig_single_run")
+        assert rl_sr.replay_of_event_id == .Some("ev_single")
+        assert rl_sr.replay_of_trace_id == .Some(trace_single.clone())
+        assert rl_sr.replay_of_request_id == .Some("req_single")
+    }
+}
