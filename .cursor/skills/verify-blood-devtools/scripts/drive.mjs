@@ -942,7 +942,7 @@ async function driveIngestAndAttribution(state, evidenceDir) {
   }
 }
 
-async function driveRedactionExportAndDeletion(state, evidenceDir) {
+async function driveRedactionExportAndDeletion(statePath, state, evidenceDir) {
   const outDir = path.join(evidenceDir, "redaction-export-and-deletion");
   fs.mkdirSync(outDir, { recursive: true });
   const tokens = checkTokenFiles(state.data_dir);
@@ -1276,39 +1276,90 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
     results: canaryScanResults,
   });
 
-  // Known-good + side-effect check: physical deletion scrubs disk bytes and increments db_generation.
+  // Known-good + side-effect check: physical deletion scrubs disk bytes, increments db_generation,
+  // and refuses byte-identical batch retransmission both live and after collector restart.
   const deleteCanary = "verify-delete-canary-8a4c6e2f910b";
-  const deleteEvent = {
-    contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
-    schema_version: EXPECTED_SCHEMA_VERSION,
-    event_id: "evt_verify_delete_target_01",
-    producer_id: "prod_verify_delete",
-    producer_seq: "1",
-    kind: "http.request",
-    evidence_source: "instrumented_span",
-    completeness: "complete",
-    time_unix_ns: (BigInt(Date.now()) * 1_000_000n).toString(),
-    trace_id: "22222222222222222222222222222222",
-    span_id: "2222222222222222",
-    request_id: "req_verify_delete_target_01",
-    project_id: "proj_verify",
-    run_id: "run_verify_delete_target",
-    payload: {
-      method: "GET",
-      route: `/api/${deleteCanary}`,
-      status_code: 200,
-      body_omitted: true,
-    },
+  const delBaseNs = BigInt(Date.now()) * 1_000_000n;
+  const deleteBatchLen = 3;
+  const makeDeleteBatch = (batchId, runId, seqOffset, count, includeCanary) => {
+    const events = [];
+    for (let i = 1; i <= count; i += 1) {
+      const seq = seqOffset + i;
+      events.push({
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: EXPECTED_SCHEMA_VERSION,
+        event_id: `evt_verify_delete_${runId}_${seq}`,
+        producer_id: "prod_verify_delete",
+        producer_seq: String(seq),
+        kind: "http.request",
+        evidence_source: "instrumented_span",
+        completeness: "complete",
+        time_unix_ns: (delBaseNs + BigInt(seq)).toString(),
+        trace_id: `2222222222222222222222222222${String(seq).padStart(4, "0")}`,
+        span_id: `222222222222${String(seq).padStart(4, "0")}`,
+        trace_flags: "01",
+        request_id: `req_verify_delete_${seq}`,
+        project_id: "proj_verify",
+        run_id: runId,
+        payload: {
+          method: "GET",
+          route: includeCanary && i === 1 ? `/api/${deleteCanary}` : `/api/delete-check/${runId}/${i}`,
+          status_code: 200,
+          body_omitted: true,
+        },
+      });
+    }
+    return JSON.stringify({
+      contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+      schema_version: EXPECTED_SCHEMA_VERSION,
+      batch_id: batchId,
+      producer_id: "prod_verify_delete",
+      sent_unix_ns: (delBaseNs + BigInt(seqOffset)).toString(),
+      dropped_before_batch: "0",
+      events,
+    });
   };
+
+  const deleteBatchRaw = makeDeleteBatch(
+    "batch_verify_delete_target",
+    "run_verify_delete_target",
+    0,
+    deleteBatchLen,
+    true,
+  );
+  const siblingBatchRaw = makeDeleteBatch(
+    "batch_verify_delete_sibling",
+    "run_verify_delete_sibling",
+    deleteBatchLen,
+    2,
+    false,
+  );
+
   const delIngRes = await httpRequest(`${state.url}/v1/bdev/events`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${tokens.producerToken}`,
       "content-type": "application/json",
     },
-    body: JSON.stringify(deleteEvent),
+    body: deleteBatchRaw,
   });
-  assert.equal(delIngRes.status, 200, `Delete target ingest failed: ${delIngRes.body}`);
+  assert.equal(delIngRes.status, 200, `Delete target batch ingest failed: ${delIngRes.body}`);
+  const delIngAck = JSON.parse(delIngRes.body);
+  assert.equal(delIngAck.accepted, deleteBatchLen, `Expected ${deleteBatchLen} accepted, got ${delIngRes.body}`);
+  assert.equal(delIngAck.rejected, 0);
+
+  const sibIngRes = await httpRequest(`${state.url}/v1/bdev/events`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokens.producerToken}`,
+      "content-type": "application/json",
+    },
+    body: siblingBatchRaw,
+  });
+  assert.equal(sibIngRes.status, 200, `Delete sibling batch ingest failed: ${sibIngRes.body}`);
+  const sibIngAck = JSON.parse(sibIngRes.body);
+  assert.equal(sibIngAck.accepted, 2, `Expected 2 accepted for sibling run, got ${sibIngRes.body}`);
+  assert.equal(sibIngAck.rejected, 0);
 
   const preDeleteRunView = (
     await runCliJson(state.binary, [
@@ -1323,8 +1374,8 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
   ).json;
   assert.equal(
     preDeleteRunView.attributed_events.length,
-    1,
-    "Delete target run must have 1 attributed event before deletion",
+    deleteBatchLen,
+    `Delete target run must have ${deleteBatchLen} attributed events before deletion`,
   );
 
   const preDeleteDiskHits = scanDataDirForBytes(state.data_dir, deleteCanary);
@@ -1357,7 +1408,7 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
     ])
   ).json;
   assert.equal(deleteOut.ok, true);
-  assert.ok(deleteOut.deleted_records >= 1);
+  assert.equal(deleteOut.deleted_records, deleteBatchLen);
   assert.ok(BigInt(deleteOut.db_generation) > BigInt(statusBeforeDelete.db_generation));
 
   const runsAfterDelete = (
@@ -1373,6 +1424,7 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
   const runIdsAfter = new Set(runsAfterDelete.runs.map((r) => r.run_id));
   assert.ok(!runIdsAfter.has("run_verify_delete_target"), "Deleted run must leave runs list");
   assert.ok(runIdsAfter.has("run_verify_self_declared"), "Non-target run must survive deletion");
+  assert.ok(runIdsAfter.has("run_verify_delete_sibling"), "Same-producer sibling run must survive deletion");
 
   const deletedRunView = (
     await runCliJson(state.binary, [
@@ -1394,15 +1446,143 @@ async function driveRedactionExportAndDeletion(state, evidenceDir) {
     `Deleted canary bytes survived on disk in: ${postDeleteDiskHits.join(", ")}`,
   );
 
+  // Live identical retransmission refusal: byte-identical deleted batch must be refused (accepted=0, rejected=batch_len).
+  const liveRetransRes = await httpRequest(`${state.url}/v1/bdev/events`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokens.producerToken}`,
+      "content-type": "application/json",
+    },
+    body: deleteBatchRaw,
+  });
+  assert.equal(liveRetransRes.status, 200, `Live retransmit request failed: ${liveRetransRes.body}`);
+  const liveRetransAck = JSON.parse(liveRetransRes.body);
+  assert.equal(liveRetransAck.accepted, 0, `Live deleted-run retransmit must accept 0, got ${liveRetransRes.body}`);
+  assert.equal(
+    liveRetransAck.rejected,
+    deleteBatchLen,
+    `Live deleted-run retransmit must reject ${deleteBatchLen}, got ${liveRetransRes.body}`,
+  );
+
+  const liveDeletedEventsRes = await httpRequest(
+    `${state.url}/v1/admin/events?run_id=run_verify_delete_target`,
+    {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens.adminToken}` },
+    },
+  );
+  assert.equal(liveDeletedEventsRes.status, 200);
+  const liveDeletedEventCount = JSON.parse(liveDeletedEventsRes.body).events.length;
+  assert.equal(liveDeletedEventCount, 0, "Deleted run must remain at 0 events after live retransmission");
+  assert.equal(
+    scanDataDirForBytes(state.data_dir, deleteCanary).length,
+    0,
+    "Live refused retransmission must not rewrite deleted canary bytes on disk",
+  );
+
+  // Post-restart identical retransmission refusal: restart on the same --data-dir and re-verify refusal.
+  const preRestartPid = state.pid;
+  const stopForRetrans = await stopCollectorGracefully({
+    binPath: state.binary,
+    dataDir: state.data_dir,
+    url: state.url,
+    adminTokenFile: state.admin_token_file,
+    pid: preRestartPid,
+  });
+  assert.equal(stopForRetrans.method, "graceful_shutdown", "Collector must exit cleanly before deletion-refusal restart");
+  assert.equal(isPidAlive(preRestartPid), false, `Collector PID ${preRestartPid} must exit before restart`);
+
+  const restartedForRetrans = await restartCollectorAndUpdateState(statePath, state);
+
+  const postRestartRetransRes = await httpRequest(`${state.url}/v1/bdev/events`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokens.producerToken}`,
+      "content-type": "application/json",
+    },
+    body: deleteBatchRaw,
+  });
+  assert.equal(
+    postRestartRetransRes.status,
+    200,
+    `Post-restart retransmit request failed: ${postRestartRetransRes.body}`,
+  );
+  const postRestartRetransAck = JSON.parse(postRestartRetransRes.body);
+  assert.equal(
+    postRestartRetransAck.accepted,
+    0,
+    `Post-restart deleted-run retransmit must accept 0, got ${postRestartRetransRes.body}`,
+  );
+  assert.equal(
+    postRestartRetransAck.rejected,
+    deleteBatchLen,
+    `Post-restart deleted-run retransmit must reject ${deleteBatchLen}, got ${postRestartRetransRes.body}`,
+  );
+
+  const postRestartDeletedEventsRes = await httpRequest(
+    `${state.url}/v1/admin/events?run_id=run_verify_delete_target`,
+    {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens.adminToken}` },
+    },
+  );
+  assert.equal(postRestartDeletedEventsRes.status, 200);
+  const postRestartDeletedEventCount = JSON.parse(postRestartDeletedEventsRes.body).events.length;
+  assert.equal(
+    postRestartDeletedEventCount,
+    0,
+    "Deleted run must remain at 0 events after post-restart retransmission",
+  );
+
+  const postRestartSiblingEventsRes = await httpRequest(
+    `${state.url}/v1/admin/events?run_id=run_verify_delete_sibling`,
+    {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens.adminToken}` },
+    },
+  );
+  assert.equal(postRestartSiblingEventsRes.status, 200);
+  const postRestartSiblingEventCount = JSON.parse(postRestartSiblingEventsRes.body).events.length;
+  assert.equal(
+    postRestartSiblingEventCount,
+    2,
+    "Same-producer sibling run must retain 2 events across deletion and restart",
+  );
+  const postRetransDiskHits = scanDataDirForBytes(state.data_dir, deleteCanary);
+  assert.equal(
+    postRetransDiskHits.length,
+    0,
+    `Deleted canary bytes reappeared on disk after post-restart retransmit: ${postRetransDiskHits.join(", ")}`,
+  );
+
   writeJsonArtifact(path.join(outDir, "delete-proof.json"), {
     feature: "redaction-export-and-deletion",
     delete_canary: deleteCanary,
+    deleted_batch_len: deleteBatchLen,
     pre_delete_disk_hits: preDeleteDiskHits,
     db_generation_before: statusBeforeDelete.db_generation,
     delete_output: deleteOut,
     post_delete_disk_hits: postDeleteDiskHits,
     deleted_run_attributed_count: deletedRunView.attributed_events.length,
     non_target_run_survived: runIdsAfter.has("run_verify_self_declared"),
+    sibling_run_survived: postRestartSiblingEventCount === 2,
+    live_retransmit_refusal: {
+      status: liveRetransRes.status,
+      accepted: liveRetransAck.accepted,
+      rejected: liveRetransAck.rejected,
+      deleted_run_events: liveDeletedEventCount,
+    },
+    post_restart_retransmit_refusal: {
+      previous_pid: preRestartPid,
+      restarted_pid: restartedForRetrans.pid,
+      restarted_ready: sanitizeReadyForArtifact(restartedForRetrans.ready),
+      status: postRestartRetransRes.status,
+      accepted: postRestartRetransAck.accepted,
+      rejected: postRestartRetransAck.rejected,
+      deleted_run_events: postRestartDeletedEventCount,
+      sibling_run_events: postRestartSiblingEventCount,
+      post_retransmit_disk_hits: postRetransDiskHits,
+    },
   });
 
   return {
@@ -1668,7 +1848,7 @@ async function main() {
     } else if (name === "ingest-and-attribution") {
       results.push(await driveIngestAndAttribution(state, evidenceDir));
     } else if (name === "redaction-export-and-deletion") {
-      results.push(await driveRedactionExportAndDeletion(state, evidenceDir));
+      results.push(await driveRedactionExportAndDeletion(statePath, state, evidenceDir));
     } else if (name === "fail-open-node-sdk") {
       results.push(await driveFailOpenNodeSdk(statePath, state, evidenceDir));
     }
