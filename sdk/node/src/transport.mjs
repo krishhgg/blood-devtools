@@ -290,6 +290,57 @@ function httpPostBatch(collector, encoded, producerToken, timeoutMs, signal, han
   });
 }
 
+function createHeadQueue() {
+  let items = [];
+  let head = 0;
+
+  function compact() {
+    if (head === 0) {
+      return;
+    }
+    if (head >= items.length) {
+      items = [];
+      head = 0;
+      return;
+    }
+    if (head >= 1024 && head * 2 >= items.length) {
+      items = items.slice(head);
+      head = 0;
+    }
+  }
+
+  return {
+    get length() {
+      return items.length - head;
+    },
+    peek() {
+      return head < items.length ? items[head] : undefined;
+    },
+    push(value) {
+      items.push(value);
+    },
+    shift() {
+      if (head >= items.length) {
+        return undefined;
+      }
+      const value = items[head];
+      items[head] = undefined;
+      head += 1;
+      compact();
+      return value;
+    },
+    clear() {
+      items = [];
+      head = 0;
+    },
+    forEach(fn) {
+      for (let i = head; i < items.length; i += 1) {
+        fn(items[i]);
+      }
+    },
+  };
+}
+
 export function createTransport({ config, producerId }) {
   const mode = config.mode;
 
@@ -342,7 +393,7 @@ export function createTransport({ config, producerId }) {
 
   let nextProducerSeq = 1n;
   let pendingDrops = 0n;
-  const queue = [];
+  const queue = createHeadQueue();
   let queueBytes = 0;
 
   let flushTimer = null;
@@ -499,8 +550,9 @@ export function createTransport({ config, producerId }) {
         const evicted = queue.shift();
         queueBytes -= evicted.byteLength;
         const lost = evicted.droppedBefore + 1n;
-        if (queue.length > 0) {
-          queue[0].droppedBefore += lost;
+        const nextFront = queue.peek();
+        if (nextFront !== undefined) {
+          nextFront.droppedBefore += lost;
         } else {
           pendingDrops += lost;
         }
@@ -561,7 +613,7 @@ export function createTransport({ config, producerId }) {
 
     const batchId = generateOpaqueId("batch", 12);
     const sentUnixNs = nowUnixNs().toString();
-    const droppedBeforeBatch = queue[0].droppedBefore;
+    const droppedBeforeBatch = queue.peek().droppedBefore;
     const droppedBeforeStr = droppedBeforeBatch.toString();
 
     let batchBytes = measureBatchWrapperBytes(producerId, {
@@ -574,7 +626,7 @@ export function createTransport({ config, producerId }) {
     const maxItems = Math.min(config.maxBatchEvents, MAX_CONTRACT_BATCH_EVENTS);
 
     while (queue.length > 0 && items.length < maxItems) {
-      const next = queue[0];
+      const next = queue.peek();
       // Keep dropped_before_batch exact for events[0] by ending the batch before any later drop gap.
       if (items.length > 0 && next.droppedBefore > 0n) {
         break;
@@ -633,8 +685,9 @@ export function createTransport({ config, producerId }) {
     if (lost <= 0n) {
       return;
     }
-    if (queue.length > 0) {
-      queue[0].droppedBefore += lost;
+    const nextFront = queue.peek();
+    if (nextFront !== undefined) {
+      nextFront.droppedBefore += lost;
     } else {
       pendingDrops += lost;
     }
@@ -869,10 +922,10 @@ export function createTransport({ config, producerId }) {
 
       if (queue.length > 0) {
         counters.droppedShutdown += queue.length;
-        for (const item of queue) {
+        queue.forEach((item) => {
           pendingDrops += item.droppedBefore + 1n;
-        }
-        queue.length = 0;
+        });
+        queue.clear();
         queueBytes = 0;
       }
 

@@ -281,20 +281,13 @@ function resolveRedirectMode(input, init) {
 }
 
 function cloneHeaders(input, init) {
-  const merged = new Headers();
+  if (init && init.headers !== undefined) {
+    return new Headers(init.headers);
+  }
   if (input && typeof input === "object" && input.headers) {
-    const base = new Headers(input.headers);
-    for (const [k, v] of base.entries()) {
-      merged.set(k, v);
-    }
+    return new Headers(input.headers);
   }
-  if (init && init.headers) {
-    const extra = new Headers(init.headers);
-    for (const [k, v] of extra.entries()) {
-      merged.set(k, v);
-    }
-  }
-  return merged;
+  return new Headers();
 }
 
 function applyHopPropagationHeaders(baseHeaders, parentCtx, targetUrl, allowedForwardHosts, spanId) {
@@ -376,7 +369,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   let currentUrl = initialUrl;
   let currentMethod = resolveWireFetchMethod(input, safeInit);
   let currentBody = hasInitBody ? safeInit.body : undefined;
-  let clonedRequestForRedirect = null;
+  let replayRequestTemplate = null;
   if (
     requestInput &&
     !hasInitBody &&
@@ -385,9 +378,9 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     typeof requestInput.clone === "function"
   ) {
     try {
-      clonedRequestForRedirect = requestInput.clone();
+      replayRequestTemplate = requestInput.clone();
     } catch {
-      clonedRequestForRedirect = null;
+      replayRequestTemplate = null;
     }
   }
 
@@ -462,6 +455,14 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       if (hop === 0 && requestInput && !hasInitBody) {
         // Let native fetch use Request's own body and duplex semantics on the initial hop.
         delete hopInit.body;
+      } else if (hop > 0 && !hasInitBody && replayRequestTemplate) {
+        // Clone a fresh stream per body-preserving redirect hop so multiple consecutive
+        // 307/308 redirects remain replayable without disturbing the template.
+        const hopClone = replayRequestTemplate.clone();
+        hopInit.body = hopClone.body;
+        if (hopInit.duplex === undefined) {
+          hopInit.duplex = "half";
+        }
       } else if (currentBody !== undefined && currentBody !== null) {
         hopInit.body = currentBody;
         if (
@@ -485,27 +486,19 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
           : null;
 
       if (!REDIRECT_STATUSES.has(status) || !location) {
-        clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
-        clonedRequestForRedirect = null;
         break;
       }
 
       if (callerRedirectMode === "manual") {
-        clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
-        clonedRequestForRedirect = null;
         break;
       }
 
       if (callerRedirectMode === "error") {
-        clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
-        clonedRequestForRedirect = null;
         response?.body?.cancel?.().catch(() => {});
         throw new TypeError("fetch failed: unexpected redirect");
       }
 
       if (hop >= maxRedirects) {
-        clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
-        clonedRequestForRedirect = null;
         response?.body?.cancel?.().catch(() => {});
         throw new TypeError("fetch failed: redirect count exceeded");
       }
@@ -514,15 +507,11 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       try {
         nextUrlObj = new URL(location, currentUrl);
       } catch {
-        clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
-        clonedRequestForRedirect = null;
         response?.body?.cancel?.().catch(() => {});
         throw new TypeError("fetch failed: invalid redirect Location header");
       }
 
       if (nextUrlObj.protocol !== "http:" && nextUrlObj.protocol !== "https:") {
-        clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
-        clonedRequestForRedirect = null;
         response?.body?.cancel?.().catch(() => {});
         throw new TypeError(`fetch failed: unsupported redirect protocol ${nextUrlObj.protocol}`);
       }
@@ -543,15 +532,11 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       ) {
         currentMethod = "GET";
         currentBody = undefined;
-        clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
-        clonedRequestForRedirect = null;
+        replayRequestTemplate?.body?.cancel?.().catch(() => {});
+        replayRequestTemplate = null;
         for (const h of BODY_HEADER_NAMES) {
           baseHeaders.delete(h);
         }
-      } else if (hop === 0 && !hasInitBody && clonedRequestForRedirect) {
-        // Carry over original Request body for 307/308 redirects preserving method and body.
-        currentBody = clonedRequestForRedirect.body;
-        clonedRequestForRedirect = null;
       }
 
       response?.body?.cancel?.().catch(() => {});
@@ -561,8 +546,10 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     emitFetchEvent(currentUrl, currentMethod, response?.status ?? 200, response?.headers, false);
     return response;
   } catch (err) {
-    clonedRequestForRedirect?.body?.cancel?.().catch(() => {});
     emitFetchEvent(currentUrl, currentMethod, 599, null, true);
     throw err;
+  } finally {
+    replayRequestTemplate?.body?.cancel?.().catch(() => {});
+    replayRequestTemplate = null;
   }
 }

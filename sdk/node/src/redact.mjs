@@ -1502,6 +1502,24 @@ function isPgClauseBoundary(code) {
   );
 }
 
+const PG_NON_DETAIL_SECTIONS = [
+  "hint:",
+  "context:",
+  "statement:",
+  "where:",
+  "location:",
+  "sqlstate:",
+];
+
+function startsPgSectionAtLineStart(raw, pos) {
+  for (const prefix of PG_NON_DETAIL_SECTIONS) {
+    if (matchesIcaseAt(raw, pos, prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function stripPostgresDetailAndStatement(raw) {
   const n = raw.length;
   let out = "";
@@ -1514,8 +1532,22 @@ function stripPostgresDetailAndStatement(raw) {
     if (atBoundary && matchesIcaseAt(raw, i, "detail:")) {
       out += `DETAIL: ${REDACTED_MARKER}`;
       strippedDetail = true;
+      // Fail closed across continuation lines until a recognized top-level
+      // PostgreSQL diagnostic section starts at column 0, or end of string.
       let scan = i + 7;
-      while (scan < n && raw.charCodeAt(scan) !== 10 && raw.charCodeAt(scan) !== 13) {
+      while (scan < n) {
+        const ch = raw.charCodeAt(scan);
+        if (ch === 10 || ch === 13) {
+          let nextLine = scan + 1;
+          if (ch === 13 && nextLine < n && raw.charCodeAt(nextLine) === 10) {
+            nextLine += 1;
+          }
+          if (nextLine < n && startsPgSectionAtLineStart(raw, nextLine)) {
+            break;
+          }
+          scan = nextLine;
+          continue;
+        }
         scan += 1;
       }
       i = scan;

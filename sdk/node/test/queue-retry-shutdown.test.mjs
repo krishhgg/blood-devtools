@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createDevToolsClient } from "../src/index.mjs";
+import { createDevToolsClient, createTransport, resolveConfig } from "../src/index.mjs";
 import {
   assertValidBatch,
   getClosedLoopbackPort,
@@ -592,6 +592,90 @@ test("actual serialized batch wrapper size enforces maxBatchBytes even with a 12
     );
 
     await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("drop_oldest uses O(1) head-indexed queue under 100,000-event saturation and reconciles drops cleanly", async () => {
+  let firstBatchResolve;
+  const firstBatchArrived = new Promise((resolve) => {
+    firstBatchResolve = resolve;
+  });
+
+  const collector = await startMockCollector({
+    onRequest: async (_req, res, rec) => {
+      if (rec.attemptIndex === 0) {
+        firstBatchResolve(rec.batch);
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true }));
+    },
+  });
+
+  try {
+    const config = resolveConfig({
+      mode: "full",
+      collectorUrl: collector.url,
+      maxQueueEvents: 100_000,
+      maxQueueBytes: 128 * 1024 * 1024,
+      maxBatchEvents: 1000,
+      flushIntervalMs: 0,
+      dropPolicy: "drop_oldest",
+    });
+    const transport = createTransport({ config, producerId: "prod_ring_perf_01" });
+
+    const makeEnvelope = (n) => ({
+      contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+      schema_version: "1.0.0-rc1",
+      event_id: `evt_perf_${n}`,
+      producer_id: "prod_ring_perf_01",
+      producer_seq: "0",
+      kind: "http.request",
+      evidence_source: "instrumented_span",
+      completeness: "complete",
+      time_unix_ns: "1735200000000000000",
+      payload: {
+        method: "GET",
+        route: "/p",
+        status_code: 200,
+        body_omitted: true,
+      },
+    });
+
+    // Pre-fill 100,000 events synchronously before any microtask drain runs.
+    for (let i = 1; i <= 100_000; i += 1) {
+      transport.offer(makeEnvelope(i));
+    }
+    assert.equal(transport.stats().queueLength, 100_000);
+    assert.equal(transport.stats().droppedQueueFull, 0);
+
+    // Measure 10,000 saturated drop_oldest offers (must stay O(1) amortized, < 250 ms).
+    const t0 = performance.now();
+    for (let i = 100_001; i <= 110_000; i += 1) {
+      transport.offer(makeEnvelope(i));
+    }
+    const saturatedMs = performance.now() - t0;
+
+    assert.ok(
+      saturatedMs < 250,
+      `10,000 saturated drop_oldest offers on 100,000-event queue must be O(1) (took ${saturatedMs.toFixed(1)}ms)`,
+    );
+    const st = transport.stats();
+    assert.equal(st.offered, 110_000);
+    assert.equal(st.droppedQueueFull, 10_000);
+    assert.equal(st.queueLength, 100_000);
+    assert.equal(st.nextProducerSeq, "110001");
+
+    // Verify first drained batch accurately reports dropped_before_batch: "10000" starting at seq "10001".
+    const firstBatch = await firstBatchArrived;
+    assertValidBatch(firstBatch);
+    assert.equal(firstBatch.dropped_before_batch, "10000");
+    assert.equal(firstBatch.events.length, 1000);
+    assert.equal(firstBatch.events[0].producer_seq, "10001");
+    assert.equal(firstBatch.events[999].producer_seq, "11000");
+
+    await transport.shutdown(200);
   } finally {
     await collector.close();
   }

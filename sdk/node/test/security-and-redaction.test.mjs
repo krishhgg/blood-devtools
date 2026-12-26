@@ -828,3 +828,154 @@ test("PEM and SQL scanners run in linear O(n) time against adversarial 15KB User
     await collector.close();
   }
 });
+
+test("PostgreSQL multiline DETAIL clauses redact continuation lines and fail closed", async () => {
+  const collector = await startMockCollector();
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+    });
+
+    // 1. Multiline DETAIL followed by STATEMENT (both DETAIL continuation and SQL literal must be redacted).
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        "duplicate key value violates unique constraint\n" +
+        "DETAIL: Failing row contains (1, 'line1\nSECRET_CONTINUATION_CANARY\nANOTHER_ROW_LINE')\n" +
+        "STATEMENT: INSERT INTO notes (body) VALUES ('SQL_STMT_CANARY')",
+    });
+
+    // 2. Multiline DETAIL with embedded blank line and no following PG section (must fail closed to end).
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        "insert or update violates constraint\n" +
+        "DETAIL: Failing row contains (2, 'first\n\nSECRET_AFTER_BLANK_LINE')",
+    });
+
+    // 3. Multiline DETAIL with CRLF followed by HINT (HINT preserved, DETAIL continuation stripped).
+    client.recordError({
+      error_type: "DatabaseError",
+      message:
+        "check constraint violated\r\n" +
+        "DETAIL: Failing row contains (3, 'a\r\nCRLF_SECRET_CANARY')\r\n" +
+        "HINT: verify input format",
+    });
+
+    await client.flush(2000);
+    assert.equal(collector.batches.length, 1);
+    assertValidBatch(collector.batches[0]);
+
+    const serialized = JSON.stringify(collector.batches[0]);
+    for (const canary of [
+      "SECRET_CONTINUATION_CANARY",
+      "ANOTHER_ROW_LINE",
+      "SQL_STMT_CANARY",
+      "SECRET_AFTER_BLANK_LINE",
+      "CRLF_SECRET_CANARY",
+    ]) {
+      assert.ok(!serialized.includes(canary), `multiline DETAIL leaked canary: ${canary}`);
+    }
+
+    const events = collector.batches[0].events;
+    assert.ok(events[0].payload.message_redacted.includes("DETAIL: [REDACTED]"));
+    assert.ok(events[0].payload.message_redacted.includes("STATEMENT: INSERT INTO notes (body) VALUES (?)"));
+    assert.equal(
+      events[1].payload.message_redacted,
+      "insert or update violates constraint\nDETAIL: [REDACTED]",
+    );
+    assert.ok(events[2].payload.message_redacted.includes("DETAIL: [REDACTED]"));
+    assert.ok(events[2].payload.message_redacted.includes("HINT: verify input format"));
+
+    await client.shutdown(500);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("instrumentedFetch replays Request bodies across consecutive 307/308 redirects and replaces Request headers when init.headers is supplied", async () => {
+  const collector = await startMockCollector();
+  const seenHops = [];
+
+  const server = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      seenHops.push({ method: req.method, url: req.url, body, headers: { ...req.headers } });
+
+      if (req.url === "/hop1") {
+        res.statusCode = 307;
+        res.setHeader("location", "/hop2");
+        res.end();
+        return;
+      }
+      if (req.url === "/hop2") {
+        res.statusCode = 308;
+        res.setHeader("location", "/final");
+        res.end();
+        return;
+      }
+
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ method: req.method, body, headers: req.headers }));
+    });
+  });
+
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      flushIntervalMs: 0,
+    });
+
+    // 1. Two consecutive body-preserving redirects (307 -> 308 -> 200) on a native Request with string body.
+    const multiHopReq = new Request(`${server.url}/hop1`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "replayable-across-307-and-308",
+    });
+    const multiRes = await client.instrumentedFetch(multiHopReq);
+    assert.equal(multiRes.status, 200);
+    const multiJson = await multiRes.json();
+    assert.equal(multiJson.method, "POST");
+    assert.equal(multiJson.body, "replayable-across-307-and-308");
+    assert.deepEqual(
+      seenHops.map((h) => [h.url, h.method, h.body]),
+      [
+        ["/hop1", "POST", "replayable-across-307-and-308"],
+        ["/hop2", "POST", "replayable-across-307-and-308"],
+        ["/final", "POST", "replayable-across-307-and-308"],
+      ],
+    );
+
+    // 2. Supplying init.headers replaces Request.headers completely (stale headers must NOT leak).
+    const staleReq = new Request(`${server.url}/replace-headers`, {
+      method: "GET",
+      headers: {
+        "x-stale": "must-not-be-sent",
+        authorization: "Bearer STALE_AUTH_TOKEN",
+      },
+    });
+    const replaceRes = await client.instrumentedFetch(staleReq, {
+      headers: { "x-fresh": "2" },
+    });
+    assert.equal(replaceRes.status, 200);
+    const replaceJson = await replaceRes.json();
+    assert.equal(replaceJson.headers["x-fresh"], "2");
+    assert.equal(replaceJson.headers["x-stale"], undefined, "init.headers must replace Request.headers, not merge");
+    assert.equal(replaceJson.headers.authorization, undefined, "stale Request authorization header must not be sent");
+
+    await client.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    await client.shutdown(500);
+  } finally {
+    await server.close();
+    await collector.close();
+  }
+});
