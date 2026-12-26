@@ -14,10 +14,7 @@ const requireFromValidator = createRequire(validatorPkgPath);
 const Ajv2020 = requireFromValidator("ajv/dist/2020");
 
 const schemaPath = path.join(repoRoot, "contracts/run-trace-linkage.schema.json");
-const structuralValidDir = path.join(repoRoot, "contracts/fixtures/structural/valid");
-const structuralInvalidDir = path.join(repoRoot, "contracts/fixtures/structural/invalid");
-const semanticInvalidDir = path.join(repoRoot, "contracts/fixtures/semantic/invalid");
-const semanticManifestPath = path.join(semanticInvalidDir, "manifest.json");
+const fixturesRoot = path.join(repoRoot, "contracts/fixtures");
 
 function listSortedJsonFiles(dirPath) {
   return fs
@@ -40,6 +37,77 @@ function formatErrors(errors) {
     .join("; ");
 }
 
+function checkExpectPass(validator, relDir, failures) {
+  const dirPath = path.join(fixturesRoot, relDir);
+  const files = listSortedJsonFiles(dirPath);
+  if (files.length === 0) {
+    failures.push(`${relDir}: directory contains no JSON fixtures`);
+    return 0;
+  }
+  for (const name of files) {
+    const data = readJson(path.join(dirPath, name));
+    const ok = validator(data);
+    if (!ok) {
+      failures.push(
+        `${relDir}/${name}: expected PASS, got FAIL (${formatErrors(validator.errors)})`,
+      );
+    }
+  }
+  return files.length;
+}
+
+function checkExpectFail(validator, relDir, failures) {
+  const dirPath = path.join(fixturesRoot, relDir);
+  const files = listSortedJsonFiles(dirPath);
+  if (files.length === 0) {
+    failures.push(`${relDir}: directory contains no JSON fixtures`);
+    return 0;
+  }
+  for (const name of files) {
+    const data = readJson(path.join(dirPath, name));
+    const ok = validator(data);
+    if (ok) {
+      failures.push(`${relDir}/${name}: expected FAIL, got PASS`);
+    }
+  }
+  return files.length;
+}
+
+function checkSemanticInvalidManifest(validator, relDir, failures) {
+  const dirPath = path.join(fixturesRoot, relDir);
+  const manifestPath = path.join(dirPath, "manifest.json");
+  const manifest = readJson(manifestPath);
+  if (!Array.isArray(manifest.cases) || manifest.cases.length === 0) {
+    failures.push(`${relDir}/manifest.json: missing non-empty cases array`);
+  }
+  const files = listSortedJsonFiles(dirPath).filter((name) => name !== "manifest.json");
+  const manifestFiles = (manifest.cases || []).map((c) => c.file).sort();
+
+  const fileSet = new Set(files);
+  const manifestSet = new Set(manifestFiles);
+  for (const name of files) {
+    if (!manifestSet.has(name)) {
+      failures.push(`${relDir}/${name}: missing from manifest.json`);
+    }
+  }
+  for (const name of manifestFiles) {
+    if (!fileSet.has(name)) {
+      failures.push(`${relDir}/manifest.json: listed fixture ${name} does not exist`);
+    }
+  }
+
+  for (const name of files) {
+    const data = readJson(path.join(dirPath, name));
+    const ok = validator(data);
+    if (!ok) {
+      failures.push(
+        `${relDir}/${name}: expected JSON Schema PASS (semantic-only failure), got FAIL (${formatErrors(validator.errors)})`,
+      );
+    }
+  }
+  return files.length;
+}
+
 function main() {
   const schema = readJson(schemaPath);
   const ajv = new Ajv2020({
@@ -48,75 +116,27 @@ function main() {
   });
 
   const validateEnvelope = ajv.compile(schema);
-  // Also compile auxiliary $defs entries to verify full strict Draft 2020-12 schema integrity.
-  ajv.compile({
+  const validateBatch = ajv.compile({
     $schema: schema.$schema,
     $ref: `${schema.$id}#/$defs/IngestBatch`,
   });
-  ajv.compile({
+  const validateStored = ajv.compile({
     $schema: schema.$schema,
     $ref: `${schema.$id}#/$defs/StoredEvent`,
   });
 
   const failures = [];
 
-  const validFiles = listSortedJsonFiles(structuralValidDir);
-  if (validFiles.length === 0) {
-    failures.push("structural/valid: directory contains no JSON fixtures");
-  }
-  for (const name of validFiles) {
-    const data = readJson(path.join(structuralValidDir, name));
-    const ok = validateEnvelope(data);
-    if (!ok) {
-      failures.push(
-        `structural/valid/${name}: expected PASS, got FAIL (${formatErrors(validateEnvelope.errors)})`,
-      );
-    }
-  }
+  const envValid = checkExpectPass(validateEnvelope, "structural/valid", failures);
+  const envInvalid = checkExpectFail(validateEnvelope, "structural/invalid", failures);
+  const envSemInvalid = checkSemanticInvalidManifest(validateEnvelope, "semantic/invalid", failures);
 
-  const invalidFiles = listSortedJsonFiles(structuralInvalidDir);
-  if (invalidFiles.length === 0) {
-    failures.push("structural/invalid: directory contains no JSON fixtures");
-  }
-  for (const name of invalidFiles) {
-    const data = readJson(path.join(structuralInvalidDir, name));
-    const ok = validateEnvelope(data);
-    if (ok) {
-      failures.push(`structural/invalid/${name}: expected FAIL, got PASS`);
-    }
-  }
+  const batchValid = checkExpectPass(validateBatch, "batch/valid", failures);
+  const batchInvalid = checkExpectFail(validateBatch, "batch/invalid", failures);
+  const batchSemInvalid = checkSemanticInvalidManifest(validateBatch, "batch/semantic_invalid", failures);
 
-  const manifest = readJson(semanticManifestPath);
-  if (!Array.isArray(manifest.cases) || manifest.cases.length === 0) {
-    failures.push("semantic/invalid/manifest.json: missing non-empty cases array");
-  }
-  const semanticFiles = listSortedJsonFiles(semanticInvalidDir).filter(
-    (name) => name !== "manifest.json",
-  );
-  const manifestFiles = (manifest.cases || []).map((c) => c.file).sort();
-
-  const semanticSet = new Set(semanticFiles);
-  const manifestSet = new Set(manifestFiles);
-  for (const name of semanticFiles) {
-    if (!manifestSet.has(name)) {
-      failures.push(`semantic/invalid/${name}: missing from manifest.json`);
-    }
-  }
-  for (const name of manifestFiles) {
-    if (!semanticSet.has(name)) {
-      failures.push(`semantic/invalid/manifest.json: listed fixture ${name} does not exist`);
-    }
-  }
-
-  for (const name of semanticFiles) {
-    const data = readJson(path.join(semanticInvalidDir, name));
-    const ok = validateEnvelope(data);
-    if (!ok) {
-      failures.push(
-        `semantic/invalid/${name}: expected JSON Schema PASS (semantic-only failure), got FAIL (${formatErrors(validateEnvelope.errors)})`,
-      );
-    }
-  }
+  const storedValid = checkExpectPass(validateStored, "stored/valid", failures);
+  const storedInvalid = checkExpectFail(validateStored, "stored/invalid", failures);
 
   if (failures.length > 0) {
     for (const msg of failures) {
@@ -126,7 +146,7 @@ function main() {
   }
 
   console.log(
-    `contract-validator: ok (schema=draft-2020-12 contract_id=${schema.$defs.IngestEventEnvelope.properties.contract_id.const} structural_valid=${validFiles.length} structural_invalid=${invalidFiles.length} semantic_invalid_schema_pass=${semanticFiles.length})`,
+    `contract-validator: ok (schema=draft-2020-12 contract_id=${schema.$defs.IngestEventEnvelope.properties.contract_id.const} envelope_valid=${envValid} envelope_invalid=${envInvalid} envelope_semantic_schema_pass=${envSemInvalid} batch_valid=${batchValid} batch_invalid=${batchInvalid} batch_semantic_schema_pass=${batchSemInvalid} stored_valid=${storedValid} stored_invalid=${storedInvalid})`,
   );
 }
 
