@@ -51,7 +51,7 @@ Unbounded JSON integer counters use `SafeUint` (`0` through `9007199254740991`, 
 ### Digest encoding and HTTP authority
 
 - `Sha256Digest`: `before_digest` and `after_digest` on `check.invariant` payloads use `^sha256:[0-9a-f]{64}$` (a full 64-character lowercase SHA-256 hex digest).
-- `HttpRequestPayload.target_host`: the normalized HTTP `Host` authority (`host` or `host:port`, 1 to 255 characters), such as `api-prev_01.bdev.localhost:4312`.
+- `HttpRequestPayload.target_host`: the normalized HTTP `Host` authority (`host` or `host:port`, 1 to 255 characters), such as `api-prev-01.bdev.localhost:4312`.
 
 ### Sequence numbering, run separation, and batch identity
 
