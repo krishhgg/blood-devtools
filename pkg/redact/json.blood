@@ -1,0 +1,554 @@
+namespace bdev.redact
+
+@derive(Eq, Show)
+pub struct RedactedJson {
+    pub json: str,
+    pub valid_json: bool,
+    pub depth_exceeded: bool,
+    pub diagnostic: Option<SafeDiagnostic> = .None,
+    pub report: RedactionReport,
+}
+
+priv struct JsonWalkState {
+    pub policy: RedactionPolicy,
+    pub boundary: RedactionBoundary,
+    pub max_depth: u64,
+    pub depth_exceeded: bool,
+    pub report: RedactionReport,
+}
+
+/// Recursively sanitizes an arbitrary JSON payload with bounded recursion depth.
+///
+/// - Redacts sensitive credential keys at ANY depth unconditionally.
+/// - Replaces policy-disallowed categories (`request_body`, `response_body`,
+///   `sql_params`, `before_row`, `after_row`, `redis_value`, `prompt`, `output`,
+///   `pg_detail`, etc.) with `{"omitted_by_policy":true,"byte_len":...}`.
+/// - Scrubs inline secrets in all remaining string values.
+/// - Fails safe on malformed or excessively nested JSON with ZERO leaked bytes.
+pub fn redact_json_payload(raw_json: str, policy: RedactionPolicy) -> RedactedJson {
+    redact_json_payload_at(raw_json, policy, .PrePersistence)
+}
+
+pub fn redact_json_payload_at(
+    raw_json: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> RedactedJson {
+    let eff = policy.for_boundary(boundary)
+    let max_depth = eff.effective_max_json_depth()
+    let raw_len = raw_json.len()
+    let report = RedactionReport.new(raw_len)
+
+    // Pre-check against extreme nesting deeper than std.json.MAX_DEPTH so
+    // deeply nested hostile JSON fails safe cleanly with depth_exceeded = true.
+    if json_nesting_exceeds_parser_limit(raw_json, std.json.MAX_DEPTH) {
+        report.record_omitted("$$depth_exceeded")
+        let placeholder = format_depth_exceeded_placeholder(max_depth, .Some(raw_len))
+        let diag = redact_diagnostic_from_raw(boundary, .DepthExceeded, raw_json, .None)
+        return RedactedJson {
+            json: placeholder,
+            valid_json: false,
+            depth_exceeded: true,
+            diagnostic: .Some(diag),
+            report,
+        }
+    }
+
+    let state = JsonWalkState {
+        policy: eff,
+        boundary,
+        max_depth,
+        depth_exceeded: false,
+        report,
+    }
+
+    let bytes = std.bytes.of_str(raw_json)
+    let cursor = std.json.Cursor.new(bytes)
+
+    let walked = try {
+        let out_val = sanitize_json_value(mut cursor, mut state, "", 0u64)?
+        // Reject trailing non-whitespace tokens after root value.
+        let check_cursor = std.json.Cursor.new(bytes)
+        check_cursor.skip_value()?
+        if !check_cursor.at_end() {
+            fail std.json.Bad {
+                at: check_cursor.offset(),
+                field: .None,
+                expected: "end of input",
+                found: .Other,
+            }
+        }
+        out_val
+    } catch {
+        b => {
+            state.report.record_omitted("$$malformed_json")
+            let placeholder = format_malformed_json_placeholder(raw_len)
+            let diag = redact_json_diagnostic(boundary, raw_json, b)
+            return RedactedJson {
+                json: placeholder,
+                valid_json: false,
+                depth_exceeded: state.depth_exceeded,
+                diagnostic: .Some(diag),
+                report: state.report,
+            }
+        }
+    }
+
+    // Enforce overall payload byte cap if output still exceeds max_body_bytes.
+    let final_json = if state.policy.max_body_bytes > 0u64 && walked.len() > state.policy.max_body_bytes {
+        state.report.record_truncated("$$root")
+        format_truncated_payload_placeholder(raw_len, state.policy.max_body_bytes)
+    } else {
+        walked
+    }
+
+    RedactedJson {
+        json: final_json,
+        valid_json: true,
+        depth_exceeded: state.depth_exceeded,
+        report: state.report,
+    }
+}
+
+priv fn sanitize_json_value(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+    depth: u64,
+) -> str fails { std.json.Bad } {
+    let k = c.kind()?
+    match k {
+        .Null => {
+            c.as_null()?
+            "null"
+        },
+        .Bool => {
+            let v = c.as_bool()?
+            if v { "true" } else { "false" }
+        },
+        .Number => {
+            let raw_num = c.raw()?
+            let buf = std.bytes.Bytes.with_capacity(raw_num.len)
+            buf.push_bytes(raw_num)
+            buf.into_str_lossy()
+        },
+        .Str => {
+            let s = c.as_str()?
+            let sanitized = sanitize_plain_json_string(s, mut state, path, state.policy.max_field_bytes)
+            encode_json_string(sanitized)
+        },
+        .Array => {
+            if depth >= state.max_depth {
+                c.skip_value()?
+                state.depth_exceeded = true
+                let fld = if path.is_empty() { "$$root" } else { path }
+                state.report.record_redacted(fld)
+                return format_depth_exceeded_placeholder(state.max_depth, .None)
+            }
+            sanitize_json_array(mut c, mut state, path, depth + 1u64)?
+        },
+        .Object => {
+            if depth >= state.max_depth {
+                c.skip_value()?
+                state.depth_exceeded = true
+                let fld = if path.is_empty() { "$$root" } else { path }
+                state.report.record_redacted(fld)
+                return format_depth_exceeded_placeholder(state.max_depth, .None)
+            }
+            sanitize_json_object(mut c, mut state, path, depth + 1u64)?
+        },
+    }
+}
+
+priv fn sanitize_json_array(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+    next_depth: u64,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let idx: u64 = 0
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let elem_path = join_array_path(path, idx)
+        let elem_json = sanitize_json_value(mut elem, mut state, elem_path, next_depth)?
+        out.push_str(elem_json)
+        idx = idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn sanitize_json_object(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+    next_depth: u64,
+) -> str fails { std.json.Bad } {
+    // Use keyed std.SecureMap to protect against HashDoS and duplicate-key smuggling.
+    let entries = std.SecureMap.with_key<str, str>(state.policy.sip_key())
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let raw_key = f.key_str()?
+        let key_capped = truncate_utf8_bytes(raw_key, state.policy.max_field_bytes)
+        let key = key_capped.text
+        let field_path = join_field_path(path, key)
+        if key_capped.truncated {
+            state.report.record_truncated(field_path)
+        }
+
+        let val_cursor = f.value
+
+        // Rule 1 (Hard credential invariant): sensitive keys are ALWAYS redacted
+        // at any nesting depth, even when synthetic_opt_in == true.
+        if is_sensitive_key(key) {
+            val_cursor.skip_value()?
+            state.report.record_redacted(field_path)
+            let marker = encode_json_string(REDACTED_MARKER)
+            entries.insert(move key, move marker)
+            continue
+        }
+
+        // Rule 2: HTTP header objects inside JSON apply default-deny header policy.
+        if is_headers_object_key(key) {
+            let vk = val_cursor.kind()?
+            if vk is .Object {
+                let hdr_json = sanitize_json_headers_object(mut val_cursor, mut state, field_path)?
+                entries.insert(move key, move hdr_json)
+                continue
+            }
+        }
+
+        // Rule 3: URL / DSN string fields apply URL sanitizer (always strips userinfo).
+        if is_url_field_key(key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_u = val_cursor.as_str()?
+                let red_u = redact_url_at(raw_u, state.policy, state.boundary)
+                if red_u.report.has_redactions() {
+                    state.report.record_redacted(field_path)
+                }
+                if red_u.report.truncated {
+                    state.report.record_truncated(field_path)
+                }
+                let encoded = encode_json_string(red_u.url)
+                entries.insert(move key, move encoded)
+                continue
+            }
+        }
+
+        // Rule 4: Policy-restricted payload categories.
+        let cat_opt = classify_policy_category(key)
+        if cat_opt is .Some(cat) {
+            let raw_slice = val_cursor.raw()?
+            let raw_val_len = raw_slice.len
+            if !state.policy.allows_category(cat) {
+                state.report.record_omitted(field_path)
+                let marker = format_omitted_category_marker(raw_val_len, cat)
+                entries.insert(move key, move marker)
+                continue
+            }
+            // Category permitted under scoped synthetic opt-in: still sanitize
+            // nested credentials and enforce max_body_bytes.
+            let vk = val_cursor.kind()?
+            let allowed_json = if vk is .Str {
+                let s = val_cursor.as_str()?
+                let cap = min_u64(state.policy.max_body_bytes, state.policy.max_field_bytes)
+                let cleaned = sanitize_plain_json_string(s, mut state, field_path, cap)
+                encode_json_string(cleaned)
+            } else {
+                let walked = sanitize_json_value(mut val_cursor, mut state, field_path, next_depth)?
+                if state.policy.max_body_bytes > 0u64 && walked.len() > state.policy.max_body_bytes {
+                    state.report.record_truncated(field_path)
+                    format_truncated_payload_placeholder(raw_val_len, state.policy.max_body_bytes)
+                } else {
+                    walked
+                }
+            }
+            entries.insert(move key, move allowed_json)
+            continue
+        }
+
+        // Rule 5: Error / log / SQL string fields.
+        if is_error_text_key(key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_err = val_cursor.as_str()?
+                let red_err = redact_error_text_at(raw_err, state.policy, state.boundary)
+                if red_err.report.has_redactions() {
+                    state.report.record_redacted(field_path)
+                }
+                if red_err.report.truncated {
+                    state.report.record_truncated(field_path)
+                }
+                let encoded = encode_json_string(red_err.text)
+                entries.insert(move key, move encoded)
+                continue
+            }
+        }
+
+        if is_sql_text_key(key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_sql = val_cursor.as_str()?
+                let cleaned_sql = if !state.policy.allows_category(.SqlParams) {
+                    let red_sql = redact_sql_literal(raw_sql)
+                    if red_sql.report.has_redactions() {
+                        state.report.record_redacted(field_path)
+                    }
+                    red_sql.text
+                } else {
+                    raw_sql
+                }
+                let final_sql = sanitize_plain_json_string(cleaned_sql, mut state, field_path, state.policy.max_field_bytes)
+                let encoded = encode_json_string(final_sql)
+                entries.insert(move key, move encoded)
+                continue
+            }
+        }
+
+        // Rule 6: Recurse on all other values.
+        let child_json = sanitize_json_value(mut val_cursor, mut state, field_path, next_depth)?
+        entries.insert(move key, move child_json)
+    }
+
+    emit_secure_map_as_json_object(entries)
+}
+
+priv fn sanitize_json_headers_object(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+) -> str fails { std.json.Bad } {
+    let entries = std.SecureMap.with_key<str, str>(state.policy.sip_key())
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let raw_name = f.key_str()?
+        let lower_name = to_ascii_lower(raw_name.trim())
+        let field_path = join_field_path(path, lower_name)
+        let val_cursor = f.value
+
+        if !is_safe_header(lower_name) {
+            val_cursor.skip_value()?
+            state.report.record_redacted(field_path)
+            let marker = encode_json_string(REDACTED_MARKER)
+            entries.insert(move lower_name, move marker)
+            continue
+        }
+
+        let vk = val_cursor.kind()?
+        if vk is .Str {
+            let raw_v = val_cursor.as_str()?
+            let cleaned = sanitize_plain_json_string(raw_v, mut state, field_path, state.policy.max_field_bytes)
+            let encoded = encode_json_string(cleaned)
+            entries.insert(move lower_name, move encoded)
+        } else {
+            val_cursor.skip_value()?
+            state.report.record_redacted(field_path)
+            let marker = encode_json_string(REDACTED_MARKER)
+            entries.insert(move lower_name, move marker)
+        }
+    }
+
+    emit_secure_map_as_json_object(entries)
+}
+
+priv fn sanitize_plain_json_string(
+    raw: str,
+    mut state: JsonWalkState,
+    path: str,
+    max_bytes: u64,
+) -> str {
+    let fld = if path.is_empty() { "$$root" } else { path }
+
+    // Always strip Postgres DETAIL clauses if embedded in any string value.
+    let pg = strip_postgres_detail_and_statement(raw)
+    let current = pg.text
+    if pg.stripped_detail || pg.redacted_statement {
+        state.report.record_redacted(fld)
+    }
+
+    let scrubbed = scrub_inline_secrets(current)
+    current = scrubbed.text
+    if scrubbed.redacted {
+        state.report.record_redacted(fld)
+    }
+
+    if state.boundary is .PreExport | .PreDiagnosticLogging {
+        let path_scrubbed = scrub_local_paths(current)
+        current = path_scrubbed.text
+        if path_scrubbed.redacted {
+            state.report.record_redacted(fld)
+        }
+    }
+
+    let capped = truncate_utf8_bytes(current, max_bytes)
+    if capped.truncated {
+        state.report.record_truncated(fld)
+    }
+    capped.text
+}
+
+priv fn emit_secure_map_as_json_object(entries: std.SecureMap<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let ks = entries.keys_view()
+    let vs = entries.values_view()
+    let n = if ks.len < vs.len { ks.len } else { vs.len }
+    for i in 0..n {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, ks[i])
+        out.push_byte(':')
+        out.push_str(vs[i])
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn encode_json_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut out, s)
+    out.into_str_lossy()
+}
+
+priv fn format_omitted_category_marker(byte_len: u64, cat: PayloadCategory) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("omitted_by_policy", true)
+    w.field_u64("byte_len", byte_len)
+    w.field_str("category", cat.as_str())
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_malformed_json_placeholder(original_byte_len: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("redacted_malformed_json", true)
+    w.field_u64("original_byte_len", original_byte_len)
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_depth_exceeded_placeholder(max_depth: u64, original_byte_len: Option<u64>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("redacted_depth_exceeded", true)
+    w.field_u64("max_depth", max_depth)
+    if original_byte_len is .Some(n) {
+        w.field_u64("original_byte_len", n)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_truncated_payload_placeholder(original_byte_len: u64, max_bytes: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("truncated", true)
+    w.field_u64("original_byte_len", original_byte_len)
+    w.field_u64("max_bytes", max_bytes)
+    w.end_object()
+    w.finish()
+}
+
+priv fn json_nesting_exceeds_parser_limit(raw: str, limit: u64) -> bool {
+    let n = raw.len()
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    for i in 0..n {
+        let b = raw.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            if depth >= limit {
+                return true
+            }
+            depth = depth + 1u64
+        } else if b == '}' || b == ']' {
+            if depth > 0u64 {
+                depth = depth - 1u64
+            }
+        }
+    }
+    false
+}
+
+priv fn is_headers_object_key(key: str) -> bool {
+    eq_ascii_icase(key, "headers")
+        || eq_ascii_icase(key, "request_headers")
+        || eq_ascii_icase(key, "response_headers")
+        || eq_ascii_icase(key, "http_headers")
+}
+
+priv fn is_url_field_key(key: str) -> bool {
+    eq_ascii_icase(key, "url")
+        || eq_ascii_icase(key, "request_url")
+        || eq_ascii_icase(key, "target_url")
+        || eq_ascii_icase(key, "uri")
+        || eq_ascii_icase(key, "dsn")
+        || eq_ascii_icase(key, "connection_string")
+        || eq_ascii_icase(key, "database_url")
+        || eq_ascii_icase(key, "redis_url")
+}
+
+priv fn is_error_text_key(key: str) -> bool {
+    eq_ascii_icase(key, "error")
+        || eq_ascii_icase(key, "error_message")
+        || eq_ascii_icase(key, "message")
+        || eq_ascii_icase(key, "message_redacted")
+        || eq_ascii_icase(key, "stack")
+        || eq_ascii_icase(key, "stack_trace")
+        || eq_ascii_icase(key, "traceback")
+        || eq_ascii_icase(key, "top_frame")
+        || eq_ascii_icase(key, "log")
+        || eq_ascii_icase(key, "log_line")
+        || eq_ascii_icase(key, "stderr")
+        || eq_ascii_icase(key, "stdout")
+}
+
+priv fn is_sql_text_key(key: str) -> bool {
+    eq_ascii_icase(key, "sql")
+        || eq_ascii_icase(key, "query")
+        || eq_ascii_icase(key, "statement")
+        || eq_ascii_icase(key, "raw_sql")
+}
+
+priv fn join_field_path(parent: str, key: str) -> str {
+    if parent.is_empty() {
+        key.clone()
+    } else {
+        "$parent.$key"
+    }
+}
+
+priv fn join_array_path(parent: str, idx: u64) -> str {
+    if parent.is_empty() {
+        "[$idx]"
+    } else {
+        "$parent[$idx]"
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

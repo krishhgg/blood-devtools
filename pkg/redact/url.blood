@@ -1,0 +1,444 @@
+namespace bdev.redact
+
+@derive(Eq, Show)
+pub struct RedactedUrl {
+    pub url: str,
+    pub route: str,
+    pub had_userinfo: bool,
+    pub had_query: bool,
+    pub had_fragment: bool,
+    pub malformed: bool,
+    pub report: RedactionReport,
+}
+
+/// Sanitizes a URL or request target:
+/// - ALWAYS strips `user:pass@` userinfo (even under `synthetic_opt_in`).
+/// - Strips fragments (`#...`) unconditionally.
+/// - Strips query strings by default, or rewrites query values to `[REDACTED]`
+///   when `policy.keep_query_param_names` is true on non-export boundaries.
+/// - Handles malformed URLs safely with ZERO leaked raw bytes.
+pub fn redact_url(raw: str, policy: RedactionPolicy) -> RedactedUrl {
+    redact_url_at(raw, policy, .PrePersistence)
+}
+
+pub fn redact_url_at(
+    raw: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> RedactedUrl {
+    let eff = policy.for_boundary(boundary)
+    let report = RedactionReport.new(raw.len())
+
+    if raw.is_empty() || has_disallowed_url_bytes(raw) {
+        report.record_redacted("url.malformed")
+        return malformed_url_result(move report)
+    }
+
+    let n = raw.len()
+
+    // Locate fragment `#` first.
+    let frag_pos = find_byte_in_range(raw, 0, n, '#')
+    let had_fragment = frag_pos.is_some()
+    let before_frag = match frag_pos {
+        .Some(pos) => pos,
+        .None => n,
+    }
+    if had_fragment {
+        report.record_redacted("url.fragment")
+    }
+
+    // Locate query `?` before fragment.
+    let query_pos = find_byte_in_range(raw, 0, before_frag, '?')
+    let had_query = query_pos.is_some()
+    let before_query = match query_pos {
+        .Some(pos) => pos,
+        .None => before_frag,
+    }
+    if had_query {
+        report.record_redacted("url.query")
+    }
+
+    // Parse either origin-form `/path`, scheme-relative `//authority/path`,
+    // or full `scheme://authority/path`.
+    let scheme_end_opt = find_scheme_sep(raw, before_query)
+    let out_url = std.bytes.Bytes.with_capacity(before_query)
+    let route_raw: str = "/"
+    let had_userinfo = false
+
+    if raw.byte(0) == '/' {
+        if before_query >= 2u64 && raw.byte(1) == '/' {
+            // Scheme-relative URL: //authority/path
+            let auth_res = parse_authority_and_path(raw, 2u64, before_query)
+            if !auth_res.valid {
+                report.record_redacted("url.malformed")
+                return malformed_url_result(move report)
+            }
+            had_userinfo = auth_res.had_userinfo
+            if had_userinfo {
+                report.record_redacted("url.userinfo")
+            }
+            out_url.push_str("//")
+            out_url.push_str(auth_res.host_port)
+            out_url.push_str(auth_res.path)
+            route_raw = if auth_res.path.is_empty() { "/" } else { auth_res.path }
+        } else {
+            // Origin-form path: /v1/orders
+            let path_buf = std.bytes.Bytes.with_capacity(before_query)
+            path_buf.push_str_range(raw, 0, before_query)
+            let p_str = path_buf.into_str_lossy()
+            out_url.push_str(p_str)
+            route_raw = p_str
+        }
+    } else if scheme_end_opt is .Some(scheme_end) {
+        if !is_valid_scheme(raw, scheme_end) {
+            report.record_redacted("url.malformed")
+            return malformed_url_result(move report)
+        }
+        let auth_start = scheme_end + 3u64
+        let auth_res = parse_authority_and_path(raw, auth_start, before_query)
+        if !auth_res.valid {
+            report.record_redacted("url.malformed")
+            return malformed_url_result(move report)
+        }
+        had_userinfo = auth_res.had_userinfo
+        if had_userinfo {
+            report.record_redacted("url.userinfo")
+        }
+        for k in 0..scheme_end {
+            out_url.push_byte(ascii_to_lower_byte(raw.byte(k)))
+        }
+        out_url.push_str("://")
+        out_url.push_str(auth_res.host_port)
+        out_url.push_str(auth_res.path)
+        route_raw = if auth_res.path.is_empty() { "/" } else { auth_res.path }
+    } else {
+        // Neither origin-form nor valid scheme://authority -> treat as malformed.
+        report.record_redacted("url.malformed")
+        return malformed_url_result(move report)
+    }
+
+    // Optionally retain redacted query parameter keys (`?k=[REDACTED]`).
+    if had_query && eff.keep_query_param_names {
+        if query_pos is .Some(qpos) {
+            let q_start = qpos + 1u64
+            let q_redacted = format_redacted_query_keys(raw, q_start, before_frag)
+            if !q_redacted.is_empty() {
+                out_url.push_byte('?')
+                out_url.push_str(q_redacted)
+            }
+        }
+    }
+
+    // Scrub inline secrets in path/host and local paths on export boundaries.
+    let scrubbed_url = scrub_inline_secrets(out_url.into_str_lossy())
+    let final_url = scrubbed_url.text
+    if scrubbed_url.redacted {
+        report.record_redacted("url.path")
+    }
+
+    let scrubbed_route = scrub_inline_secrets(route_raw)
+    let final_route = scrubbed_route.text
+    if scrubbed_route.redacted {
+        report.record_redacted("url.route")
+    }
+
+    if boundary is .PreExport | .PreDiagnosticLogging {
+        let up = scrub_local_paths(final_url)
+        final_url = up.text
+        if up.redacted {
+            report.record_redacted("url.local_path")
+        }
+        let rp = scrub_local_paths(final_route)
+        final_route = rp.text
+        if rp.redacted {
+            report.record_redacted("url.local_path")
+        }
+    }
+
+    let capped_url = truncate_utf8_bytes(final_url, eff.max_field_bytes)
+    if capped_url.truncated {
+        report.record_truncated("url")
+    }
+    let route_limit = if eff.max_field_bytes < 512u64 { eff.max_field_bytes } else { 512u64 }
+    let capped_route = truncate_utf8_bytes(final_route, route_limit)
+    if capped_route.truncated {
+        report.record_truncated("url.route")
+    }
+
+    RedactedUrl {
+        url: capped_url.text,
+        route: capped_route.text,
+        had_userinfo,
+        had_query,
+        had_fragment,
+        malformed: false,
+        report,
+    }
+}
+
+priv struct AuthorityParse {
+    pub valid: bool,
+    pub had_userinfo: bool,
+    pub host_port: str,
+    pub path: str,
+}
+
+priv fn parse_authority_and_path(raw: str, auth_start: u64, limit: u64) -> AuthorityParse {
+    if auth_start >= limit {
+        return AuthorityParse { valid: false, had_userinfo: false, host_port: "", path: "" }
+    }
+    let slash_opt = find_byte_in_range(raw, auth_start, limit, '/')
+    let auth_end = match slash_opt {
+        .Some(pos) => pos,
+        .None => limit,
+    }
+
+    // Use the LAST '@' in the authority so passwords containing '@' are completely stripped.
+    let last_at: Option<u64> = .None
+    let i = auth_start
+    while i < auth_end {
+        if raw.byte(i) == '@' {
+            last_at = .Some(i)
+        }
+        i = i + 1u64
+    }
+
+    let had_userinfo = last_at.is_some()
+    let host_start = match last_at {
+        .Some(pos) => pos + 1u64,
+        .None => auth_start,
+    }
+
+    if host_start >= auth_end {
+        return AuthorityParse { valid: false, had_userinfo, host_port: "", path: "" }
+    }
+    if !is_valid_host_port(raw, host_start, auth_end) {
+        return AuthorityParse { valid: false, had_userinfo, host_port: "", path: "" }
+    }
+
+    let host_buf = std.bytes.Bytes.with_capacity(auth_end - host_start)
+    host_buf.push_str_range(raw, host_start, auth_end - host_start)
+
+    let path_len = limit - auth_end
+    let path_buf = std.bytes.Bytes.with_capacity(path_len)
+    if path_len > 0u64 {
+        path_buf.push_str_range(raw, auth_end, path_len)
+    }
+
+    AuthorityParse {
+        valid: true,
+        had_userinfo,
+        host_port: host_buf.into_str_lossy(),
+        path: path_buf.into_str_lossy(),
+    }
+}
+
+priv fn is_valid_host_port(raw: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    // IPv6 literal host: [::1] or [::1]:8080
+    if raw.byte(start) == '[' {
+        let close_opt = find_byte_in_range(raw, start + 1u64, end, ']')
+        let .Some(close_pos) = close_opt else { return false }
+        if close_pos <= start + 1u64 {
+            return false
+        }
+        for j in (start + 1u64)..close_pos {
+            let b = raw.byte(j)
+            let ok = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'f')
+                || (b >= 'A' && b <= 'F')
+                || b == ':'
+                || b == '.'
+            if !ok {
+                return false
+            }
+        }
+        let after = close_pos + 1u64
+        if after == end {
+            return true
+        }
+        if raw.byte(after) != ':' || after + 1u64 >= end {
+            return false
+        }
+        return all_ascii_digits(raw, after + 1u64, end)
+    }
+
+    let colon_opt = find_byte_in_range(raw, start, end, ':')
+    let host_end = match colon_opt {
+        .Some(pos) => pos,
+        .None => end,
+    }
+    if host_end <= start {
+        return false
+    }
+    for j in start..host_end {
+        let b = raw.byte(j)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    if colon_opt is .Some(cpos) {
+        if cpos + 1u64 >= end {
+            return false
+        }
+        return all_ascii_digits(raw, cpos + 1u64, end)
+    }
+    true
+}
+
+priv fn all_ascii_digits(s: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_scheme(s: str, end: u64) -> bool {
+    if end == 0u64 || end > 32u64 {
+        return false
+    }
+    let first = s.byte(0)
+    let first_alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+    if !first_alpha {
+        return false
+    }
+    for i in 1..end {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '+'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_scheme_sep(s: str, limit: u64) -> Option<u64> {
+    if limit < 4u64 {
+        return .None
+    }
+    let max_i = limit - 3u64
+    let i: u64 = 0
+    while i <= max_i {
+        if s.byte(i) == ':' && s.byte(i + 1u64) == '/' && s.byte(i + 2u64) == '/' {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_byte_in_range(s: str, start: u64, end: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < end {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_disallowed_url_bytes(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' || b == '"' || b == '<' || b == '>' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_redacted_query_keys(raw: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    let emitted: u64 = 0
+    while i < end && emitted < 64u64 {
+        let amp_opt = find_byte_in_range(raw, i, end, '&')
+        let seg_end = match amp_opt {
+            .Some(pos) => pos,
+            .None => end,
+        }
+        if seg_end > i {
+            let eq_opt = find_byte_in_range(raw, i, seg_end, '=')
+            let key_end = match eq_opt {
+                .Some(pos) => pos,
+                .None => seg_end,
+            }
+            let key_len = key_end - i
+            if key_len > 0u64 {
+                let safe_len = if key_len > 64u64 { 64u64 } else { key_len }
+                let kbuf = std.bytes.Bytes.with_capacity(safe_len)
+                kbuf.push_str_range(raw, i, safe_len)
+                let kstr = kbuf.into_str_lossy()
+                if emitted > 0u64 {
+                    out.push_byte('&')
+                }
+                if is_safe_query_key_token(kstr) {
+                    out.push_str(kstr)
+                } else {
+                    out.push_str(REDACTED_MARKER)
+                }
+                out.push_byte('=')
+                out.push_str(REDACTED_MARKER)
+                emitted = emitted + 1u64
+            }
+        }
+        if seg_end >= end {
+            break
+        }
+        i = seg_end + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_safe_query_key_token(k: str) -> bool {
+    let n = k.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    for i in 0..n {
+        let b = k.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn malformed_url_result(move report: RedactionReport) -> RedactedUrl {
+    RedactedUrl {
+        url: REDACTED_MALFORMED_URL,
+        route: "/[REDACTED]",
+        had_userinfo: false,
+        had_query: false,
+        had_fragment: false,
+        malformed: true,
+        report,
+    }
+}
