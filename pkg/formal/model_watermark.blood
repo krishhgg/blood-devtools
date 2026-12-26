@@ -1,0 +1,1318 @@
+namespace bdev.formal
+
+// ============================================================================
+// Monotonic watermark compaction & delayed first-delivery drop-credit models
+// (`WatermarkCompactionModel` and `DropWatermarkModel`)
+//
+// 1. `WatermarkCompactionModel`: proves exact gap conservation, zero phantom
+//    gaps, zero lost genuine gaps, bounded terminal history intervals
+//    (`WM_MAX_HISTORY_RANGES = 2`, `target_keep = 1`), live dedup below
+//    `terminal_watermark_seq`, and permanent terminal refusal of evicted,
+//    user-deleted (`deleted_ranges`), and compacted sequences both BEFORE and
+//    AFTER watermark compaction.
+// 2. `DropWatermarkModel`: proves under UNRESTRICTED delivery order (all 4! = 24
+//    permutations, including a delayed lower-sequence batch carrying a large
+//    `dropped_before_batch` arriving LAST after higher sequences, evictions,
+//    and deletions) that deriving drop credit from primary accepted-sequence
+//    state (`new_seqs.len() > 0`) preserves exact `sdk_reported_drops` with
+//    zero lost delayed credits and zero double-counting across live,
+//    post-eviction, and post-deletion retries.
+//
+// Pure (`caps: []`) bitmask specification conformed against:
+//   - `bdev.store_api.RetentionState` in `pkg/formal/formal_tests.blood`, and
+//   - `bdev.store` (`seq_ranges_*`, `count_missing_in_interval`,
+//     `compute_gaps_from_seq_ranges`) in `pkg/formal/store_parity_tests.blood`.
+// ============================================================================
+
+pub const WM_PROD: str = "prod_wm_formal"
+pub const DW_PROD: str = "prod_dw_formal"
+
+pub const WM_MAX_HISTORY_RANGES: u8 = 2u8
+pub const WM_TARGET_KEEP: u8 = 1u8
+
+pub const WM_MAX_LIVE_BYTES: u64 = 100
+pub const WM_TOMBSTONE_TTL_NS: u64 = 10_000
+
+pub fn watermark_oracle_config() -> bdev.store_api.StoreConfig {
+    let base = bdev.store_api.StoreConfig.for_deterministic_tests()
+    bdev.store_api.StoreConfig {
+        max_live_bytes: WM_MAX_LIVE_BYTES,
+        tombstone_ttl_ns: WM_TOMBSTONE_TTL_NS,
+        ..base
+    }
+}
+
+priv fn wm_bit(seq: u8) -> u8 {
+    1u8 << (seq - 1u8)
+}
+
+priv fn wm_has(mask: u8, seq: u8) -> bool {
+    (mask & wm_bit(seq)) != 0u8
+}
+
+priv fn wm_clear_up_to(mask: u8, watermark: u8) -> u8 {
+    let out = mask
+    for seq in 1u8..8u8 {
+        if seq <= watermark {
+            out = out & (255u8 ^ wm_bit(seq))
+        }
+    }
+    out
+}
+
+priv fn wm_extract_intervals(mask: u8) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    let in_run = false
+    let lo: u8 = 0u8
+    for seq in 1u8..8u8 {
+        if wm_has(mask, seq) {
+            if !in_run {
+                in_run = true
+                lo = seq
+            }
+        } else if in_run {
+            out.push((lo, seq - 1u8))
+            in_run = false
+        }
+    }
+    if in_run {
+        out.push((lo, 7u8))
+    }
+    out
+}
+
+priv fn wm_interval_count(mask: u8) -> u8 {
+    let cnt: u8 = 0u8
+    let prev = false
+    for seq in 1u8..8u8 {
+        let cur = wm_has(mask, seq)
+        if cur && !prev {
+            cnt = cnt + 1u8
+        }
+        prev = cur
+    }
+    cnt
+}
+
+priv fn wm_count_missing(covered: u8, lo: u8, hi: u8) -> u8 {
+    if hi < lo {
+        return 0u8
+    }
+    let missing: u8 = 0u8
+    for seq in lo..(hi + 1u8) {
+        if !wm_has(covered, seq) {
+            missing = missing + 1u8
+        }
+    }
+    missing
+}
+
+priv fn wm_highest_in_mask(mask: u8) -> u8 {
+    let hi: u8 = 0u8
+    for seq in 1u8..8u8 {
+        if wm_has(mask, seq) {
+            hi = seq
+        }
+    }
+    hi
+}
+
+priv fn wm_compute_total_gaps(
+    stored: u8,
+    ev: u8,
+    del: u8,
+    rej: u8,
+    watermark: u8,
+    sealed_gaps: u8,
+) -> u8 {
+    let all = stored | ev | del | rej
+    if watermark == 0u8 && all == 0u8 {
+        return sealed_gaps
+    }
+    let hi_all = wm_highest_in_mask(all)
+    let highest = if watermark > hi_all { watermark } else { hi_all }
+    let covered = all
+    for seq in 1u8..8u8 {
+        if seq <= watermark {
+            covered = covered | wm_bit(seq)
+        }
+    }
+    sealed_gaps + wm_count_missing(covered, 1u8, highest)
+}
+
+priv fn wm_compute_refusal_mask(
+    stored: u8,
+    ev: u8,
+    del: u8,
+    watermark: u8,
+    mutant: WatermarkMutant,
+) -> u8 {
+    let out: u8 = 0u8
+    for seq in 1u8..8u8 {
+        let refused = match mutant {
+            .ResurrectCompactedSeqBelowWatermark => wm_has(ev, seq) || wm_has(del, seq),
+            .OmitDeletedRangesFromTerminalRefusal => {
+                wm_has(ev, seq) || (seq <= watermark && !wm_has(stored, seq))
+            },
+            _ => {
+                wm_has(ev, seq)
+                    || wm_has(del, seq)
+                    || (seq <= watermark && !wm_has(stored, seq))
+            },
+        }
+        if refused {
+            out = out | wm_bit(seq)
+        }
+    }
+    out
+}
+
+priv fn wm_clear_interval(mask: u8, lo: u8, hi: u8) -> u8 {
+    let out = mask
+    for seq in lo..(hi + 1u8) {
+        out = out & (255u8 ^ wm_bit(seq))
+    }
+    out
+}
+
+priv fn wm_compact_step(
+    mutant: WatermarkMutant,
+    stored: u8,
+    ev_in: u8,
+    del_in: u8,
+    rej_in: u8,
+    w_in: u8,
+    sealed_in: u8,
+) -> (u8, u8, u8, u8, u8) {
+    let ev = ev_in
+    let del = del_in
+    let rej = rej_in
+    let w = w_in
+    let sealed = sealed_in
+
+    let ev_ivs = wm_extract_intervals(ev)
+    let del_ivs = wm_extract_intervals(del)
+    let rej_ivs = wm_extract_intervals(rej)
+    let total_term = (ev_ivs.len() + del_ivs.len() + rej_ivs.len()).to_u8()
+
+    if total_term <= WM_MAX_HISTORY_RANGES {
+        return (ev, del, rej, w, sealed)
+    }
+
+    // Mutant 25: lossy interval trim without advancing terminal_watermark_seq or sealed_gap_count.
+    if mutant is .TrimHistoryWithoutWatermark {
+        let drop_n = total_term - WM_MAX_HISTORY_RANGES
+        let ev_idx: u64 = 0u64
+        let del_idx: u64 = 0u64
+        let rej_idx: u64 = 0u64
+        let dropped: u8 = 0u8
+        while dropped < drop_n {
+            let pick: u8 = 0u8
+            let best_lo: u8 = 255u8
+            let best_hi: u8 = 255u8
+            if ev_idx < ev_ivs.len() {
+                let (lo, hi) = ev_ivs[ev_idx]
+                pick = 1u8
+                best_lo = lo
+                best_hi = hi
+            }
+            if del_idx < del_ivs.len() {
+                let (lo, hi) = del_ivs[del_idx]
+                if pick == 0u8 || lo < best_lo {
+                    pick = 2u8
+                    best_lo = lo
+                    best_hi = hi
+                }
+            }
+            if rej_idx < rej_ivs.len() {
+                let (lo, hi) = rej_ivs[rej_idx]
+                if pick == 0u8 || lo < best_lo {
+                    pick = 3u8
+                    best_lo = lo
+                    best_hi = hi
+                }
+            }
+            if pick == 0u8 {
+                break
+            }
+            if pick == 1u8 {
+                ev = wm_clear_interval(ev, best_lo, best_hi)
+                ev_idx = ev_idx + 1u64
+            } else if pick == 2u8 {
+                del = wm_clear_interval(del, best_lo, best_hi)
+                del_idx = del_idx + 1u64
+            } else {
+                rej = wm_clear_interval(rej, best_lo, best_hi)
+                rej_idx = rej_idx + 1u64
+            }
+            dropped = dropped + 1u8
+        }
+        return (ev, del, rej, w, sealed)
+    }
+
+    // Faithful monotonic watermark compaction matching `compact_producer_history_ranges`.
+    let need_drop = total_term - WM_TARGET_KEEP
+    let ev_idx: u64 = 0u64
+    let del_idx: u64 = 0u64
+    let rej_idx: u64 = 0u64
+    let dropped: u8 = 0u8
+    let max_compacted_hi: u8 = w
+
+    while dropped < need_drop {
+        let pick: u8 = 0u8
+        let best_hi: u8 = 255u8
+        let best_lo: u8 = 255u8
+        if ev_idx < ev_ivs.len() {
+            let (lo, hi) = ev_ivs[ev_idx]
+            pick = 1u8
+            best_hi = hi
+            best_lo = lo
+        }
+        if del_idx < del_ivs.len() {
+            let (lo, hi) = del_ivs[del_idx]
+            if pick == 0u8 || hi < best_hi || (hi == best_hi && lo < best_lo) {
+                pick = 2u8
+                best_hi = hi
+                best_lo = lo
+            }
+        }
+        if rej_idx < rej_ivs.len() {
+            let (lo, hi) = rej_ivs[rej_idx]
+            if pick == 0u8 || hi < best_hi || (hi == best_hi && lo < best_lo) {
+                pick = 3u8
+                best_hi = hi
+                best_lo = lo
+            }
+        }
+        if pick == 0u8 {
+            break
+        }
+        if pick == 1u8 {
+            ev_idx = ev_idx + 1u64
+        } else if pick == 2u8 {
+            del_idx = del_idx + 1u64
+        } else {
+            rej_idx = rej_idx + 1u64
+        }
+        if best_hi > max_compacted_hi {
+            max_compacted_hi = best_hi
+        }
+        dropped = dropped + 1u8
+    }
+
+    let old_w = w
+    let new_w = max_compacted_hi
+    if new_w > old_w {
+        if !(mutant is .AdvanceWatermarkWithoutSealingGaps) {
+            let covered = stored | ev | del | rej
+            let newly_sealed = wm_count_missing(covered, old_w + 1u8, new_w)
+            sealed = sealed + newly_sealed
+        }
+        w = new_w
+    }
+    if w > 0u8 {
+        ev = wm_clear_up_to(ev, w)
+        del = wm_clear_up_to(del, w)
+        rej = wm_clear_up_to(rej, w)
+    }
+
+    (ev, del, rej, w, sealed)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WatermarkAct {
+    EvictSeq1,
+    IngestSeq2,
+    EvictSeq2,
+    DeleteSeq3,
+    IngestSeq4,
+    RejectSeq5,
+    EvictSeq6,
+    DeleteSeq7,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatermarkMutant {
+    None,
+    /// Mutant 25: trim oldest history intervals without advancing terminal_watermark_seq or sealed_gap_count.
+    TrimHistoryWithoutWatermark,
+    /// Mutant 26: advance terminal_watermark_seq without sealing real missing sequences into sealed_gap_count.
+    AdvanceWatermarkWithoutSealingGaps,
+    /// Mutant 27: check only active evicted/deleted ranges for refusal, resurrecting compacted seqs <= watermark.
+    ResurrectCompactedSeqBelowWatermark,
+    /// Mutant 31: omit explicit deleted_ranges from terminal refusal before compaction, allowing deleted seqs to resurrect.
+    OmitDeletedRangesFromTerminalRefusal,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WatermarkState {
+    pub stored_mask: u8,
+    pub ev_mask: u8,
+    pub del_mask: u8,
+    pub rej_mask: u8,
+    pub gt_ev_mask: u8,
+    pub gt_del_mask: u8,
+    pub gt_rej_mask: u8,
+    pub terminal_watermark_seq: u8,
+    pub sealed_gap_count: u8,
+    pub interval_count: u8,
+    pub computed_gaps: u8,
+    pub refusal_mask: u8,
+    pub gt_gaps: u8,
+    pub gt_conserved: bool,
+    pub gt_evicted_tombstones_ok: bool,
+    pub watermark_regressed: bool,
+    pub sealed_gap_regressed: bool,
+}
+
+@derive(Copy)
+pub struct WatermarkCompactionModel {
+    pub mutant: WatermarkMutant,
+}
+
+pub fn wm_apply_abstract_step(
+    mutant: WatermarkMutant,
+    s: WatermarkState,
+    a: WatermarkAct,
+) -> Option<WatermarkState> {
+    let stored = s.stored_mask
+    let ev = s.ev_mask
+    let del = s.del_mask
+    let rej = s.rej_mask
+    let gt_ev = s.gt_ev_mask
+    let gt_del = s.gt_del_mask
+    let gt_rej = s.gt_rej_mask
+    let w = s.terminal_watermark_seq
+    let sealed = s.sealed_gap_count
+
+    match a {
+        .EvictSeq1 => {
+            if wm_has(gt_ev, 1u8) || w >= 1u8 { return .None }
+            gt_ev = gt_ev | wm_bit(1u8)
+            ev = ev | wm_bit(1u8)
+        },
+        .IngestSeq2 => {
+            if wm_has(stored, 2u8) || wm_has(gt_ev, 2u8) || w >= 2u8 { return .None }
+            stored = stored | wm_bit(2u8)
+        },
+        .EvictSeq2 => {
+            if !wm_has(stored, 2u8) { return .None }
+            stored = stored & (255u8 ^ wm_bit(2u8))
+            gt_ev = gt_ev | wm_bit(2u8)
+            if 2u8 > w {
+                ev = ev | wm_bit(2u8)
+            }
+        },
+        .DeleteSeq3 => {
+            if wm_has(gt_del, 3u8) || w >= 3u8 { return .None }
+            gt_del = gt_del | wm_bit(3u8)
+            del = del | wm_bit(3u8)
+        },
+        .IngestSeq4 => {
+            if wm_has(stored, 4u8) || w >= 4u8 { return .None }
+            stored = stored | wm_bit(4u8)
+        },
+        .RejectSeq5 => {
+            if wm_has(gt_rej, 5u8) || w >= 5u8 { return .None }
+            gt_rej = gt_rej | wm_bit(5u8)
+            rej = rej | wm_bit(5u8)
+        },
+        .EvictSeq6 => {
+            if wm_has(gt_ev, 6u8) || w >= 6u8 { return .None }
+            gt_ev = gt_ev | wm_bit(6u8)
+            ev = ev | wm_bit(6u8)
+        },
+        .DeleteSeq7 => {
+            if wm_has(gt_del, 7u8) || w >= 7u8 { return .None }
+            gt_del = gt_del | wm_bit(7u8)
+            del = del | wm_bit(7u8)
+        },
+    }
+
+    let (ev2, del2, rej2, w2, sealed2) = wm_compact_step(mutant, stored, ev, del, rej, w, sealed)
+    let iv_cnt = wm_interval_count(ev2) + wm_interval_count(del2) + wm_interval_count(rej2)
+    let comp_gaps = wm_compute_total_gaps(stored, ev2, del2, rej2, w2, sealed2)
+    let ref_mask = wm_compute_refusal_mask(stored, ev2, del2, w2, mutant)
+
+    let gt_all = stored | gt_ev | gt_del | gt_rej
+    let gt_hi = wm_highest_in_mask(gt_all)
+    let gt_gaps = if gt_hi == 0u8 { 0u8 } else { wm_count_missing(gt_all, 1u8, gt_hi) }
+
+    .Some(WatermarkState {
+        stored_mask: stored,
+        ev_mask: ev2,
+        del_mask: del2,
+        rej_mask: rej2,
+        gt_ev_mask: gt_ev,
+        gt_del_mask: gt_del,
+        gt_rej_mask: gt_rej,
+        terminal_watermark_seq: w2,
+        sealed_gap_count: sealed2,
+        interval_count: iv_cnt,
+        computed_gaps: comp_gaps,
+        refusal_mask: ref_mask,
+        gt_gaps,
+        gt_conserved: true,
+        gt_evicted_tombstones_ok: true,
+        watermark_regressed: s.watermark_regressed || w2 < w,
+        sealed_gap_regressed: s.sealed_gap_regressed || sealed2 < sealed,
+    })
+}
+
+pub fn wm_initial_state() -> WatermarkState {
+    WatermarkState {
+        stored_mask: 0u8,
+        ev_mask: 0u8,
+        del_mask: 0u8,
+        rej_mask: 0u8,
+        gt_ev_mask: 0u8,
+        gt_del_mask: 0u8,
+        gt_rej_mask: 0u8,
+        terminal_watermark_seq: 0u8,
+        sealed_gap_count: 0u8,
+        interval_count: 0u8,
+        computed_gaps: 0u8,
+        refusal_mask: 0u8,
+        gt_gaps: 0u8,
+        gt_conserved: true,
+        gt_evicted_tombstones_ok: true,
+        watermark_regressed: false,
+        sealed_gap_regressed: false,
+    }
+}
+
+impl verify.Named<WatermarkAct> for WatermarkCompactionModel {
+    fn action_name(_m: Self, a: WatermarkAct) -> str {
+        match a {
+            .EvictSeq1 => "wm_evict_seq1",
+            .IngestSeq2 => "wm_ingest_seq2",
+            .EvictSeq2 => "wm_evict_seq2",
+            .DeleteSeq3 => "wm_delete_seq3",
+            .IngestSeq4 => "wm_ingest_seq4",
+            .RejectSeq5 => "wm_reject_seq5",
+            .EvictSeq6 => "wm_evict_seq6",
+            .DeleteSeq7 => "wm_delete_seq7",
+        }
+    }
+}
+
+impl verify.Model<WatermarkState, WatermarkAct> for WatermarkCompactionModel {
+    fn init(_m: Self, mut out: Vec<WatermarkState>) {
+        out.push(wm_initial_state())
+    }
+
+    fn actions(_m: Self, s: WatermarkState, mut out: Vec<WatermarkAct>) {
+        let w = s.terminal_watermark_seq
+        if !wm_has(s.gt_ev_mask, 1u8) && w < 1u8 { out.push(.EvictSeq1) }
+        if !wm_has(s.stored_mask, 2u8) && !wm_has(s.gt_ev_mask, 2u8) && w < 2u8 { out.push(.IngestSeq2) }
+        if wm_has(s.stored_mask, 2u8) { out.push(.EvictSeq2) }
+        if !wm_has(s.gt_del_mask, 3u8) && w < 3u8 { out.push(.DeleteSeq3) }
+        if !wm_has(s.stored_mask, 4u8) && w < 4u8 { out.push(.IngestSeq4) }
+        if !wm_has(s.gt_rej_mask, 5u8) && w < 5u8 { out.push(.RejectSeq5) }
+        if !wm_has(s.gt_ev_mask, 6u8) && w < 6u8 { out.push(.EvictSeq6) }
+        if !wm_has(s.gt_del_mask, 7u8) && w < 7u8 { out.push(.DeleteSeq7) }
+    }
+
+    fn step(m: Self, s: WatermarkState, a: WatermarkAct) -> Option<WatermarkState> {
+        wm_apply_abstract_step(m.mutant, s, a)
+    }
+
+    fn check(_m: Self, s: WatermarkState, mut broken: Vec<verify.FailureId>) {
+        // 1. Bounded terminal history interval count.
+        if s.interval_count > WM_MAX_HISTORY_RANGES {
+            broken.push(verify.FailureId.invariant(
+                "watermark_compaction",
+                verify.FailureKind.Custom("terminal_interval_cap_exceeded"),
+            ))
+        }
+
+        // 2. Monotonicity of terminal_watermark_seq and sealed_gap_count.
+        if s.watermark_regressed || s.sealed_gap_regressed {
+            broken.push(verify.FailureId.invariant(
+                "watermark_compaction",
+                verify.FailureKind.Custom("watermark_or_sealed_gap_regressed"),
+            ))
+        }
+
+        // 3. Exact gap conservation against uncompacted ground truth:
+        //    zero phantom gaps AND zero lost real gaps.
+        let gt_all = s.stored_mask | s.gt_ev_mask | s.gt_del_mask | s.gt_rej_mask
+        let gt_hi = wm_highest_in_mask(gt_all)
+        let exp_gaps = if gt_hi == 0u8 { 0u8 } else { wm_count_missing(gt_all, 1u8, gt_hi) }
+
+        if s.computed_gaps > exp_gaps {
+            broken.push(verify.FailureId.invariant(
+                "watermark_compaction",
+                verify.FailureKind.Custom("phantom_gap_on_lossy_trim"),
+            ))
+        } else if s.computed_gaps < exp_gaps {
+            broken.push(verify.FailureId.invariant(
+                "watermark_compaction",
+                verify.FailureKind.Custom("real_gap_lost_on_compaction"),
+            ))
+        }
+
+        if s.terminal_watermark_seq > 0u8 {
+            let exp_sealed = wm_count_missing(gt_all, 1u8, s.terminal_watermark_seq)
+            if s.sealed_gap_count != exp_sealed {
+                broken.push(verify.FailureId.invariant(
+                    "watermark_compaction",
+                    verify.FailureKind.Custom("real_gap_lost_on_compaction"),
+                ))
+            }
+        }
+
+        if s.gt_gaps != exp_gaps || !s.gt_conserved || !s.gt_evicted_tombstones_ok {
+            broken.push(verify.FailureId.invariant(
+                "watermark_compaction",
+                verify.FailureKind.Custom("ground_truth_oracle_mismatch"),
+            ))
+        }
+
+        // 4. Zero resurrection of evicted, user-deleted (both before AND after
+        //    compaction), and watermark-compacted terminal sequences; live
+        //    sequences below terminal_watermark_seq stay live (not falsely refused).
+        let active_term = s.ev_mask | s.del_mask | s.rej_mask
+        for seq in 1u8..8u8 {
+            let is_live = wm_has(s.stored_mask, seq)
+            let is_evicted = wm_has(s.gt_ev_mask, seq)
+            let is_deleted = wm_has(s.gt_del_mask, seq)
+            let is_term = is_evicted || is_deleted || wm_has(s.gt_rej_mask, seq)
+            let is_compacted_term = is_term && !wm_has(active_term, seq)
+            let is_refused = wm_has(s.refusal_mask, seq)
+
+            if is_live && is_refused {
+                broken.push(verify.FailureId.invariant(
+                    "watermark_compaction",
+                    verify.FailureKind.Custom("live_seq_below_watermark_falsely_refused"),
+                ))
+            }
+            if is_deleted && !is_refused {
+                if wm_has(s.del_mask, seq) {
+                    broken.push(verify.FailureId.invariant(
+                        "watermark_compaction",
+                        verify.FailureKind.Custom("deleted_seq_resurrected_before_compaction"),
+                    ))
+                } else {
+                    broken.push(verify.FailureId.invariant(
+                        "watermark_compaction",
+                        verify.FailureKind.Custom("compacted_seq_resurrected"),
+                    ))
+                }
+            } else if (is_evicted || is_compacted_term) && !is_refused {
+                broken.push(verify.FailureId.invariant(
+                    "watermark_compaction",
+                    verify.FailureKind.Custom("compacted_seq_resurrected"),
+                ))
+            }
+            if seq <= s.terminal_watermark_seq && !is_live && !is_refused {
+                broken.push(verify.FailureId.invariant(
+                    "watermark_compaction",
+                    verify.FailureKind.Custom("sealed_gap_below_watermark_not_refused"),
+                ))
+            }
+            if seq > s.terminal_watermark_seq && !is_live && !is_term && is_refused {
+                broken.push(verify.FailureId.invariant(
+                    "watermark_compaction",
+                    verify.FailureKind.Custom("open_gap_above_watermark_falsely_refused"),
+                ))
+            }
+        }
+    }
+}
+
+priv struct WmUnitSpec {
+    pub unit_id: str,
+    pub run_id: str,
+    pub trace_id: str,
+    pub span_id: str,
+    pub seq: u64,
+    pub pinned: bool,
+}
+
+priv fn new_wm_unit(spec: WmUnitSpec) -> bdev.store_api.RetentionUnit {
+    bdev.store_api.RetentionUnit {
+        unit_id: spec.unit_id.clone(),
+        project_id: .Some(PROJ_1),
+        fork_id: .Some(FORK_1),
+        run_id: .Some(spec.run_id.clone()),
+        trace_id: .Some(spec.trace_id.clone()),
+        oldest_unix_ns: spec.seq * 10u64,
+        newest_unix_ns: spec.seq * 10u64,
+        byte_size: 200u64,
+        record_count: 1u64,
+        pinned_active_run: spec.pinned,
+        pinned_replay_original: false,
+        span_ids: [spec.span_id.clone()],
+        seq_refs: [bdev.store_api.ProducerSeqRef { producer_id: WM_PROD, producer_seq: spec.seq }],
+    }
+}
+
+/// Pure `Spec.conform` SUT comparing `WatermarkCompactionModel` on every
+/// reachable edge against production `bdev.store_api.RetentionState` (the
+/// uncompacted ground-truth sequence-conservation and eviction oracle).
+pub struct WatermarkOracleSut {
+    pub state: bdev.store_api.RetentionState,
+    pub abstract_state: WatermarkState,
+    pub drift_bug: bool,
+}
+
+pub fn WatermarkOracleSut.new() -> WatermarkOracleSut {
+    WatermarkOracleSut {
+        state: bdev.store_api.RetentionState.with_config(watermark_oracle_config()),
+        abstract_state: wm_initial_state(),
+        drift_bug: false,
+    }
+}
+
+pub fn WatermarkOracleSut.with_drift() -> WatermarkOracleSut {
+    WatermarkOracleSut {
+        state: bdev.store_api.RetentionState.with_config(watermark_oracle_config()),
+        abstract_state: wm_initial_state(),
+        drift_bug: true,
+    }
+}
+
+impl verify.Sut<WatermarkState, WatermarkAct> for WatermarkOracleSut {
+    fn reset(mut sut: Self) {
+        sut.state = bdev.store_api.RetentionState.with_config(watermark_oracle_config())
+        sut.abstract_state = wm_initial_state()
+    }
+
+    fn apply(mut sut: Self, a: WatermarkAct) fails { verify.Refused } {
+        let .Some(next_abs) = wm_apply_abstract_step(.None, sut.abstract_state, a) else {
+            fail verify.Refused {}
+        }
+        sut.abstract_state = next_abs
+
+        match a {
+            .EvictSeq1 => {
+                let u = new_wm_unit(WmUnitSpec { unit_id: "wm_u1", run_id: "wm_r1", trace_id: TRACE_1, span_id: "8100000000000001", seq: 1u64, pinned: false })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .EnforceSizeCap { now_unix_ns: 200u64 })
+            },
+            .IngestSeq2 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "wm_r2" })
+                let u = new_wm_unit(WmUnitSpec { unit_id: "wm_u2", run_id: "wm_r2", trace_id: TRACE_2, span_id: "8100000000000002", seq: 2u64, pinned: true })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+            },
+            .EvictSeq2 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .UnpinActiveRun { run_id: "wm_r2" })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .EnforceSizeCap { now_unix_ns: 200u64 })
+            },
+            .DeleteSeq3 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "wm_r3" })
+                let u = new_wm_unit(WmUnitSpec { unit_id: "wm_u3", run_id: "wm_r3", trace_id: TRACE_3, span_id: "8100000000000003", seq: 3u64, pinned: true })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .UserDelete { scope: .ByRunId("wm_r3"), now_unix_ns: 200u64 })
+            },
+            .IngestSeq4 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "wm_r4" })
+                let u = new_wm_unit(WmUnitSpec { unit_id: "wm_u4", run_id: "wm_r4", trace_id: TRACE_4, span_id: "8100000000000004", seq: 4u64, pinned: true })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+            },
+            .RejectSeq5 => {
+                let _ = bdev.store_api.apply_retention_action(
+                    mut sut.state,
+                    .RecordSeq { producer_id: WM_PROD, producer_seq: 5u64, unit_id: .None, rejected: true },
+                )
+            },
+            .EvictSeq6 => {
+                let u = new_wm_unit(WmUnitSpec { unit_id: "wm_u6", run_id: "wm_r6", trace_id: "60000000000000000000000000000006", span_id: "8100000000000006", seq: 6u64, pinned: false })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .EnforceSizeCap { now_unix_ns: 200u64 })
+            },
+            .DeleteSeq7 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "wm_r7" })
+                let u = new_wm_unit(WmUnitSpec { unit_id: "wm_u7", run_id: "wm_r7", trace_id: "60000000000000000000000000000007", span_id: "8100000000000007", seq: 7u64, pinned: true })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .UserDelete { scope: .ByRunId("wm_r7"), now_unix_ns: 200u64 })
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> WatermarkState {
+        let abs = sut.abstract_state
+        let gt_gaps: u8 = match sut.state.producer_accounting(WM_PROD) {
+            .Some(acct) => acct.visible_gap_count.to_u8(),
+            .None => 0u8,
+        }
+        let gt_conserved = sut.state.all_producers_conserved()
+        let ev_ok = true
+        for seq in 1u8..8u8 {
+            if wm_has(abs.gt_ev_mask, seq) {
+                let has_tomb = sut.state.has_active_tombstone(
+                    .ProducerSeq { producer_id: WM_PROD, producer_seq: seq.to_u64() },
+                    500u64,
+                )
+                if !has_tomb {
+                    ev_ok = false
+                }
+            }
+        }
+        let obs_gaps = if sut.drift_bug && abs.terminal_watermark_seq > 0u8 {
+            gt_gaps + 1u8
+        } else {
+            gt_gaps
+        }
+        WatermarkState {
+            gt_gaps: obs_gaps,
+            gt_conserved,
+            gt_evicted_tombstones_ok: ev_ok,
+            ..abs
+        }
+    }
+}
+
+// ============================================================================
+// Model 16: Unrestricted delayed first-delivery drop-credit idempotence
+// (`DropWatermarkModel`)
+//
+// 4 disjoint batches on non-adjacent sequences `2, 4, 6, 8` with non-uniform
+// drop counts (`B1: 1`, `B2: 10`, `B3: 1`, `B4: 1`), ZERO arrival-order
+// restrictions (all 4! = 24 delivery orders explored exhaustively, including
+// delayed `B2` with 10 drops arriving LAST after higher sequences `6` and `8`,
+// eviction of `B1`, and scoped user deletion of `B3`), plus live, post-eviction,
+// and post-deletion retries.
+//
+// Proves that deriving first-delivery drop credit from primary accepted-seq
+// state (`new_seqs.len() > 0`) preserves exact `sdk_reported_drops` with zero
+// lost delayed credits and zero double-counting, while catching all legacy
+// lossy `drop_credited_ranges` / `drop_credited_watermark_seq` mutants.
+// ============================================================================
+
+priv fn dw_seq_bit(seq: u8) -> u16 {
+    1u16 << (seq - 1u8).to_u16()
+}
+
+priv fn dw_has(mask: u16, seq: u8) -> bool {
+    (mask & dw_seq_bit(seq)) != 0u16
+}
+
+priv fn dw_clear_up_to(mask: u16, watermark: u8) -> u16 {
+    let out = mask
+    for seq in 1u8..9u8 {
+        if seq <= watermark {
+            out = out & (65535u16 ^ dw_seq_bit(seq))
+        }
+    }
+    out
+}
+
+priv fn dw_extract_intervals(mask: u16) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    let in_run = false
+    let lo: u8 = 0u8
+    for seq in 1u8..9u8 {
+        if dw_has(mask, seq) {
+            if !in_run {
+                in_run = true
+                lo = seq
+            }
+        } else if in_run {
+            out.push((lo, seq - 1u8))
+            in_run = false
+        }
+    }
+    if in_run {
+        out.push((lo, 8u8))
+    }
+    out
+}
+
+priv fn dw_clear_interval(mask: u16, lo: u8, hi: u8) -> u16 {
+    let out = mask
+    for seq in lo..(hi + 1u8) {
+        out = out & (65535u16 ^ dw_seq_bit(seq))
+    }
+    out
+}
+
+priv fn dw_expected_drops(delivered_mask: u8) -> u8 {
+    (if (delivered_mask & 1u8) != 0u8 { 1u8 } else { 0u8 })
+        + (if (delivered_mask & 2u8) != 0u8 { 10u8 } else { 0u8 })
+        + (if (delivered_mask & 4u8) != 0u8 { 1u8 } else { 0u8 })
+        + (if (delivered_mask & 8u8) != 0u8 { 1u8 } else { 0u8 })
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DropWatermarkAct {
+    DeliverB1,
+    DeliverB2,
+    DeliverB3,
+    DeliverB4,
+    EvictB1,
+    DeleteB3,
+    RetryB1,
+    RetryB2,
+    RetryB3,
+    RetryB4,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DropWatermarkMutant {
+    None,
+    /// Mutant 28: gate drop credit on lossy drop_credited_ranges trimmed without a watermark.
+    TrimDropRangesWithoutWatermark,
+    /// Mutant 29: compact drop_credited_ranges into a watermark, then ignore the watermark on retry.
+    IgnoreDropWatermarkOnRetry,
+    /// Mutant 32: gate drop credit on lossy drop_credited_watermark_seq, losing delayed first-delivery drop credits.
+    LossyDropWatermarkDropsDelayedFirstDelivery,
+}
+
+pub fn dw_act_seq(a: DropWatermarkAct) -> u8 {
+    match a {
+        .DeliverB1 | .EvictB1 | .RetryB1 => 2u8,
+        .DeliverB2 | .RetryB2 => 4u8,
+        .DeliverB3 | .DeleteB3 | .RetryB3 => 6u8,
+        .DeliverB4 | .RetryB4 => 8u8,
+    }
+}
+
+pub fn dw_act_drops(a: DropWatermarkAct) -> u8 {
+    match a {
+        .DeliverB2 | .RetryB2 => 10u8,
+        .DeliverB1 | .RetryB1 | .DeliverB3 | .RetryB3 | .DeliverB4 | .RetryB4 => 1u8,
+        .EvictB1 | .DeleteB3 => 0u8,
+    }
+}
+
+pub fn dw_act_batch_id(a: DropWatermarkAct) -> str {
+    match a {
+        .DeliverB1 | .EvictB1 | .RetryB1 => "dw_b1",
+        .DeliverB2 | .RetryB2 => "dw_b2",
+        .DeliverB3 | .DeleteB3 | .RetryB3 => "dw_b3",
+        .DeliverB4 | .RetryB4 => "dw_b4",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DropWatermarkState {
+    pub delivered_mask: u8,
+    pub retried_mask: u8,
+    pub stored_mask: u16,
+    pub evicted_mask: u16,
+    pub deleted_mask: u16,
+    pub legacy_dc_mask: u16,
+    pub legacy_dc_w: u8,
+    pub sdk_reported_drops: u8,
+    pub oracle_sdk_drops: u8,
+    pub terminal_refused_mask: u16,
+    pub all_conserved: bool,
+    pub result_mismatch: bool,
+}
+
+@derive(Copy)
+pub struct DropWatermarkModel {
+    pub mutant: DropWatermarkMutant,
+}
+
+pub fn dw_initial_state() -> DropWatermarkState {
+    DropWatermarkState {
+        delivered_mask: 0u8,
+        retried_mask: 0u8,
+        stored_mask: 0u16,
+        evicted_mask: 0u16,
+        deleted_mask: 0u16,
+        legacy_dc_mask: 0u16,
+        legacy_dc_w: 0u8,
+        sdk_reported_drops: 0u8,
+        oracle_sdk_drops: 0u8,
+        terminal_refused_mask: 0u16,
+        all_conserved: true,
+        result_mismatch: false,
+    }
+}
+
+pub fn dw_apply_abstract_step(
+    mutant: DropWatermarkMutant,
+    s: DropWatermarkState,
+    a: DropWatermarkAct,
+) -> Option<DropWatermarkState> {
+    let del_m = s.delivered_mask
+    let ret_m = s.retried_mask
+    let stored = s.stored_mask
+    let evicted = s.evicted_mask
+    let deleted = s.deleted_mask
+    let ldc_mask = s.legacy_dc_mask
+    let ldc_w = s.legacy_dc_w
+    let drops = s.sdk_reported_drops
+
+    let is_delivery = false
+    let is_retry = false
+
+    match a {
+        // UNRESTRICTED delivery order: any batch can arrive in any of the 4! = 24 orders.
+        .DeliverB1 => {
+            if (del_m & 1u8) != 0u8 { return .None }
+            del_m = del_m | 1u8
+            is_delivery = true
+        },
+        .DeliverB2 => {
+            if (del_m & 2u8) != 0u8 { return .None }
+            del_m = del_m | 2u8
+            is_delivery = true
+        },
+        .DeliverB3 => {
+            if (del_m & 4u8) != 0u8 { return .None }
+            del_m = del_m | 4u8
+            is_delivery = true
+        },
+        .DeliverB4 => {
+            if (del_m & 8u8) != 0u8 { return .None }
+            del_m = del_m | 8u8
+            is_delivery = true
+        },
+        .EvictB1 => {
+            if !dw_has(stored, 2u8) { return .None }
+            stored = stored & (65535u16 ^ dw_seq_bit(2u8))
+            evicted = evicted | dw_seq_bit(2u8)
+        },
+        .DeleteB3 => {
+            if !dw_has(stored, 6u8) { return .None }
+            stored = stored & (65535u16 ^ dw_seq_bit(6u8))
+            deleted = deleted | dw_seq_bit(6u8)
+        },
+        .RetryB1 => {
+            if (del_m & 1u8) == 0u8 || (ret_m & 1u8) != 0u8 { return .None }
+            ret_m = ret_m | 1u8
+            is_retry = true
+        },
+        .RetryB2 => {
+            if (del_m & 2u8) == 0u8 || (ret_m & 2u8) != 0u8 { return .None }
+            ret_m = ret_m | 2u8
+            is_retry = true
+        },
+        .RetryB3 => {
+            if (del_m & 4u8) == 0u8 || (ret_m & 4u8) != 0u8 { return .None }
+            ret_m = ret_m | 4u8
+            is_retry = true
+        },
+        .RetryB4 => {
+            if (del_m & 8u8) == 0u8 || (ret_m & 8u8) != 0u8 { return .None }
+            ret_m = ret_m | 8u8
+            is_retry = true
+        },
+    }
+
+    if is_delivery || is_retry {
+        let seq = dw_act_seq(a)
+        let d_amt = dw_act_drops(a)
+        let primary_new = !dw_has(stored, seq) && !dw_has(evicted, seq) && !dw_has(deleted, seq)
+        if primary_new {
+            stored = stored | dw_seq_bit(seq)
+        }
+
+        match mutant {
+            .None => {
+                // Production c3bc0ff rule: credit drops iff at least one sequence is newly accepted.
+                if primary_new {
+                    drops = drops + d_amt
+                }
+            },
+            .TrimDropRangesWithoutWatermark => {
+                if !dw_has(ldc_mask, seq) {
+                    ldc_mask = ldc_mask | dw_seq_bit(seq)
+                    drops = drops + d_amt
+                }
+                let ivs = dw_extract_intervals(ldc_mask)
+                if ivs.len() > WM_MAX_HISTORY_RANGES.to_u64() {
+                    let drop_n = ivs.len() - WM_MAX_HISTORY_RANGES.to_u64()
+                    for i in 0..drop_n {
+                        let (lo, hi) = ivs[i]
+                        ldc_mask = dw_clear_interval(ldc_mask, lo, hi)
+                    }
+                }
+            },
+            .IgnoreDropWatermarkOnRetry => {
+                let already = if is_retry {
+                    dw_has(ldc_mask, seq)
+                } else {
+                    !primary_new
+                }
+                if !already {
+                    if seq > ldc_w {
+                        ldc_mask = ldc_mask | dw_seq_bit(seq)
+                    }
+                    drops = drops + d_amt
+                }
+                let ivs = dw_extract_intervals(ldc_mask)
+                if ivs.len() > WM_MAX_HISTORY_RANGES.to_u64() {
+                    let drop_n = ivs.len() - WM_TARGET_KEEP.to_u64()
+                    if drop_n > 0u64 {
+                        let (_, hi) = ivs[drop_n - 1u64]
+                        if hi > ldc_w { ldc_w = hi }
+                        ldc_mask = dw_clear_up_to(ldc_mask, ldc_w)
+                    }
+                }
+            },
+            .LossyDropWatermarkDropsDelayedFirstDelivery => {
+                // Former lossy drop_credited_watermark_seq gate: loses delayed first-delivery credits when seq <= ldc_w!
+                let already = (seq > 0u8 && seq <= ldc_w) || dw_has(ldc_mask, seq)
+                if !already {
+                    if seq > ldc_w {
+                        ldc_mask = ldc_mask | dw_seq_bit(seq)
+                    }
+                    drops = drops + d_amt
+                }
+                let ivs = dw_extract_intervals(ldc_mask)
+                if ivs.len() > WM_MAX_HISTORY_RANGES.to_u64() {
+                    let drop_n = ivs.len() - WM_TARGET_KEEP.to_u64()
+                    if drop_n > 0u64 {
+                        let (_, hi) = ivs[drop_n - 1u64]
+                        if hi > ldc_w { ldc_w = hi }
+                        ldc_mask = dw_clear_up_to(ldc_mask, ldc_w)
+                    }
+                }
+            },
+        }
+    }
+
+    let term_refused = evicted | deleted
+    .Some(DropWatermarkState {
+        delivered_mask: del_m,
+        retried_mask: ret_m,
+        stored_mask: stored,
+        evicted_mask: evicted,
+        deleted_mask: deleted,
+        legacy_dc_mask: ldc_mask,
+        legacy_dc_w: ldc_w,
+        sdk_reported_drops: drops,
+        oracle_sdk_drops: dw_expected_drops(del_m),
+        terminal_refused_mask: term_refused,
+        all_conserved: true,
+        result_mismatch: false,
+    })
+}
+
+impl verify.Named<DropWatermarkAct> for DropWatermarkModel {
+    fn action_name(_m: Self, a: DropWatermarkAct) -> str {
+        match a {
+            .DeliverB1 => "dw_deliver_b1_seq2",
+            .DeliverB2 => "dw_deliver_b2_seq4_drops10",
+            .DeliverB3 => "dw_deliver_b3_seq6",
+            .DeliverB4 => "dw_deliver_b4_seq8",
+            .EvictB1 => "dw_evict_b1_seq2",
+            .DeleteB3 => "dw_delete_b3_seq6",
+            .RetryB1 => "dw_retry_b1_seq2",
+            .RetryB2 => "dw_retry_b2_seq4",
+            .RetryB3 => "dw_retry_b3_seq6",
+            .RetryB4 => "dw_retry_b4_seq8",
+        }
+    }
+}
+
+impl verify.Model<DropWatermarkState, DropWatermarkAct> for DropWatermarkModel {
+    fn init(_m: Self, mut out: Vec<DropWatermarkState>) {
+        out.push(dw_initial_state())
+    }
+
+    fn actions(_m: Self, s: DropWatermarkState, mut out: Vec<DropWatermarkAct>) {
+        let d = s.delivered_mask
+        let r = s.retried_mask
+        // Unrestricted delivery order across all 4 batches!
+        if (d & 1u8) == 0u8 { out.push(.DeliverB1) }
+        if (d & 2u8) == 0u8 { out.push(.DeliverB2) }
+        if (d & 4u8) == 0u8 { out.push(.DeliverB3) }
+        if (d & 8u8) == 0u8 { out.push(.DeliverB4) }
+        if dw_has(s.stored_mask, 2u8) { out.push(.EvictB1) }
+        if dw_has(s.stored_mask, 6u8) { out.push(.DeleteB3) }
+        if (d & 1u8) != 0u8 && (r & 1u8) == 0u8 { out.push(.RetryB1) }
+        if (d & 2u8) != 0u8 && (r & 2u8) == 0u8 { out.push(.RetryB2) }
+        if (d & 4u8) != 0u8 && (r & 4u8) == 0u8 { out.push(.RetryB3) }
+        if (d & 8u8) != 0u8 && (r & 8u8) == 0u8 { out.push(.RetryB4) }
+    }
+
+    fn step(m: Self, s: DropWatermarkState, a: DropWatermarkAct) -> Option<DropWatermarkState> {
+        dw_apply_abstract_step(m.mutant, s, a)
+    }
+
+    fn check(_m: Self, s: DropWatermarkState, mut broken: Vec<verify.FailureId>) {
+        // 1. Disjoint primary sequence state: stored, evicted, and deleted never overlap.
+        if (s.stored_mask & s.evicted_mask) != 0u16
+            || (s.stored_mask & s.deleted_mask) != 0u16
+            || (s.evicted_mask & s.deleted_mask) != 0u16
+        {
+            broken.push(verify.FailureId.invariant(
+                "drop_watermark",
+                verify.FailureKind.Custom("sequence_bucket_overlap"),
+            ))
+        }
+
+        // 2. Exact sdk_reported_drops under arbitrary delivery order, eviction, deletion, and retries:
+        //    zero double-counting AND zero lost delayed first-delivery drop credits!
+        let expected_drops = dw_expected_drops(s.delivered_mask)
+        if s.sdk_reported_drops > expected_drops {
+            broken.push(verify.FailureId.invariant(
+                "drop_watermark",
+                verify.FailureKind.Custom("double_counted_drops_after_lossy_trim"),
+            ))
+        } else if s.sdk_reported_drops < expected_drops {
+            broken.push(verify.FailureId.invariant(
+                "drop_watermark",
+                verify.FailureKind.Custom("delayed_first_delivery_drop_credit_lost"),
+            ))
+        }
+
+        if s.oracle_sdk_drops != expected_drops || !s.all_conserved || s.result_mismatch {
+            broken.push(verify.FailureId.invariant(
+                "drop_watermark",
+                verify.FailureKind.Custom("drop_oracle_mismatch"),
+            ))
+        }
+
+        // 3. Every evicted or user-deleted sequence stays refused against resurrection.
+        if (s.terminal_refused_mask & s.stored_mask) != 0u16
+            || (s.terminal_refused_mask != (s.evicted_mask | s.deleted_mask))
+        {
+            broken.push(verify.FailureId.invariant(
+                "drop_watermark",
+                verify.FailureKind.Custom("terminal_refusal_mismatch"),
+            ))
+        }
+    }
+}
+
+priv struct DwUnitSpec {
+    pub unit_id: str,
+    pub run_id: str,
+    pub trace_id: str,
+    pub span_id: str,
+    pub seq: u64,
+}
+
+priv fn new_dw_unit_spec(spec: DwUnitSpec) -> bdev.store_api.RetentionUnit {
+    bdev.store_api.RetentionUnit {
+        unit_id: spec.unit_id.clone(),
+        project_id: .Some(PROJ_1),
+        fork_id: .Some(FORK_1),
+        run_id: .Some(spec.run_id.clone()),
+        trace_id: .Some(spec.trace_id.clone()),
+        oldest_unix_ns: spec.seq * 10u64,
+        newest_unix_ns: spec.seq * 10u64,
+        byte_size: 200u64,
+        record_count: 1u64,
+        pinned_active_run: true,
+        pinned_replay_original: false,
+        span_ids: [spec.span_id.clone()],
+        seq_refs: [bdev.store_api.ProducerSeqRef { producer_id: DW_PROD, producer_seq: spec.seq }],
+    }
+}
+
+/// Pure `Spec.conform` SUT comparing `DropWatermarkModel` on every reachable
+/// edge against production `bdev.store_api.RetentionState` across unrestricted
+/// arrival orders, eviction, user deletion, and retries.
+pub struct DropWatermarkSut {
+    pub state: bdev.store_api.RetentionState,
+    pub abstract_state: DropWatermarkState,
+    pub result_mismatch: bool,
+    pub drift_bug: bool,
+}
+
+pub fn DropWatermarkSut.new() -> DropWatermarkSut {
+    DropWatermarkSut {
+        state: bdev.store_api.RetentionState.with_config(watermark_oracle_config()),
+        abstract_state: dw_initial_state(),
+        result_mismatch: false,
+        drift_bug: false,
+    }
+}
+
+pub fn DropWatermarkSut.with_drift() -> DropWatermarkSut {
+    DropWatermarkSut {
+        state: bdev.store_api.RetentionState.with_config(watermark_oracle_config()),
+        abstract_state: dw_initial_state(),
+        result_mismatch: false,
+        drift_bug: true,
+    }
+}
+
+impl verify.Sut<DropWatermarkState, DropWatermarkAct> for DropWatermarkSut {
+    fn reset(mut sut: Self) {
+        sut.state = bdev.store_api.RetentionState.with_config(watermark_oracle_config())
+        sut.abstract_state = dw_initial_state()
+        sut.result_mismatch = false
+    }
+
+    fn apply(mut sut: Self, a: DropWatermarkAct) fails { verify.Refused } {
+        let .Some(next_abs) = dw_apply_abstract_step(.None, sut.abstract_state, a) else {
+            fail verify.Refused {}
+        }
+        sut.abstract_state = next_abs
+
+        match a {
+            .DeliverB1 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "dw_r1" })
+                let r = bdev.store_api.apply_retention_action(
+                    mut sut.state,
+                    .RecordBatchDrops { producer_id: DW_PROD, batch_id: "dw_b1", dropped_before_batch: 1u64 },
+                )
+                if !(r is .BatchDropsRecorded { added_drops: 1u64, .. }) { sut.result_mismatch = true }
+                let u = new_dw_unit_spec(DwUnitSpec { unit_id: "dw_u1", run_id: "dw_r1", trace_id: TRACE_1, span_id: "8200000000000002", seq: 2u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+            },
+            .DeliverB2 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "dw_r2" })
+                let r = bdev.store_api.apply_retention_action(
+                    mut sut.state,
+                    .RecordBatchDrops { producer_id: DW_PROD, batch_id: "dw_b2", dropped_before_batch: 10u64 },
+                )
+                if !(r is .BatchDropsRecorded { added_drops: 10u64, .. }) { sut.result_mismatch = true }
+                let u = new_dw_unit_spec(DwUnitSpec { unit_id: "dw_u2", run_id: "dw_r2", trace_id: TRACE_2, span_id: "8200000000000004", seq: 4u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+            },
+            .DeliverB3 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "dw_r3" })
+                let r = bdev.store_api.apply_retention_action(
+                    mut sut.state,
+                    .RecordBatchDrops { producer_id: DW_PROD, batch_id: "dw_b3", dropped_before_batch: 1u64 },
+                )
+                if !(r is .BatchDropsRecorded { added_drops: 1u64, .. }) { sut.result_mismatch = true }
+                let u = new_dw_unit_spec(DwUnitSpec { unit_id: "dw_u3", run_id: "dw_r3", trace_id: TRACE_3, span_id: "8200000000000006", seq: 6u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+            },
+            .DeliverB4 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .PinActiveRun { run_id: "dw_r4" })
+                let r = bdev.store_api.apply_retention_action(
+                    mut sut.state,
+                    .RecordBatchDrops { producer_id: DW_PROD, batch_id: "dw_b4", dropped_before_batch: 1u64 },
+                )
+                if !(r is .BatchDropsRecorded { added_drops: 1u64, .. }) { sut.result_mismatch = true }
+                let u = new_dw_unit_spec(DwUnitSpec { unit_id: "dw_u4", run_id: "dw_r4", trace_id: TRACE_4, span_id: "8200000000000008", seq: 8u64 })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .IngestUnit { unit: u, now_unix_ns: 100u64 })
+            },
+            .EvictB1 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .UnpinActiveRun { run_id: "dw_r1" })
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .EnforceSizeCap { now_unix_ns: 200u64 })
+            },
+            .DeleteB3 => {
+                let _ = bdev.store_api.apply_retention_action(mut sut.state, .UserDelete { scope: .ByRunId("dw_r3"), now_unix_ns: 200u64 })
+            },
+            .RetryB1 | .RetryB2 | .RetryB3 | .RetryB4 => {
+                let bid = dw_act_batch_id(a)
+                let amt = dw_act_drops(a).to_u64()
+                let r = bdev.store_api.apply_retention_action(
+                    mut sut.state,
+                    .RecordBatchDrops { producer_id: DW_PROD, batch_id: bid, dropped_before_batch: amt },
+                )
+                if !(r is .BatchDropsDuplicateIdempotent { .. }) { sut.result_mismatch = true }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> DropWatermarkState {
+        let abs = sut.abstract_state
+        let raw_oracle = sut.state.loss_ledger().sdk_reported_drops.to_u8()
+        let oracle = if sut.drift_bug && (abs.delivered_mask & 2u8) != 0u8 {
+            raw_oracle + 1u8
+        } else {
+            raw_oracle
+        }
+        DropWatermarkState {
+            oracle_sdk_drops: oracle,
+            all_conserved: sut.state.all_producers_conserved(),
+            result_mismatch: sut.result_mismatch,
+            ..abs
+        }
+    }
+}
