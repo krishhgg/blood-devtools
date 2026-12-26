@@ -1,5 +1,123 @@
 namespace bdev.otlp
 
+/// Maximum distinct field paths recorded per `RedactionReport` list (`redacted_fields`,
+/// `truncated_fields`, `omitted_fields`) before collapsing additional paths into
+/// `REDACTION_DIAGNOSTICS_CAPPED_MARKER` in O(1), preventing quadratic deduplication
+/// on attacker-controlled high-cardinality `KvList` keys.
+pub const MAX_REDACTION_DIAGNOSTIC_FIELDS: u64 = 256u64
+
+/// Maximum UTF-8 byte length stored for any single diagnostic field path entry.
+pub const MAX_REDACTION_DIAGNOSTIC_FIELD_BYTES: u64 = 256u64
+
+/// Deterministic sentinel appended once a `RedactionReport` field list reaches
+/// `MAX_REDACTION_DIAGNOSTIC_FIELDS` distinct entries.
+pub const REDACTION_DIAGNOSTICS_CAPPED_MARKER: str = "[additional_fields_capped]"
+
+priv fn bound_diagnostic_field_name(field: str) -> str {
+    if field.len() <= MAX_REDACTION_DIAGNOSTIC_FIELD_BYTES {
+        return field.clone()
+    }
+    bdev.redact.truncate_utf8_bytes(field, MAX_REDACTION_DIAGNOSTIC_FIELD_BYTES).text
+}
+
+priv fn str_vec_contains(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Records a redacted field path with bounded cardinality (O(1) once capped).
+pub fn record_redacted_bounded(mut r: bdev.redact.RedactionReport, field: str) {
+    let n = r.redacted_fields.len()
+    if n > MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        return
+    }
+    let bounded = bound_diagnostic_field_name(field)
+    if str_vec_contains(r.redacted_fields, bounded) {
+        return
+    }
+    if n == MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        r.redacted_fields.push(REDACTION_DIAGNOSTICS_CAPPED_MARKER.clone())
+    } else {
+        r.redacted_fields.push(move bounded)
+    }
+}
+
+/// Records a truncated field path with bounded cardinality (O(1) once capped).
+pub fn record_truncated_bounded(mut r: bdev.redact.RedactionReport, field: str) {
+    r.truncated = true
+    let n = r.truncated_fields.len()
+    if n > MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        return
+    }
+    let bounded = bound_diagnostic_field_name(field)
+    if str_vec_contains(r.truncated_fields, bounded) {
+        return
+    }
+    if n == MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        r.truncated_fields.push(REDACTION_DIAGNOSTICS_CAPPED_MARKER.clone())
+    } else {
+        r.truncated_fields.push(move bounded)
+    }
+}
+
+/// Records a policy-omitted field path with bounded cardinality (O(1) once capped).
+pub fn record_omitted_bounded(mut r: bdev.redact.RedactionReport, field: str) {
+    r.omitted_by_policy = true
+    let n = r.omitted_fields.len()
+    if n <= MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        let bounded = bound_diagnostic_field_name(field)
+        if !str_vec_contains(r.omitted_fields, bounded) {
+            if n == MAX_REDACTION_DIAGNOSTIC_FIELDS {
+                r.omitted_fields.push(REDACTION_DIAGNOSTICS_CAPPED_MARKER.clone())
+            } else {
+                r.omitted_fields.push(move bounded)
+            }
+        }
+    }
+    record_redacted_bounded(mut r, field)
+}
+
+/// Merges a child `RedactionReport` into `dst` with bounded diagnostic cardinality.
+pub fn merge_redaction_report_bounded(
+    mut dst: bdev.redact.RedactionReport,
+    src: bdev.redact.RedactionReport,
+) {
+    if src.truncated {
+        dst.truncated = true
+    }
+    if src.omitted_by_policy {
+        dst.omitted_by_policy = true
+    }
+    if dst.redacted_fields.len() <= MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        for f in src.redacted_fields {
+            if dst.redacted_fields.len() > MAX_REDACTION_DIAGNOSTIC_FIELDS {
+                break
+            }
+            record_redacted_bounded(mut dst, f)
+        }
+    }
+    if dst.truncated_fields.len() <= MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        for f in src.truncated_fields {
+            if dst.truncated_fields.len() > MAX_REDACTION_DIAGNOSTIC_FIELDS {
+                break
+            }
+            record_truncated_bounded(mut dst, f)
+        }
+    }
+    if dst.omitted_fields.len() <= MAX_REDACTION_DIAGNOSTIC_FIELDS {
+        for f in src.omitted_fields {
+            if dst.omitted_fields.len() > MAX_REDACTION_DIAGNOSTIC_FIELDS {
+                break
+            }
+            record_omitted_bounded(mut dst, f)
+        }
+    }
+}
+
 /// Wire-level OTLP `AnyValue` shared by Protobuf and JSON decoders before
 /// pre-persistence normalization and redaction.
 @derive(Eq, Show)
@@ -38,18 +156,18 @@ pub fn sanitize_otlp_text(
     let red = bdev.redact.redact_error_text_at(raw, eff, .PrePersistence)
     let cur = red.text
     if red.report.has_redactions() {
-        report.record_redacted(field_name)
+        record_redacted_bounded(mut report, field_name)
     }
     if scrub_paths {
         let ps = bdev.redact.scrub_local_paths(cur)
         cur = ps.text
         if ps.redacted {
-            report.record_redacted(field_name)
+            record_redacted_bounded(mut report, field_name)
         }
     }
     let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
     if capped.truncated {
-        report.record_truncated(field_name)
+        record_truncated_bounded(mut report, field_name)
     }
     capped.text
 }
@@ -82,10 +200,10 @@ pub fn sanitize_otlp_schema_url(
     let eff = policy.for_boundary(.PrePersistence)
     let red_u = bdev.redact.redact_url_at(raw, eff, .PrePersistence)
     if red_u.report.has_redactions() {
-        report.record_redacted(field_name)
+        record_redacted_bounded(mut report, field_name)
     }
     if red_u.report.truncated {
-        report.record_truncated(field_name)
+        record_truncated_bounded(mut report, field_name)
     }
     red_u.url
 }
@@ -111,17 +229,36 @@ pub fn sanitize_otlp_attributes(
     project_id: Option<str>,
     mut report: bdev.redact.RedactionReport,
 ) -> Vec<bdev.store_api.TelemetryAttribute> {
+    let unlimited = WorkBudget.from_limits(bdev.store_api.CodecLimits {
+        max_total_work_units: 1_000_000_000u64,
+    })
+    match try sanitize_otlp_attributes_budgeted(raw_attrs, policy, project_id, mut unlimited, mut report) {
+        .Ok(attrs) => attrs,
+        .Err(_) => [],
+    }
+}
+
+/// Budget-checked attribute sanitizer used during OTLP finalization so nested
+/// `KvList` and array sanitization charges the request's `WorkBudget`.
+pub fn sanitize_otlp_attributes_budgeted(
+    raw_attrs: Vec<WireKeyValue>,
+    policy: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    mut budget: WorkBudget,
+    mut report: bdev.redact.RedactionReport,
+) -> Vec<bdev.store_api.TelemetryAttribute> fails { BudgetError } {
     let eff = policy.for_boundary(.PrePersistence)
     let is_redis_context = has_redis_db_system(raw_attrs)
     let is_sql_context = has_sql_db_system(raw_attrs)
     let out: Vec<bdev.store_api.TelemetryAttribute> = []
 
     for kv in raw_attrs {
+        budget.charge(1u64)?
         let raw_key = kv.key
         let key_cap = bdev.redact.truncate_utf8_bytes(raw_key, eff.max_field_bytes)
         let clean_key = key_cap.text
         if key_cap.truncated {
-            report.record_truncated(clean_key)
+            record_truncated_bounded(mut report, clean_key)
         }
 
         let clean_val = sanitize_single_otlp_attr(
@@ -131,8 +268,9 @@ pub fn sanitize_otlp_attributes(
             project_id,
             is_redis_context,
             is_sql_context,
+            mut budget,
             mut report,
-        )
+        )?
         out.push(bdev.store_api.TelemetryAttribute {
             key: clean_key,
             value: clean_val,
@@ -163,6 +301,26 @@ pub fn sanitize_otlp_log_body(
     project_id: Option<str>,
     mut report: bdev.redact.RedactionReport,
 ) -> SanitizedLogBody {
+    let unlimited = WorkBudget.from_limits(bdev.store_api.CodecLimits {
+        max_total_work_units: 1_000_000_000u64,
+    })
+    match try sanitize_otlp_log_body_budgeted(raw_body, policy, project_id, mut unlimited, mut report) {
+        .Ok(res) => res,
+        .Err(_) => SanitizedLogBody {
+            body_summary: .None,
+            body_omitted: true,
+        },
+    }
+}
+
+/// Budget-checked log body sanitizer used during OTLP finalization.
+pub fn sanitize_otlp_log_body_budgeted(
+    raw_body: Option<WireAnyValue>,
+    policy: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    mut budget: WorkBudget,
+    mut report: bdev.redact.RedactionReport,
+) -> SanitizedLogBody fails { BudgetError } {
     let eff = policy.for_boundary(.PrePersistence)
     let .Some(val) = raw_body else {
         return SanitizedLogBody {
@@ -178,7 +336,7 @@ pub fn sanitize_otlp_log_body(
     }
 
     if !eff.allows_category_for_project(.HttpBody, project_id) {
-        report.record_omitted("log.body")
+        record_omitted_bounded(mut report, "log.body")
         return SanitizedLogBody {
             body_summary: .None,
             body_omitted: true,
@@ -187,7 +345,7 @@ pub fn sanitize_otlp_log_body(
 
     // Project-scoped synthetic opt-in active: render canonically and STILL scrub
     // credentials, PG DETAIL, inline secrets, and local paths unconditionally.
-    let rendered = render_wire_any_value_for_body(val, eff, project_id, mut report)
+    let rendered = render_wire_any_value_for_body(val, eff, project_id, mut budget, mut report)?
     let cap = if eff.max_body_bytes < eff.max_field_bytes {
         eff.max_body_bytes
     } else {
@@ -196,16 +354,16 @@ pub fn sanitize_otlp_log_body(
     let scrubbed = bdev.redact.redact_error_text_at(rendered, eff, .PrePersistence)
     let cur = scrubbed.text
     if scrubbed.report.has_redactions() {
-        report.record_redacted("log.body")
+        record_redacted_bounded(mut report, "log.body")
     }
     let ps = bdev.redact.scrub_local_paths(cur)
     cur = ps.text
     if ps.redacted {
-        report.record_redacted("log.body")
+        record_redacted_bounded(mut report, "log.body")
     }
     let capped = bdev.redact.truncate_utf8_bytes(cur, cap)
     if capped.truncated {
-        report.record_truncated("log.body")
+        record_truncated_bounded(mut report, "log.body")
     }
     SanitizedLogBody {
         body_summary: .Some(capped.text),
@@ -358,6 +516,28 @@ priv fn is_otlp_query_or_fragment_key(key: str) -> bool {
         || bdev.redact.eq_ascii_icase(key, "url.fragment")
 }
 
+/// Process and container command lines / argument lists frequently carry
+/// whitespace-separated credential operands (for example `["worker", "--password", "secret"]`)
+/// that cannot be safely distinguished from ordinary positional operands without
+/// command-specific grammars, so they fail closed to `[REDACTED]` unconditionally.
+priv fn is_otlp_command_args_or_line_key(key: str) -> bool {
+    let lower = bdev.redact.to_ascii_lower(key)
+    lower == "process.command_args"
+        || lower == "process.command_line"
+        || lower == "process.args"
+        || lower == "process.executable.args"
+        || lower == "container.command"
+        || lower == "container.command_args"
+        || lower == "container.command_line"
+        || lower == "k8s.container.args"
+        || lower == "k8s.container.command"
+        || lower == "k8s.container.command_args"
+        || lower == "command_args"
+        || lower == "command_line"
+        || lower.ends_with(".command_args")
+        || lower.ends_with(".command_line")
+}
+
 priv fn is_otlp_host_key(key: str) -> bool {
     bdev.redact.eq_ascii_icase(key, "server.address")
         || bdev.redact.eq_ascii_icase(key, "net.peer.name")
@@ -395,8 +575,8 @@ priv fn is_otlp_exception_or_path_key(key: str) -> bool {
         || bdev.redact.eq_ascii_icase(key, "code.file.path")
         || bdev.redact.eq_ascii_icase(key, "log.file.path")
         || bdev.redact.eq_ascii_icase(key, "log.file.path_resolved")
+        || bdev.redact.eq_ascii_icase(key, "process.command")
         || bdev.redact.eq_ascii_icase(key, "process.executable.path")
-        || bdev.redact.eq_ascii_icase(key, "process.command_line")
 }
 
 priv fn classify_otlp_policy_category(key: str) -> Option<bdev.redact.PayloadCategory> {
@@ -485,21 +665,70 @@ priv fn classify_otlp_policy_category(key: str) -> Option<bdev.redact.PayloadCat
     .None
 }
 
+/// Monotonic bitset of active key-specific string redaction modes.
+///
+/// Propagated recursively through `KvList` and `Array` values via
+/// `WireStrModes.merge` so descending into a structured value can only add
+/// stricter sanitizers and never drops a parent key's redaction mode (for
+/// example `db.query.text: { "text": "SELECT ... 'secret'" }` or
+/// `url.full: { "href": "https://u:p@host/p?k=secret" }`).
 @derive(Copy, Eq, Show)
-priv enum WireStrMode {
-    Plain,
-    Url,
-    Route,
-    Host,
-    RedisKey,
-    SqlFingerprint,
-    SqlOrRedisStatement,
+priv struct WireStrModes {
+    pub url: bool = false,
+    pub route: bool = false,
+    pub host: bool = false,
+    pub redis_key: bool = false,
+    pub sql_fingerprint: bool = false,
+    pub sql_or_redis: bool = false,
 }
 
-priv fn sanitize_wire_str_with_mode(
+priv fn WireStrModes.plain() -> WireStrModes {
+    WireStrModes {}
+}
+
+priv fn WireStrModes.url() -> WireStrModes {
+    WireStrModes { url: true }
+}
+
+priv fn WireStrModes.route() -> WireStrModes {
+    WireStrModes { route: true }
+}
+
+priv fn WireStrModes.host() -> WireStrModes {
+    WireStrModes { host: true }
+}
+
+priv fn WireStrModes.redis_key() -> WireStrModes {
+    WireStrModes { redis_key: true }
+}
+
+priv fn WireStrModes.sql_fingerprint() -> WireStrModes {
+    WireStrModes { sql_fingerprint: true }
+}
+
+priv fn WireStrModes.sql_or_redis() -> WireStrModes {
+    WireStrModes { sql_or_redis: true }
+}
+
+priv fn WireStrModes.has_any(m: WireStrModes) -> bool {
+    m.url || m.route || m.host || m.redis_key || m.sql_fingerprint || m.sql_or_redis
+}
+
+priv fn WireStrModes.merge(a: WireStrModes, b: WireStrModes) -> WireStrModes {
+    WireStrModes {
+        url: a.url || b.url,
+        route: a.route || b.route,
+        host: a.host || b.host,
+        redis_key: a.redis_key || b.redis_key,
+        sql_fingerprint: a.sql_fingerprint || b.sql_fingerprint,
+        sql_or_redis: a.sql_or_redis || b.sql_or_redis,
+    }
+}
+
+priv fn sanitize_wire_str_with_modes(
     raw: str,
     field_name: str,
-    mode: WireStrMode,
+    modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     is_redis_context: bool,
@@ -507,87 +736,99 @@ priv fn sanitize_wire_str_with_mode(
     scrub_paths: bool,
     mut report: bdev.redact.RedactionReport,
 ) -> str {
-    match mode {
-        .Plain => sanitize_otlp_text(raw, field_name, eff, scrub_paths, mut report),
-        .Url => {
-            let red_u = bdev.redact.redact_url_at(raw, eff, .PrePersistence)
-            if red_u.report.has_redactions() {
-                report.record_redacted(field_name)
-            }
-            if red_u.report.truncated {
-                report.record_truncated(field_name)
-            }
-            if scrub_paths {
-                let ps = bdev.redact.scrub_local_paths(red_u.url)
-                if ps.redacted {
-                    report.record_redacted(field_name)
-                }
-                ps.text
-            } else {
-                red_u.url
-            }
-        },
-        .Route => {
-            let red_u = bdev.redact.redact_url_at(raw, eff, .PrePersistence)
-            if red_u.report.has_redactions() {
-                report.record_redacted(field_name)
-            }
-            if red_u.report.truncated {
-                report.record_truncated(field_name)
-            }
-            if scrub_paths {
-                let ps = bdev.redact.scrub_local_paths(red_u.route)
-                if ps.redacted {
-                    report.record_redacted(field_name)
-                }
-                ps.text
-            } else {
-                red_u.route
-            }
-        },
-        .Host => {
-            let stripped = bdev.redact.strip_host_userinfo(raw)
-            if stripped.redacted {
-                report.record_redacted(field_name)
-            }
-            sanitize_otlp_text(stripped.text, field_name, eff, scrub_paths, mut report)
-        },
-        .RedisKey => {
-            let norm = bdev.redact.normalize_redis_key_pattern(raw)
-            if norm.report.has_redactions() {
-                report.record_redacted(field_name)
-            }
-            sanitize_otlp_text(norm.text, field_name, eff, scrub_paths, mut report)
-        },
-        .SqlFingerprint => {
-            let red_sql = bdev.redact.redact_sql_literal(raw)
-            if red_sql.report.has_redactions() {
-                report.record_redacted(field_name)
-            }
-            sanitize_otlp_text(red_sql.text, field_name, eff, scrub_paths, mut report)
-        },
-        .SqlOrRedisStatement => {
-            if is_redis_context || (!is_sql_context && looks_like_redis_command(raw)) {
-                return sanitize_redis_statement(
-                    raw,
-                    field_name,
-                    eff,
-                    project_id,
-                    mut report,
-                )
-            }
-            let cur_sql = if !eff.allows_category_for_project(.SqlParams, project_id) {
-                let red_sql = bdev.redact.redact_sql_literal(raw)
-                if red_sql.report.has_redactions() {
-                    report.record_redacted(field_name)
-                }
-                red_sql.text
-            } else {
-                raw
-            }
-            sanitize_otlp_text(cur_sql, field_name, eff, scrub_paths, mut report)
-        },
+    if !modes.has_any() {
+        return sanitize_otlp_text(raw, field_name, eff, scrub_paths, mut report)
     }
+
+    let cur = raw.clone()
+    let ran_plain_scrub = false
+
+    // 1. URL / Route / Host sanitization (URL/Route fail closed to [REDACTED]
+    //    on non-URL strings such as bare query strings inside structured url.full).
+    if modes.url {
+        let red_u = bdev.redact.redact_url_at(cur, eff, .PrePersistence)
+        if red_u.report.has_redactions() {
+            record_redacted_bounded(mut report, field_name)
+        }
+        if red_u.report.truncated {
+            record_truncated_bounded(mut report, field_name)
+        }
+        cur = red_u.url
+        ran_plain_scrub = true
+    } else if modes.route {
+        let red_u = bdev.redact.redact_url_at(cur, eff, .PrePersistence)
+        if red_u.report.has_redactions() {
+            record_redacted_bounded(mut report, field_name)
+        }
+        if red_u.report.truncated {
+            record_truncated_bounded(mut report, field_name)
+        }
+        cur = red_u.route
+        ran_plain_scrub = true
+    } else if modes.host {
+        let stripped = bdev.redact.strip_host_userinfo(cur)
+        if stripped.redacted {
+            record_redacted_bounded(mut report, field_name)
+        }
+        cur = stripped.text
+    }
+
+    if cur == bdev.redact.REDACTED_MARKER || cur == bdev.redact.REDACTED_MALFORMED_URL {
+        return cur
+    }
+
+    // 2. Redis key normalization.
+    if modes.redis_key {
+        let norm = bdev.redact.normalize_redis_key_pattern(cur)
+        if norm.report.has_redactions() {
+            record_redacted_bounded(mut report, field_name)
+        }
+        cur = norm.text
+        ran_plain_scrub = false
+        if cur == bdev.redact.REDACTED_MARKER {
+            return cur
+        }
+    }
+
+    // 3. SQL fingerprint (unconditional) or SQL/Redis statement sanitization.
+    if modes.sql_fingerprint {
+        let red_sql = bdev.redact.redact_sql_literal(cur)
+        if red_sql.report.has_redactions() {
+            record_redacted_bounded(mut report, field_name)
+        }
+        cur = red_sql.text
+        ran_plain_scrub = false
+    } else if modes.sql_or_redis {
+        if is_redis_context || (!is_sql_context && looks_like_redis_command(cur)) {
+            cur = sanitize_redis_statement(cur, field_name, eff, project_id, mut report)
+            ran_plain_scrub = true
+        } else {
+            if !eff.allows_category_for_project(.SqlParams, project_id) {
+                let red_sql = bdev.redact.redact_sql_literal(cur)
+                if red_sql.report.has_redactions() {
+                    record_redacted_bounded(mut report, field_name)
+                }
+                cur = red_sql.text
+            }
+            ran_plain_scrub = false
+        }
+    }
+
+    if !ran_plain_scrub {
+        return sanitize_otlp_text(cur, field_name, eff, scrub_paths, mut report)
+    }
+    if scrub_paths {
+        let ps = bdev.redact.scrub_local_paths(cur)
+        if ps.redacted {
+            record_redacted_bounded(mut report, field_name)
+        }
+        let capped = bdev.redact.truncate_utf8_bytes(ps.text, eff.max_field_bytes)
+        if capped.truncated {
+            record_truncated_bounded(mut report, field_name)
+        }
+        return capped.text
+    }
+    cur
 }
 
 priv fn sanitize_single_otlp_attr(
@@ -597,26 +838,28 @@ priv fn sanitize_single_otlp_attr(
     project_id: Option<str>,
     is_redis_context: bool,
     is_sql_context: bool,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> bdev.store_api.TelemetryAttrValue {
+) -> bdev.store_api.TelemetryAttrValue fails { BudgetError } {
     // Rule 1: HTTP request/response header attributes enforce default-deny header policy.
     if extract_otlp_http_header_name(raw_key) is .Some(raw_hname) {
         let hname = normalize_header_key_dashes(raw_hname)
         if !bdev.redact.is_safe_header(hname) {
-            report.record_redacted(raw_key)
+            record_redacted_bounded(mut report, raw_key)
             return .Redacted
         }
         return sanitize_generic_wire_value(
             raw_key,
             val,
-            .Plain,
+            WireStrModes.plain(),
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             false,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 1b: Header-map KvList attributes enforce default-deny header policy on every child key.
@@ -626,6 +869,7 @@ priv fn sanitize_single_otlp_attr(
             let cur = sanitize_nested_headers_kvlist_json(
                 raw_key,
                 hdr_kvs,
+                WireStrModes.plain(),
                 eff,
                 project_id,
                 is_redis_context,
@@ -633,19 +877,21 @@ priv fn sanitize_single_otlp_attr(
                 false,
                 1u64,
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
             let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
             if capped.truncated {
-                report.record_truncated(raw_key)
+                record_truncated_bounded(mut report, raw_key)
             }
             return .Str(capped.text)
         }
     }
 
-    // Rule 2: Explicit query/fragment keys are unconditionally redacted.
-    if is_otlp_query_or_fragment_key(raw_key) {
-        report.record_redacted(raw_key)
+    // Rule 2: Explicit query/fragment and process/container command-argument keys
+    // are unconditionally redacted (never overridden by synthetic opt-in).
+    if is_otlp_query_or_fragment_key(raw_key) || is_otlp_command_args_or_line_key(raw_key) {
+        record_redacted_bounded(mut report, raw_key)
         return .Redacted
     }
 
@@ -656,22 +902,23 @@ priv fn sanitize_single_otlp_attr(
             return sanitize_generic_wire_value(
                 raw_key,
                 val,
-                .RedisKey,
+                WireStrModes.redis_key(),
                 eff,
                 project_id,
                 is_redis_context,
                 is_sql_context,
                 false,
+                mut budget,
                 mut report,
-            )
+            )?
         }
-        report.record_redacted(raw_key)
+        record_redacted_bounded(mut report, raw_key)
         return .Redacted
     }
 
     // Rule 4: Unconditional credential/sensitive keys (never overridden by synthetic opt-in).
     if !is_safe_otlp_meta_key(raw_key) && bdev.redact.is_sensitive_key(raw_key) {
-        report.record_redacted(raw_key)
+        record_redacted_bounded(mut report, raw_key)
         return .Redacted
     }
 
@@ -680,14 +927,15 @@ priv fn sanitize_single_otlp_attr(
         return sanitize_generic_wire_value(
             raw_key,
             val,
-            .Url,
+            WireStrModes.url(),
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             false,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 5b: Route attributes strip query strings and userinfo.
@@ -695,14 +943,15 @@ priv fn sanitize_single_otlp_attr(
         return sanitize_generic_wire_value(
             raw_key,
             val,
-            .Route,
+            WireStrModes.route(),
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             false,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 6: Host attributes strip bare userinfo (`user:pass@host`).
@@ -710,35 +959,37 @@ priv fn sanitize_single_otlp_attr(
         return sanitize_generic_wire_value(
             raw_key,
             val,
-            .Host,
+            WireStrModes.host(),
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             false,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 7: Policy-restricted categories (PgDetail always denied; SqlParams,
     // RowValues, RedisValue, HttpBody, AiContent gated on project-scoped synthetic opt-in).
     if classify_otlp_policy_category(raw_key) is .Some(cat) {
         if !eff.allows_category_for_project(cat, project_id) {
-            report.record_omitted(raw_key)
+            record_omitted_bounded(mut report, raw_key)
             return .Redacted
         }
         // Allowed under scoped synthetic opt-in: still scrub credentials, PG DETAIL, and paths!
         return sanitize_generic_wire_value(
             raw_key,
             val,
-            .Plain,
+            WireStrModes.plain(),
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             true,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 8a: SQL fingerprint attributes always redact SQL literals unconditionally.
@@ -746,14 +997,15 @@ priv fn sanitize_single_otlp_attr(
         return sanitize_generic_wire_value(
             raw_key,
             val,
-            .SqlFingerprint,
+            WireStrModes.sql_fingerprint(),
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             false,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 8b: SQL / Redis statements (`db.query.text`, `db.statement`).
@@ -761,14 +1013,15 @@ priv fn sanitize_single_otlp_attr(
         return sanitize_generic_wire_value(
             raw_key,
             val,
-            .SqlOrRedisStatement,
+            WireStrModes.sql_or_redis(),
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             false,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 9: Exception messages, stack traces, and local path fields scrub BOTH
@@ -777,33 +1030,35 @@ priv fn sanitize_single_otlp_attr(
     sanitize_generic_wire_value(
         raw_key,
         val,
-        .Plain,
+        WireStrModes.plain(),
         eff,
         project_id,
         is_redis_context,
         is_sql_context,
         scrub_paths,
+        mut budget,
         mut report,
-    )
+    )?
 }
 
 priv fn sanitize_generic_wire_value(
     field_name: str,
     val: WireAnyValue,
-    str_mode: WireStrMode,
+    modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     is_redis_context: bool,
     is_sql_context: bool,
     scrub_paths: bool,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> bdev.store_api.TelemetryAttrValue {
+) -> bdev.store_api.TelemetryAttrValue fails { BudgetError } {
     match val {
         .Empty => .Str(""),
-        .Str(s) => .Str(sanitize_wire_str_with_mode(
+        .Str(s) => .Str(sanitize_wire_str_with_modes(
             s,
             field_name,
-            str_mode,
+            modes,
             eff,
             project_id,
             is_redis_context,
@@ -818,19 +1073,21 @@ priv fn sanitize_generic_wire_value(
         .Array(items) => sanitize_wire_array(
             field_name,
             items,
-            str_mode,
+            modes,
             eff,
             project_id,
             is_redis_context,
             is_sql_context,
             scrub_paths,
+            mut budget,
             mut report,
-        ),
+        )?,
         .KvList(kvs) => {
             let max_depth = eff.effective_max_json_depth()
             let cur = sanitize_nested_wire_kvlist_json(
                 field_name,
                 kvs,
+                modes,
                 eff,
                 project_id,
                 is_redis_context,
@@ -838,11 +1095,12 @@ priv fn sanitize_generic_wire_value(
                 scrub_paths,
                 1u64,
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
             let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
             if capped.truncated {
-                report.record_truncated(field_name)
+                record_truncated_bounded(mut report, field_name)
             }
             .Str(capped.text)
         },
@@ -852,14 +1110,15 @@ priv fn sanitize_generic_wire_value(
 priv fn sanitize_wire_array(
     field_name: str,
     items: Vec<WireAnyValue>,
-    str_mode: WireStrMode,
+    modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     is_redis_context: bool,
     is_sql_context: bool,
     scrub_paths: bool,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> bdev.store_api.TelemetryAttrValue {
+) -> bdev.store_api.TelemetryAttrValue fails { BudgetError } {
     if items.is_empty() {
         return .StrArray([])
     }
@@ -901,11 +1160,12 @@ priv fn sanitize_wire_array(
     if all_str {
         let out: Vec<str> = []
         for item in items {
+            budget.charge(1u64)?
             if item is .Str(s) {
-                out.push(sanitize_wire_str_with_mode(
+                out.push(sanitize_wire_str_with_modes(
                     s,
                     field_name,
-                    str_mode,
+                    modes,
                     eff,
                     project_id,
                     is_redis_context,
@@ -920,6 +1180,7 @@ priv fn sanitize_wire_array(
     if all_bool {
         let out: Vec<bool> = []
         for item in items {
+            budget.charge(1u64)?
             if item is .Bool(b) {
                 out.push(b)
             }
@@ -929,6 +1190,7 @@ priv fn sanitize_wire_array(
     if all_int {
         let out: Vec<i64> = []
         for item in items {
+            budget.charge(1u64)?
             if item is .Int64(n) {
                 out.push(n)
             }
@@ -938,6 +1200,7 @@ priv fn sanitize_wire_array(
     if all_float {
         let out: Vec<u64> = []
         for item in items {
+            budget.charge(1u64)?
             if item is .Float64Bits(bits) {
                 out.push(bits)
             }
@@ -947,12 +1210,12 @@ priv fn sanitize_wire_array(
 
     // Heterogeneous or nested array: apply OTLP redaction recursively BEFORE
     // rendering canonical JSON so nested KvLists and arrays enforce every
-    // OTLP default-deny and key-specific rule at arbitrary bounded depth.
+    // OTLP default-deny and parent/child key-specific rule at bounded depth.
     let max_depth = eff.effective_max_json_depth()
     let cur = sanitize_nested_wire_array_json(
         field_name,
         items,
-        str_mode,
+        modes,
         eff,
         project_id,
         is_redis_context,
@@ -960,11 +1223,12 @@ priv fn sanitize_wire_array(
         scrub_paths,
         1u64,
         max_depth,
+        mut budget,
         mut report,
-    )
+    )?
     let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
     if capped.truncated {
-        report.record_truncated(field_name)
+        record_truncated_bounded(mut report, field_name)
     }
     .Str(capped.text)
 }
@@ -1050,7 +1314,7 @@ priv fn sanitize_redis_statement(
     // Unconditional credential-bearing Redis commands (never permitted by synthetic opt-in):
     // 1. AUTH [username] password
     if cmd_upper == "AUTH" {
-        report.record_redacted(field_name)
+        record_redacted_bounded(mut report, field_name)
         return "AUTH [REDACTED]"
     }
 
@@ -1061,7 +1325,7 @@ priv fn sanitize_redis_statement(
         }
         let sub = to_ascii_upper(tokens[1])
         if sub == "SETUSER" || sub == "GENPASS" || tokens.len() > 2u64 {
-            report.record_redacted(field_name)
+            record_redacted_bounded(mut report, field_name)
             return "ACL $sub [REDACTED]"
         }
         return sanitize_otlp_text("ACL $sub", field_name, eff, false, mut report)
@@ -1069,7 +1333,7 @@ priv fn sanitize_redis_statement(
 
     // 3. CONFIG SET (e.g., requirepass, masterauth, tls-key-file-pass)
     if cmd_upper == "CONFIG" && tokens.len() >= 2u64 && to_ascii_upper(tokens[1]) == "SET" {
-        report.record_redacted(field_name)
+        record_redacted_bounded(mut report, field_name)
         return "CONFIG SET [REDACTED]"
     }
 
@@ -1085,7 +1349,7 @@ priv fn sanitize_redis_statement(
                 out.push_str(to_ascii_upper(tok))
                 out.push_byte(' ')
                 out.push_str(bdev.redact.REDACTED_MARKER)
-                report.record_redacted(field_name)
+                record_redacted_bounded(mut report, field_name)
                 idx = idx + 1u64
                 let skipped: u64 = 0u64
                 while idx < tokens.len() {
@@ -1111,7 +1375,7 @@ priv fn sanitize_redis_statement(
             } else if !eff.allows_category_for_project(.RedisValue, project_id) {
                 out.push_byte(' ')
                 out.push_str(bdev.redact.REDACTED_MARKER)
-                report.record_redacted(field_name)
+                record_redacted_bounded(mut report, field_name)
                 idx = idx + 1u64
             } else {
                 out.push_byte(' ')
@@ -1135,13 +1399,13 @@ priv fn sanitize_redis_statement(
     if cmd_upper == "MIGRATE" {
         let stripped = bdev.redact.strip_host_userinfo(tokens[1])
         if stripped.redacted {
-            report.record_redacted(field_name)
+            record_redacted_bounded(mut report, field_name)
         }
         out.push_str(sanitize_otlp_text(stripped.text, field_name, eff, false, mut report))
     } else {
         let norm_key = bdev.redact.normalize_redis_key_pattern(tokens[1])
         if norm_key.report.has_redactions() {
-            report.record_redacted(field_name)
+            record_redacted_bounded(mut report, field_name)
         }
         out.push_str(norm_key.text)
     }
@@ -1150,7 +1414,7 @@ priv fn sanitize_redis_statement(
         if !eff.allows_category_for_project(.RedisValue, project_id) {
             out.push_byte(' ')
             out.push_str(bdev.redact.REDACTED_MARKER)
-            report.record_redacted(field_name)
+            record_redacted_bounded(mut report, field_name)
         } else {
             let idx: u64 = 2u64
             while idx < tokens.len() {
@@ -1164,7 +1428,7 @@ priv fn sanitize_redis_statement(
                     out.push_str(auth_kw)
                     out.push_byte(' ')
                     out.push_str(bdev.redact.REDACTED_MARKER)
-                    report.record_redacted(field_name)
+                    record_redacted_bounded(mut report, field_name)
                     idx = idx + 1u64
                     let skipped: u64 = 0u64
                     while idx < tokens.len() {
@@ -1177,7 +1441,7 @@ priv fn sanitize_redis_statement(
                 } else if cmd_upper == "MIGRATE" && idx == 3u64 && tok != "\"\"" {
                     let norm_mig_key = bdev.redact.normalize_redis_key_pattern(tok)
                     if norm_mig_key.report.has_redactions() {
-                        report.record_redacted(field_name)
+                        record_redacted_bounded(mut report, field_name)
                     }
                     out.push_byte(' ')
                     out.push_str(norm_mig_key.text)
@@ -1239,8 +1503,9 @@ priv fn render_wire_any_value_for_body(
     val: WireAnyValue,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str {
+) -> str fails { BudgetError } {
     match val {
         .Empty => "",
         .Str(s) => s.clone(),
@@ -1257,7 +1522,7 @@ priv fn render_wire_any_value_for_body(
             sanitize_nested_wire_array_json(
                 "log.body",
                 items,
-                .Plain,
+                WireStrModes.plain(),
                 eff,
                 project_id,
                 false,
@@ -1265,14 +1530,16 @@ priv fn render_wire_any_value_for_body(
                 true,
                 1u64,
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
         },
         .KvList(kvs) => {
             let max_depth = eff.effective_max_json_depth()
             sanitize_nested_wire_kvlist_json(
                 "log.body",
                 kvs,
+                WireStrModes.plain(),
                 eff,
                 project_id,
                 false,
@@ -1280,8 +1547,9 @@ priv fn render_wire_any_value_for_body(
                 true,
                 1u64,
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
         },
     }
 }
@@ -1345,6 +1613,7 @@ priv fn join_nested_field_path(parent: str, key: str) -> str {
 priv fn sanitize_nested_wire_kvlist_json(
     parent_field: str,
     kvs: Vec<WireKeyValue>,
+    inherited_modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     parent_is_redis: bool,
@@ -1352,24 +1621,27 @@ priv fn sanitize_nested_wire_kvlist_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str {
+) -> str fails { BudgetError } {
     let is_redis_context = parent_is_redis || has_redis_db_system(kvs)
     let is_sql_context = parent_is_sql || has_sql_db_system(kvs)
     let entries = std.SecureMap.with_key<str, str>(eff.sip_key())
 
     for kv in kvs {
+        budget.charge(1u64)?
         let raw_key = kv.key
         let key_cap = bdev.redact.truncate_utf8_bytes(raw_key, eff.max_field_bytes)
         let emitted_key = key_cap.text
         let field_path = join_nested_field_path(parent_field, emitted_key)
         if key_cap.truncated {
-            report.record_truncated(field_path)
+            record_truncated_bounded(mut report, field_path)
         }
         let val_json = sanitize_nested_otlp_kv_value_json(
             raw_key,
             field_path,
             kv.value,
+            inherited_modes,
             eff,
             project_id,
             is_redis_context,
@@ -1377,8 +1649,9 @@ priv fn sanitize_nested_wire_kvlist_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
         entries.insert(move emitted_key, move val_json)
     }
 
@@ -1388,6 +1661,7 @@ priv fn sanitize_nested_wire_kvlist_json(
 priv fn sanitize_nested_headers_kvlist_json(
     parent_field: str,
     kvs: Vec<WireKeyValue>,
+    inherited_modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     is_redis_context: bool,
@@ -1395,10 +1669,12 @@ priv fn sanitize_nested_headers_kvlist_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str {
+) -> str fails { BudgetError } {
     let entries = std.SecureMap.with_key<str, str>(eff.sip_key())
     for kv in kvs {
+        budget.charge(1u64)?
         let raw_hname = kv.key
         let lower_name = bdev.redact.to_ascii_lower(raw_hname.trim())
         let norm_hname = normalize_header_key_dashes(lower_name)
@@ -1406,10 +1682,10 @@ priv fn sanitize_nested_headers_kvlist_json(
         let emitted_key = key_cap.text
         let field_path = join_nested_field_path(parent_field, emitted_key)
         if key_cap.truncated {
-            report.record_truncated(field_path)
+            record_truncated_bounded(mut report, field_path)
         }
         if !bdev.redact.is_safe_header(norm_hname) {
-            report.record_redacted(field_path)
+            record_redacted_bounded(mut report, field_path)
             let marker = encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
             entries.insert(move emitted_key, move marker)
             continue
@@ -1417,7 +1693,7 @@ priv fn sanitize_nested_headers_kvlist_json(
         let val_json = sanitize_nested_wire_value_json(
             field_path,
             kv.value,
-            .Plain,
+            inherited_modes,
             eff,
             project_id,
             is_redis_context,
@@ -1425,8 +1701,9 @@ priv fn sanitize_nested_headers_kvlist_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
         entries.insert(move emitted_key, move val_json)
     }
     emit_sorted_secure_map_json(entries)
@@ -1436,6 +1713,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
     raw_key: str,
     field_path: str,
     val: WireAnyValue,
+    inherited_modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     is_redis_context: bool,
@@ -1443,19 +1721,20 @@ priv fn sanitize_nested_otlp_kv_value_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str {
+) -> str fails { BudgetError } {
     // Rule 1: HTTP request/response header attributes enforce default-deny header policy.
     if extract_otlp_http_header_name(raw_key) is .Some(raw_hname) {
         let hname = normalize_header_key_dashes(raw_hname)
         if !bdev.redact.is_safe_header(hname) {
-            report.record_redacted(field_path)
+            record_redacted_bounded(mut report, field_path)
             return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
         }
         return sanitize_nested_wire_value_json(
             field_path,
             val,
-            .Plain,
+            inherited_modes,
             eff,
             project_id,
             is_redis_context,
@@ -1463,20 +1742,22 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 1b: Header-map KvList objects enforce default-deny header allowlist.
     if is_otlp_headers_kvlist_key(raw_key) {
         if val is .KvList(hdr_kvs) {
             if depth >= max_depth {
-                report.record_redacted(field_path)
+                record_redacted_bounded(mut report, field_path)
                 return format_depth_exceeded_json(max_depth)
             }
             return sanitize_nested_headers_kvlist_json(
                 field_path,
                 hdr_kvs,
+                inherited_modes,
                 eff,
                 project_id,
                 is_redis_context,
@@ -1484,14 +1765,16 @@ priv fn sanitize_nested_otlp_kv_value_json(
                 scrub_paths,
                 saturating_add_u64(depth, 1u64),
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
         }
     }
 
-    // Rule 2: Explicit query/fragment keys are unconditionally redacted.
-    if is_otlp_query_or_fragment_key(raw_key) {
-        report.record_redacted(field_path)
+    // Rule 2: Explicit query/fragment and process/container command-argument keys
+    // are unconditionally redacted (never overridden by synthetic opt-in).
+    if is_otlp_query_or_fragment_key(raw_key) || is_otlp_command_args_or_line_key(raw_key) {
+        record_redacted_bounded(mut report, field_path)
         return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
     }
 
@@ -1501,7 +1784,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
             return sanitize_nested_wire_value_json(
                 field_path,
                 val,
-                .RedisKey,
+                WireStrModes.merge(inherited_modes, WireStrModes.redis_key()),
                 eff,
                 project_id,
                 is_redis_context,
@@ -1509,25 +1792,26 @@ priv fn sanitize_nested_otlp_kv_value_json(
                 scrub_paths,
                 depth,
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
         }
-        report.record_redacted(field_path)
+        record_redacted_bounded(mut report, field_path)
         return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
     }
 
     // Rule 4: Unconditional credential/sensitive keys (never overridden by synthetic opt-in).
     if !is_safe_otlp_meta_key(raw_key) && bdev.redact.is_sensitive_key(raw_key) {
-        report.record_redacted(field_path)
+        record_redacted_bounded(mut report, field_path)
         return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
     }
 
-    // Rule 5: URL attributes strip userinfo and query/fragment (including inside arrays).
+    // Rule 5: URL attributes strip userinfo and query/fragment (merged with parent modes).
     if is_otlp_url_key(raw_key) {
         return sanitize_nested_wire_value_json(
             field_path,
             val,
-            .Url,
+            WireStrModes.merge(inherited_modes, WireStrModes.url()),
             eff,
             project_id,
             is_redis_context,
@@ -1535,16 +1819,17 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
-    // Rule 5b: Route attributes strip query strings and userinfo (including inside arrays).
+    // Rule 5b: Route attributes strip query strings and userinfo (merged with parent modes).
     if is_otlp_route_key(raw_key) {
         return sanitize_nested_wire_value_json(
             field_path,
             val,
-            .Route,
+            WireStrModes.merge(inherited_modes, WireStrModes.route()),
             eff,
             project_id,
             is_redis_context,
@@ -1552,16 +1837,17 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
-    // Rule 6: Host attributes strip bare userinfo (including inside arrays).
+    // Rule 6: Host attributes strip bare userinfo (merged with parent modes).
     if is_otlp_host_key(raw_key) {
         return sanitize_nested_wire_value_json(
             field_path,
             val,
-            .Host,
+            WireStrModes.merge(inherited_modes, WireStrModes.host()),
             eff,
             project_id,
             is_redis_context,
@@ -1569,22 +1855,23 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 7: Policy-restricted categories (PgDetail & Credential always denied;
     // SqlParams, RowValues, RedisValue, HttpBody, AiContent gated on project-scoped opt-in).
     if classify_otlp_policy_category(raw_key) is .Some(cat) {
         if !eff.allows_category_for_project(cat, project_id) {
-            report.record_omitted(field_path)
+            record_omitted_bounded(mut report, field_path)
             return encode_otlp_json_str(bdev.redact.REDACTED_MARKER)
         }
-        // Allowed under scoped synthetic opt-in: still scrub credentials, PG DETAIL, and paths!
+        // Allowed under scoped synthetic opt-in: preserve inherited parent modes and scrub paths!
         return sanitize_nested_wire_value_json(
             field_path,
             val,
-            .Plain,
+            inherited_modes,
             eff,
             project_id,
             is_redis_context,
@@ -1592,8 +1879,9 @@ priv fn sanitize_nested_otlp_kv_value_json(
             true,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
     // Rule 8a: SQL fingerprint attributes always redact SQL literals unconditionally.
@@ -1601,7 +1889,7 @@ priv fn sanitize_nested_otlp_kv_value_json(
         return sanitize_nested_wire_value_json(
             field_path,
             val,
-            .SqlFingerprint,
+            WireStrModes.merge(inherited_modes, WireStrModes.sql_fingerprint()),
             eff,
             project_id,
             is_redis_context,
@@ -1609,16 +1897,17 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
-    // Rule 8b: SQL / Redis statements (including inside arrays).
+    // Rule 8b: SQL / Redis statements (merged with parent modes).
     if is_otlp_sql_key(raw_key) {
         return sanitize_nested_wire_value_json(
             field_path,
             val,
-            .SqlOrRedisStatement,
+            WireStrModes.merge(inherited_modes, WireStrModes.sql_or_redis()),
             eff,
             project_id,
             is_redis_context,
@@ -1626,16 +1915,17 @@ priv fn sanitize_nested_otlp_kv_value_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
     }
 
-    // Rule 9: Exception messages, stack traces, and local path keys scrub local paths too.
+    // Rule 9: Inherit parent redaction modes and scrub local paths for exception/path keys.
     let next_scrub_paths = scrub_paths || is_otlp_exception_or_path_key(raw_key)
     sanitize_nested_wire_value_json(
         field_path,
         val,
-        .Plain,
+        inherited_modes,
         eff,
         project_id,
         is_redis_context,
@@ -1643,14 +1933,15 @@ priv fn sanitize_nested_otlp_kv_value_json(
         next_scrub_paths,
         depth,
         max_depth,
+        mut budget,
         mut report,
-    )
+    )?
 }
 
 priv fn sanitize_nested_wire_array_json(
     parent_field: str,
     items: Vec<WireAnyValue>,
-    str_mode: WireStrMode,
+    modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     is_redis_context: bool,
@@ -1658,11 +1949,13 @@ priv fn sanitize_nested_wire_array_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str {
+) -> str fails { BudgetError } {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     for idx in 0..items.len() {
+        budget.charge(1u64)?
         if idx > 0u64 {
             out.push_byte(',')
         }
@@ -1670,7 +1963,7 @@ priv fn sanitize_nested_wire_array_json(
         let elem_json = sanitize_nested_wire_value_json(
             elem_path,
             items[idx],
-            str_mode,
+            modes,
             eff,
             project_id,
             is_redis_context,
@@ -1678,8 +1971,9 @@ priv fn sanitize_nested_wire_array_json(
             scrub_paths,
             depth,
             max_depth,
+            mut budget,
             mut report,
-        )
+        )?
         out.push_str(elem_json)
     }
     out.push_byte(']')
@@ -1689,7 +1983,7 @@ priv fn sanitize_nested_wire_array_json(
 priv fn sanitize_nested_wire_value_json(
     field_path: str,
     val: WireAnyValue,
-    str_mode: WireStrMode,
+    modes: WireStrModes,
     eff: bdev.redact.RedactionPolicy,
     project_id: Option<str>,
     is_redis_context: bool,
@@ -1697,14 +1991,15 @@ priv fn sanitize_nested_wire_value_json(
     scrub_paths: bool,
     depth: u64,
     max_depth: u64,
+    mut budget: WorkBudget,
     mut report: bdev.redact.RedactionReport,
-) -> str {
+) -> str fails { BudgetError } {
     match val {
         .Empty => "null",
-        .Str(s) => encode_otlp_json_str(sanitize_wire_str_with_mode(
+        .Str(s) => encode_otlp_json_str(sanitize_wire_str_with_modes(
             s,
             field_path,
-            str_mode,
+            modes,
             eff,
             project_id,
             is_redis_context,
@@ -1731,13 +2026,13 @@ priv fn sanitize_nested_wire_value_json(
         .Bytes(bs) => encode_otlp_json_str(sha256_prefixed_bytes(bs.view_of())),
         .Array(items) => {
             if depth >= max_depth {
-                report.record_redacted(field_path)
+                record_redacted_bounded(mut report, field_path)
                 return format_depth_exceeded_json(max_depth)
             }
             sanitize_nested_wire_array_json(
                 field_path,
                 items,
-                str_mode,
+                modes,
                 eff,
                 project_id,
                 is_redis_context,
@@ -1745,17 +2040,19 @@ priv fn sanitize_nested_wire_value_json(
                 scrub_paths,
                 saturating_add_u64(depth, 1u64),
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
         },
         .KvList(kvs) => {
             if depth >= max_depth {
-                report.record_redacted(field_path)
+                record_redacted_bounded(mut report, field_path)
                 return format_depth_exceeded_json(max_depth)
             }
             sanitize_nested_wire_kvlist_json(
                 field_path,
                 kvs,
+                modes,
                 eff,
                 project_id,
                 is_redis_context,
@@ -1763,8 +2060,9 @@ priv fn sanitize_nested_wire_value_json(
                 scrub_paths,
                 saturating_add_u64(depth, 1u64),
                 max_depth,
+                mut budget,
                 mut report,
-            )
+            )?
         },
     }
 }

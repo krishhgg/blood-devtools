@@ -1555,6 +1555,21 @@ priv fn decode_proto_scope_metrics(
     }
 }
 
+@derive(Copy, Eq)
+priv enum ProtoMetricDataKind {
+    None,
+    Gauge,
+    Sum,
+    Histogram,
+    ExponentialHistogram,
+    Summary,
+}
+
+priv struct ProtoPointField {
+    reader: proto.Reader,
+    field: proto.Field,
+}
+
 priv fn decode_proto_metric(
     mut r: proto.Reader,
     data: [u8],
@@ -1571,11 +1586,10 @@ priv fn decode_proto_metric(
     let name: str = ""
     let description: str = ""
     let unit: str = ""
-    let gauge_field: Option<proto.Field> = .None
-    let sum_field: Option<proto.Field> = .None
-    let hist_field: Option<proto.Field> = .None
-    let exp_hist_field: Option<proto.Field> = .None
-    let summary_field: Option<proto.Field> = .None
+    // Proto3 oneof wire semantics: the last different Metric.data member wins;
+    // consecutive occurrences of the same message member merge.
+    let active_kind = ProtoMetricDataKind.None
+    let active_fields: Vec<proto.Field> = []
 
     while true {
         let .Some(f) = next_field_budgeted(mut r, data, mut budget)? else { break }
@@ -1586,16 +1600,24 @@ priv fn decode_proto_metric(
             description = read_str_wire(r, data, f)?
         } else if num == 3u32 {
             unit = read_str_wire(r, data, f)?
-        } else if num == 5u32 {
-            gauge_field = .Some(f)
-        } else if num == 7u32 {
-            sum_field = .Some(f)
-        } else if num == 9u32 {
-            hist_field = .Some(f)
-        } else if num == 10u32 {
-            exp_hist_field = .Some(f)
-        } else if num == 11u32 {
-            summary_field = .Some(f)
+        } else if num == 5u32 || num == 7u32 || num == 9u32 || num == 10u32 || num == 11u32 {
+            let next_kind = if num == 5u32 {
+                ProtoMetricDataKind.Gauge
+            } else if num == 7u32 {
+                ProtoMetricDataKind.Sum
+            } else if num == 9u32 {
+                ProtoMetricDataKind.Histogram
+            } else if num == 10u32 {
+                ProtoMetricDataKind.ExponentialHistogram
+            } else {
+                ProtoMetricDataKind.Summary
+            }
+            if active_kind == next_kind {
+                active_fields.push(f)
+            } else {
+                active_kind = next_kind
+                active_fields = [f]
+            }
         }
     }
 
@@ -1612,45 +1634,42 @@ priv fn decode_proto_metric(
     meta.metric_headers.push(move hdr)
     let fanout_work = metadata_work_units(saturating_add_u64(shared_cap_bytes, cap_hdr_bytes))
 
-    if gauge_field is .Some(gf) {
-        let sub = child_reader_budgeted(r, data, gf, depth, mut budget)?
-        decode_proto_gauge(mut sub, data, depth + 1u64, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?
-    } else if sum_field is .Some(sf) {
-        let sub = child_reader_budgeted(r, data, sf, depth, mut budget)?
-        decode_proto_sum(mut sub, data, depth + 1u64, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?
-    } else if hist_field is .Some(hf) {
-        let sub = child_reader_budgeted(r, data, hf, depth, mut budget)?
-        decode_proto_histogram(mut sub, data, depth + 1u64, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?
-    } else if summary_field is .Some(smf) {
-        let sub = child_reader_budgeted(r, data, smf, depth, mut budget)?
-        decode_proto_summary(mut sub, data, depth + 1u64, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?
-    } else if exp_hist_field is .Some(ehf) {
-        let sub = child_reader_budgeted(r, data, ehf, depth, mut budget)?
-        reject_proto_unsupported_points(mut sub, data, mut budget, mut rejected)?
+    match active_kind {
+        .Gauge => decode_proto_gauge(r, active_fields, data, depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+        .Sum => decode_proto_sum(r, active_fields, data, depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+        .Histogram => decode_proto_histogram(r, active_fields, data, depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+        .Summary => decode_proto_summary(r, active_fields, data, depth, resource_idx, scope_idx, hdr_idx, missing_name, fanout_work, mut budget, mut out, mut rejected)?,
+        .ExponentialHistogram => reject_proto_unsupported_points(r, active_fields, data, depth, mut budget, mut rejected)?,
+        .None => (),
     }
 }
 
 priv fn reject_proto_unsupported_points(
-    mut r: proto.Reader,
+    parent_r: proto.Reader,
+    active_fields: Vec<proto.Field>,
     data: [u8],
+    depth: u64,
     mut budget: WorkBudget,
     mut rejected: Vec<RejectedRecord>,
 ) -> () fails { ProtoAbort } {
     let saw_any = false
-    while true {
-        let .Some(f) = next_field_budgeted(mut r, data, mut budget)? else { break }
-        if f.number() == 1u32 {
-            let rec_idx = try {
-                budget.claim_record()?
-            } catch {
-                b => fail ProtoAbort.Budget(b)
+    for af in active_fields {
+        let sub = child_reader_budgeted(parent_r, data, af, depth, mut budget)?
+        while true {
+            let .Some(f) = next_field_budgeted(mut sub, data, mut budget)? else { break }
+            if f.number() == 1u32 {
+                let rec_idx = try {
+                    budget.claim_record()?
+                } catch {
+                    b => fail ProtoAbort.Budget(b)
+                }
+                saw_any = true
+                rejected.push(RejectedRecord {
+                    record_index: rec_idx,
+                    code: "unsupported_metric_kind",
+                    reason: "exponential_histogram metrics are not supported in NormalizedMetricPoint",
+                })
             }
-            saw_any = true
-            rejected.push(RejectedRecord {
-                record_index: rec_idx,
-                code: "unsupported_metric_kind",
-                reason: "exponential_histogram metrics are not supported in NormalizedMetricPoint",
-            })
         }
     }
     if !saw_any {
@@ -1668,7 +1687,8 @@ priv fn reject_proto_unsupported_points(
 }
 
 priv fn decode_proto_gauge(
-    mut r: proto.Reader,
+    parent_r: proto.Reader,
+    active_fields: Vec<proto.Field>,
     data: [u8],
     depth: u64,
     resource_idx: u64,
@@ -1680,13 +1700,17 @@ priv fn decode_proto_gauge(
     mut out: Vec<WireMetricPoint>,
     mut rejected: Vec<RejectedRecord>,
 ) -> () fails { ProtoAbort } {
-    let point_fields: Vec<proto.Field> = []
-    while true {
-        let .Some(f) = next_field_budgeted(mut r, data, mut budget)? else { break }
-        if f.number() == 1u32 {
-            point_fields.push(f)
+    let point_fields: Vec<ProtoPointField> = []
+    for af in active_fields {
+        let sub = child_reader_budgeted(parent_r, data, af, depth, mut budget)?
+        while true {
+            let .Some(f) = next_field_budgeted(mut sub, data, mut budget)? else { break }
+            if f.number() == 1u32 {
+                point_fields.push(ProtoPointField { reader: sub, field: f })
+            }
         }
     }
+    let data_depth = saturating_add_u64(depth, 1u64)
     for pf in point_fields {
         let rec_idx = try {
             let idx = budget.claim_record()?
@@ -1703,11 +1727,11 @@ priv fn decode_proto_gauge(
             })
             continue
         }
-        let sub = child_reader_budgeted(r, data, pf, depth, mut budget)?
+        let sub = child_reader_budgeted(pf.reader, data, pf.field, data_depth, mut budget)?
         match try decode_proto_number_data_point(
             mut sub,
             data,
-            depth + 1u64,
+            saturating_add_u64(data_depth, 1u64),
             rec_idx,
             resource_idx,
             scope_idx,
@@ -1729,7 +1753,8 @@ priv fn decode_proto_gauge(
 }
 
 priv fn decode_proto_sum(
-    mut r: proto.Reader,
+    parent_r: proto.Reader,
+    active_fields: Vec<proto.Field>,
     data: [u8],
     depth: u64,
     resource_idx: u64,
@@ -1741,27 +1766,34 @@ priv fn decode_proto_sum(
     mut out: Vec<WireMetricPoint>,
     mut rejected: Vec<RejectedRecord>,
 ) -> () fails { ProtoAbort } {
-    let point_fields: Vec<proto.Field> = []
+    let point_fields: Vec<ProtoPointField> = []
     let temporality = bdev.store_api.AggregationTemporality.Unspecified
     let is_monotonic = false
     let bad_temp: Option<str> = .None
 
-    while true {
-        let .Some(f) = next_field_budgeted(mut r, data, mut budget)? else { break }
-        let num = f.number()
-        if num == 1u32 {
-            point_fields.push(f)
-        } else if num == 2u32 {
-            let raw_t = read_enum_i32_wire(r, data, f)?
-            match decode_temporality_i32(raw_t) {
-                .Ok(t) => temporality = t,
-                .Err(msg) => bad_temp = .Some(msg),
+    for af in active_fields {
+        let sub = child_reader_budgeted(parent_r, data, af, depth, mut budget)?
+        while true {
+            let .Some(f) = next_field_budgeted(mut sub, data, mut budget)? else { break }
+            let num = f.number()
+            if num == 1u32 {
+                point_fields.push(ProtoPointField { reader: sub, field: f })
+            } else if num == 2u32 {
+                let raw_t = read_enum_i32_wire(sub, data, f)?
+                match decode_temporality_i32(raw_t) {
+                    .Ok(t) => {
+                        temporality = t
+                        bad_temp = .None
+                    },
+                    .Err(msg) => bad_temp = .Some(msg),
+                }
+            } else if num == 3u32 {
+                is_monotonic = read_bool_wire(sub, data, f)?
             }
-        } else if num == 3u32 {
-            is_monotonic = read_bool_wire(r, data, f)?
         }
     }
 
+    let data_depth = saturating_add_u64(depth, 1u64)
     for pf in point_fields {
         let rec_idx = try {
             let idx = budget.claim_record()?
@@ -1786,11 +1818,11 @@ priv fn decode_proto_sum(
             })
             continue
         }
-        let sub = child_reader_budgeted(r, data, pf, depth, mut budget)?
+        let sub = child_reader_budgeted(pf.reader, data, pf.field, data_depth, mut budget)?
         match try decode_proto_number_data_point(
             mut sub,
             data,
-            depth + 1u64,
+            saturating_add_u64(data_depth, 1u64),
             rec_idx,
             resource_idx,
             scope_idx,
@@ -1914,7 +1946,8 @@ priv fn decode_proto_number_data_point(
 }
 
 priv fn decode_proto_histogram(
-    mut r: proto.Reader,
+    parent_r: proto.Reader,
+    active_fields: Vec<proto.Field>,
     data: [u8],
     depth: u64,
     resource_idx: u64,
@@ -1926,24 +1959,31 @@ priv fn decode_proto_histogram(
     mut out: Vec<WireMetricPoint>,
     mut rejected: Vec<RejectedRecord>,
 ) -> () fails { ProtoAbort } {
-    let point_fields: Vec<proto.Field> = []
+    let point_fields: Vec<ProtoPointField> = []
     let temporality = bdev.store_api.AggregationTemporality.Unspecified
     let bad_temp: Option<str> = .None
 
-    while true {
-        let .Some(f) = next_field_budgeted(mut r, data, mut budget)? else { break }
-        let num = f.number()
-        if num == 1u32 {
-            point_fields.push(f)
-        } else if num == 2u32 {
-            let raw_t = read_enum_i32_wire(r, data, f)?
-            match decode_temporality_i32(raw_t) {
-                .Ok(t) => temporality = t,
-                .Err(msg) => bad_temp = .Some(msg),
+    for af in active_fields {
+        let sub = child_reader_budgeted(parent_r, data, af, depth, mut budget)?
+        while true {
+            let .Some(f) = next_field_budgeted(mut sub, data, mut budget)? else { break }
+            let num = f.number()
+            if num == 1u32 {
+                point_fields.push(ProtoPointField { reader: sub, field: f })
+            } else if num == 2u32 {
+                let raw_t = read_enum_i32_wire(sub, data, f)?
+                match decode_temporality_i32(raw_t) {
+                    .Ok(t) => {
+                        temporality = t
+                        bad_temp = .None
+                    },
+                    .Err(msg) => bad_temp = .Some(msg),
+                }
             }
         }
     }
 
+    let data_depth = saturating_add_u64(depth, 1u64)
     for pf in point_fields {
         let rec_idx = try {
             let idx = budget.claim_record()?
@@ -1968,11 +2008,11 @@ priv fn decode_proto_histogram(
             })
             continue
         }
-        let sub = child_reader_budgeted(r, data, pf, depth, mut budget)?
+        let sub = child_reader_budgeted(pf.reader, data, pf.field, data_depth, mut budget)?
         match try decode_proto_histogram_data_point(
             mut sub,
             data,
-            depth + 1u64,
+            saturating_add_u64(data_depth, 1u64),
             rec_idx,
             resource_idx,
             scope_idx,
@@ -2125,7 +2165,8 @@ priv fn decode_proto_histogram_data_point(
 }
 
 priv fn decode_proto_summary(
-    mut r: proto.Reader,
+    parent_r: proto.Reader,
+    active_fields: Vec<proto.Field>,
     data: [u8],
     depth: u64,
     resource_idx: u64,
@@ -2137,14 +2178,18 @@ priv fn decode_proto_summary(
     mut out: Vec<WireMetricPoint>,
     mut rejected: Vec<RejectedRecord>,
 ) -> () fails { ProtoAbort } {
-    let point_fields: Vec<proto.Field> = []
-    while true {
-        let .Some(f) = next_field_budgeted(mut r, data, mut budget)? else { break }
-        if f.number() == 1u32 {
-            point_fields.push(f)
+    let point_fields: Vec<ProtoPointField> = []
+    for af in active_fields {
+        let sub = child_reader_budgeted(parent_r, data, af, depth, mut budget)?
+        while true {
+            let .Some(f) = next_field_budgeted(mut sub, data, mut budget)? else { break }
+            if f.number() == 1u32 {
+                point_fields.push(ProtoPointField { reader: sub, field: f })
+            }
         }
     }
 
+    let data_depth = saturating_add_u64(depth, 1u64)
     for pf in point_fields {
         let rec_idx = try {
             let idx = budget.claim_record()?
@@ -2161,11 +2206,11 @@ priv fn decode_proto_summary(
             })
             continue
         }
-        let sub = child_reader_budgeted(r, data, pf, depth, mut budget)?
+        let sub = child_reader_budgeted(pf.reader, data, pf.field, data_depth, mut budget)?
         match try decode_proto_summary_data_point(
             mut sub,
             data,
-            depth + 1u64,
+            saturating_add_u64(data_depth, 1u64),
             rec_idx,
             resource_idx,
             scope_idx,
