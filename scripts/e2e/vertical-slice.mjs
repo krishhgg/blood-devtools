@@ -1684,6 +1684,181 @@ async function main() {
     console.log("[e2e] Proof 7 (physical user deletion + zero deleted canary bytes on disk): PASS");
 
     // -------------------------------------------------------------------------
+    // Proof 7b: Scoped user deletion refuses byte-identical retransmission both
+    // LIVE and AFTER collector restart on the same --data-dir while sibling run
+    // from the same producer stays intact.
+    // -------------------------------------------------------------------------
+    const delRetransBaseNs = BigInt(Date.now()) * 1_000_000n;
+    const makeDelRetransBatch = (batchId, runId, seqOffset) => {
+      const events = [];
+      for (let i = 1; i <= 10; i += 1) {
+        const seq = seqOffset + i;
+        events.push({
+          contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+          schema_version: "1.0.0-rc1",
+          event_id: `evt_del_rt_${seq}`,
+          producer_id: "prod_del_retransmit",
+          producer_seq: String(seq),
+          kind: "http.request",
+          evidence_source: "instrumented_span",
+          completeness: "complete",
+          time_unix_ns: (delRetransBaseNs + BigInt(seq)).toString(),
+          trace_id: `5000000000000000000000000000${String(seq).padStart(4, "0")}`,
+          span_id: `600000000000${String(seq).padStart(4, "0")}`,
+          trace_flags: "01",
+          project_id: "proj_del_retransmit",
+          run_id: runId,
+          request_id: `req_del_rt_${seq}`,
+          payload: { method: "GET", route: `/del-rt/${runId}/${i}`, status_code: 200, body_omitted: true },
+        });
+      }
+      return JSON.stringify({
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: "1.0.0-rc1",
+        batch_id: batchId,
+        producer_id: "prod_del_retransmit",
+        sent_unix_ns: (delRetransBaseNs + BigInt(seqOffset)).toString(),
+        dropped_before_batch: "0",
+        events,
+      });
+    };
+
+    const batchRun1Raw = makeDelRetransBatch("batch_del_e2e_1", "run_del_e2e_1", 0);
+    const batchRun2Raw = makeDelRetransBatch("batch_del_e2e_2", "run_del_e2e_2", 10);
+
+    const ingRun1Res = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: batchRun1Raw,
+    });
+    assert.equal(ingRun1Res.status, 200, `run_del_e2e_1 initial ingest failed: ${ingRun1Res.body}`);
+    const ingRun1Ack = JSON.parse(ingRun1Res.body);
+    assert.equal(ingRun1Ack.accepted, 10, `expected 10 accepted for run_del_e2e_1, got ${ingRun1Res.body}`);
+    assert.equal(ingRun1Ack.rejected, 0);
+
+    const ingRun2Res = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: batchRun2Raw,
+    });
+    assert.equal(ingRun2Res.status, 200, `run_del_e2e_2 initial ingest failed: ${ingRun2Res.body}`);
+    const ingRun2Ack = JSON.parse(ingRun2Res.body);
+    assert.equal(ingRun2Ack.accepted, 10, `expected 10 accepted for run_del_e2e_2, got ${ingRun2Res.body}`);
+    assert.equal(ingRun2Ack.rejected, 0);
+
+    // Delete only run_del_e2e_1 via POST /v1/admin/delete.
+    const delRun1Res = await httpRequest(`${collector.baseUrl}/v1/admin/delete`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ run_id: "run_del_e2e_1" }),
+    });
+    assert.equal(delRun1Res.status, 200, `delete run_del_e2e_1 failed: ${delRun1Res.body}`);
+    const delRun1Out = JSON.parse(delRun1Res.body);
+    assert.equal(delRun1Out.deleted_records, 10, `expected deleted_records == 10, got ${delRun1Res.body}`);
+
+    // Retransmit byte-identical original run_del_e2e_1 batch LIVE -> must refuse all 10.
+    const liveRetransRes = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: batchRun1Raw,
+    });
+    assert.equal(liveRetransRes.status, 200, `live retransmit failed: ${liveRetransRes.body}`);
+    const liveRetransAck = JSON.parse(liveRetransRes.body);
+    assert.equal(liveRetransAck.accepted, 0, `live retransmit must accept 0, got ${liveRetransRes.body}`);
+    assert.equal(liveRetransAck.rejected, 10, `live retransmit must reject 10, got ${liveRetransRes.body}`);
+
+    const evRun1LiveRes = await httpRequest(`${collector.baseUrl}/v1/admin/events?run_id=run_del_e2e_1`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(evRun1LiveRes.status, 200);
+    assert.equal(JSON.parse(evRun1LiveRes.body).events.length, 0, "run_del_e2e_1 must stay at 0 events after live retransmit");
+
+    // Restart collector on the SAME --data-dir and re-verify deletion + identical retransmit refusal.
+    const shutPreRetrans = await runCliJson(binPath, [
+      "shutdown",
+      "--url",
+      collector.baseUrl,
+      "--token-file",
+      adminTokenFile,
+      "--json",
+    ]);
+    assert.equal(shutPreRetrans.ok, true);
+    const exitPreRetrans = await collector.exitPromise;
+    assert.equal(exitPreRetrans.code, 0, "collector shutdown before Proof 7b restart must exit 0");
+    collector = null;
+
+    const readyFile3 = path.join(tmpRoot, "ready-3.json");
+    collector = await startCollector(binPath, dataDir, readyFile3);
+
+    const evRun1PostRestartPreRes = await httpRequest(`${collector.baseUrl}/v1/admin/events?run_id=run_del_e2e_1`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(evRun1PostRestartPreRes.status, 200);
+    assert.equal(
+      JSON.parse(evRun1PostRestartPreRes.body).events.length,
+      0,
+      "run_del_e2e_1 must still return 0 events immediately after restart",
+    );
+
+    const postRestartRetransRes = await httpRequest(`${collector.baseUrl}/v1/bdev/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: batchRun1Raw,
+    });
+    assert.equal(postRestartRetransRes.status, 200, `post-restart retransmit failed: ${postRestartRetransRes.body}`);
+    const postRestartRetransAck = JSON.parse(postRestartRetransRes.body);
+    assert.equal(
+      postRestartRetransAck.accepted,
+      0,
+      `post-restart retransmit must accept 0, got ${postRestartRetransRes.body}`,
+    );
+    assert.equal(
+      postRestartRetransAck.rejected,
+      10,
+      `post-restart retransmit must reject 10, got ${postRestartRetransRes.body}`,
+    );
+
+    const evRun1PostRestartRes = await httpRequest(`${collector.baseUrl}/v1/admin/events?run_id=run_del_e2e_1`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(evRun1PostRestartRes.status, 200);
+    assert.equal(
+      JSON.parse(evRun1PostRestartRes.body).events.length,
+      0,
+      "run_del_e2e_1 must stay at 0 events after post-restart retransmit",
+    );
+
+    const evRun2PostRestartRes = await httpRequest(`${collector.baseUrl}/v1/admin/events?run_id=run_del_e2e_2`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(evRun2PostRestartRes.status, 200);
+    assert.equal(
+      JSON.parse(evRun2PostRestartRes.body).events.length,
+      10,
+      "sibling run_del_e2e_2 must remain intact with 10 events across deletion and restart",
+    );
+    console.log("[e2e] Proof 7b (scoped user-deletion live + post-restart identical retransmission refusal): PASS");
+
+    // -------------------------------------------------------------------------
     // Proof 8: Collector-down fail-open (app stays 200 OK without hanging)
     // -------------------------------------------------------------------------
     const shut2 = await runCliJson(binPath, [
