@@ -12,6 +12,7 @@ pub struct RedactedJson {
 priv struct JsonWalkState {
     pub policy: RedactionPolicy,
     pub boundary: RedactionBoundary,
+    pub event_project_id: Option<str>,
     pub max_depth: u64,
     pub depth_exceeded: bool,
     pub report: RedactionReport,
@@ -20,6 +21,10 @@ priv struct JsonWalkState {
 /// Recursively sanitizes an arbitrary JSON payload with bounded recursion depth.
 ///
 /// - Redacts sensitive credential keys at ANY depth unconditionally.
+/// - Enforces project-scoped synthetic opt-in by inspecting top-level `"project_id"`.
+/// - Aligns contract field handling (`route`, `target_route`, `target_host`,
+///   `statement_fingerprint`, `key_pattern`, omitted boolean flags, etc.) with
+///   typed sanitization.
 /// - Replaces policy-disallowed categories (`request_body`, `response_body`,
 ///   `sql_params`, `before_row`, `after_row`, `redis_value`, `prompt`, `output`,
 ///   `pg_detail`, etc.) with `{"omitted_by_policy":true,"byte_len":...}`.
@@ -33,6 +38,31 @@ pub fn redact_json_payload_at(
     raw_json: str,
     policy: RedactionPolicy,
     boundary: RedactionBoundary,
+) -> RedactedJson {
+    redact_json_payload_impl(raw_json, policy, boundary, .None, false)
+}
+
+/// Sanitizes an arbitrary JSON payload with an explicit caller-supplied event
+/// `project_id` scope.
+///
+/// If `raw_json` also contains a top-level `"project_id"` field, it must match
+/// `event_project_id`; any mismatch, duplicate key, or `.None` scope denies
+/// synthetic opt-in (default-deny).
+pub fn redact_json_payload_for_project(
+    raw_json: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    event_project_id: Option<str>,
+) -> RedactedJson {
+    redact_json_payload_impl(raw_json, policy, boundary, event_project_id, true)
+}
+
+priv fn redact_json_payload_impl(
+    raw_json: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    explicit_project_id: Option<str>,
+    use_explicit: bool,
 ) -> RedactedJson {
     let eff = policy.for_boundary(boundary)
     let max_depth = eff.effective_max_json_depth()
@@ -54,9 +84,16 @@ pub fn redact_json_payload_at(
         }
     }
 
+    let resolved_project_id = resolve_json_event_project_id(
+        raw_json,
+        explicit_project_id,
+        use_explicit,
+    )
+
     let state = JsonWalkState {
         policy: eff,
         boundary,
+        event_project_id: resolved_project_id,
         max_depth,
         depth_exceeded: false,
         report,
@@ -224,7 +261,7 @@ priv fn sanitize_json_object(
             }
         }
 
-        // Rule 3: URL / DSN string fields apply URL sanitizer (always strips userinfo).
+        // Rule 3a: URL / DSN string fields apply URL sanitizer (always strips userinfo).
         if is_url_field_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
@@ -242,12 +279,85 @@ priv fn sanitize_json_object(
             }
         }
 
-        // Rule 4: Policy-restricted payload categories (classified on `raw_key`).
+        // Rule 3b: Route fields (`route`, `route_template`, `target_route`) align
+        // with typed `HttpRequestPayload.route` and `ReplayExecutionPayload.target_route`.
+        if is_route_field_key(raw_key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_r = val_cursor.as_str()?
+                let red_u = redact_url_at(raw_r, state.policy, state.boundary)
+                if red_u.report.has_redactions() {
+                    state.report.record_redacted(field_path)
+                }
+                if red_u.report.truncated {
+                    state.report.record_truncated(field_path)
+                }
+                let encoded = encode_json_string(red_u.route)
+                entries.insert(move emitted_key, move encoded)
+                continue
+            }
+        }
+
+        // Rule 3c: Host fields (`target_host`) strip any bare userinfo@ prefix first.
+        if is_host_field_key(raw_key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_h = val_cursor.as_str()?
+                let stripped = strip_host_userinfo(raw_h)
+                if stripped.redacted {
+                    state.report.record_redacted(field_path)
+                }
+                let cleaned = sanitize_plain_json_string(
+                    stripped.text,
+                    mut state,
+                    field_path,
+                    state.policy.max_field_bytes,
+                )
+                let encoded = encode_json_string(cleaned)
+                entries.insert(move emitted_key, move encoded)
+                continue
+            }
+        }
+
+        // Rule 3d: Redis key pattern fields (`key_pattern`, `redis_key`) normalize
+        // raw session/token/numeric/UUID segments identically to typed sanitization.
+        if is_redis_key_field(raw_key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_k = val_cursor.as_str()?
+                let norm = normalize_redis_key_pattern(raw_k)
+                if norm.report.has_redactions() {
+                    state.report.record_redacted(field_path)
+                }
+                let cleaned = sanitize_plain_json_string(
+                    norm.text,
+                    mut state,
+                    field_path,
+                    state.policy.max_field_bytes,
+                )
+                let encoded = encode_json_string(cleaned)
+                entries.insert(move emitted_key, move encoded)
+                continue
+            }
+        }
+
+        // Rule 3e: `redacted_header_names` arrays normalize entries safely.
+        if eq_ascii_icase(raw_key, "redacted_header_names") {
+            let vk = val_cursor.kind()?
+            if vk is .Array {
+                let arr_json = sanitize_redacted_header_names_array(mut val_cursor, mut state, field_path)?
+                entries.insert(move emitted_key, move arr_json)
+                continue
+            }
+        }
+
+        // Rule 4a: Policy-restricted payload categories (classified on `raw_key`
+        // and gated on project-scoped synthetic opt-in).
         let cat_opt = classify_policy_category(raw_key)
         if cat_opt is .Some(cat) {
             let raw_slice = val_cursor.raw()?
             let raw_val_len = raw_slice.len
-            if !state.policy.allows_category(cat) {
+            if !state.policy.allows_category_for_project(cat, state.event_project_id) {
                 state.report.record_omitted(field_path)
                 let marker = match try_preserve_omitted_category_marker(raw_slice, cat) {
                     .Some(preserved) => preserved,
@@ -277,7 +387,42 @@ priv fn sanitize_json_object(
             continue
         }
 
-        // Rule 5: Error / log / SQL string fields (classified on `raw_key`).
+        // Rule 4b: Contract omission/opt-in boolean flags stay consistent with
+        // project-scoped policy decisions identically to typed sanitization.
+        let flag_opt = try_enforce_contract_omission_flag(
+            raw_key,
+            val_cursor,
+            state.policy,
+            state.event_project_id,
+        )?
+        if flag_opt is .Some(flag_json) {
+            entries.insert(move emitted_key, move flag_json)
+            continue
+        }
+
+        // Rule 5a: SQL fingerprint fields (`statement_fingerprint`, `sql_fingerprint`)
+        // ALWAYS redact SQL literals unconditionally to match typed `DbQueryPayload`.
+        if is_sql_fingerprint_key(raw_key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_sql = val_cursor.as_str()?
+                let red_sql = redact_sql_literal(raw_sql)
+                if red_sql.report.has_redactions() {
+                    state.report.record_redacted(field_path)
+                }
+                let final_sql = sanitize_plain_json_string(
+                    red_sql.text,
+                    mut state,
+                    field_path,
+                    state.policy.max_field_bytes,
+                )
+                let encoded = encode_json_string(final_sql)
+                entries.insert(move emitted_key, move encoded)
+                continue
+            }
+        }
+
+        // Rule 5b: Error / log / SQL string fields (classified on `raw_key`).
         if is_error_text_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
@@ -299,7 +444,7 @@ priv fn sanitize_json_object(
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_sql = val_cursor.as_str()?
-                let cleaned_sql = if !state.policy.allows_category(.SqlParams) {
+                let cleaned_sql = if !state.policy.allows_category_for_project(.SqlParams, state.event_project_id) {
                     let red_sql = redact_sql_literal(raw_sql)
                     if red_sql.report.has_redactions() {
                         state.report.record_redacted(field_path)
@@ -590,6 +735,161 @@ priv fn json_nesting_exceeds_parser_limit(raw: str, limit: u64) -> bool {
     false
 }
 
+priv struct TopLevelProjectIdScan {
+    pub seen_key: bool,
+    pub valid_id: Option<str>,
+}
+
+priv fn scan_top_level_project_id(raw_json: str) -> TopLevelProjectIdScan {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    let scanned: TopLevelProjectIdScan = try {
+        let k = c.kind()?
+        if !(k is .Object) {
+            return TopLevelProjectIdScan { seen_key: false, valid_id: .None }
+        }
+        let seen_key = false
+        let valid_id: Option<str> = .None
+        let duplicate_or_bad = false
+        while true {
+            let .Some(f) = c.next_field()? else { break }
+            let key = f.key_str()?
+            if key == "project_id" {
+                if seen_key {
+                    duplicate_or_bad = true
+                }
+                seen_key = true
+                let vk = f.value.kind()?
+                if vk is .Str {
+                    let pid = f.value.as_str()?
+                    if (try bdev.contract.validate_opaque_id(pid, "project_id")).is_ok() {
+                        valid_id = .Some(pid)
+                    } else {
+                        duplicate_or_bad = true
+                    }
+                } else {
+                    duplicate_or_bad = true
+                }
+            }
+        }
+        if duplicate_or_bad {
+            TopLevelProjectIdScan { seen_key, valid_id: .None }
+        } else {
+            TopLevelProjectIdScan { seen_key, valid_id }
+        }
+    } catch {
+        b => {
+            let _ = b.at
+            TopLevelProjectIdScan { seen_key: false, valid_id: .None }
+        }
+    }
+    scanned
+}
+
+priv fn resolve_json_event_project_id(
+    raw_json: str,
+    explicit_project_id: Option<str>,
+    use_explicit: bool,
+) -> Option<str> {
+    let scanned = scan_top_level_project_id(raw_json)
+    if !use_explicit {
+        return scanned.valid_id
+    }
+    let .Some(exp_pid) = explicit_project_id else {
+        return .None
+    }
+    if (try bdev.contract.validate_opaque_id(exp_pid, "project_id")).is_err() {
+        return .None
+    }
+    if scanned.seen_key {
+        // When the payload also carries top-level `project_id`, require exact match.
+        let .Some(json_pid) = scanned.valid_id else {
+            return .None
+        }
+        if json_pid != exp_pid {
+            return .None
+        }
+    }
+    .Some(exp_pid.clone())
+}
+
+priv fn sanitize_redacted_header_names_array(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let idx: u64 = 0
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let elem_path = join_array_path(path, idx)
+        let ek = elem.kind()?
+        if ek is .Str {
+            let raw_h = elem.as_str()?
+            let cleaned = sanitize_plain_json_string(raw_h, mut state, elem_path, state.policy.max_field_bytes)
+            let norm = normalize_contract_header_name(to_ascii_lower(cleaned.trim()))
+            out.push_str(encode_json_string(norm))
+        } else {
+            elem.skip_value()?
+            state.report.record_redacted(elem_path)
+            out.push_str(encode_json_string("invalid-header"))
+        }
+        idx = idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn try_enforce_contract_omission_flag(
+    raw_key: str,
+    c: std.json.Cursor,
+    policy: RedactionPolicy,
+    event_project_id: Option<str>,
+) -> Option<str> fails { std.json.Bad } {
+    if eq_ascii_icase(raw_key, "body_omitted") {
+        if c.kind()? is .Bool {
+            let v = c.as_bool()?
+            let enforced = if policy.allows_category_for_project(.HttpBody, event_project_id) { v } else { true }
+            return .Some(if enforced { "true" } else { "false" })
+        }
+    } else if eq_ascii_icase(raw_key, "synthetic_payload_allowed") {
+        if c.kind()? is .Bool {
+            let v = c.as_bool()?
+            let enforced = if policy.allows_category_for_project(.HttpBody, event_project_id) { v } else { false }
+            return .Some(if enforced { "true" } else { "false" })
+        }
+    } else if eq_ascii_icase(raw_key, "params_omitted") {
+        if c.kind()? is .Bool {
+            let v = c.as_bool()?
+            let enforced = if policy.allows_category_for_project(.SqlParams, event_project_id) { v } else { true }
+            return .Some(if enforced { "true" } else { "false" })
+        }
+    } else if eq_ascii_icase(raw_key, "values_omitted") {
+        if c.kind()? is .Bool {
+            let v = c.as_bool()?
+            let enforced = if policy.allows_category_for_project(.RowValues, event_project_id) { v } else { true }
+            return .Some(if enforced { "true" } else { "false" })
+        }
+    } else if eq_ascii_icase(raw_key, "value_omitted") {
+        if c.kind()? is .Bool {
+            let v = c.as_bool()?
+            let enforced = if policy.allows_category_for_project(.RedisValue, event_project_id) { v } else { true }
+            return .Some(if enforced { "true" } else { "false" })
+        }
+    } else if eq_ascii_icase(raw_key, "prompt_omitted") || eq_ascii_icase(raw_key, "output_omitted") {
+        if c.kind()? is .Bool {
+            let v = c.as_bool()?
+            let enforced = if policy.allows_category_for_project(.AiContent, event_project_id) { v } else { true }
+            return .Some(if enforced { "true" } else { "false" })
+        }
+    }
+    .None
+}
+
 priv fn is_headers_object_key(key: str) -> bool {
     eq_ascii_icase(key, "headers")
         || eq_ascii_icase(key, "request_headers")
@@ -606,6 +906,26 @@ priv fn is_url_field_key(key: str) -> bool {
         || eq_ascii_icase(key, "connection_string")
         || eq_ascii_icase(key, "database_url")
         || eq_ascii_icase(key, "redis_url")
+}
+
+priv fn is_route_field_key(key: str) -> bool {
+    eq_ascii_icase(key, "route")
+        || eq_ascii_icase(key, "route_template")
+        || eq_ascii_icase(key, "target_route")
+}
+
+priv fn is_host_field_key(key: str) -> bool {
+    eq_ascii_icase(key, "target_host")
+}
+
+priv fn is_redis_key_field(key: str) -> bool {
+    eq_ascii_icase(key, "key_pattern")
+        || eq_ascii_icase(key, "redis_key")
+}
+
+priv fn is_sql_fingerprint_key(key: str) -> bool {
+    eq_ascii_icase(key, "statement_fingerprint")
+        || eq_ascii_icase(key, "sql_fingerprint")
 }
 
 priv fn is_error_text_key(key: str) -> bool {
