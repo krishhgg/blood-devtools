@@ -4,8 +4,17 @@ namespace bdev.app
 /// `BEGIN IMMEDIATE ... COMMIT` WAL transaction.
 pub const MAX_GROUP_COMMIT_BATCHES: u64 = 32u64
 
+/// Periodic idle maintenance interval for enforcing age retention and tombstone
+/// expiration even when ingestion has stopped.
+pub const IDLE_MAINTENANCE_INTERVAL_NS: u64 = 5_000_000_000u64
+
+/// Lower bound on periodic idle maintenance ticks when `--max-age-seconds` is very small.
+pub const MIN_IDLE_MAINTENANCE_INTERVAL_NS: u64 = 250_000_000u64
+
 /// Opens the collector's `SqliteStore` with runtime random SipHash keys,
 /// configured retention/queue bounds, and fail-closed project-scoped opt-in.
+/// Enforces startup age-cap and tombstone maintenance before returning so
+/// already-expired persisted records are evicted even without new ingest writes.
 pub fn open_collector_store(
     cfg: ServeConfig,
 ) -> (bdev.store.SqliteStore, bdev.redact.RedactionPolicy) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AppError } {
@@ -30,6 +39,7 @@ pub fn open_collector_store(
     } catch {
         e => fail AppError.Store { message: scrub_diagnostic("failed to open store: $e", policy) }
     }
+    store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), true)
     (move store, policy)
 }
 
@@ -110,6 +120,92 @@ priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
     false
 }
 
+/// Structured continuation cursor for `/v1/admin/runs` that preserves both the
+/// underlying `query_records` scan-window start cursor and the last emitted
+/// `run_id` within that scan window, ensuring pagination reaches every run
+/// beyond `MAX_RUN_LIST_SCAN_RECORDS` without rescanning from record 0 forever.
+@derive(Eq, Show)
+pub struct RunsCursor {
+    pub scan_cursor: Option<str> = .None,
+    pub after_run_id: Option<str> = .None,
+}
+
+pub fn encode_runs_cursor(cursor: RunsCursor) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("v2~")
+    if cursor.scan_cursor is .Some(sc) {
+        out.push_str(sc)
+    }
+    out.push_byte('~')
+    if cursor.after_run_id is .Some(rid) {
+        out.push_str(rid)
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_runs_cursor(raw: str) -> RunsCursor fails { AppError } {
+    if raw.is_empty() {
+        fail AppError.Usage { message: "empty runs pagination cursor" }
+    }
+    if raw.starts_with("v2~") {
+        let found: Option<u64> = .None
+        let i: u64 = 3u64
+        while i < raw.len() {
+            if raw.byte(i) == '~' {
+                found = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let .Some(second_tilde) = found else {
+            fail AppError.Usage { message: "malformed runs pagination cursor" }
+        }
+        let scan_len = second_tilde - 3u64
+        let scan_buf = std.bytes.Bytes.with_capacity(scan_len)
+        if scan_len > 0u64 {
+            scan_buf.push_str_range(raw, 3u64, scan_len)
+        }
+        let scan_str = scan_buf.into_str_lossy()
+        let scan_cursor: Option<str> = if scan_str.is_empty() {
+            .None
+        } else {
+            if (try bdev.store.decode_page_cursor(scan_str)).is_err() {
+                fail AppError.Usage { message: "invalid scan position in runs pagination cursor" }
+            }
+            .Some(scan_str)
+        }
+
+        let after_start = second_tilde + 1u64
+        let after_len = raw.len() - after_start
+        let after_buf = std.bytes.Bytes.with_capacity(after_len)
+        if after_len > 0u64 {
+            after_buf.push_str_range(raw, after_start, after_len)
+        }
+        let after_str = after_buf.into_str_lossy()
+        let after_run_id: Option<str> = if after_str.is_empty() {
+            .None
+        } else {
+            if (try bdev.contract.validate_opaque_id(after_str, "cursor")).is_err() {
+                fail AppError.Usage { message: "invalid run_id in runs pagination cursor" }
+            }
+            .Some(after_str)
+        }
+
+        if scan_cursor.is_none() && after_run_id.is_none() {
+            fail AppError.Usage { message: "empty runs pagination cursor" }
+        }
+        return RunsCursor { scan_cursor, after_run_id }
+    }
+
+    if (try bdev.contract.validate_opaque_id(raw, "cursor")).is_err() {
+        fail AppError.Usage { message: "invalid runs pagination cursor" }
+    }
+    RunsCursor {
+        scan_cursor: .None,
+        after_run_id: .Some(raw.clone()),
+    }
+}
+
 /// Bounded paginated listing of known runs derived from indexed `query_records`.
 pub fn store_list_runs(
     mut store: bdev.store.SqliteStore,
@@ -117,6 +213,27 @@ pub fn store_list_runs(
     cursor: Option<str>,
     project_filter: bdev.linkage.ProjectFilter,
     fork_filter: bdev.linkage.ForkFilter,
+) -> RunsPage needs { std.sys.Fs } fails { AppError } {
+    store_list_runs_with_scan_cap(
+        mut store,
+        limit_in,
+        cursor,
+        project_filter,
+        fork_filter,
+        MAX_RUN_LIST_SCAN_RECORDS,
+    )?
+}
+
+/// Paginated listing of known runs with an explicit per-request record scan cap.
+/// Advances the underlying `query_records` cursor across windows once all runs
+/// discovered in the current window have been emitted.
+pub fn store_list_runs_with_scan_cap(
+    mut store: bdev.store.SqliteStore,
+    limit_in: u64,
+    cursor: Option<str>,
+    project_filter: bdev.linkage.ProjectFilter,
+    fork_filter: bdev.linkage.ForkFilter,
+    max_scan_records_in: u64,
 ) -> RunsPage needs { std.sys.Fs } fails { AppError } {
     let policy = store.redaction_policy()
     let limit = if limit_in == 0u64 {
@@ -126,6 +243,16 @@ pub fn store_list_runs(
     } else {
         limit_in
     }
+    let max_scan_records = if max_scan_records_in == 0u64 {
+        1u64
+    } else {
+        max_scan_records_in
+    }
+
+    let parsed_cursor = match cursor {
+        .Some(raw) => parse_runs_cursor(raw)?,
+        .None => RunsCursor {},
+    }
 
     let sip_key = store.config().sip_key()
     let runs_map: std.SecureMap<str, RunAccum> = std.SecureMap.with_key(sip_key)
@@ -133,12 +260,12 @@ pub fn store_list_runs(
         project_filter: project_filter.clone(),
         fork_filter: fork_filter.clone(),
     }
-    let page_cursor: Option<str> = .None
+    let page_cursor: Option<str> = parsed_cursor.scan_cursor.clone()
+    let window_next_scan: Option<str> = .None
     let scanned: u64 = 0u64
-    let scan_truncated = false
 
-    while scanned < MAX_RUN_LIST_SCAN_RECORDS {
-        let remaining = MAX_RUN_LIST_SCAN_RECORDS - scanned
+    while scanned < max_scan_records {
+        let remaining = max_scan_records - scanned
         let batch_lim = if remaining > bdev.store_api.MAX_PAGE_LIMIT {
             bdev.store_api.MAX_PAGE_LIMIT
         } else {
@@ -214,11 +341,12 @@ pub fn store_list_runs(
             }
         }
 
-        if !page.truncated_by_limit || page.next_cursor.is_none() {
+        if page.items.len() == 0u64 || !page.truncated_by_limit || page.next_cursor.is_none() {
+            window_next_scan = .None
             break
         }
-        if scanned >= MAX_RUN_LIST_SCAN_RECORDS {
-            scan_truncated = true
+        if scanned >= max_scan_records {
+            window_next_scan = page.next_cursor.clone()
             break
         }
         page_cursor = page.next_cursor
@@ -240,39 +368,47 @@ pub fn store_list_runs(
         }
     }
 
-    // Sort deterministically by run_id ascending so cursor pagination is stable.
+    // Sort deterministically by run_id ascending so cursor pagination is stable within each window.
     all_runs.sort_by { (a: RunSummary, b: RunSummary) -> Ordering =>
         std.text.cmp(a.run_id, b.run_id)
     }
 
     let filtered: Vec<RunSummary> = []
     for r in all_runs {
-        if cursor is .Some(cur) {
-            if !(std.text.cmp(r.run_id, cur) is .Greater) {
+        if parsed_cursor.after_run_id is .Some(cur_run) {
+            if !(std.text.cmp(r.run_id, cur_run) is .Greater) {
                 continue
             }
         }
         filtered.push(r.clone())
     }
 
-    let has_more_runs = filtered.len() > limit
-    let take_n = if has_more_runs { limit } else { filtered.len() }
+    let has_more_in_window = filtered.len() > limit
+    let take_n = if has_more_in_window { limit } else { filtered.len() }
     let page_runs: Vec<RunSummary> = []
     for i in 0..take_n {
         page_runs.push(filtered[i].clone())
     }
-    let next_cursor: Option<str> = if has_more_runs && take_n > 0u64 {
-        .Some(page_runs[take_n - 1u64].run_id.clone())
+    let next_cursor: Option<str> = if has_more_in_window && take_n > 0u64 {
+        .Some(encode_runs_cursor(RunsCursor {
+            scan_cursor: parsed_cursor.scan_cursor.clone(),
+            after_run_id: .Some(page_runs[take_n - 1u64].run_id.clone()),
+        }))
+    } else if window_next_scan is .Some(next_sc) {
+        .Some(encode_runs_cursor(RunsCursor {
+            scan_cursor: .Some(next_sc),
+            after_run_id: .None,
+        }))
     } else {
         .None
     }
 
     RunsPage {
         runs: page_runs,
-        next_cursor,
+        next_cursor: next_cursor.clone(),
         db_generation: store.db_generation(),
         loss_ledger: store.loss_ledger(),
-        truncated_by_limit: has_more_runs || scan_truncated,
+        truncated_by_limit: next_cursor.is_some(),
         scanned_records: scanned,
     }
 }
@@ -365,6 +501,154 @@ pub fn store_maintenance_after_write(
     }
 }
 
+/// Enforces age-cap eviction and tombstone expiration independently of ingest
+/// writes (used on collector startup, periodic idle ticks, and before reads).
+/// Avoids unnecessary SQLite write transactions on read paths when `oldest_unix_ns`
+/// proves no retained unit has crossed the configured age cutoff.
+pub fn store_enforce_age_and_tombstones(
+    mut store: bdev.store.SqliteStore,
+    now_ns: u64,
+    sweep_tombstones_always: bool,
+) needs { std.sys.Fs } {
+    let cfg = store.config()
+    let did_age_evict = false
+    if cfg.max_age_ns > 0u64 && store.retained_records() > 0u64 && now_ns > cfg.max_age_ns {
+        let cutoff = now_ns - cfg.max_age_ns
+        let should_check = match (try store.health_snapshot()) {
+            .Ok(snap) => match snap.oldest_unix_ns {
+                .Some(oldest) => oldest < cutoff,
+                .None => false,
+            },
+            .Err(_) => true,
+        }
+        if should_check {
+            match (try bdev.store.enforce_age_cap(mut store, now_ns)) {
+                .Ok(res) => {
+                    if res is .EvictionApplied { evicted_unit_ids, .. } {
+                        if evicted_unit_ids.len() > 0u64 {
+                            did_age_evict = true
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+
+    if did_age_evict || sweep_tombstones_always {
+        match (try bdev.store.expire_tombstones(mut store, now_ns)) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+
+    if did_age_evict {
+        let wal_frames = bdev.store.measure_wal_frames_on_disk(store.db_path(), 4096u64)
+        if wal_frames >= cfg.wal_checkpoint_frames && wal_frames > 0u64 {
+            match (try bdev.store.checkpoint_wal_truncate(mut store)) {
+                .Ok(_) | .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn make_decode_rejection_marker_record(now_ns: u64) -> bdev.store_api.TelemetryRecord {
+    // An unsequenced ExternalOtlp ContractEvent with an empty `event_id` fails
+    // contract validation on step 1 of `bdev.store`'s ingest path and atomically
+    // increments `loss_ledger.rejected_events` without inserting rows or touching
+    // `retained_records`, `live_bytes`, `truncated_fields`, or `foreign_otlp_unknown`.
+    .ContractEvent(bdev.contract.ValidatedEvent {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: "",
+        producer_id: "bdev_decode_rejected",
+        producer_seq: 0u64,
+        kind: .HttpRequest,
+        evidence_source: .ExternalOtlp,
+        completeness: .Unknown,
+        durability: .None,
+        time_unix_ns: now_ns,
+        end_unix_ns: .None,
+        duration_ns: .None,
+        mono_ns: .None,
+        trace: bdev.contract.TraceContext {},
+        ids: bdev.contract.CorrelationIds {},
+        replay: .None,
+        links: [],
+        carrier_conflicts: [],
+        payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: "/",
+            status_code: 400u64,
+            body_omitted: true,
+        }),
+    })
+}
+
+/// Durably persists `count` decode-stage rejections in `SqliteStore`'s
+/// `loss_ledger.rejected_events` without inserting telemetry rows or altering
+/// `retained_records` / `live_bytes`.
+pub fn store_record_decode_rejections(
+    mut store: bdev.store.SqliteStore,
+    count: u64,
+    now_ns: u64,
+) needs { std.sys.Fs } {
+    if count == 0u64 {
+        return
+    }
+    let cfg = store.config()
+    let cap = if cfg.max_batch_events < cfg.max_queue_events {
+        cfg.max_batch_events
+    } else {
+        cfg.max_queue_events
+    }
+    let byte_cap_raw = if cfg.max_batch_bytes < cfg.max_queue_bytes {
+        cfg.max_batch_bytes
+    } else {
+        cfg.max_queue_bytes
+    }
+    let byte_recs = if byte_cap_raw > 128u64 {
+        (byte_cap_raw - 128u64) / 768u64
+    } else {
+        1u64
+    }
+    if byte_recs < cap {
+        cap = byte_recs
+    }
+    if cap > 128u64 {
+        cap = 128u64
+    }
+    if cap == 0u64 {
+        cap = 1u64
+    }
+
+    let remaining = count
+    while remaining > 0u64 {
+        let take = if remaining > cap { cap } else { remaining }
+        let markers: Vec<bdev.store_api.TelemetryRecord> = []
+        for _ in 0..take {
+            markers.push(make_decode_rejection_marker_record(now_ns))
+        }
+        let req = bdev.store_api.BatchWriteRequest {
+            batch_id: .None,
+            producer_id: .None,
+            sent_unix_ns: now_ns,
+            received_unix_ns: now_ns,
+            dropped_before_batch: .None,
+            records: markers,
+            estimated_bytes: 0u64,
+        }
+        match (try bdev.store.write_batch(mut store, req)) {
+            .Ok(bwr) => {
+                if bwr.status is .Saturated { .. } {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+        remaining = remaining - take
+    }
+}
+
 // --- Single-writer StoreActor & Shareable StoreClient ---
 
 pub enum StoreReply {
@@ -378,6 +662,7 @@ pub enum StoreReply {
 
 pub linear struct IngestJob {
     pub req: bdev.store_api.BatchWriteRequest,
+    pub decode_rejected: u64 = 0u64,
     pub pre_reserved_bytes: u64,
     pub pre_reserved_events: u64,
     pub reply: std.sync.Sink<StoreReply>,
@@ -394,6 +679,11 @@ pub linear enum StoreMsg {
         events: u64,
     },
     Ingest(IngestJob),
+    RecordDecodeRejections {
+        count: u64,
+        now_ns: u64,
+        reply: std.sync.Sink<StoreReply>,
+    },
     Status {
         reply: std.sync.Sink<StoreReply>,
     },
@@ -447,6 +737,7 @@ priv fn drop_store_msg(move msg: StoreMsg) {
             let IngestJob { reply, .. } = move job
             send_reply(move reply, .Ingest(.Err("collector store is shutting down")))
         },
+        .RecordDecodeRejections { reply, .. } => send_reply(move reply, .Ack),
         .Status { reply } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
         .ListRuns { reply, .. } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
         .RunView { reply, .. } => send_reply(move reply, .Json(.Err("collector store is shutting down"))),
@@ -532,6 +823,7 @@ pub fn StoreClient.release_budget(c: StoreClient, bytes: u64, events: u64) {
 pub fn StoreClient.ingest_batch(
     c: StoreClient,
     req: bdev.store_api.BatchWriteRequest,
+    decode_rejected: u64,
     pre_reserved_bytes: u64,
     pre_reserved_events: u64,
 ) -> Result<bdev.store_api.BatchWriteResult, str> {
@@ -540,6 +832,7 @@ pub fn StoreClient.ingest_batch(
     defer std.sync.Channel.release(move ch)
     let job = IngestJob {
         req: req.clone(),
+        decode_rejected,
         pre_reserved_bytes,
         pre_reserved_events,
         reply: move reply,
@@ -550,6 +843,21 @@ pub fn StoreClient.ingest_batch(
     match (try ch.recv()) {
         .Ok(.Ingest(r)) => r,
         _ => .Err("collector store disconnected"),
+    }
+}
+
+pub fn StoreClient.record_decode_rejections(c: StoreClient, count: u64, now_ns: u64) {
+    if count == 0u64 {
+        return
+    }
+    let ch = std.sync.Channel.new<StoreReply>(1u64)
+    let reply = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    if !c.send_msg(.RecordDecodeRejections { count, now_ns, reply: move reply }) {
+        return
+    }
+    match (try ch.recv()) {
+        .Ok(_) | .Err(_) => (),
     }
 }
 
@@ -701,11 +1009,13 @@ priv fn execute_ingest_group(
     mut writes_since_ckpt: u64,
 ) needs { std.sys.Clock, std.sys.Fs } {
     let reqs: Vec<bdev.store_api.BatchWriteRequest> = []
+    let decode_rejs: Vec<u64> = []
     let replies = Vec.new_linear<std.sync.Sink<StoreReply>>()
     for job in move jobs {
-        let IngestJob { req, pre_reserved_bytes, pre_reserved_events, reply } = move job
+        let IngestJob { req, decode_rejected, pre_reserved_bytes, pre_reserved_events, reply } = move job
         store.release_queue_budget(pre_reserved_bytes, pre_reserved_events)
         reqs.push(move req)
+        decode_rejs.push(decode_rejected)
         replies.push_linear(move reply)
     }
 
@@ -718,6 +1028,17 @@ priv fn execute_ingest_group(
     match move write_res {
         .Ok(group) => {
             let now_ns = bdev.store.current_wall_unix_ns()
+            let total_decode_rej: u64 = 0u64
+            for j in 0..decode_rejs.len() {
+                if decode_rejs[j] > 0u64 && j < group.results.len() {
+                    if group.results[j].status is .Committed {
+                        total_decode_rej = bdev.linkage.saturating_add_u64(total_decode_rej, decode_rejs[j])
+                    }
+                }
+            }
+            if total_decode_rej > 0u64 {
+                store_record_decode_rejections(mut store, total_decode_rej, now_ns)
+            }
             store_maintenance_after_write(mut store, now_ns, mut writes_since_ckpt)
             let count = replies.len()
             let i: u64 = 0u64
@@ -761,7 +1082,12 @@ priv fn execute_single_store_msg(
             jobs.push_linear(move job)
             execute_ingest_group(mut store, move jobs, trusted_project, mut writes_since_ckpt)
         },
+        .RecordDecodeRejections { count, now_ns, reply } => {
+            store_record_decode_rejections(mut store, count, now_ns)
+            send_reply(move reply, .Ack)
+        },
         .Status { reply } => {
+            store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), false)
             let res = try store_status_summary(mut store, trusted_project, synthetic_active)
             match res {
                 .Ok(st) => send_reply(move reply, .Json(.Ok(encode_status_json(st)))),
@@ -769,6 +1095,7 @@ priv fn execute_single_store_msg(
             }
         },
         .ListRuns { limit, cursor, project_filter, fork_filter, reply } => {
+            store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), false)
             let res = try store_list_runs(mut store, limit, cursor, project_filter, fork_filter)
             match res {
                 .Ok(pg) => send_reply(move reply, .Json(.Ok(encode_runs_page_json(pg)))),
@@ -776,6 +1103,7 @@ priv fn execute_single_store_msg(
             }
         },
         .RunView { run_id, fork_filter, project_filter, reply } => {
+            store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), false)
             let res = try store_run_view_json(mut store, run_id, fork_filter, project_filter)
             match res {
                 .Ok(js) => send_reply(move reply, .Json(.Ok(js))),
@@ -783,6 +1111,7 @@ priv fn execute_single_store_msg(
             }
         },
         .QueryEvents { scope, page, reply } => {
+            store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), false)
             let res = try store_query_events_json(mut store, scope, page)
             match res {
                 .Ok(js) => send_reply(move reply, .Json(.Ok(js))),
@@ -827,6 +1156,7 @@ priv fn execute_single_store_msg(
             }
         },
         .Export { input, reply } => {
+            store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), false)
             let res = try store_export_payload(mut store, input)
             match res {
                 .Ok(pair) => send_reply(move reply, .Export(.Ok(pair))),
@@ -840,20 +1170,59 @@ priv fn execute_single_store_msg(
 }
 
 /// Runs the single-writer store actor loop until `ch` is closed and drained,
+/// enforcing age retention on startup, periodic idle ticks, and reads,
 /// opportunistically grouping concurrent ready `Ingest` batches into a single
-/// immediate SQLite WAL transaction, then checkpoints/truncates WAL and closes
-/// `SqliteStore` cleanly.
+/// immediate SQLite WAL transaction, then checkpointing WAL and closing cleanly.
 pub fn run_store_actor(
     move store: bdev.store.SqliteStore,
     move ch: std.sync.Channel<StoreMsg>,
     trusted_project: Option<str>,
     synthetic_active: bool,
 ) needs { std.sys.Clock, std.sys.Fs } {
+    run_store_actor_with_opts(
+        move store,
+        move ch,
+        trusted_project,
+        synthetic_active,
+        0u64,
+        true,
+    )
+}
+
+priv fn run_store_actor_with_opts(
+    move store: bdev.store.SqliteStore,
+    move ch: std.sync.Channel<StoreMsg>,
+    trusted_project: Option<str>,
+    synthetic_active: bool,
+    maintenance_interval_ns: u64,
+    run_startup_pass: bool,
+) needs { std.sys.Clock, std.sys.Fs } {
+    if run_startup_pass {
+        store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), true)
+    }
+    let max_age_ns = store.config().max_age_ns
+    let tick_ns = if maintenance_interval_ns > 0u64 {
+        maintenance_interval_ns
+    } else if max_age_ns > 0u64 && max_age_ns < IDLE_MAINTENANCE_INTERVAL_NS {
+        if max_age_ns < MIN_IDLE_MAINTENANCE_INTERVAL_NS {
+            MIN_IDLE_MAINTENANCE_INTERVAL_NS
+        } else {
+            max_age_ns
+        }
+    } else {
+        IDLE_MAINTENANCE_INTERVAL_NS
+    }
+
     let writes_since_ckpt: u64 = 0u64
     while true {
-        let first = match (try ch.recv()) {
+        let recv_res = ch.recv_timeout(tick_ns)
+        let first = match move recv_res {
             .Ok(m) => m,
-            .Err(_) => break,
+            .Err(.Timeout) => {
+                store_enforce_age_and_tombstones(mut store, bdev.store.current_wall_unix_ns(), true)
+                continue
+            },
+            .Err(.Closed) => break,
         }
         match move first {
             .Ingest(first_job) => {

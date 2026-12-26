@@ -197,10 +197,12 @@ function httpRequest(urlStr, { method = "GET", headers = {}, body = null } = {})
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
+          const rawBody = Buffer.concat(chunks);
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
+            body: rawBody.toString("utf8"),
+            rawBody,
           });
         });
       },
@@ -682,7 +684,123 @@ async function main() {
         body: payload,
       });
       assert.equal(res.status, 200, `OTLP ${tc.endpoint} (${tc.file}, gzip=${tc.gzip}) failed: ${res.body}`);
+      const respCt = String(res.headers["content-type"] ?? "").toLowerCase();
+      if (tc.contentType === "application/x-protobuf") {
+        assert.equal(
+          respCt,
+          "application/x-protobuf",
+          `OTLP protobuf ${tc.endpoint} must reply with application/x-protobuf (got ${respCt})`,
+        );
+        assert.equal(
+          res.rawBody.byteLength,
+          0,
+          `OTLP protobuf full-success response must be empty Export*ServiceResponse bytes (got ${res.rawBody.byteLength} bytes)`,
+        );
+      } else {
+        assert.equal(
+          respCt,
+          "application/json",
+          `OTLP JSON ${tc.endpoint} must reply with application/json (got ${respCt})`,
+        );
+        const parsedAck = JSON.parse(res.body);
+        assert.equal(parsedAck.ok, true);
+      }
     }
+
+    // Verify identical /v1/logs retries deduplicate cleanly (both Protobuf and JSON)
+    // without inflating retained_records.
+    const statusBeforeLogRetry = await runCliJson(binPath, [
+      "status",
+      "--url",
+      collector.baseUrl,
+      "--token-file",
+      adminTokenFile,
+      "--json",
+    ]);
+    const logsPbRaw = fs.readFileSync(path.join(OTLP_FIXTURES_DIR, "logs.pb"));
+    const logsPbRetry = await httpRequest(`${collector.baseUrl}/v1/logs`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/x-protobuf",
+        "content-length": String(logsPbRaw.byteLength),
+      },
+      body: logsPbRaw,
+    });
+    assert.equal(logsPbRetry.status, 200);
+    assert.equal(String(logsPbRetry.headers["content-type"] ?? "").toLowerCase(), "application/x-protobuf");
+    assert.equal(logsPbRetry.rawBody.byteLength, 0);
+
+    const logsJsonRaw = fs.readFileSync(path.join(OTLP_FIXTURES_DIR, "logs.json"));
+    const logsJsonRetry = await httpRequest(`${collector.baseUrl}/v1/logs`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+        "content-length": String(logsJsonRaw.byteLength),
+      },
+      body: logsJsonRaw,
+    });
+    assert.equal(logsJsonRetry.status, 200);
+    const logsJsonRetryAck = JSON.parse(logsJsonRetry.body);
+    assert.equal(logsJsonRetryAck.accepted, 0, "identical /v1/logs retry must accept 0 new records");
+    assert.ok(logsJsonRetryAck.duplicates > 0, "identical /v1/logs retry must report duplicates > 0");
+
+    const statusAfterLogRetry = await runCliJson(binPath, [
+      "status",
+      "--url",
+      collector.baseUrl,
+      "--token-file",
+      adminTokenFile,
+      "--json",
+    ]);
+    assert.equal(
+      statusAfterLogRetry.retained_records,
+      statusBeforeLogRetry.retained_records,
+      "retrying identical /v1/logs payloads must not inflate retained_records",
+    );
+
+    // Verify mixed valid + invalid OTLP trace batch persists decode-stage rejection in loss_ledger.
+    const rejBefore = BigInt(statusAfterLogRetry.loss_ledger.rejected_events);
+    const mixedTracePayload = JSON.stringify({
+      resourceSpans: [
+        {
+          scopeSpans: [
+            {
+              spans: [
+                {
+                  traceId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  spanId: "bbbbbbbbbbbbbbbb",
+                  name: "e2e_valid_span",
+                  startTimeUnixNano: String(Date.now() * 1_000_000),
+                  endTimeUnixNano: String(Date.now() * 1_000_000),
+                },
+                {
+                  traceId: "not_valid_hex",
+                  spanId: "cccccccccccccccc",
+                  name: "e2e_invalid_span",
+                  startTimeUnixNano: String(Date.now() * 1_000_000),
+                  endTimeUnixNano: String(Date.now() * 1_000_000),
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const mixedRes = await httpRequest(`${collector.baseUrl}/v1/traces`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/json",
+      },
+      body: mixedTracePayload,
+    });
+    assert.equal(mixedRes.status, 200, `mixed OTLP traces failed: ${mixedRes.body}`);
+    const mixedAck = JSON.parse(mixedRes.body);
+    assert.equal(mixedAck.accepted, 1);
+    assert.equal(mixedAck.rejected, 1);
+    assert.equal(mixedAck.partialSuccess.rejectedSpans, 1);
 
     const statusAfterOtlp = await runCliJson(binPath, [
       "status",
@@ -692,6 +810,60 @@ async function main() {
       adminTokenFile,
       "--json",
     ]);
+    assert.equal(
+      BigInt(statusAfterOtlp.loss_ledger.rejected_events),
+      rejBefore + 1n,
+      "mixed OTLP JSON decode-stage rejection must persist in durable loss_ledger.rejected_events",
+    );
+
+    // Also verify mixed valid + invalid OTLP Protobuf request replies with Protobuf
+    // ExportTraceServiceResponse partial_success (field 1 -> rejected_spans = 1) and
+    // increments durable loss_ledger.rejected_events.
+    const tracesPbRaw = fs.readFileSync(path.join(OTLP_FIXTURES_DIR, "traces.pb"));
+    const invalidSpan = Buffer.from([
+      0x0a, 0x03, 0x01, 0x02, 0x03, // invalid 3-byte trace_id
+      0x12, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, // 8-byte span_id
+    ]);
+    const scopeSpans = Buffer.concat([Buffer.from([0x12, invalidSpan.byteLength]), invalidSpan]);
+    const resourceSpans = Buffer.concat([Buffer.from([0x12, scopeSpans.byteLength]), scopeSpans]);
+    const invalidTraceReq = Buffer.concat([Buffer.from([0x0a, resourceSpans.byteLength]), resourceSpans]);
+    const mixedPbPayload = Buffer.concat([tracesPbRaw, invalidTraceReq]);
+    const mixedPbRes = await httpRequest(`${collector.baseUrl}/v1/traces`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${producerToken}`,
+        "content-type": "application/x-protobuf",
+        "content-length": String(mixedPbPayload.byteLength),
+      },
+      body: mixedPbPayload,
+    });
+    assert.equal(mixedPbRes.status, 200, `mixed OTLP protobuf traces failed: ${mixedPbRes.body}`);
+    assert.equal(
+      String(mixedPbRes.headers["content-type"] ?? "").toLowerCase(),
+      "application/x-protobuf",
+      "mixed OTLP protobuf partial rejection must reply with application/x-protobuf",
+    );
+    assert.ok(
+      mixedPbRes.rawBody.byteLength >= 4 &&
+        mixedPbRes.rawBody[0] === 0x0a &&
+        mixedPbRes.rawBody[2] === 0x08 &&
+        mixedPbRes.rawBody[3] === 0x01,
+      `expected ExportTraceServiceResponse partial_success with rejected_spans=1, got hex=${mixedPbRes.rawBody.toString("hex")}`,
+    );
+
+    const statusAfterMixedPb = await runCliJson(binPath, [
+      "status",
+      "--url",
+      collector.baseUrl,
+      "--token-file",
+      adminTokenFile,
+      "--json",
+    ]);
+    assert.equal(
+      BigInt(statusAfterMixedPb.loss_ledger.rejected_events),
+      rejBefore + 2n,
+      "mixed OTLP protobuf decode-stage rejection must persist in durable loss_ledger.rejected_events",
+    );
     assert.ok(
       BigInt(statusAfterOtlp.loss_ledger.foreign_otlp_unknown_completeness_records) > 0n,
       "foreign OTLP records must increment foreign_otlp_unknown_completeness_records",

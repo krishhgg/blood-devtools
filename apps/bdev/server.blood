@@ -458,14 +458,25 @@ priv fn handle_native_ingest(
     }
     let opts = build_decode_options(cfg, scan)
     let outcome = bdev.otlp.decode_native_events_http(ct, scan.content_encoding, body, opts)
+    let decode_rej = outcome.rejected_count()
 
     if !outcome.is_ok() && !outcome.is_partial_success() {
+        if decode_rej > 0u64 {
+            still_reserved = false
+            store_client.release_budget(reserve_bytes, reserve_events)
+            store_client.record_decode_rejections(decode_rej, bdev.store.current_wall_unix_ns())
+        }
         return decode_error_response(outcome, cfg.redaction_policy)
     }
 
     let records = outcome.telemetry_records()
     let now_ns = bdev.store.current_wall_unix_ns()
     if records.len() == 0u64 {
+        if decode_rej > 0u64 {
+            still_reserved = false
+            store_client.release_budget(reserve_bytes, reserve_events)
+            store_client.record_decode_rejections(decode_rej, now_ns)
+        }
         return json_error_resp(400u16, "bad_request", "empty_batch", "batch contains zero accepted events")
     }
 
@@ -491,10 +502,10 @@ priv fn handle_native_ingest(
     }
 
     still_reserved = false
-    let res = store_client.ingest_batch(req, reserve_bytes, reserve_events)
+    let res = store_client.ingest_batch(req, decode_rej, reserve_bytes, reserve_events)
     match res {
         .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
-        .Ok(bwr) => map_native_batch_write_result(bwr, outcome.rejected_count(), cfg.redaction_policy),
+        .Ok(bwr) => map_native_batch_write_result(bwr, decode_rej, cfg.redaction_policy),
     }
 }
 
@@ -552,6 +563,38 @@ priv fn map_native_batch_write_result(
     }
 }
 
+priv fn otlp_ingest_ok_response(
+    encoding: bdev.otlp.WireEncoding,
+    signal: bdev.otlp.Signal,
+    accepted: u64,
+    duplicates: u64,
+    rejected: u64,
+    db_generation: u64,
+    committed_unix_ns: Option<u64>,
+    partial_message: Option<str>,
+) -> http.Response {
+    match encoding {
+        .Protobuf => http.Response {
+            status: 200u16,
+            content_type: bdev.otlp.WireEncoding.Protobuf.content_type(),
+            headers: "Cache-Control: no-store\r\n",
+            body: .Bytes(encode_otlp_export_response_protobuf(rejected, partial_message)),
+        },
+        .Json => json_response(
+            200u16,
+            encode_otlp_ingest_ok_json(
+                signal,
+                accepted,
+                duplicates,
+                rejected,
+                db_generation,
+                committed_unix_ns,
+                partial_message,
+            ),
+        ),
+    }
+}
+
 priv fn handle_otlp_ingest(
     cfg: CollectorRuntimeConfig,
     store_client: StoreClient,
@@ -578,15 +621,24 @@ priv fn handle_otlp_ingest(
         .Some(v) => v,
         .None => "",
     }
+    let wire_encoding: bdev.otlp.WireEncoding = match bdev.otlp.parse_otlp_content_type(ct) {
+        .Ok(enc) => enc,
+        .Err(_) => .Json,
+    }
     let opts = build_decode_options(cfg, scan)
     let outcome = bdev.otlp.decode_otlp_http(signal, ct, scan.content_encoding, body, opts)
+    let decode_rej = outcome.rejected_count()
 
     if !outcome.is_ok() && !outcome.is_partial_success() {
+        if decode_rej > 0u64 {
+            still_reserved = false
+            store_client.release_budget(reserve_bytes, reserve_events)
+            store_client.record_decode_rejections(decode_rej, bdev.store.current_wall_unix_ns())
+        }
         return decode_error_response(outcome, cfg.redaction_policy)
     }
 
     let records = outcome.telemetry_records()
-    let decode_rej = outcome.rejected_count()
     let partial_msg: Option<str> = if decode_rej > 0u64 {
         .Some("some OTLP records failed validation and were rejected")
     } else {
@@ -594,16 +646,41 @@ priv fn handle_otlp_ingest(
     }
 
     if records.len() == 0u64 {
+        if decode_rej > 0u64 {
+            still_reserved = false
+            store_client.release_budget(reserve_bytes, reserve_events)
+            store_client.record_decode_rejections(decode_rej, bdev.store.current_wall_unix_ns())
+        }
         let gen = store_client.db_generation()
-        return json_response(
-            200u16,
-            encode_otlp_ingest_ok_json(signal, 0u64, 0u64, decode_rej, gen, .None, partial_msg),
+        return otlp_ingest_ok_response(
+            wire_encoding,
+            signal,
+            0u64,
+            0u64,
+            decode_rej,
+            gen,
+            .None,
+            partial_msg,
         )
     }
 
     let now_ns = bdev.store.current_wall_unix_ns()
+    // Preserve the stable decoded log batch identity so identical `/v1/logs`
+    // retries deduplicate deterministically instead of duplicating persisted logs.
+    let otlp_batch_id: Option<str> = if signal == .Logs {
+        match outcome.log_batch_identity {
+            .Some(bid) => if !bid.is_empty() && bid.len() <= 256u64 {
+                .Some(bid)
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
     let req = bdev.store_api.BatchWriteRequest {
-        batch_id: .None,
+        batch_id: otlp_batch_id,
         producer_id: .None,
         sent_unix_ns: now_ns,
         received_unix_ns: now_ns,
@@ -613,27 +690,25 @@ priv fn handle_otlp_ingest(
     }
 
     still_reserved = false
-    let res = store_client.ingest_batch(req, reserve_bytes, reserve_events)
+    let res = store_client.ingest_batch(req, decode_rej, reserve_bytes, reserve_events)
     match res {
         .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
         .Ok(bwr) => {
             let total_rej = bdev.linkage.saturating_add_u64(bwr.rejected_count, decode_rej)
             match bwr.status {
-                .Committed | .DuplicateIdempotent => json_response(
-                    200u16,
-                    encode_otlp_ingest_ok_json(
-                        signal,
-                        bwr.accepted_count,
-                        bwr.duplicate_count,
-                        total_rej,
-                        bwr.db_generation,
-                        bwr.committed_unix_ns,
-                        if total_rej > 0u64 {
-                            .Some("some OTLP records were rejected")
-                        } else {
-                            .None
-                        },
-                    ),
+                .Committed | .DuplicateIdempotent => otlp_ingest_ok_response(
+                    wire_encoding,
+                    signal,
+                    bwr.accepted_count,
+                    bwr.duplicate_count,
+                    total_rej,
+                    bwr.db_generation,
+                    bwr.committed_unix_ns,
+                    if total_rej > 0u64 {
+                        .Some("some OTLP records were rejected")
+                    } else {
+                        .None
+                    },
                 ),
                 .Saturated { retry_after_ms } => json_503_resp(
                     retry_after_ms,
@@ -700,6 +775,11 @@ priv fn handle_admin_runs(store_client: StoreClient, raw_query: [u8]) -> http.Re
     let (project_filter, fork_filter, limit, cursor) = match (try parse_filter_params(raw_query)) {
         .Ok(v) => v,
         .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    if cursor is .Some(c) {
+        if (try parse_runs_cursor(c)) is .Err(e) {
+            return json_error_resp(400u16, "bad_request", e.code(), e.message())
+        }
     }
     match store_client.list_runs_json(limit, cursor, project_filter, fork_filter) {
         .Ok(js) => json_response(200u16, js),
