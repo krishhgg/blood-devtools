@@ -1,0 +1,909 @@
+namespace bdev.otlp
+
+/// Wire-level OTLP `AnyValue` shared by Protobuf and JSON decoders before
+/// pre-persistence normalization and redaction.
+@derive(Eq, Show)
+pub enum WireAnyValue {
+    Empty,
+    Str(str),
+    Bool(bool),
+    Int64(i64),
+    Float64Bits(u64),
+    Bytes(Vec<u8>),
+    Array(Vec<WireAnyValue>),
+    KvList(Vec<WireKeyValue>),
+}
+
+/// Wire-level OTLP `KeyValue` pair.
+@derive(Eq, Show)
+pub struct WireKeyValue {
+    pub key: str,
+    pub value: WireAnyValue,
+}
+
+/// Sanitizes an arbitrary OTLP text field (span name, event name, status message,
+/// tracestate, severity text, metric description) at `PrePersistence`.
+///
+/// When `scrub_paths` is true (e.g., exception messages, stack traces, status
+/// messages, log bodies), local filesystem paths (`/Users/...`, `/home/...`,
+/// `C:\Users\...`) are also replaced with `<local-path>`.
+pub fn sanitize_otlp_text(
+    raw: str,
+    field_name: str,
+    policy: bdev.redact.RedactionPolicy,
+    scrub_paths: bool,
+    mut report: bdev.redact.RedactionReport,
+) -> str {
+    let eff = policy.for_boundary(.PrePersistence)
+    let red = bdev.redact.redact_error_text_at(raw, eff, .PrePersistence)
+    let cur = red.text
+    if red.report.has_redactions() {
+        report.record_redacted(field_name)
+    }
+    if scrub_paths {
+        let ps = bdev.redact.scrub_local_paths(cur)
+        cur = ps.text
+        if ps.redacted {
+            report.record_redacted(field_name)
+        }
+    }
+    let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
+    if capped.truncated {
+        report.record_truncated(field_name)
+    }
+    capped.text
+}
+
+pub fn sanitize_otlp_opt_text(
+    raw: Option<str>,
+    field_name: str,
+    policy: bdev.redact.RedactionPolicy,
+    scrub_paths: bool,
+    mut report: bdev.redact.RedactionReport,
+) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    if s.is_empty() {
+        return .None
+    }
+    .Some(sanitize_otlp_text(s, field_name, policy, scrub_paths, mut report))
+}
+
+/// Sanitizes a full list of wire OTLP attributes into `Vec<TelemetryAttribute>`,
+/// respecting project-scoped synthetic opt-in while unconditionally denying
+/// credentials, unsafe HTTP headers, URL userinfo, and PostgreSQL `DETAIL:`.
+pub fn sanitize_otlp_attributes(
+    raw_attrs: Vec<WireKeyValue>,
+    policy: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    mut report: bdev.redact.RedactionReport,
+) -> Vec<bdev.store_api.TelemetryAttribute> {
+    let eff = policy.for_boundary(.PrePersistence)
+    let is_redis_context = has_redis_db_system(raw_attrs)
+    let is_sql_context = has_sql_db_system(raw_attrs)
+    let out: Vec<bdev.store_api.TelemetryAttribute> = []
+
+    for kv in raw_attrs {
+        let raw_key = kv.key
+        let key_cap = bdev.redact.truncate_utf8_bytes(raw_key, eff.max_field_bytes)
+        let clean_key = key_cap.text
+        if key_cap.truncated {
+            report.record_truncated(clean_key)
+        }
+
+        let clean_val = sanitize_single_otlp_attr(
+            raw_key,
+            kv.value,
+            eff,
+            project_id,
+            is_redis_context,
+            is_sql_context,
+            mut report,
+        )
+        out.push(bdev.store_api.TelemetryAttribute {
+            key: clean_key,
+            value: clean_val,
+        })
+    }
+
+    out
+}
+
+/// Sanitizes an OTLP `LogRecord.body` `WireAnyValue` under default-deny policy.
+///
+/// - Under default-deny (`!allows_category_for_project(.HttpBody, project_id)`),
+///   the log body is omitted (`body_omitted: true`, `body_summary: .None`) so
+///   arbitrary application log bodies and embedded secrets never persist by default.
+/// - Under active project-scoped synthetic opt-in (`allow_http_bodies: true` for
+///   the matching `project_id`), the body is rendered deterministically, scrubbed
+///   for inline secrets, PG `DETAIL:`, and local paths, and capped to
+///   `min(max_body_bytes, max_field_bytes)`.
+@derive(Eq, Show)
+pub struct SanitizedLogBody {
+    pub body_summary: Option<str>,
+    pub body_omitted: bool,
+}
+
+pub fn sanitize_otlp_log_body(
+    raw_body: Option<WireAnyValue>,
+    policy: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    mut report: bdev.redact.RedactionReport,
+) -> SanitizedLogBody {
+    let eff = policy.for_boundary(.PrePersistence)
+    let .Some(val) = raw_body else {
+        return SanitizedLogBody {
+            body_summary: .None,
+            body_omitted: true,
+        }
+    }
+    if val is .Empty {
+        return SanitizedLogBody {
+            body_summary: .None,
+            body_omitted: true,
+        }
+    }
+
+    if !eff.allows_category_for_project(.HttpBody, project_id) {
+        report.record_omitted("log.body")
+        return SanitizedLogBody {
+            body_summary: .None,
+            body_omitted: true,
+        }
+    }
+
+    // Project-scoped synthetic opt-in active: render canonically and STILL scrub
+    // credentials, PG DETAIL, inline secrets, and local paths unconditionally.
+    let rendered = render_wire_any_value_for_body(val, eff, project_id, mut report)
+    let cap = if eff.max_body_bytes < eff.max_field_bytes {
+        eff.max_body_bytes
+    } else {
+        eff.max_field_bytes
+    }
+    let scrubbed = bdev.redact.redact_error_text_at(rendered, eff, .PrePersistence)
+    let cur = scrubbed.text
+    if scrubbed.report.has_redactions() {
+        report.record_redacted("log.body")
+    }
+    let ps = bdev.redact.scrub_local_paths(cur)
+    cur = ps.text
+    if ps.redacted {
+        report.record_redacted("log.body")
+    }
+    let capped = bdev.redact.truncate_utf8_bytes(cur, cap)
+    if capped.truncated {
+        report.record_truncated("log.body")
+    }
+    SanitizedLogBody {
+        body_summary: .Some(capped.text),
+        body_omitted: false,
+    }
+}
+
+priv fn has_redis_db_system(attrs: Vec<WireKeyValue>) -> bool {
+    for kv in attrs {
+        if bdev.redact.eq_ascii_icase(kv.key, "db.system")
+            || bdev.redact.eq_ascii_icase(kv.key, "db.system.name")
+        {
+            if kv.value is .Str(s) {
+                let t = s.trim()
+                if bdev.redact.eq_ascii_icase(t, "redis")
+                    || bdev.redact.eq_ascii_icase(t, "valkey")
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_sql_db_system(attrs: Vec<WireKeyValue>) -> bool {
+    for kv in attrs {
+        if bdev.redact.eq_ascii_icase(kv.key, "db.system")
+            || bdev.redact.eq_ascii_icase(kv.key, "db.system.name")
+        {
+            if kv.value is .Str(s) {
+                let t = s.trim()
+                if bdev.redact.eq_ascii_icase(t, "postgresql")
+                    || bdev.redact.eq_ascii_icase(t, "postgres")
+                    || bdev.redact.eq_ascii_icase(t, "sqlite")
+                    || bdev.redact.eq_ascii_icase(t, "mysql")
+                    || bdev.redact.eq_ascii_icase(t, "mariadb")
+                    || bdev.redact.eq_ascii_icase(t, "mssql")
+                    || bdev.redact.eq_ascii_icase(t, "oracle")
+                    || bdev.redact.eq_ascii_icase(t, "clickhouse")
+                    || bdev.redact.eq_ascii_icase(t, "duckdb")
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Safe OTel semantic-convention metadata/counter keys whose names contain
+/// substrings like `token` or `key` (for example `gen_ai.usage.input_tokens`).
+/// Their string values still undergo inline secret scrubbing.
+priv fn is_safe_otlp_meta_key(key: str) -> bool {
+    bdev.redact.is_safe_contract_meta_key(key)
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.usage.input_tokens")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.usage.output_tokens")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.usage.prompt_tokens")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.usage.completion_tokens")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.usage.cached_tokens")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.usage.total_tokens")
+        || bdev.redact.eq_ascii_icase(key, "llm.usage.input_tokens")
+        || bdev.redact.eq_ascii_icase(key, "llm.usage.output_tokens")
+        || bdev.redact.eq_ascii_icase(key, "llm.usage.total_tokens")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.system")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.provider.name")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.request.model")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.response.model")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.operation.name")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.response.finish_reasons")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.request.max_tokens")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.request.temperature")
+        || bdev.redact.eq_ascii_icase(key, "gen_ai.request.top_p")
+}
+
+priv fn extract_otlp_http_header_name(key: str) -> Option<str> {
+    let lower = bdev.redact.to_ascii_lower(key)
+    if lower.starts_with("http.request.header.") {
+        let prefix_len: u64 = 20u64
+        if lower.len() > prefix_len {
+            let out = std.bytes.Bytes.with_capacity(lower.len() - prefix_len)
+            out.push_str_range(lower, prefix_len, lower.len() - prefix_len)
+            return .Some(out.into_str_lossy())
+        }
+        return .Some("")
+    }
+    if lower.starts_with("http.response.header.") {
+        let prefix_len: u64 = 21u64
+        if lower.len() > prefix_len {
+            let out = std.bytes.Bytes.with_capacity(lower.len() - prefix_len)
+            out.push_str_range(lower, prefix_len, lower.len() - prefix_len)
+            return .Some(out.into_str_lossy())
+        }
+        return .Some("")
+    }
+    .None
+}
+
+priv fn normalize_header_key_dashes(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_otlp_url_key(key: str) -> bool {
+    bdev.redact.eq_ascii_icase(key, "url.full")
+        || bdev.redact.eq_ascii_icase(key, "http.url")
+        || bdev.redact.eq_ascii_icase(key, "http.target")
+        || bdev.redact.eq_ascii_icase(key, "db.connection_string")
+        || bdev.redact.eq_ascii_icase(key, "url.original")
+}
+
+priv fn is_otlp_query_or_fragment_key(key: str) -> bool {
+    bdev.redact.eq_ascii_icase(key, "url.query")
+        || bdev.redact.eq_ascii_icase(key, "url.fragment")
+}
+
+priv fn is_otlp_host_key(key: str) -> bool {
+    bdev.redact.eq_ascii_icase(key, "server.address")
+        || bdev.redact.eq_ascii_icase(key, "net.peer.name")
+        || bdev.redact.eq_ascii_icase(key, "http.host")
+        || bdev.redact.eq_ascii_icase(key, "target_host")
+}
+
+priv fn is_otlp_sql_key(key: str) -> bool {
+    bdev.redact.eq_ascii_icase(key, "db.query.text")
+        || bdev.redact.eq_ascii_icase(key, "db.statement")
+        || bdev.redact.eq_ascii_icase(key, "sql.query")
+}
+
+priv fn is_otlp_redis_key_attr(key: str) -> bool {
+    bdev.redact.eq_ascii_icase(key, "db.redis.key")
+        || bdev.redact.eq_ascii_icase(key, "redis.key")
+        || bdev.redact.eq_ascii_icase(key, "cache.key")
+        || bdev.redact.eq_ascii_icase(key, "key_pattern")
+}
+
+priv fn is_otlp_exception_or_path_key(key: str) -> bool {
+    bdev.redact.eq_ascii_icase(key, "exception.message")
+        || bdev.redact.eq_ascii_icase(key, "exception.stacktrace")
+        || bdev.redact.eq_ascii_icase(key, "error.message")
+        || bdev.redact.eq_ascii_icase(key, "otel.status_description")
+        || bdev.redact.eq_ascii_icase(key, "code.filepath")
+        || bdev.redact.eq_ascii_icase(key, "code.file.path")
+        || bdev.redact.eq_ascii_icase(key, "log.file.path")
+        || bdev.redact.eq_ascii_icase(key, "log.file.path_resolved")
+        || bdev.redact.eq_ascii_icase(key, "process.executable.path")
+        || bdev.redact.eq_ascii_icase(key, "process.command_line")
+}
+
+priv fn classify_otlp_policy_category(key: str) -> Option<bdev.redact.PayloadCategory> {
+    if is_safe_otlp_meta_key(key) {
+        return .None
+    }
+    if bdev.redact.classify_policy_category(key) is .Some(cat) {
+        return .Some(cat)
+    }
+
+    let lower = bdev.redact.to_ascii_lower(key)
+
+    // Postgres DETAIL is unconditionally denied.
+    if lower == "db.postgresql.detail"
+        || lower == "pg.detail"
+        || lower == "db.pg.detail"
+        || lower.ends_with(".pg_detail")
+        || lower.ends_with(".postgresql.detail")
+    {
+        return .Some(.PgDetail)
+    }
+
+    // SQL parameters.
+    if lower.starts_with("db.query.parameter.")
+        || lower == "db.query.parameters"
+        || lower == "db.statement.parameters"
+        || lower == "db.sql.params"
+    {
+        return .Some(.SqlParams)
+    }
+
+    // Row values.
+    if lower.starts_with("db.row.")
+        || lower == "db.rows"
+        || lower == "db.result.rows"
+    {
+        return .Some(.RowValues)
+    }
+
+    // Redis values & arguments.
+    if lower == "db.redis.value"
+        || lower == "db.redis.values"
+        || lower == "db.redis.args"
+        || lower == "redis.value"
+        || lower == "redis.values"
+        || lower == "redis.args"
+        || lower == "cache.value"
+    {
+        return .Some(.RedisValue)
+    }
+
+    // HTTP bodies.
+    if lower == "http.request.body"
+        || lower == "http.response.body"
+        || lower == "http.request.body.content"
+        || lower == "http.response.body.content"
+        || lower.starts_with("http.request.body.")
+        || lower.starts_with("http.response.body.")
+    {
+        if lower != "http.request.body.size" && lower != "http.response.body.size" {
+            return .Some(.HttpBody)
+        }
+    }
+
+    // GenAI / LLM prompts, completions, messages, instructions, tool arguments/results.
+    if lower.starts_with("gen_ai.") || lower.starts_with("llm.") {
+        if bdev.redact.contains_ascii_icase(lower, "prompt")
+            || bdev.redact.contains_ascii_icase(lower, "completion")
+            || bdev.redact.contains_ascii_icase(lower, "output")
+            || bdev.redact.contains_ascii_icase(lower, "input")
+            || bdev.redact.contains_ascii_icase(lower, "message")
+            || bdev.redact.contains_ascii_icase(lower, "content")
+            || bdev.redact.contains_ascii_icase(lower, "instruction")
+            || bdev.redact.contains_ascii_icase(lower, "tool.call.arguments")
+            || bdev.redact.contains_ascii_icase(lower, "tool.call.result")
+        {
+            return .Some(.AiContent)
+        }
+    }
+
+    .None
+}
+
+priv fn sanitize_single_otlp_attr(
+    raw_key: str,
+    val: WireAnyValue,
+    eff: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    is_redis_context: bool,
+    is_sql_context: bool,
+    mut report: bdev.redact.RedactionReport,
+) -> bdev.store_api.TelemetryAttrValue {
+    // Rule 1: HTTP request/response header attributes enforce default-deny header policy.
+    if extract_otlp_http_header_name(raw_key) is .Some(raw_hname) {
+        let hname = normalize_header_key_dashes(raw_hname)
+        if !bdev.redact.is_safe_header(hname) {
+            report.record_redacted(raw_key)
+            return .Redacted
+        }
+        return sanitize_generic_wire_value(raw_key, val, eff, project_id, false, mut report)
+    }
+
+    // Rule 2: Explicit query/fragment keys are unconditionally redacted.
+    if is_otlp_query_or_fragment_key(raw_key) {
+        report.record_redacted(raw_key)
+        return .Redacted
+    }
+
+    // Rule 3: Redis key attributes normalize key patterns (must run BEFORE
+    // generic `is_sensitive_key`, which matches substring `"key"`).
+    if is_otlp_redis_key_attr(raw_key) {
+        if val is .Str(raw_k) {
+            let norm = bdev.redact.normalize_redis_key_pattern(raw_k)
+            if norm.report.has_redactions() {
+                report.record_redacted(raw_key)
+            }
+            let clean = sanitize_otlp_text(norm.text, raw_key, eff, false, mut report)
+            return .Str(clean)
+        }
+        report.record_redacted(raw_key)
+        return .Redacted
+    }
+
+    // Rule 4: Unconditional credential/sensitive keys (never overridden by synthetic opt-in).
+    if !is_safe_otlp_meta_key(raw_key) && bdev.redact.is_sensitive_key(raw_key) {
+        report.record_redacted(raw_key)
+        return .Redacted
+    }
+
+    // Rule 5: URL attributes (`url.full`, `http.url`, `http.target`, `db.connection_string`).
+    if is_otlp_url_key(raw_key) {
+        if val is .Str(raw_u) {
+            let red_u = bdev.redact.redact_url_at(raw_u, eff, .PrePersistence)
+            if red_u.report.has_redactions() {
+                report.record_redacted(raw_key)
+            }
+            if red_u.report.truncated {
+                report.record_truncated(raw_key)
+            }
+            return .Str(red_u.url)
+        }
+        return sanitize_generic_wire_value(raw_key, val, eff, project_id, false, mut report)
+    }
+
+    // Rule 6: Host attributes strip bare userinfo (`user:pass@host`).
+    if is_otlp_host_key(raw_key) {
+        if val is .Str(raw_h) {
+            let stripped = bdev.redact.strip_host_userinfo(raw_h)
+            if stripped.redacted {
+                report.record_redacted(raw_key)
+            }
+            let clean = sanitize_otlp_text(stripped.text, raw_key, eff, false, mut report)
+            return .Str(clean)
+        }
+        return sanitize_generic_wire_value(raw_key, val, eff, project_id, false, mut report)
+    }
+
+    // Rule 7: Policy-restricted categories (PgDetail always denied; SqlParams,
+    // RowValues, RedisValue, HttpBody, AiContent gated on project-scoped synthetic opt-in).
+    if classify_otlp_policy_category(raw_key) is .Some(cat) {
+        if !eff.allows_category_for_project(cat, project_id) {
+            report.record_omitted(raw_key)
+            return .Redacted
+        }
+        // Allowed under scoped synthetic opt-in: still scrub credentials, PG DETAIL, and paths!
+        return sanitize_generic_wire_value(raw_key, val, eff, project_id, true, mut report)
+    }
+
+    // Rule 8: SQL / Redis statements (`db.query.text`, `db.statement`).
+    if is_otlp_sql_key(raw_key) {
+        if val is .Str(raw_stmt) {
+            if is_redis_context || (!is_sql_context && looks_like_redis_command(raw_stmt)) {
+                let clean_redis = sanitize_redis_statement(
+                    raw_stmt,
+                    raw_key,
+                    eff,
+                    project_id,
+                    mut report,
+                )
+                return .Str(clean_redis)
+            }
+            let cur_sql = if !eff.allows_category_for_project(.SqlParams, project_id) {
+                let red_sql = bdev.redact.redact_sql_literal(raw_stmt)
+                if red_sql.report.has_redactions() {
+                    report.record_redacted(raw_key)
+                }
+                red_sql.text
+            } else {
+                raw_stmt
+            }
+            let clean = sanitize_otlp_text(cur_sql, raw_key, eff, false, mut report)
+            return .Str(clean)
+        }
+        return sanitize_generic_wire_value(raw_key, val, eff, project_id, false, mut report)
+    }
+
+    // Rule 9: Exception messages, stack traces, and local path fields scrub BOTH
+    // secrets/PG DETAIL AND local filesystem paths.
+    let scrub_paths = is_otlp_exception_or_path_key(raw_key)
+    sanitize_generic_wire_value(raw_key, val, eff, project_id, scrub_paths, mut report)
+}
+
+priv fn sanitize_generic_wire_value(
+    field_name: str,
+    val: WireAnyValue,
+    eff: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    scrub_paths: bool,
+    mut report: bdev.redact.RedactionReport,
+) -> bdev.store_api.TelemetryAttrValue {
+    match val {
+        .Empty => .Str(""),
+        .Str(s) => .Str(sanitize_otlp_text(s, field_name, eff, scrub_paths, mut report)),
+        .Bool(b) => .Bool(b),
+        .Int64(n) => .Int64(n),
+        .Float64Bits(bits) => .Float64Bits(bits),
+        .Bytes(bs) => .BytesDigest(sha256_prefixed_bytes(bs.view_of())),
+        .Array(items) => sanitize_wire_array(field_name, items, eff, project_id, scrub_paths, mut report),
+        .KvList(kvs) => {
+            let raw_json = encode_wire_kvlist_json(kvs)
+            let red = bdev.redact.redact_json_payload_for_project(
+                raw_json,
+                eff,
+                .PrePersistence,
+                project_id,
+            )
+            report.merge(red.report)
+            let cur = red.json
+            if scrub_paths {
+                let ps = bdev.redact.scrub_local_paths(cur)
+                cur = ps.text
+                if ps.redacted {
+                    report.record_redacted(field_name)
+                }
+            }
+            let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
+            if capped.truncated {
+                report.record_truncated(field_name)
+            }
+            .Str(capped.text)
+        },
+    }
+}
+
+priv fn sanitize_wire_array(
+    field_name: str,
+    items: Vec<WireAnyValue>,
+    eff: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    scrub_paths: bool,
+    mut report: bdev.redact.RedactionReport,
+) -> bdev.store_api.TelemetryAttrValue {
+    if items.is_empty() {
+        return .StrArray([])
+    }
+    let all_str = true
+    let all_bool = true
+    let all_int = true
+    let all_float = true
+    for item in items {
+        match item {
+            .Str(_) => {
+                all_bool = false
+                all_int = false
+                all_float = false
+            },
+            .Bool(_) => {
+                all_str = false
+                all_int = false
+                all_float = false
+            },
+            .Int64(_) => {
+                all_str = false
+                all_bool = false
+                all_float = false
+            },
+            .Float64Bits(_) => {
+                all_str = false
+                all_bool = false
+                all_int = false
+            },
+            _ => {
+                all_str = false
+                all_bool = false
+                all_int = false
+                all_float = false
+            },
+        }
+    }
+
+    if all_str {
+        let out: Vec<str> = []
+        for item in items {
+            if item is .Str(s) {
+                out.push(sanitize_otlp_text(s, field_name, eff, scrub_paths, mut report))
+            }
+        }
+        return .StrArray(move out)
+    }
+    if all_bool {
+        let out: Vec<bool> = []
+        for item in items {
+            if item is .Bool(b) {
+                out.push(b)
+            }
+        }
+        return .BoolArray(move out)
+    }
+    if all_int {
+        let out: Vec<i64> = []
+        for item in items {
+            if item is .Int64(n) {
+                out.push(n)
+            }
+        }
+        return .Int64Array(move out)
+    }
+    if all_float {
+        let out: Vec<u64> = []
+        for item in items {
+            if item is .Float64Bits(bits) {
+                out.push(bits)
+            }
+        }
+        return .Float64BitsArray(move out)
+    }
+
+    // Heterogeneous or nested array: encode deterministically as JSON and redact.
+    let raw_json = encode_wire_array_json(items)
+    let red = bdev.redact.redact_json_payload_for_project(
+        raw_json,
+        eff,
+        .PrePersistence,
+        project_id,
+    )
+    report.merge(red.report)
+    let cur = red.json
+    if scrub_paths {
+        let ps = bdev.redact.scrub_local_paths(cur)
+        cur = ps.text
+        if ps.redacted {
+            report.record_redacted(field_name)
+        }
+    }
+    let capped = bdev.redact.truncate_utf8_bytes(cur, eff.max_field_bytes)
+    if capped.truncated {
+        report.record_truncated(field_name)
+    }
+    .Str(capped.text)
+}
+
+priv fn looks_like_redis_command(stmt: str) -> bool {
+    let trimmed = stmt.trim()
+    let tokens = split_ascii_ws_tokens(trimmed)
+    if tokens.is_empty() {
+        return false
+    }
+    let cmd = tokens[0]
+    if bdev.redact.eq_ascii_icase(cmd, "SET") {
+        // Distinguish SQL `SET param = value` / `SET param TO value` from Redis `SET key value`.
+        if tokens.len() >= 3u64 {
+            let t2 = tokens[2]
+            if t2 == "=" || bdev.redact.eq_ascii_icase(t2, "TO") {
+                return false
+            }
+        }
+        return true
+    }
+    bdev.redact.eq_ascii_icase(cmd, "SETEX")
+        || bdev.redact.eq_ascii_icase(cmd, "PSETEX")
+        || bdev.redact.eq_ascii_icase(cmd, "SETNX")
+        || bdev.redact.eq_ascii_icase(cmd, "HSET")
+        || bdev.redact.eq_ascii_icase(cmd, "HMSET")
+        || bdev.redact.eq_ascii_icase(cmd, "MSET")
+        || bdev.redact.eq_ascii_icase(cmd, "LPUSH")
+        || bdev.redact.eq_ascii_icase(cmd, "RPUSH")
+        || bdev.redact.eq_ascii_icase(cmd, "SADD")
+        || bdev.redact.eq_ascii_icase(cmd, "ZADD")
+        || bdev.redact.eq_ascii_icase(cmd, "APPEND")
+        || bdev.redact.eq_ascii_icase(cmd, "PUBLISH")
+        || bdev.redact.eq_ascii_icase(cmd, "AUTH")
+        || bdev.redact.eq_ascii_icase(cmd, "GET")
+        || bdev.redact.eq_ascii_icase(cmd, "HGET")
+        || bdev.redact.eq_ascii_icase(cmd, "DEL")
+}
+
+priv fn sanitize_redis_statement(
+    stmt: str,
+    field_name: str,
+    eff: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    mut report: bdev.redact.RedactionReport,
+) -> str {
+    let trimmed = stmt.trim()
+    let tokens = split_ascii_ws_tokens(trimmed)
+    if tokens.is_empty() {
+        return ""
+    }
+    let cmd = tokens[0]
+    let cmd_upper = to_ascii_upper(cmd)
+
+    // AUTH always hides all arguments unconditionally (credential invariant).
+    if cmd_upper == "AUTH" {
+        report.record_redacted(field_name)
+        return "AUTH [REDACTED]"
+    }
+
+    if tokens.len() == 1u64 {
+        return sanitize_otlp_text(cmd_upper, field_name, eff, false, mut report)
+    }
+
+    // Second token is the Redis key: normalize key pattern unconditionally.
+    let norm_key = bdev.redact.normalize_redis_key_pattern(tokens[1])
+    if norm_key.report.has_redactions() {
+        report.record_redacted(field_name)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(cmd_upper)
+    out.push_byte(' ')
+    out.push_str(norm_key.text)
+
+    if tokens.len() > 2u64 {
+        if !eff.allows_category_for_project(.RedisValue, project_id) {
+            out.push_byte(' ')
+            out.push_str(bdev.redact.REDACTED_MARKER)
+            report.record_redacted(field_name)
+        } else {
+            for idx in 2..tokens.len() {
+                out.push_byte(' ')
+                let scrubbed = sanitize_otlp_text(tokens[idx], field_name, eff, false, mut report)
+                out.push_str(scrubbed)
+            }
+        }
+    }
+
+    sanitize_otlp_text(out.into_str_lossy(), field_name, eff, false, mut report)
+}
+
+priv fn split_ascii_ws_tokens(s: str) -> Vec<str> {
+    let n = s.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws_byte(s.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_ascii_ws_byte(s.byte(i)) {
+            i = i + 1u64
+        }
+        let buf = std.bytes.Bytes.with_capacity(i - start)
+        buf.push_str_range(s, start, i - start)
+        out.push(buf.into_str_lossy())
+    }
+    out
+}
+
+priv fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn render_wire_any_value_for_body(
+    val: WireAnyValue,
+    eff: bdev.redact.RedactionPolicy,
+    project_id: Option<str>,
+    mut report: bdev.redact.RedactionReport,
+) -> str {
+    match val {
+        .Empty => "",
+        .Str(s) => s.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int64(n) => {
+            let b = std.bytes.Bytes.with_capacity(24u64)
+            b.push_i64(n)
+            b.into_str_lossy()
+        },
+        .Float64Bits(bits) => format_f64_bits_deterministic(bits),
+        .Bytes(bs) => sha256_prefixed_bytes(bs.view_of()),
+        .Array(items) => {
+            let raw_json = encode_wire_array_json(items)
+            let red = bdev.redact.redact_json_payload_for_project(
+                raw_json,
+                eff,
+                .PrePersistence,
+                project_id,
+            )
+            report.merge(red.report)
+            red.json
+        },
+        .KvList(kvs) => {
+            let raw_json = encode_wire_kvlist_json(kvs)
+            let red = bdev.redact.redact_json_payload_for_project(
+                raw_json,
+                eff,
+                .PrePersistence,
+                project_id,
+            )
+            report.merge(red.report)
+            red.json
+        },
+    }
+}
+
+priv fn format_f64_bits_deterministic(bits: u64) -> str {
+    let f = std.f64.from_bits(bits)
+    if std.f64.is_nan(f) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(f) {
+        return if (bits & std.f64.SIGN) != 0u64 { "-Infinity" } else { "Infinity" }
+    }
+    std.text.show<f64>(f)
+}
+
+priv fn encode_wire_kvlist_json(kvs: Vec<WireKeyValue>) -> str {
+    let w = std.json.Writer.new()
+    write_wire_kvlist_json(mut w, kvs)
+    w.finish()
+}
+
+priv fn encode_wire_array_json(items: Vec<WireAnyValue>) -> str {
+    let w = std.json.Writer.new()
+    write_wire_array_json(mut w, items)
+    w.finish()
+}
+
+priv fn write_wire_kvlist_json(mut w: std.json.Writer, kvs: Vec<WireKeyValue>) {
+    w.begin_object()
+    for kv in kvs {
+        w.key(kv.key)
+        write_wire_any_value_json(mut w, kv.value)
+    }
+    w.end_object()
+}
+
+priv fn write_wire_array_json(mut w: std.json.Writer, items: Vec<WireAnyValue>) {
+    w.begin_array()
+    for item in items {
+        write_wire_any_value_json(mut w, item)
+    }
+    w.end_array()
+}
+
+priv fn write_wire_any_value_json(mut w: std.json.Writer, val: WireAnyValue) {
+    match val {
+        .Empty => w.null(),
+        .Str(s) => w.str(s),
+        .Bool(b) => w.bool(b),
+        .Int64(n) => w.i64(n),
+        .Float64Bits(bits) => {
+            let f = std.f64.from_bits(bits)
+            if std.f64.is_finite(f) {
+                w.f64(f)
+            } else {
+                w.str(format_f64_bits_deterministic(bits))
+            }
+        },
+        .Bytes(bs) => w.str(sha256_prefixed_bytes(bs.view_of())),
+        .Array(items) => write_wire_array_json(mut w, items),
+        .KvList(kvs) => write_wire_kvlist_json(mut w, kvs),
+    }
+}

@@ -1,0 +1,388 @@
+namespace bdev.otlp
+
+/// Unified HTTP-boundary OTLP decoder for `/v1/traces`, `/v1/logs`, and
+/// `/v1/metrics` supporting both `application/x-protobuf` and `application/json`
+/// with optional bounded `Content-Encoding: gzip` decompression.
+pub fn decode_otlp_http(
+    signal: Signal,
+    content_type: str,
+    content_encoding: Option<str>,
+    body: [u8],
+    options: DecodeOptions,
+) -> DecodeOutcome {
+    let wire_enc = match parse_otlp_content_type(content_type) {
+        .Ok(enc) => enc,
+        .Err(kind) => return error_outcome(
+            kind,
+            "unsupported_media_type",
+            "Content-Type must be application/x-protobuf or application/json",
+            body.len,
+            0u64,
+            0u64,
+        ),
+    }
+
+    let content_enc = match parse_content_encoding(content_encoding) {
+        .Ok(enc) => enc,
+        .Err(kind) => return error_outcome(
+            kind,
+            "unsupported_content_encoding",
+            "Content-Encoding must be identity or gzip",
+            body.len,
+            0u64,
+            0u64,
+        ),
+    }
+
+    let expanded = match prepare_request_body(body, content_enc, options.limits) {
+        .Ok(vec_bytes) => vec_bytes,
+        .Err(err) => return error_outcome_from_decompress(err, body.len),
+    }
+    let view_exp = expanded.view_of()
+
+    match (signal, wire_enc) {
+        (.Traces, .Protobuf) => decode_otlp_traces_protobuf_with_sizes(view_exp, body.len, options),
+        (.Traces, .Json) => decode_otlp_traces_json_with_sizes(view_exp, body.len, options),
+        (.Logs, .Protobuf) => decode_otlp_logs_protobuf_with_sizes(view_exp, body.len, options),
+        (.Logs, .Json) => decode_otlp_logs_json_with_sizes(view_exp, body.len, options),
+        (.Metrics, .Protobuf) => decode_otlp_metrics_protobuf_with_sizes(view_exp, body.len, options),
+        (.Metrics, .Json) => decode_otlp_metrics_json_with_sizes(view_exp, body.len, options),
+    }
+}
+
+/// Decodes, validates (`bdev.contract`), and sanitizes (`bdev.redact` at
+/// `PrePersistence`) a single native `IngestEventEnvelope` JSON payload for
+/// `/v1/bdev/events`.
+pub fn decode_native_event_json(raw: str, options: DecodeOptions) -> DecodeOutcome {
+    decode_native_event_json_with_sizes(raw, raw.len(), options)
+}
+
+priv fn decode_native_event_json_with_sizes(
+    raw: str,
+    compressed_bytes: u64,
+    opts: DecodeOptions,
+) -> DecodeOutcome {
+    let raw_len = raw.len()
+    if raw_len > opts.limits.max_expanded_bytes {
+        return error_outcome(
+            .PayloadTooLarge,
+            "expanded_payload_too_large",
+            "native event JSON exceeds max_expanded_bytes",
+            compressed_bytes,
+            raw_len,
+            0u64,
+        )
+    }
+
+    let budget = WorkBudget.from_limits(opts.limits)
+    let raw_bytes = std.bytes.of_str(raw)
+    if json_bytes_exceed_depth(raw_bytes.view_of(), budget.max_nesting_depth) {
+        return error_outcome(
+            .PermanentInvalid,
+            "depth_limit_exceeded",
+            "native event JSON nesting depth exceeds max_nesting_depth",
+            compressed_bytes,
+            raw_len,
+            0u64,
+        )
+    }
+
+    let rec_idx = match try budget.claim_record() {
+        .Ok(idx) => idx,
+        .Err(b) => return error_outcome(
+            .PermanentInvalid,
+            b.code,
+            b.message,
+            compressed_bytes,
+            raw_len,
+            budget.used_work_units,
+        ),
+    }
+
+    match bdev.contract.validate_ingest_event_json(raw) {
+        .Err(ve) => {
+            let code = ve.code.as_str()
+            error_outcome(
+                .PermanentInvalid,
+                code,
+                "native IngestEventEnvelope failed contract validation",
+                compressed_bytes,
+                raw_len,
+                budget.used_work_units,
+            )
+        },
+        .Ok(validated) => {
+            let san = bdev.redact.sanitize_event_at(validated, opts.policy, .PrePersistence)
+            let report = san.report
+            report.original_byte_len = raw_len
+            let conflicts = san.event.carrier_conflicts.clone()
+            let dec = new_decoded_record(
+                .ContractEvent(san.event),
+                rec_idx,
+                "",
+                conflicts,
+            )
+            build_final_outcome(
+                [dec],
+                [],
+                move conflicts,
+                compressed_bytes,
+                raw_len,
+                budget.used_work_units,
+                .None,
+                report,
+                .None,
+            )
+        },
+    }
+}
+
+/// Decodes, validates (`bdev.contract`), and sanitizes (`bdev.redact` at
+/// `PrePersistence`) a native `IngestBatch` JSON payload for `/v1/bdev/events`.
+pub fn decode_native_batch_json(raw: str, options: DecodeOptions) -> DecodeOutcome {
+    decode_native_batch_json_with_sizes(raw, raw.len(), options)
+}
+
+priv fn decode_native_batch_json_with_sizes(
+    raw: str,
+    compressed_bytes: u64,
+    opts: DecodeOptions,
+) -> DecodeOutcome {
+    let raw_len = raw.len()
+    if raw_len > opts.limits.max_expanded_bytes {
+        return error_outcome(
+            .PayloadTooLarge,
+            "expanded_payload_too_large",
+            "native batch JSON exceeds max_expanded_bytes",
+            compressed_bytes,
+            raw_len,
+            0u64,
+        )
+    }
+
+    let budget = WorkBudget.from_limits(opts.limits)
+    let raw_bytes = std.bytes.of_str(raw)
+    if json_bytes_exceed_depth(raw_bytes.view_of(), budget.max_nesting_depth) {
+        return error_outcome(
+            .PermanentInvalid,
+            "depth_limit_exceeded",
+            "native batch JSON nesting depth exceeds max_nesting_depth",
+            compressed_bytes,
+            raw_len,
+            0u64,
+        )
+    }
+
+    match bdev.contract.validate_ingest_batch_json(raw) {
+        .Err(ve) => {
+            let code = ve.code.as_str()
+            error_outcome(
+                .PermanentInvalid,
+                code,
+                "native IngestBatch failed contract validation",
+                compressed_bytes,
+                raw_len,
+                budget.used_work_units,
+            )
+        },
+        .Ok(batch) => {
+            if batch.events.len() > opts.limits.max_records_per_request {
+                return error_outcome(
+                    .PermanentInvalid,
+                    "record_count_exceeded",
+                    "native IngestBatch event count exceeds max_records_per_request",
+                    compressed_bytes,
+                    raw_len,
+                    budget.used_work_units,
+                )
+            }
+            let accepted: Vec<DecodedRecord> = []
+            let all_conflicts: Vec<bdev.contract.CarrierConflict> = []
+            let report = bdev.redact.RedactionReport.new(raw_len)
+
+            for ev in batch.events {
+                let rec_idx = match try budget.claim_record() {
+                    .Ok(idx) => idx,
+                    .Err(b) => return error_outcome(
+                        .PermanentInvalid,
+                        b.code,
+                        b.message,
+                        compressed_bytes,
+                        raw_len,
+                        budget.used_work_units,
+                    ),
+                }
+                let san = bdev.redact.sanitize_event_at(ev, opts.policy, .PrePersistence)
+                report.merge(san.report)
+                let conflicts = san.event.carrier_conflicts.clone()
+                for c in conflicts {
+                    if !all_conflicts.contains(c) {
+                        all_conflicts.push(c.clone())
+                    }
+                }
+                let dec = new_decoded_record(
+                    .ContractEvent(san.event),
+                    rec_idx,
+                    "",
+                    conflicts,
+                )
+                accepted.push(move dec)
+            }
+
+            let meta = NativeBatchMeta {
+                batch_id: batch.batch_id,
+                producer_id: batch.producer_id,
+                sent_unix_ns: batch.sent_unix_ns,
+                dropped_before_batch: batch.dropped_before_batch,
+            }
+
+            build_final_outcome(
+                move accepted,
+                [],
+                move all_conflicts,
+                compressed_bytes,
+                raw_len,
+                budget.used_work_units,
+                .None,
+                report,
+                .Some(meta),
+            )
+        },
+    }
+}
+
+/// Unified HTTP-boundary decoder for `/v1/bdev/events` accepting BOTH single
+/// `IngestEventEnvelope` JSON objects and `IngestBatch` JSON objects, with
+/// optional bounded `Content-Encoding: gzip` decompression.
+pub fn decode_native_events_http(
+    content_type: str,
+    content_encoding: Option<str>,
+    body: [u8],
+    options: DecodeOptions,
+) -> DecodeOutcome {
+    if parse_native_content_type(content_type) is .Err(kind) {
+        return error_outcome(
+            kind,
+            "unsupported_media_type",
+            "native /v1/bdev/events Content-Type must be application/json",
+            body.len,
+            0u64,
+            0u64,
+        )
+    }
+
+    let content_enc = match parse_content_encoding(content_encoding) {
+        .Ok(enc) => enc,
+        .Err(kind) => return error_outcome(
+            kind,
+            "unsupported_content_encoding",
+            "Content-Encoding must be identity or gzip",
+            body.len,
+            0u64,
+            0u64,
+        ),
+    }
+
+    let expanded = match prepare_request_body(body, content_enc, options.limits) {
+        .Ok(vec_bytes) => vec_bytes,
+        .Err(err) => return error_outcome_from_decompress(err, body.len),
+    }
+    let view_exp = expanded.view_of()
+
+    if !std.bytes.is_valid_utf8(view_exp) {
+        return error_outcome(
+            .PermanentInvalid,
+            "invalid_utf8",
+            "native /v1/bdev/events payload is not valid UTF-8",
+            body.len,
+            view_exp.len,
+            0u64,
+        )
+    }
+
+    let budget = WorkBudget.from_limits(options.limits)
+    if json_bytes_exceed_depth(view_exp, budget.max_nesting_depth) {
+        return error_outcome(
+            .PermanentInvalid,
+            "depth_limit_exceeded",
+            "native /v1/bdev/events JSON nesting depth exceeds max_nesting_depth",
+            body.len,
+            view_exp.len,
+            0u64,
+        )
+    }
+
+    let raw_str = match try std.bytes.to_str(view_exp) {
+        .Ok(s) => s,
+        .Err(_) => return error_outcome(
+            .PermanentInvalid,
+            "invalid_utf8",
+            "native /v1/bdev/events payload is not valid UTF-8",
+            body.len,
+            view_exp.len,
+            0u64,
+        ),
+    }
+
+    match detect_native_payload_shape(view_exp, mut budget) {
+        .Batch => decode_native_batch_json_with_sizes(raw_str, body.len, options),
+        .SingleEvent => decode_native_event_json_with_sizes(raw_str, body.len, options),
+        .Malformed(code, msg) => error_outcome(
+            .PermanentInvalid,
+            code,
+            msg,
+            body.len,
+            view_exp.len,
+            budget.used_work_units,
+        ),
+    }
+}
+
+priv enum NativeShape {
+    SingleEvent,
+    Batch,
+    Malformed(str, str),
+}
+
+priv fn detect_native_payload_shape(raw: [u8], mut budget: WorkBudget) -> NativeShape {
+    let c = std.json.Cursor.new(raw)
+    let root_k = match try c.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Malformed("malformed_json", "malformed JSON payload for /v1/bdev/events"),
+    }
+    if !(root_k is .Object) {
+        return .Malformed("invalid_type", "native /v1/bdev/events payload must be a JSON object")
+    }
+
+    let saw_batch_id = false
+    let saw_events = false
+    let saw_event_id = false
+
+    while true {
+        let f_opt = match try c.next_field() {
+            .Ok(opt) => opt,
+            .Err(_) => return .Malformed("malformed_json", "malformed JSON object for /v1/bdev/events"),
+        }
+        let .Some(f) = f_opt else { break }
+        if (try budget.charge(1u64)).is_err() {
+            return .Malformed("work_budget_exceeded", "decode work exceeds max_total_work_units")
+        }
+        let key = match try f.key_str() {
+            .Ok(k) => k,
+            .Err(_) => return .Malformed("malformed_json", "malformed JSON key for /v1/bdev/events"),
+        }
+        if key == "batch_id" {
+            saw_batch_id = true
+        } else if key == "events" {
+            saw_events = true
+        } else if key == "event_id" {
+            saw_event_id = true
+        }
+    }
+
+    if (saw_batch_id || saw_events) && !saw_event_id {
+        .Batch
+    } else {
+        .SingleEvent
+    }
+}

@@ -1,0 +1,290 @@
+namespace bdev.otlp
+
+priv fn otlp_fixtures_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("pkg/otlp/fixtures/traces.pb")? {
+        return "pkg/otlp/fixtures"
+    }
+    "fixtures"
+}
+
+priv fn read_fixture_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = otlp_fixtures_root()?
+    std.sys.Fs.read("$root/$name")?
+}
+
+priv fn read_fixture_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let root = otlp_fixtures_root()?
+    std.sys.Fs.read_text("$root/$name")?
+}
+
+priv fn assert_no_forbidden_canaries(expected_json: str, rendered_outcome: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(expected_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let arr = c.field("forbidden_canaries")?
+    let checked: u64 = 0u64
+    while true {
+        let .Some(elem) = arr.next_elem()? else { break }
+        let canary = elem.as_str()?
+        assert !canary.is_empty()
+        assert !rendered_outcome.contains(canary)
+        checked = checked + 1u64
+    }
+    assert checked > 0u64
+}
+
+test "real OpenTelemetry SDK traces fixture: Protobuf and JSON normalize identically and match expected.json" {
+    provide { std.sys.SystemFs } {
+        let pb = read_fixture_bytes("traces.pb")?
+        let json = read_fixture_bytes("traces.json")?
+        let expected = read_fixture_text("traces.expected.json")?
+
+        let pb_out = decode_otlp_http(.Traces, "application/x-protobuf", .None, pb.view_of(), DecodeOptions.default())
+        let json_out = decode_otlp_http(.Traces, "application/json", .None, json.view_of(), DecodeOptions.default())
+        let gz_pb = std.compress.gzip.compress(pb.view_of())
+        let gz_json = std.compress.gzip.compress(json.view_of())
+        let gz_pb_out = decode_otlp_http(.Traces, "application/x-protobuf", .Some("gzip"), gz_pb.view_of(), DecodeOptions.default())
+        let gz_json_out = decode_otlp_http(.Traces, "application/json", .Some("gzip"), gz_json.view_of(), DecodeOptions.default())
+
+        assert pb_out.is_ok()
+        assert json_out.is_ok()
+        assert gz_pb_out.is_ok()
+        assert gz_json_out.is_ok()
+
+        // Exact differential equality: Protobuf == JSON == Gzip Protobuf == Gzip JSON.
+        assert pb_out.accepted == json_out.accepted
+        assert pb_out.accepted == gz_pb_out.accepted
+        assert json_out.accepted == gz_json_out.accepted
+
+        let exp_bytes = std.bytes.of_str(expected)
+        let exp_c = std.json.Cursor.new(exp_bytes.view_of())
+        let want_count = exp_c.field("record_count")?.as_u64()?
+        let want_svc = exp_c.field("service_name")?.as_str()?
+        let want_scope = exp_c.field("scope_name")?.as_str()?
+        let want_scope_ver = exp_c.field("scope_version")?.as_str()?
+        let want_proj = exp_c.field("project_id")?.as_str()?
+        let want_run = exp_c.field("run_id")?.as_str()?
+        let want_blob = exp_c.field("blob_digest")?.as_str()?
+
+        assert pb_out.accepted.len() == want_count
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(pb_out))?
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(json_out))?
+
+        let exp_spans = exp_c.field("spans")?
+        let idx: u64 = 0u64
+        while true {
+            let .Some(es) = exp_spans.next_elem()? else { break }
+            let rec = pb_out.accepted[idx].record
+            assert rec is .GenericSpan(_)
+            if rec is .GenericSpan(sp) {
+                assert sp.trace_id == es.field("trace_id")?.as_str()?
+                assert sp.span_id == es.field("span_id")?.as_str()?
+                let p_c = es.field("parent_span_id")?
+                if p_c.kind()? is .Null {
+                    assert sp.parent_span_id.is_none()
+                } else {
+                    assert sp.parent_span_id == .Some(p_c.as_str()?)
+                }
+                assert sp.trace_flags == .Some(es.field("trace_flags")?.as_str()?)
+                assert sp.name == es.field("name")?.as_str()?
+                assert sp.span_kind.as_str() == es.field("span_kind")?.as_str()?
+                assert sp.start_unix_ns == bdev.contract.parse_decimal_u64(es.field("start_unix_ns")?.as_str()?, "start")?
+                assert sp.end_unix_ns == bdev.contract.parse_decimal_u64(es.field("end_unix_ns")?.as_str()?, "end")?
+                assert sp.status_code.as_str() == es.field("status_code")?.as_str()?
+                assert sp.events.len() == es.field("event_count")?.as_u64()?
+                assert sp.links.len() == es.field("link_count")?.as_u64()?
+                assert sp.dropped_attributes_count == es.field("dropped_attributes_count")?.as_u64()?
+                assert sp.completeness == .Unknown
+                assert sp.evidence_source == .ExternalOtlp
+                assert sp.scope.name == want_scope
+                assert sp.scope.version == want_scope_ver
+                assert find_attr(sp.resource_attrs, "service.name") == .Some(.Str(want_svc.clone()))
+                assert sp.ids is .Some(ids) && ids.project_id == .Some(want_proj.clone()) && ids.run_id == .Some(want_run.clone())
+                assert sp.event_id.starts_with(bdev.store_api.OTLP_SPAN_EVENT_ID_PREFIX)
+                if idx == 0u64 {
+                    assert find_attr(sp.attributes, "custom.blob") == .Some(.BytesDigest(want_blob.clone()))
+                    assert find_attr(sp.attributes, "url.full") == .Some(.Str("https://api.local:8443/v1/orders"))
+                    assert find_attr(sp.attributes, "http.request.header.authorization") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "http.request.header.cookie") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "http.request.header.user-agent") == .Some(.Str("bdev-fixture-client/1.0"))
+                }
+                if idx == 1u64 {
+                    assert find_attr(sp.attributes, "gen_ai.usage.input_tokens") == .Some(.Int64(120i64))
+                    assert find_attr(sp.attributes, "gen_ai.prompt") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "gen_ai.completion") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "db.redis.value") == .Some(.Redacted)
+                    assert find_attr(sp.attributes, "db.redis.key") == .Some(.Str("session:<redacted>"))
+                    assert find_attr(sp.attributes, "db.statement") == .Some(.Str("SET session:<redacted> [REDACTED]"))
+                }
+            }
+            idx = idx + 1u64
+        }
+        assert idx == want_count
+    }
+}
+
+test "real OpenTelemetry SDK logs fixture: Protobuf and JSON normalize identically and match expected.json" {
+    provide { std.sys.SystemFs } {
+        let pb = read_fixture_bytes("logs.pb")?
+        let json = read_fixture_bytes("logs.json")?
+        let expected = read_fixture_text("logs.expected.json")?
+
+        let pb_out = decode_otlp_http(.Logs, "application/x-protobuf", .None, pb.view_of(), DecodeOptions.default())
+        let json_out = decode_otlp_http(.Logs, "application/json", .None, json.view_of(), DecodeOptions.default())
+        let gz_pb = std.compress.gzip.compress(pb.view_of())
+        let gz_pb_out = decode_otlp_http(.Logs, "application/x-protobuf", .Some("gzip"), gz_pb.view_of(), DecodeOptions.default())
+
+        assert pb_out.is_ok()
+        assert json_out.is_ok()
+        assert gz_pb_out.is_ok()
+        assert pb_out.log_batch_identity == json_out.log_batch_identity
+        assert pb_out.accepted == json_out.accepted
+        assert pb_out.accepted == gz_pb_out.accepted
+
+        let exp_bytes = std.bytes.of_str(expected)
+        let exp_c = std.json.Cursor.new(exp_bytes.view_of())
+        let want_count = exp_c.field("record_count")?.as_u64()?
+        let want_svc = exp_c.field("service_name")?.as_str()?
+        let want_scope = exp_c.field("scope_name")?.as_str()?
+
+        assert pb_out.accepted.len() == want_count
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(pb_out))?
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(json_out))?
+
+        // Repeated identical logs at indices 1 and 2 must keep distinct dedup keys.
+        assert pb_out.accepted[1].dedup_key != pb_out.accepted[2].dedup_key
+        assert pb_out.accepted[1].dedup_key_str != pb_out.accepted[2].dedup_key_str
+
+        let exp_logs = exp_c.field("logs")?
+        let idx: u64 = 0u64
+        while true {
+            let .Some(el) = exp_logs.next_elem()? else { break }
+            let rec = pb_out.accepted[idx].record
+            assert rec is .GenericLog(_)
+            if rec is .GenericLog(lg) {
+                assert lg.time_unix_ns == bdev.contract.parse_decimal_u64(el.field("time_unix_ns")?.as_str()?, "t")?
+                assert lg.observed_unix_ns == bdev.contract.parse_decimal_u64(el.field("observed_unix_ns")?.as_str()?, "obs")?
+                assert lg.severity_number == el.field("severity_number")?.as_u64()?.to_u32()
+                assert lg.severity_text == .Some(el.field("severity_text")?.as_str()?)
+                assert lg.body_omitted == el.field("body_omitted")?.as_bool()?
+                assert lg.dropped_attributes_count == el.field("dropped_attributes_count")?.as_u64()?
+                assert lg.completeness == .Unknown
+                assert lg.evidence_source == .ExternalOtlp
+                assert lg.scope.name == want_scope
+                assert find_attr(lg.resource_attrs, "service.name") == .Some(.Str(want_svc.clone()))
+
+                let tid_c = el.field("trace_id")?
+                if tid_c.kind()? is .Null {
+                    assert lg.trace_id.is_none()
+                } else {
+                    assert lg.trace_id == .Some(tid_c.as_str()?)
+                }
+                let sid_c = el.field("span_id")?
+                if sid_c.kind()? is .Null {
+                    assert lg.span_id.is_none()
+                } else {
+                    assert lg.span_id == .Some(sid_c.as_str()?)
+                }
+            }
+            idx = idx + 1u64
+        }
+        assert idx == want_count
+
+        // Verify project-scoped synthetic opt-in also produces identical Protobuf vs JSON log bodies
+        // while still stripping Bearer secrets.
+        let synth_policy = bdev.redact.RedactionPolicy.for_local_test_target(
+            "proj_checkout",
+            bdev.redact.SyntheticOptIn.all_for_local_test_target(),
+        )
+        let synth_opts = DecodeOptions.default().with_policy(synth_policy)
+        let pb_synth = decode_otlp_http(.Logs, "application/x-protobuf", .None, pb.view_of(), synth_opts)
+        let json_synth = decode_otlp_http(.Logs, "application/json", .None, json.view_of(), synth_opts)
+        assert pb_synth.is_ok() && json_synth.is_ok()
+        assert pb_synth.accepted == json_synth.accepted
+        let shown_synth = std.text.show<DecodeOutcome>(pb_synth)
+        assert !shown_synth.contains("CANARY_LOG_BODY_SECRET")
+        assert !shown_synth.contains("CANARY_LOG_API_KEY")
+        assert !shown_synth.contains("CANARY_LOG_URL_PASS")
+    }
+}
+
+test "real OpenTelemetry SDK metrics fixture: Protobuf and JSON normalize identically and match expected.json" {
+    provide { std.sys.SystemFs } {
+        let pb = read_fixture_bytes("metrics.pb")?
+        let json = read_fixture_bytes("metrics.json")?
+        let expected = read_fixture_text("metrics.expected.json")?
+
+        let pb_out = decode_otlp_http(.Metrics, "application/x-protobuf", .None, pb.view_of(), DecodeOptions.default())
+        let json_out = decode_otlp_http(.Metrics, "application/json", .None, json.view_of(), DecodeOptions.default())
+        let gz_json = std.compress.gzip.compress(json.view_of())
+        let gz_json_out = decode_otlp_http(.Metrics, "application/json", .Some("gzip"), gz_json.view_of(), DecodeOptions.default())
+
+        assert pb_out.is_ok()
+        assert json_out.is_ok()
+        assert gz_json_out.is_ok()
+        assert pb_out.accepted == json_out.accepted
+        assert json_out.accepted == gz_json_out.accepted
+
+        let exp_bytes = std.bytes.of_str(expected)
+        let exp_c = std.json.Cursor.new(exp_bytes.view_of())
+        let want_count = exp_c.field("record_count")?.as_u64()?
+        let want_svc = exp_c.field("service_name")?.as_str()?
+        let want_scope = exp_c.field("scope_name")?.as_str()?
+
+        assert pb_out.accepted.len() == want_count
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(pb_out))?
+        assert_no_forbidden_canaries(expected, std.text.show<DecodeOutcome>(json_out))?
+
+        // Distinct time-series points for db.client.queries keep distinct dedup keys.
+        assert pb_out.accepted[1].dedup_key != pb_out.accepted[2].dedup_key
+
+        let exp_pts = exp_c.field("points")?
+        let idx: u64 = 0u64
+        while true {
+            let .Some(ep) = exp_pts.next_elem()? else { break }
+            let rec = pb_out.accepted[idx].record
+            assert rec is .GenericMetric(_)
+            if rec is .GenericMetric(mp) {
+                assert mp.metric_name == ep.field("metric_name")?.as_str()?
+                assert mp.metric_kind.as_str() == ep.field("metric_kind")?.as_str()?
+                assert mp.temporality.as_str() == ep.field("temporality")?.as_str()?
+                let mono_c = ep.field("is_monotonic")?
+                if mono_c.kind()? is .Null {
+                    assert mp.is_monotonic.is_none()
+                } else {
+                    assert mp.is_monotonic == .Some(mono_c.as_bool()?)
+                }
+                assert mp.start_unix_ns == bdev.contract.parse_decimal_u64(ep.field("start_unix_ns")?.as_str()?, "start")?
+                assert mp.time_unix_ns == bdev.contract.parse_decimal_u64(ep.field("time_unix_ns")?.as_str()?, "t")?
+                assert mp.completeness == .Unknown
+                assert mp.evidence_source == .ExternalOtlp
+                assert mp.scope.name == want_scope
+                assert find_attr(mp.resource_attrs, "service.name") == .Some(.Str(want_svc.clone()))
+
+                if idx == 0u64 {
+                    assert mp.value == bdev.store_api.MetricValue.from_f64(12.5)
+                    assert find_attr(mp.attributes, "http.request.header.authorization") == .Some(.Redacted)
+                }
+                if idx == 1u64 {
+                    assert mp.value == .Int64(42i64)
+                }
+                if idx == 2u64 {
+                    assert mp.value == .Int64(49i64)
+                }
+                if idx == 3u64 {
+                    assert mp.value == .Histogram {
+                        count: 5u64,
+                        sum_bits: .Some(bdev.store_api.float64_to_bits(123.5)),
+                        bucket_counts: [1u64, 2u64, 1u64, 1u64],
+                        explicit_bounds_bits: [
+                            bdev.store_api.float64_to_bits(10.0),
+                            bdev.store_api.float64_to_bits(50.0),
+                            bdev.store_api.float64_to_bits(100.0),
+                        ],
+                    }
+                }
+            }
+            idx = idx + 1u64
+        }
+        assert idx == want_count
+    }
+}

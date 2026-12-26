@@ -1,0 +1,798 @@
+namespace bdev.otlp
+
+/// OTLP HTTP/protobuf/JSON telemetry signal selector.
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    Traces,
+    Logs,
+    Metrics,
+}
+
+pub fn Signal.as_str(s: Signal) -> str {
+    match s {
+        .Traces => "traces",
+        .Logs => "logs",
+        .Metrics => "metrics",
+    }
+}
+
+pub fn Signal.endpoint_path(s: Signal) -> str {
+    match s {
+        .Traces => "/v1/traces",
+        .Logs => "/v1/logs",
+        .Metrics => "/v1/metrics",
+    }
+}
+
+/// Wire encoding for OTLP HTTP requests.
+@derive(Copy, Eq, Show)
+pub enum WireEncoding {
+    Protobuf,
+    Json,
+}
+
+pub fn WireEncoding.as_str(e: WireEncoding) -> str {
+    match e {
+        .Protobuf => "protobuf",
+        .Json => "json",
+    }
+}
+
+pub fn WireEncoding.content_type(e: WireEncoding) -> str {
+    match e {
+        .Protobuf => "application/x-protobuf",
+        .Json => "application/json",
+    }
+}
+
+/// HTTP `Content-Encoding` accepted at the ingest boundary.
+@derive(Copy, Eq, Show)
+pub enum ContentEncoding {
+    Identity,
+    Gzip,
+}
+
+pub fn ContentEncoding.as_str(c: ContentEncoding) -> str {
+    match c {
+        .Identity => "identity",
+        .Gzip => "gzip",
+    }
+}
+
+/// Explicit ingest failure and partial-rejection classification.
+///
+/// HTTP status mapping:
+/// - `PermanentInvalid` -> 400
+/// - `PartialRejected` -> 200 (OTLP/HTTP partial-success response with rejected count)
+/// - `PayloadTooLarge` -> 413
+/// - `UnsupportedMediaType` -> 415
+/// - `RetryableSaturated` -> 503
+@derive(Copy, Eq, Show)
+pub enum IngestErrorKind {
+    PermanentInvalid,
+    PartialRejected,
+    PayloadTooLarge,
+    UnsupportedMediaType,
+    RetryableSaturated,
+}
+
+pub fn IngestErrorKind.as_str(k: IngestErrorKind) -> str {
+    match k {
+        .PermanentInvalid => "permanent_invalid",
+        .PartialRejected => "partial_rejected",
+        .PayloadTooLarge => "payload_too_large",
+        .UnsupportedMediaType => "unsupported_media_type",
+        .RetryableSaturated => "retryable_saturated",
+    }
+}
+
+pub fn IngestErrorKind.http_status_code(k: IngestErrorKind) -> u64 {
+    match k {
+        .PermanentInvalid => 400u64,
+        .PartialRejected => 200u64,
+        .PayloadTooLarge => 413u64,
+        .UnsupportedMediaType => 415u64,
+        .RetryableSaturated => 503u64,
+    }
+}
+
+pub fn IngestErrorKind.is_retryable(k: IngestErrorKind) -> bool {
+    k is .RetryableSaturated
+}
+
+/// Typed decompression / framing error returned before signal decoding.
+@derive(Eq, Show)
+pub struct DecompressError {
+    pub kind: IngestErrorKind,
+    pub code: str,
+    pub message: str,
+    pub limit_bytes: Option<u64> = .None,
+    pub actual_bytes: Option<u64> = .None,
+    pub compressed: bool = false,
+}
+
+/// Per-record rejection diagnostic (never echoes raw untrusted payload bytes).
+@derive(Eq, Show)
+pub struct RejectedRecord {
+    pub record_index: u64,
+    pub code: str,
+    pub reason: str,
+}
+
+/// One accepted, redacted telemetry record paired with its canonical
+/// `bdev.store_api.DedupKey` and any detected correlation carrier conflicts.
+@derive(Eq, Show)
+pub struct DecodedRecord {
+    pub record: bdev.store_api.TelemetryRecord,
+    pub dedup_key: bdev.store_api.DedupKey,
+    pub dedup_key_str: str,
+    pub batch_record_index: u64,
+    pub carrier_conflicts: Vec<bdev.contract.CarrierConflict> = [],
+}
+
+/// Batch envelope metadata extracted when `/v1/bdev/events` receives an
+/// `IngestBatch` JSON payload.
+@derive(Eq, Show)
+pub struct NativeBatchMeta {
+    pub batch_id: str,
+    pub producer_id: str,
+    pub sent_unix_ns: u64,
+    pub dropped_before_batch: Option<u64> = .None,
+}
+
+/// Structured result of decoding an OTLP or native `/v1/bdev/events` request.
+@derive(Eq, Show)
+pub struct DecodeOutcome {
+    pub accepted: Vec<DecodedRecord> = [],
+    pub rejected_records: Vec<RejectedRecord> = [],
+    pub carrier_conflicts: Vec<bdev.contract.CarrierConflict> = [],
+    pub error_kind: Option<IngestErrorKind> = .None,
+    pub error_code: Option<str> = .None,
+    pub error_message: Option<str> = .None,
+    pub http_status_code: u64 = 200u64,
+    pub compressed_bytes: u64 = 0u64,
+    pub expanded_bytes: u64 = 0u64,
+    pub work_units_used: u64 = 0u64,
+    pub log_batch_identity: Option<str> = .None,
+    pub redaction_report: bdev.redact.RedactionReport = bdev.redact.RedactionReport {},
+    pub native_batch: Option<NativeBatchMeta> = .None,
+}
+
+pub fn DecodeOutcome.is_ok(o: DecodeOutcome) -> bool {
+    o.error_kind.is_none()
+}
+
+pub fn DecodeOutcome.is_partial_success(o: DecodeOutcome) -> bool {
+    o.error_kind is .Some(.PartialRejected)
+}
+
+pub fn DecodeOutcome.accepted_count(o: DecodeOutcome) -> u64 {
+    o.accepted.len()
+}
+
+pub fn DecodeOutcome.rejected_count(o: DecodeOutcome) -> u64 {
+    o.rejected_records.len()
+}
+
+pub fn DecodeOutcome.telemetry_records(o: DecodeOutcome) -> Vec<bdev.store_api.TelemetryRecord> {
+    let out: Vec<bdev.store_api.TelemetryRecord> = []
+    for item in o.accepted {
+        out.push(item.record.clone())
+    }
+    out
+}
+
+pub fn DecodeOutcome.to_store_ingest_error(
+    o: DecodeOutcome,
+    retry_after_ms: u64,
+) -> Option<bdev.store_api.IngestError> {
+    let .Some(kind) = o.error_kind else { return .None }
+    let code = match o.error_code {
+        .Some(c) => c.clone(),
+        .None => kind.as_str(),
+    }
+    let msg = match o.error_message {
+        .Some(m) => m.clone(),
+        .None => kind.as_str(),
+    }
+    match kind {
+        .PermanentInvalid | .UnsupportedMediaType => .Some(bdev.store_api.IngestError.PermanentInvalid {
+            code,
+            message: msg,
+        }),
+        .PartialRejected => .Some(bdev.store_api.IngestError.PartialRejected {
+            accepted_count: o.accepted.len(),
+            rejected_count: o.rejected_records.len(),
+            reason: msg,
+        }),
+        .PayloadTooLarge => {
+            let is_comp = code == "compressed_payload_too_large"
+            .Some(bdev.store_api.IngestError.PayloadTooLarge {
+                limit_bytes: if is_comp { o.compressed_bytes } else { o.expanded_bytes },
+                actual_bytes: if is_comp { o.compressed_bytes } else { o.expanded_bytes },
+                compressed: is_comp,
+            })
+        },
+        .RetryableSaturated => .Some(bdev.store_api.IngestError.RetryableSaturated {
+            retry_after_ms,
+            reason: msg,
+        }),
+    }
+}
+
+/// Caller configuration for OTLP and native event decoding.
+@derive(Eq, Show)
+pub struct DecodeOptions {
+    pub limits: bdev.store_api.CodecLimits = bdev.store_api.CodecLimits.default(),
+    pub policy: bdev.redact.RedactionPolicy = bdev.redact.RedactionPolicy.default(),
+    pub correlation_headers: Vec<bdev.redact.HeaderEntry> = [],
+    pub log_batch_identity: Option<str> = .None,
+}
+
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions {}
+}
+
+pub fn DecodeOptions.with_limits(options: DecodeOptions, limits: bdev.store_api.CodecLimits) -> DecodeOptions {
+    DecodeOptions {
+        limits,
+        policy: options.policy.clone(),
+        correlation_headers: options.correlation_headers.clone(),
+        log_batch_identity: options.log_batch_identity.clone(),
+    }
+}
+
+pub fn DecodeOptions.with_policy(options: DecodeOptions, policy: bdev.redact.RedactionPolicy) -> DecodeOptions {
+    DecodeOptions {
+        limits: options.limits,
+        policy: policy.clone(),
+        correlation_headers: options.correlation_headers.clone(),
+        log_batch_identity: options.log_batch_identity.clone(),
+    }
+}
+
+pub fn DecodeOptions.with_correlation_headers(
+    options: DecodeOptions,
+    headers: Vec<bdev.redact.HeaderEntry>,
+) -> DecodeOptions {
+    DecodeOptions {
+        limits: options.limits,
+        policy: options.policy.clone(),
+        correlation_headers: headers.clone(),
+        log_batch_identity: options.log_batch_identity.clone(),
+    }
+}
+
+pub fn DecodeOptions.with_log_batch_identity(
+    options: DecodeOptions,
+    batch_identity: str,
+) -> DecodeOptions {
+    DecodeOptions {
+        limits: options.limits,
+        policy: options.policy.clone(),
+        correlation_headers: options.correlation_headers.clone(),
+        log_batch_identity: .Some(batch_identity.clone()),
+    }
+}
+
+/// Re-exports the `bdev.store_api` foreign-span retry classifier for callers
+/// integrating `pkg/otlp` with storage engines.
+pub fn classify_foreign_span_retry(
+    existing_digest: str,
+    incoming_digest: str,
+) -> bdev.store_api.ForeignSpanRetryPolicy {
+    bdev.store_api.classify_foreign_span_retry(existing_digest, incoming_digest)
+}
+
+// --- Checked & saturating arithmetic helpers ---
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+pub fn checked_sub_u64(a: u64, b: u64) -> Option<u64> {
+    if a < b {
+        .None
+    } else {
+        .Some(a - b)
+    }
+}
+
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64 {
+    if a < b {
+        0u64
+    } else {
+        a - b
+    }
+}
+
+// --- Work budget & codec bounds tracker ---
+
+@derive(Eq, Show)
+pub struct BudgetError {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorkBudget {
+    pub max_work_units: u64,
+    pub max_records: u64,
+    pub max_attributes_per_record: u64,
+    pub max_nesting_depth: u64,
+    pub used_work_units: u64 = 0u64,
+    pub seen_records: u64 = 0u64,
+}
+
+pub fn WorkBudget.from_limits(limits: bdev.store_api.CodecLimits) -> WorkBudget {
+    WorkBudget {
+        max_work_units: limits.max_total_work_units,
+        max_records: limits.max_records_per_request,
+        max_attributes_per_record: limits.max_attributes_per_record,
+        max_nesting_depth: limits.effective_max_nesting_depth(),
+    }
+}
+
+pub fn WorkBudget.charge(mut b: WorkBudget, units: u64) -> () fails { BudgetError } {
+    let next = saturating_add_u64(b.used_work_units, units)
+    b.used_work_units = next
+    if next > b.max_work_units {
+        fail BudgetError {
+            code: "work_budget_exceeded",
+            message: "decode work exceeds max_total_work_units",
+        }
+    }
+}
+
+pub fn WorkBudget.check_depth(b: WorkBudget, depth: u64) -> () fails { BudgetError } {
+    if depth > b.max_nesting_depth {
+        fail BudgetError {
+            code: "depth_limit_exceeded",
+            message: "nesting depth exceeds max_nesting_depth",
+        }
+    }
+}
+
+pub fn WorkBudget.claim_record(mut b: WorkBudget) -> u64 fails { BudgetError } {
+    b.charge(1u64)?
+    let idx = b.seen_records
+    let next = saturating_add_u64(b.seen_records, 1u64)
+    b.seen_records = next
+    if next > b.max_records {
+        fail BudgetError {
+            code: "record_count_exceeded",
+            message: "record count exceeds max_records_per_request",
+        }
+    }
+    idx
+}
+
+// --- Pre-decode wire ID validation ---
+
+priv fn hex_digit_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else {
+        'a' + (nibble - 10u8)
+    }
+}
+
+pub fn bytes_to_lower_hex(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len * 2u64)
+    for i in 0..raw.len {
+        let b = raw[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_digit_lower(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+pub fn sha256_prefixed_bytes(raw: [u8]) -> str {
+    let digest = std.crypto.sha256(raw)
+    let out = std.bytes.Bytes.with_capacity(71u64)
+    out.push_str("sha256:")
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_digit_lower(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+/// Strict pre-decode validation for OTLP Protobuf `trace_id` bytes:
+/// MUST be exactly 16 non-zero bytes.
+pub fn validate_otlp_trace_id_bytes(raw: [u8]) -> Result<str, str> {
+    if raw.len != 16u64 {
+        return .Err("trace_id must be exactly 16 bytes")
+    }
+    let all_zero = true
+    for i in 0..16u64 {
+        if raw[i] != 0u8 {
+            all_zero = false
+        }
+    }
+    if all_zero {
+        return .Err("trace_id must not be all zeros")
+    }
+    .Ok(bytes_to_lower_hex(raw))
+}
+
+/// Strict pre-decode validation for OTLP Protobuf `span_id` bytes:
+/// MUST be exactly 8 non-zero bytes.
+pub fn validate_otlp_span_id_bytes(raw: [u8]) -> Result<str, str> {
+    if raw.len != 8u64 {
+        return .Err("span_id must be exactly 8 bytes")
+    }
+    let all_zero = true
+    for i in 0..8u64 {
+        if raw[i] != 0u8 {
+            all_zero = false
+        }
+    }
+    if all_zero {
+        return .Err("span_id must not be all zeros")
+    }
+    .Ok(bytes_to_lower_hex(raw))
+}
+
+/// Strict pre-decode validation for OTLP Protobuf `parent_span_id` bytes:
+/// Empty (0 bytes) means root span (`.None`). Any non-empty slice MUST be
+/// exactly 8 non-zero bytes; wrong lengths are rejected, never silently zeroed.
+pub fn validate_otlp_parent_span_id_bytes(raw: [u8]) -> Result<Option<str>, str> {
+    if raw.len == 0u64 {
+        return .Ok(.None)
+    }
+    match validate_otlp_span_id_bytes(raw) {
+        .Ok(hex) => .Ok(.Some(hex)),
+        .Err(_) => .Err("non-empty parent_span_id must be exactly 8 non-zero bytes"),
+    }
+}
+
+/// Strict pre-decode validation for OTLP JSON `traceId`:
+/// MUST be exactly 32 lowercase non-zero hex characters (never base64).
+pub fn validate_otlp_trace_id_hex(s: str) -> Result<str, str> {
+    match try bdev.contract.validate_w3c_trace_id(s, "traceId") {
+        .Ok(_) => .Ok(s.clone()),
+        .Err(_) => .Err("traceId must be 32 non-zero lowercase hex characters"),
+    }
+}
+
+/// Strict pre-decode validation for OTLP JSON `spanId`:
+/// MUST be exactly 16 lowercase non-zero hex characters (never base64).
+pub fn validate_otlp_span_id_hex(s: str) -> Result<str, str> {
+    match try bdev.contract.validate_w3c_span_id(s, "spanId") {
+        .Ok(_) => .Ok(s.clone()),
+        .Err(_) => .Err("spanId must be 16 non-zero lowercase hex characters"),
+    }
+}
+
+/// Strict pre-decode validation for OTLP JSON `parentSpanId`:
+/// Empty string means root span (`.None`). Any non-empty string MUST be
+/// exactly 16 lowercase non-zero hex characters.
+pub fn validate_otlp_parent_span_id_hex(s: str) -> Result<Option<str>, str> {
+    if s.is_empty() {
+        return .Ok(.None)
+    }
+    match validate_otlp_span_id_hex(s) {
+        .Ok(hex) => .Ok(.Some(hex)),
+        .Err(_) => .Err("non-empty parentSpanId must be 16 non-zero lowercase hex characters"),
+    }
+}
+
+/// Extracts the W3C 8-bit trace_flags from OTLP 32-bit `flags` as 2 lowercase hex chars.
+/// Returns `.None` when `flags == 0`.
+pub fn format_trace_flags_u32(flags: u32) -> Option<str> {
+    if flags == 0u32 {
+        return .None
+    }
+    let low = (flags & 0xffu32).to_u8()
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte(hex_digit_lower((low >> 4u8) & 0x0fu8))
+    out.push_byte(hex_digit_lower(low & 0x0fu8))
+    .Some(out.into_str_lossy())
+}
+
+// --- HTTP header parsing & bounded gzip decompression ---
+
+priv fn media_type_essence(raw: str) -> str {
+    let n = raw.len()
+    let end = n
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == ';' {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    if end > 0u64 {
+        buf.push_str_range(raw, 0u64, end)
+    }
+    bdev.redact.to_ascii_lower(buf.into_str_lossy().trim())
+}
+
+pub fn parse_otlp_content_type(header: str) -> Result<WireEncoding, IngestErrorKind> {
+    let essence = media_type_essence(header)
+    if essence == "application/x-protobuf" {
+        return .Ok(.Protobuf)
+    }
+    if essence == "application/json" {
+        return .Ok(.Json)
+    }
+    .Err(.UnsupportedMediaType)
+}
+
+pub fn parse_native_content_type(header: str) -> Result<(), IngestErrorKind> {
+    let essence = media_type_essence(header)
+    if essence == "application/json" {
+        return .Ok(())
+    }
+    .Err(.UnsupportedMediaType)
+}
+
+pub fn parse_content_encoding(header: Option<str>) -> Result<ContentEncoding, IngestErrorKind> {
+    let .Some(raw) = header else { return .Ok(.Identity) }
+    let norm = bdev.redact.to_ascii_lower(raw.trim())
+    if norm.is_empty() || norm == "identity" {
+        return .Ok(.Identity)
+    }
+    if norm == "gzip" {
+        return .Ok(.Gzip)
+    }
+    .Err(.UnsupportedMediaType)
+}
+
+/// Bounded streaming gzip decompression enforcing BOTH `limits.max_compressed_bytes`
+/// and `limits.max_expanded_bytes`. Zip bombs fail fast with `PayloadTooLarge`
+/// without allocating unbounded output buffers.
+pub fn decompress_gzip_bounded(
+    raw: [u8],
+    limits: bdev.store_api.CodecLimits,
+) -> Result<Vec<u8>, DecompressError> {
+    if raw.len > limits.max_compressed_bytes {
+        return .Err(DecompressError {
+            kind: .PayloadTooLarge,
+            code: "compressed_payload_too_large",
+            message: "compressed request body exceeds max_compressed_bytes",
+            limit_bytes: .Some(limits.max_compressed_bytes),
+            actual_bytes: .Some(raw.len),
+            compressed: true,
+        })
+    }
+    if raw.len == 0u64 {
+        return .Err(DecompressError {
+            kind: .PermanentInvalid,
+            code: "invalid_gzip",
+            message: "empty gzip request body",
+        })
+    }
+
+    let opts = std.compress.gzip.Options { max_out: limits.max_expanded_bytes }
+    let dec = std.compress.gzip.Decoder.with_options(opts)
+    let init_cap = if raw.len < 4096u64 {
+        if raw.len * 2u64 < limits.max_expanded_bytes {
+            raw.len * 2u64
+        } else {
+            limits.max_expanded_bytes
+        }
+    } else if limits.max_expanded_bytes < 65_536u64 {
+        limits.max_expanded_bytes
+    } else {
+        65_536u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(init_cap)
+    let chunk_size: u64 = 16_384u64
+    let step_out: u64 = 65_536u64
+    let max_drain_steps: u64 = saturating_add_u64(limits.max_expanded_bytes / 1024u64, 4096u64)
+    let steps: u64 = 0u64
+
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let rem = raw.len - pos
+        let take_len = if rem > chunk_size { chunk_size } else { rem }
+        let chunk = raw[pos..(pos + take_len)]
+        let push_res = try dec.push_bounded(chunk, step_out, mut out)
+        match push_res {
+            .Err(err) => return .Err(map_gzip_error(err, limits.max_expanded_bytes, out.len())),
+            .Ok((taken, emitted)) => {
+                if out.len() > limits.max_expanded_bytes {
+                    return .Err(expanded_limit_error(limits.max_expanded_bytes, out.len()))
+                }
+                pos = saturating_add_u64(pos, taken)
+                if taken == 0u64 && emitted == 0u64 {
+                    return .Err(DecompressError {
+                        kind: .PermanentInvalid,
+                        code: "invalid_gzip",
+                        message: "gzip stream made no progress",
+                    })
+                }
+                // Drain any pending decompressed bytes in bounded steps.
+                let draining = emitted >= step_out
+                while draining {
+                    steps = saturating_add_u64(steps, 1u64)
+                    if steps > max_drain_steps {
+                        return .Err(expanded_limit_error(limits.max_expanded_bytes, out.len()))
+                    }
+                    let empty_chunk = raw[0u64..0u64]
+                    let drain_res = try dec.push_bounded(empty_chunk, step_out, mut out)
+                    match drain_res {
+                        .Err(err) => return .Err(map_gzip_error(err, limits.max_expanded_bytes, out.len())),
+                        .Ok((_, more)) => {
+                            if out.len() > limits.max_expanded_bytes {
+                                return .Err(expanded_limit_error(limits.max_expanded_bytes, out.len()))
+                            }
+                            if more == 0u64 {
+                                draining = false
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    while !dec.is_finished() {
+        steps = saturating_add_u64(steps, 1u64)
+        if steps > max_drain_steps {
+            return .Err(expanded_limit_error(limits.max_expanded_bytes, out.len()))
+        }
+        let fin_res = try dec.finish_bounded(step_out, mut out)
+        match fin_res {
+            .Err(err) => return .Err(map_gzip_error(err, limits.max_expanded_bytes, out.len())),
+            .Ok(emitted) => {
+                if out.len() > limits.max_expanded_bytes {
+                    return .Err(expanded_limit_error(limits.max_expanded_bytes, out.len()))
+                }
+                if emitted == 0u64 && !dec.is_finished() {
+                    return .Err(DecompressError {
+                        kind: .PermanentInvalid,
+                        code: "invalid_gzip",
+                        message: "truncated gzip stream",
+                    })
+                }
+            },
+        }
+    }
+
+    .Ok(move out)
+}
+
+/// Prepares an HTTP request body by enforcing size caps and decompressing gzip
+/// when `encoding == .Gzip`.
+pub fn prepare_request_body(
+    raw: [u8],
+    encoding: ContentEncoding,
+    limits: bdev.store_api.CodecLimits,
+) -> Result<Vec<u8>, DecompressError> {
+    match encoding {
+        .Gzip => decompress_gzip_bounded(raw, limits),
+        .Identity => {
+            if raw.len > limits.max_expanded_bytes {
+                return .Err(expanded_limit_error(limits.max_expanded_bytes, raw.len))
+            }
+            let buf = std.bytes.Bytes.with_capacity(raw.len)
+            buf.push_bytes(raw)
+            .Ok(std.bytes.Bytes.into_vec(move buf))
+        },
+    }
+}
+
+priv fn expanded_limit_error(limit_bytes: u64, actual_bytes: u64) -> DecompressError {
+    DecompressError {
+        kind: .PayloadTooLarge,
+        code: "expanded_payload_too_large",
+        message: "expanded request body exceeds max_expanded_bytes",
+        limit_bytes: .Some(limit_bytes),
+        actual_bytes: .Some(actual_bytes),
+        compressed: false,
+    }
+}
+
+priv fn map_gzip_error(
+    err: std.compress.gzip.Error,
+    max_expanded_bytes: u64,
+    actual_bytes: u64,
+) -> DecompressError {
+    match err {
+        .OutputTooLarge => expanded_limit_error(max_expanded_bytes, actual_bytes),
+        .BadMagic => DecompressError {
+            kind: .PermanentInvalid,
+            code: "invalid_gzip",
+            message: "invalid gzip magic header",
+        },
+        .Corrupt => DecompressError {
+            kind: .PermanentInvalid,
+            code: "invalid_gzip",
+            message: "corrupt gzip payload",
+        },
+        .Truncated => DecompressError {
+            kind: .PermanentInvalid,
+            code: "invalid_gzip",
+            message: "truncated gzip payload",
+        },
+        .ChecksumMismatch => DecompressError {
+            kind: .PermanentInvalid,
+            code: "invalid_gzip",
+            message: "gzip CRC32 or length checksum mismatch",
+        },
+    }
+}
+
+// --- Outcome helpers & log batch identity ---
+
+pub fn error_outcome(
+    kind: IngestErrorKind,
+    code: str,
+    message: str,
+    compressed_bytes: u64,
+    expanded_bytes: u64,
+    work_units_used: u64,
+) -> DecodeOutcome {
+    DecodeOutcome {
+        error_kind: .Some(kind),
+        error_code: .Some(code.clone()),
+        error_message: .Some(message.clone()),
+        http_status_code: kind.http_status_code(),
+        compressed_bytes,
+        expanded_bytes,
+        work_units_used,
+    }
+}
+
+pub fn error_outcome_from_decompress(
+    err: DecompressError,
+    compressed_bytes: u64,
+) -> DecodeOutcome {
+    error_outcome(
+        err.kind,
+        err.code,
+        err.message,
+        compressed_bytes,
+        match err.actual_bytes {
+            .Some(n) => if err.compressed { 0u64 } else { n },
+            .None => 0u64,
+        },
+        0u64,
+    )
+}
+
+/// Computes a deterministic canonical batch identity (`sha256:<64-lower-hex>`)
+/// over the ordered normalized log records in an OTLP `/v1/logs` request,
+/// delegating directly to `bdev.store_api.foreign_log_batch_identity`.
+///
+/// Using normalized content digests (rather than raw wire bytes) guarantees
+/// Protobuf and JSON encodings of the exact same log batch produce identical
+/// batch identities, while distinct batches `[X, Y]` and `[X, Z]` differ.
+pub fn compute_log_batch_identity(logs: Vec<bdev.store_api.NormalizedLog>) -> str {
+    bdev.store_api.foreign_log_batch_identity(logs)
+}
+
+pub fn new_decoded_record(
+    rec: bdev.store_api.TelemetryRecord,
+    batch_record_index: u64,
+    log_batch_identity: str,
+    carrier_conflicts: Vec<bdev.contract.CarrierConflict>,
+) -> DecodedRecord {
+    let dk = bdev.store_api.telemetry_record_dedup_key(rec, log_batch_identity, batch_record_index)
+    let dk_str = dk.canonical_key()
+    DecodedRecord {
+        record: rec.clone(),
+        dedup_key: dk,
+        dedup_key_str: dk_str,
+        batch_record_index,
+        carrier_conflicts: carrier_conflicts.clone(),
+    }
+}
