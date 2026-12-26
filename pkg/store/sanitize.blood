@@ -1,0 +1,613 @@
+namespace bdev.store
+
+/// Result of pre-persistence, pre-indexing, or pre-export record sanitization.
+@derive(Eq, Show)
+pub struct SanitizedTelemetryRecord {
+    pub record: bdev.store_api.TelemetryRecord,
+    pub report: bdev.redact.RedactionReport,
+    pub payload_json: str,
+    pub byte_size: u64,
+}
+
+/// Runs `bdev.redact` over a `TelemetryRecord` at the requested boundary
+/// (`PrePersistence`, `PreIndexing`, or `PreExport`).
+///
+/// Hard invariants enforced before persistence or indexing:
+/// - Credentials (`is_sensitive_key`, inline tokens/DSNs/keys, unsafe HTTP headers)
+///   and Postgres `DETAIL` clauses are unconditionally redacted.
+/// - Non-credential synthetic opt-in is strictly scoped to `policy.project_id == record.project_id()`.
+/// - `PreExport` strips all synthetic opt-in permissions and scrubs local paths.
+pub fn sanitize_telemetry_record(
+    rec: bdev.store_api.TelemetryRecord,
+    policy: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+) -> SanitizedTelemetryRecord {
+    let eff = policy.for_boundary(boundary)
+    match rec {
+        .ContractEvent(ev) => {
+            let san = bdev.redact.sanitize_event_at(ev, eff, boundary)
+            let normalized_ev = normalize_contract_event_replay(san.event)
+            let clean_rec = bdev.store_api.TelemetryRecord.ContractEvent(normalized_ev)
+            let json = encode_telemetry_record_json(clean_rec)
+            let sz = bdev.linkage.saturating_add_u64(json.len(), 64u64)
+            SanitizedTelemetryRecord {
+                record: clean_rec,
+                report: san.report,
+                payload_json: json,
+                byte_size: sz,
+            }
+        },
+        .GenericSpan(sp) => {
+            let report = bdev.redact.RedactionReport.new(0u64)
+            let project_id: Option<str> = match sp.ids {
+                .Some(ids) => ids.project_id.clone(),
+                .None => .None,
+            }
+            let clean_res_attrs = sanitize_attr_vec(
+                sp.resource_attrs,
+                "resource",
+                eff,
+                boundary,
+                project_id,
+                mut report,
+            )
+            let clean_scope = sanitize_scope(sp.scope, eff, boundary, project_id, mut report)
+            let clean_name = sanitize_plain_str(sp.name, "span.name", eff, boundary, mut report)
+            let clean_ts = sanitize_opt_plain_str(
+                sp.tracestate,
+                "span.tracestate",
+                eff,
+                boundary,
+                mut report,
+            )
+            let clean_status_msg = sanitize_opt_plain_str(
+                sp.status_message,
+                "span.status_message",
+                eff,
+                boundary,
+                mut report,
+            )
+            let clean_attrs = sanitize_attr_vec(
+                sp.attributes,
+                "span.attributes",
+                eff,
+                boundary,
+                project_id,
+                mut report,
+            )
+            let clean_events: Vec<bdev.store_api.NormalizedSpanEvent> = []
+            for ev in sp.events {
+                clean_events.push(bdev.store_api.NormalizedSpanEvent {
+                    name: sanitize_plain_str(ev.name, "span.events.name", eff, boundary, mut report),
+                    time_unix_ns: ev.time_unix_ns,
+                    attributes: sanitize_attr_vec(
+                        ev.attributes,
+                        "span.events.attributes",
+                        eff,
+                        boundary,
+                        project_id,
+                        mut report,
+                    ),
+                    dropped_attributes_count: ev.dropped_attributes_count,
+                })
+            }
+            let clean_links: Vec<bdev.store_api.NormalizedSpanLink> = []
+            for lk in sp.links {
+                clean_links.push(bdev.store_api.NormalizedSpanLink {
+                    trace_id: lk.trace_id.clone(),
+                    span_id: lk.span_id.clone(),
+                    trace_flags: lk.trace_flags.clone(),
+                    tracestate: sanitize_opt_plain_str(
+                        lk.tracestate,
+                        "span.links.tracestate",
+                        eff,
+                        boundary,
+                        mut report,
+                    ),
+                    attributes: sanitize_attr_vec(
+                        lk.attributes,
+                        "span.links.attributes",
+                        eff,
+                        boundary,
+                        project_id,
+                        mut report,
+                    ),
+                    dropped_attributes_count: lk.dropped_attributes_count,
+                })
+            }
+            let clean_comp = if report.truncated {
+                bdev.contract.Completeness.Truncated
+            } else {
+                sp.completeness
+            }
+            let base_span = bdev.store_api.NormalizedSpan {
+                resource_attrs: clean_res_attrs,
+                resource_schema_url: sp.resource_schema_url.clone(),
+                resource_dropped_attributes_count: sp.resource_dropped_attributes_count,
+                scope: clean_scope,
+                trace_id: sp.trace_id.clone(),
+                span_id: sp.span_id.clone(),
+                parent_span_id: sp.parent_span_id.clone(),
+                trace_flags: sp.trace_flags.clone(),
+                tracestate: clean_ts,
+                name: clean_name,
+                span_kind: sp.span_kind,
+                start_unix_ns: sp.start_unix_ns,
+                end_unix_ns: sp.end_unix_ns,
+                status_code: sp.status_code,
+                status_message: clean_status_msg,
+                attributes: clean_attrs,
+                dropped_attributes_count: sp.dropped_attributes_count,
+                events: clean_events,
+                dropped_events_count: sp.dropped_events_count,
+                links: clean_links,
+                dropped_links_count: sp.dropped_links_count,
+                completeness: clean_comp,
+                evidence_source: sp.evidence_source,
+                ids: sp.ids.clone(),
+                event_id: "",
+            }
+            let clean_span = base_span.with_derived_event_id()
+            let clean_rec = bdev.store_api.TelemetryRecord.GenericSpan(clean_span)
+            let json = encode_telemetry_record_json(clean_rec)
+            let sz = bdev.linkage.saturating_add_u64(json.len(), 64u64)
+            SanitizedTelemetryRecord {
+                record: clean_rec,
+                report,
+                payload_json: json,
+                byte_size: sz,
+            }
+        },
+        .GenericLog(lg) => {
+            let report = bdev.redact.RedactionReport.new(0u64)
+            let project_id: Option<str> = match lg.ids {
+                .Some(ids) => ids.project_id.clone(),
+                .None => .None,
+            }
+            let clean_res_attrs = sanitize_attr_vec(
+                lg.resource_attrs,
+                "resource",
+                eff,
+                boundary,
+                project_id,
+                mut report,
+            )
+            let clean_scope = sanitize_scope(lg.scope, eff, boundary, project_id, mut report)
+            let clean_sev = sanitize_opt_plain_str(
+                lg.severity_text,
+                "log.severity_text",
+                eff,
+                boundary,
+                mut report,
+            )
+            let allow_body = eff.allows_category_for_project(.HttpBody, project_id)
+            let final_body_omitted = if allow_body { lg.body_omitted } else { true }
+            let final_body_summary: Option<str> = if !lg.body_omitted && !allow_body {
+                report.record_omitted("log.body")
+                .None
+            } else {
+                sanitize_opt_plain_str(
+                    lg.body_summary,
+                    "log.body_summary",
+                    eff,
+                    boundary,
+                    mut report,
+                )
+            }
+            let clean_attrs = sanitize_attr_vec(
+                lg.attributes,
+                "log.attributes",
+                eff,
+                boundary,
+                project_id,
+                mut report,
+            )
+            let clean_comp = if report.truncated {
+                bdev.contract.Completeness.Truncated
+            } else {
+                lg.completeness
+            }
+            let clean_log = bdev.store_api.NormalizedLog {
+                resource_attrs: clean_res_attrs,
+                resource_schema_url: lg.resource_schema_url.clone(),
+                resource_dropped_attributes_count: lg.resource_dropped_attributes_count,
+                scope: clean_scope,
+                time_unix_ns: lg.time_unix_ns,
+                observed_unix_ns: lg.observed_unix_ns,
+                severity_number: lg.severity_number,
+                severity_text: clean_sev,
+                body_summary: final_body_summary,
+                body_omitted: final_body_omitted,
+                trace_id: lg.trace_id.clone(),
+                span_id: lg.span_id.clone(),
+                trace_flags: lg.trace_flags.clone(),
+                attributes: clean_attrs,
+                dropped_attributes_count: lg.dropped_attributes_count,
+                completeness: clean_comp,
+                evidence_source: lg.evidence_source,
+                ids: lg.ids.clone(),
+            }
+            let clean_rec = bdev.store_api.TelemetryRecord.GenericLog(clean_log)
+            let json = encode_telemetry_record_json(clean_rec)
+            let sz = bdev.linkage.saturating_add_u64(json.len(), 64u64)
+            SanitizedTelemetryRecord {
+                record: clean_rec,
+                report,
+                payload_json: json,
+                byte_size: sz,
+            }
+        },
+        .GenericMetric(mp) => {
+            let report = bdev.redact.RedactionReport.new(0u64)
+            let project_id: Option<str> = match mp.ids {
+                .Some(ids) => ids.project_id.clone(),
+                .None => .None,
+            }
+            let clean_res_attrs = sanitize_attr_vec(
+                mp.resource_attrs,
+                "resource",
+                eff,
+                boundary,
+                project_id,
+                mut report,
+            )
+            let clean_scope = sanitize_scope(mp.scope, eff, boundary, project_id, mut report)
+            let clean_name = sanitize_plain_str(
+                mp.metric_name,
+                "metric.metric_name",
+                eff,
+                boundary,
+                mut report,
+            )
+            let clean_desc = sanitize_opt_plain_str(
+                mp.description,
+                "metric.description",
+                eff,
+                boundary,
+                mut report,
+            )
+            let clean_unit = sanitize_opt_plain_str(
+                mp.unit,
+                "metric.unit",
+                eff,
+                boundary,
+                mut report,
+            )
+            let clean_attrs = sanitize_attr_vec(
+                mp.attributes,
+                "metric.attributes",
+                eff,
+                boundary,
+                project_id,
+                mut report,
+            )
+            let clean_comp = if report.truncated {
+                bdev.contract.Completeness.Truncated
+            } else {
+                mp.completeness
+            }
+            let clean_metric = bdev.store_api.NormalizedMetricPoint {
+                resource_attrs: clean_res_attrs,
+                resource_schema_url: mp.resource_schema_url.clone(),
+                resource_dropped_attributes_count: mp.resource_dropped_attributes_count,
+                scope: clean_scope,
+                metric_name: clean_name,
+                description: clean_desc,
+                unit: clean_unit,
+                metric_kind: mp.metric_kind,
+                temporality: mp.temporality,
+                is_monotonic: mp.is_monotonic,
+                start_unix_ns: mp.start_unix_ns,
+                time_unix_ns: mp.time_unix_ns,
+                value: mp.value.clone(),
+                attributes: clean_attrs,
+                completeness: clean_comp,
+                evidence_source: mp.evidence_source,
+                ids: mp.ids.clone(),
+            }
+            let clean_rec = bdev.store_api.TelemetryRecord.GenericMetric(clean_metric)
+            let json = encode_telemetry_record_json(clean_rec)
+            let sz = bdev.linkage.saturating_add_u64(json.len(), 64u64)
+            SanitizedTelemetryRecord {
+                record: clean_rec,
+                report,
+                payload_json: json,
+                byte_size: sz,
+            }
+        },
+    }
+}
+
+priv fn normalize_contract_event_replay(ev: bdev.contract.ValidatedEvent) -> bdev.contract.ValidatedEvent {
+    let clean_replay: Option<bdev.contract.ReplayLink> = match ev.replay {
+        .Some(r) => if r.is_empty() { .None } else { .Some(r.clone()) },
+        .None => .None,
+    }
+    bdev.contract.ValidatedEvent {
+        contract_id: ev.contract_id.clone(),
+        schema_version: ev.schema_version.clone(),
+        event_id: ev.event_id.clone(),
+        producer_id: ev.producer_id.clone(),
+        producer_seq: ev.producer_seq,
+        kind: ev.kind,
+        evidence_source: ev.evidence_source,
+        completeness: ev.completeness,
+        durability: ev.durability,
+        time_unix_ns: ev.time_unix_ns,
+        end_unix_ns: ev.end_unix_ns,
+        duration_ns: ev.duration_ns,
+        mono_ns: ev.mono_ns,
+        trace: ev.trace.clone(),
+        ids: ev.ids.clone(),
+        replay: clean_replay,
+        links: ev.links.clone(),
+        carrier_conflicts: ev.carrier_conflicts.clone(),
+        payload: ev.payload.clone(),
+    }
+}
+
+priv fn sanitize_scope(
+    sc: bdev.store_api.InstrumentationScope,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    project_id: Option<str>,
+    mut report: bdev.redact.RedactionReport,
+) -> bdev.store_api.InstrumentationScope {
+    bdev.store_api.InstrumentationScope {
+        name: sanitize_plain_str(sc.name, "scope.name", eff, boundary, mut report),
+        version: sanitize_plain_str(sc.version, "scope.version", eff, boundary, mut report),
+        schema_url: sc.schema_url.clone(),
+        attributes: sanitize_attr_vec(
+            sc.attributes,
+            "scope.attributes",
+            eff,
+            boundary,
+            project_id,
+            mut report,
+        ),
+        dropped_attributes_count: sc.dropped_attributes_count,
+    }
+}
+
+priv fn sanitize_plain_str(
+    raw: str,
+    field: str,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    mut report: bdev.redact.RedactionReport,
+) -> str {
+    let red = bdev.redact.redact_error_text_at(raw, eff, boundary)
+    if red.report.has_redactions() {
+        report.record_redacted(field)
+    }
+    if red.report.truncated {
+        report.record_truncated(field)
+    }
+    red.text
+}
+
+priv fn sanitize_opt_plain_str(
+    opt: Option<str>,
+    field: str,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    mut report: bdev.redact.RedactionReport,
+) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(sanitize_plain_str(s, field, eff, boundary, mut report)),
+        .None => .None,
+    }
+}
+
+priv fn is_otlp_header_attr(lower_key: str) -> Option<str> {
+    let p1 = "http.request.header."
+    if lower_key.starts_with(p1) && lower_key.len() > p1.len() {
+        let rest: view str = lower_key[p1.len()..lower_key.len()]
+        return .Some(rest.to_owned())
+    }
+    let p2 = "http.response.header."
+    if lower_key.starts_with(p2) && lower_key.len() > p2.len() {
+        let rest: view str = lower_key[p2.len()..lower_key.len()]
+        return .Some(rest.to_owned())
+    }
+    .None
+}
+
+priv fn is_otlp_url_attr(lower_key: str) -> bool {
+    lower_key == "url.full"
+        || lower_key == "http.url"
+        || lower_key == "db.connection_string"
+        || lower_key == "url.query"
+}
+
+priv fn is_otlp_route_attr(lower_key: str) -> bool {
+    lower_key == "http.route"
+        || lower_key == "url.path"
+        || lower_key == "http.target"
+        || lower_key == "route"
+}
+
+priv fn is_otlp_sql_attr(lower_key: str) -> bool {
+    lower_key == "db.statement"
+        || lower_key == "db.query.text"
+        || lower_key == "statement_fingerprint"
+        || lower_key == "sql"
+}
+
+priv fn is_otlp_redis_key_attr(lower_key: str) -> bool {
+    lower_key == "db.redis.key" || lower_key == "redis.key" || lower_key == "key_pattern"
+}
+
+priv fn is_otlp_host_attr(lower_key: str) -> bool {
+    lower_key == "server.address"
+        || lower_key == "net.peer.name"
+        || lower_key == "target_host"
+}
+
+priv fn classify_otlp_attr_category(
+    raw_key: str,
+    lower_key: str,
+) -> Option<bdev.redact.PayloadCategory> {
+    if bdev.redact.classify_policy_category(raw_key) is .Some(cat) {
+        return .Some(cat)
+    }
+    if lower_key == "http.request.body"
+        || lower_key == "http.response.body"
+        || lower_key.starts_with("http.request.body.")
+        || lower_key.starts_with("http.response.body.")
+    {
+        return .Some(.HttpBody)
+    }
+    if lower_key == "db.query.parameter"
+        || lower_key.starts_with("db.query.parameter.")
+        || lower_key == "db.statement.parameters"
+        || lower_key == "db.sql.params"
+    {
+        return .Some(.SqlParams)
+    }
+    if lower_key.starts_with("db.row.") || lower_key == "db.row.values" {
+        return .Some(.RowValues)
+    }
+    if lower_key == "db.redis.value" || lower_key == "redis.value" {
+        return .Some(.RedisValue)
+    }
+    if lower_key.starts_with("gen_ai.prompt")
+        || lower_key.starts_with("gen_ai.completion")
+        || lower_key.starts_with("gen_ai.input.")
+        || lower_key.starts_with("gen_ai.output.")
+    {
+        return .Some(.AiContent)
+    }
+    if lower_key == "pg.detail" || lower_key == "postgres.detail" || lower_key == "db.postgres.detail" {
+        return .Some(.PgDetail)
+    }
+    .None
+}
+
+priv fn sanitize_attr_vec(
+    attrs: Vec<bdev.store_api.TelemetryAttribute>,
+    prefix: str,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    project_id: Option<str>,
+    mut report: bdev.redact.RedactionReport,
+) -> Vec<bdev.store_api.TelemetryAttribute> {
+    let out: Vec<bdev.store_api.TelemetryAttribute> = []
+    for attr in attrs {
+        let raw_key = attr.key
+        let lower_key = bdev.redact.to_ascii_lower(raw_key.trim())
+        let field_path = "$prefix.$raw_key"
+
+        // 1. Unconditional credential deny.
+        if bdev.redact.is_sensitive_key(raw_key) {
+            report.record_redacted(field_path)
+            out.push(bdev.store_api.TelemetryAttribute {
+                key: raw_key.clone(),
+                value: .Redacted,
+            })
+            continue
+        }
+
+        // 2. OTLP HTTP header attributes follow default-deny safe-header allowlist.
+        if is_otlp_header_attr(lower_key) is .Some(hdr_name) {
+            if !bdev.redact.is_safe_header(hdr_name) {
+                report.record_redacted(field_path)
+                out.push(bdev.store_api.TelemetryAttribute {
+                    key: raw_key.clone(),
+                    value: .Redacted,
+                })
+                continue
+            }
+        }
+
+        // 3. Policy-classified private payload categories (PG DETAIL always denied;
+        // synthetic opt-in strictly project-scoped). Covers both flat snake_case
+        // keys and OpenTelemetry dotted semantic convention keys.
+        if classify_otlp_attr_category(raw_key, lower_key) is .Some(cat) {
+            if !eff.allows_category_for_project(cat, project_id) {
+                report.record_omitted(field_path)
+                out.push(bdev.store_api.TelemetryAttribute {
+                    key: raw_key.clone(),
+                    value: .Redacted,
+                })
+                continue
+            }
+        }
+
+        // 4. Value-level sanitization by key type and value variant.
+        let clean_val = sanitize_attr_value(
+            lower_key,
+            attr.value,
+            field_path,
+            eff,
+            boundary,
+            mut report,
+        )
+        out.push(bdev.store_api.TelemetryAttribute {
+            key: raw_key.clone(),
+            value: clean_val,
+        })
+    }
+    out
+}
+
+priv fn sanitize_attr_value(
+    lower_key: str,
+    val: bdev.store_api.TelemetryAttrValue,
+    field_path: str,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    mut report: bdev.redact.RedactionReport,
+) -> bdev.store_api.TelemetryAttrValue {
+    match val {
+        .Str(s) => {
+            if is_otlp_url_attr(lower_key) {
+                let ru = bdev.redact.redact_url_at(s, eff, boundary)
+                if ru.report.has_redactions() { report.record_redacted(field_path) }
+                if ru.report.truncated { report.record_truncated(field_path) }
+                return .Str(ru.url)
+            }
+            if is_otlp_route_attr(lower_key) {
+                let ru = bdev.redact.redact_url_at(s, eff, boundary)
+                if ru.report.has_redactions() { report.record_redacted(field_path) }
+                if ru.report.truncated { report.record_truncated(field_path) }
+                return .Str(ru.route)
+            }
+            if is_otlp_sql_attr(lower_key) {
+                let rsql = bdev.redact.redact_sql_literal(s)
+                if rsql.report.has_redactions() { report.record_redacted(field_path) }
+                let cleaned = sanitize_plain_str(rsql.text, field_path, eff, boundary, mut report)
+                return .Str(cleaned)
+            }
+            if is_otlp_redis_key_attr(lower_key) {
+                let norm = bdev.redact.normalize_redis_key_pattern(s)
+                if norm.report.has_redactions() { report.record_redacted(field_path) }
+                let cleaned = sanitize_plain_str(norm.text, field_path, eff, boundary, mut report)
+                return .Str(cleaned)
+            }
+            if is_otlp_host_attr(lower_key) {
+                let stripped = bdev.redact.strip_host_userinfo(s)
+                if stripped.redacted { report.record_redacted(field_path) }
+                let cleaned = sanitize_plain_str(stripped.text, field_path, eff, boundary, mut report)
+                return .Str(cleaned)
+            }
+            .Str(sanitize_plain_str(s, field_path, eff, boundary, mut report))
+        },
+        .StrArray(xs) => {
+            let out: Vec<str> = []
+            for x in xs {
+                out.push(sanitize_plain_str(x, field_path, eff, boundary, mut report))
+            }
+            .StrArray(out)
+        },
+        .Bool(b) => .Bool(b),
+        .Int64(n) => .Int64(n),
+        .Uint64(n) => .Uint64(n),
+        .Float64Bits(bits) => .Float64Bits(bits),
+        .BytesDigest(d) => .BytesDigest(d.clone()),
+        .BoolArray(xs) => .BoolArray(xs.clone()),
+        .Int64Array(xs) => .Int64Array(xs.clone()),
+        .Float64BitsArray(xs) => .Float64BitsArray(xs.clone()),
+        .Redacted => .Redacted,
+    }
+}

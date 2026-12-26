@@ -1,0 +1,163 @@
+namespace bdev.store
+
+/// Maximum WAL frames supported by `bsqlite` before `Error.ResourceLimit`.
+pub const BSQLITE_MAX_WAL_FRAMES: u64 = 262_144
+
+/// Safe proactive checkpoint ceiling strictly below `BSQLITE_MAX_WAL_FRAMES`.
+pub const MAX_SAFE_WAL_CHECKPOINT_FRAMES: u64 = 131_072
+
+/// Default retry delay (milliseconds) reported when the bounded ingest queue is saturated.
+pub const DEFAULT_SATURATED_RETRY_AFTER_MS: u64 = 250
+
+/// Maximum bounded causal BFS hops when constructing a `RunView` slice.
+pub const MAX_CAUSAL_SLICE_HOPS: u64 = 4
+
+/// Maximum records loaded in a single bounded causal `RunView` slice query.
+pub const MAX_CAUSAL_SLICE_RECORDS: u64 = 16_384
+
+/// Closed error type returned by all `bdev.store` host operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig(bdev.store_api.StoreConfigError),
+    InvalidSipKey,
+    Sqlite(bsqlite.Error),
+    Io { message: str },
+    RandomFailed { message: str },
+    CorruptData { field: str, message: str },
+    InvalidCursor { message: str },
+    InvalidQuery { message: str },
+    StoreClosed,
+}
+
+/// Persisted telemetry record paired with its durable `ingest_seq` and storage metadata.
+@derive(Eq, Show)
+pub struct StoredTelemetryRecord {
+    pub ingest_seq: u64,
+    pub received_unix_ns: u64,
+    pub dedup_key: str,
+    pub content_digest: str,
+    pub unit_id: str,
+    pub byte_size: u64,
+    pub record: bdev.store_api.TelemetryRecord,
+}
+
+/// Result of opportunistic group-commit ingestion (`write_batches_group`).
+@derive(Eq, Show)
+pub struct BatchWriteGroupResult {
+    pub results: Vec<bdev.store_api.BatchWriteResult>,
+    pub db_generation: u64,
+    pub committed_unix_ns: Option<u64> = .None,
+    pub total_accepted: u64 = 0,
+    pub total_duplicates: u64 = 0,
+    pub total_rejected: u64 = 0,
+    pub wal_checkpoint_ran: bool = false,
+}
+
+/// Result of an explicit or proactive WAL checkpoint call.
+@derive(Copy, Eq, Show)
+pub struct WalCheckpointResult {
+    pub busy: i64,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+    pub truncated: bool,
+}
+
+/// Runtime probe result comparing `VACUUM MAIN` + `wal_checkpoint(TRUNCATE)`
+/// against copy-compaction to a fresh SQLite database file + atomic swap.
+@derive(Copy, Eq, Show)
+pub struct VacuumProbeResult {
+    pub vacuum_succeeded: bool,
+    pub wal_truncated: bool,
+    pub vacuum_left_canary_bytes: bool,
+    pub copy_compact_left_canary_bytes: bool,
+    pub vacuum_main_bytes: u64,
+    pub copy_compact_main_bytes: u64,
+}
+
+/// Sanitized export bundle or JSON-lines output paired with export accounting
+/// and the `PreExport` redaction report.
+@derive(Eq, Show)
+pub struct SanitizedExportPayload {
+    pub payload: str,
+    pub outcome: bdev.store_api.ExportOutcome,
+    pub redaction_report: bdev.redact.RedactionReport,
+}
+
+/// Result of a bounded indexed `RunView` query including slice selectivity telemetry.
+@derive(Eq, Show)
+pub struct RunViewQueryResult {
+    pub run_view: bdev.linkage.RunView,
+    pub loaded_record_count: u64,
+    pub loaded_tombstone_count: u64,
+    pub db_generation: u64,
+}
+
+/// Options used to open a `SqliteStore`.
+@derive(Eq, Show)
+pub struct OpenOptions {
+    pub db_path: str,
+    pub scratch_dir: Option<str> = .None,
+    pub config: bdev.store_api.StoreConfig,
+    pub redaction_policy: bdev.redact.RedactionPolicy = bdev.redact.RedactionPolicy.default(),
+    pub force_copy_compact_on_delete: bool = false,
+    pub initial_unix_ns: Option<u64> = .None,
+}
+
+/// Mints a non-zero 128-bit runtime SipHash key pair from `std.sys.Random`.
+pub fn random_sip_key_words() -> (u64, u64) needs { std.sys.Random } fails { Error } {
+    for _ in 0..8u64 {
+        let raw = try {
+            std.sys.Random.bytes(16u64)?
+        } catch {
+            e => fail Error.RandomFailed { message: "random bytes failed: $e" }
+        }
+        if raw.len() != 16u64 {
+            fail Error.RandomFailed { message: "short random key read" }
+        }
+        let lo = load_u64_le_vec(raw, 0u64)
+        let hi = load_u64_le_vec(raw, 8u64)
+        if lo != 0u64 || hi != 0u64 {
+            return (lo, hi)
+        }
+    }
+    fail Error.RandomFailed { message: "random source returned all-zero SipKey" }
+}
+
+/// Creates a default `StoreConfig` seeded with a fresh 128-bit runtime SipKey from `.Random`.
+pub fn new_runtime_store_config() -> bdev.store_api.StoreConfig needs { std.sys.Random } fails { Error } {
+    let (lo, hi) = random_sip_key_words()?
+    bdev.store_api.StoreConfig.new_with_runtime_key(lo, hi)
+}
+
+/// Creates an `OpenOptions` with runtime random SipKey and default redaction policy.
+pub fn OpenOptions.with_runtime_key(db_path: str) -> OpenOptions needs { std.sys.Random } fails { Error } {
+    let cfg = new_runtime_store_config()?
+    let pol = bdev.redact.RedactionPolicy.from_runtime_words(cfg.sip_key_lo, cfg.sip_key_hi)
+    OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg,
+        redaction_policy: pol,
+    }
+}
+
+/// Reads wall-clock time safely as `u64` nanoseconds (clamping negative pre-epoch values to 0).
+pub fn current_wall_unix_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0i64 {
+        0u64
+    } else {
+        ts.ns.to_u64()
+    }
+}
+
+priv fn load_u64_le_vec(raw: Vec<u8>, base: u64) -> u64 {
+    let b0 = raw[base].to_u64()
+    let b1 = raw[base + 1u64].to_u64() << 8u64
+    let b2 = raw[base + 2u64].to_u64() << 16u64
+    let b3 = raw[base + 3u64].to_u64() << 24u64
+    let b4 = raw[base + 4u64].to_u64() << 32u64
+    let b5 = raw[base + 5u64].to_u64() << 40u64
+    let b6 = raw[base + 6u64].to_u64() << 48u64
+    let b7 = raw[base + 7u64].to_u64() << 56u64
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}

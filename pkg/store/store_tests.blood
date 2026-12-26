@@ -1,0 +1,1743 @@
+namespace bdev.store
+
+priv const TEST_TRACE_A: str = "4bf92f3577b34da6a3ce929d0e0e4736"
+priv const TEST_TRACE_B: str = "5bf92f3577b34da6a3ce929d0e0e4737"
+priv const TEST_SPAN_1: str = "00f067aa0ba902b7"
+priv const TEST_SPAN_2: str = "00f067aa0ba902b8"
+priv const TEST_SPAN_3: str = "00f067aa0ba902b9"
+priv const TEST_SPAN_4: str = "00f067aa0ba902ba"
+priv const TEST_DIGEST_A: str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const TEST_DIGEST_B: str = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+priv fn new_test_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let raw = std.sys.Random.bytes(12u64)?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("/tmp/bdev_store_t_")
+    out.push_str(prefix)
+    out.push_byte('_')
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let hi = (b >> 4u8) & 0x0fu8
+        let lo = b & 0x0fu8
+        out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+        out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+    }
+    let dir = out.into_str_lossy()
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn cleanup_test_temp_dir(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn make_contract_http_event(
+    event_id: str,
+    producer_id: str,
+    producer_seq: u64,
+    time_ns: u64,
+    run_id: Option<str>,
+    trace_id: Option<str>,
+    span_id: Option<str>,
+    parent_span_id: Option<str>,
+    route: str,
+) -> bdev.contract.ValidatedEvent {
+    bdev.contract.ValidatedEvent {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: event_id.clone(),
+        producer_id: producer_id.clone(),
+        producer_seq,
+        kind: .HttpRequest,
+        evidence_source: .LocalhostRequest,
+        completeness: .Complete,
+        durability: .None,
+        time_unix_ns: time_ns,
+        end_unix_ns: .None,
+        duration_ns: .None,
+        mono_ns: .None,
+        trace: bdev.contract.TraceContext {
+            trace_id: trace_id.clone(),
+            span_id: span_id.clone(),
+            parent_span_id: parent_span_id.clone(),
+            trace_flags: if trace_id.is_some() { .Some("01") } else { .None },
+        },
+        ids: bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: run_id.clone(),
+        },
+        replay: .None,
+        links: [],
+        carrier_conflicts: [],
+        payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: route.clone(),
+            status_code: 200u64,
+            body_omitted: true,
+            target_host: .Some("localhost"),
+        }),
+    }
+}
+
+priv fn make_trace_hex_for_index(idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("4bf92f3577b34da6")
+    let v = idx + 1u64
+    for shift_i in 0..16u64 {
+        let shift = (15u64 - shift_i) * 4u64
+        let nib = ((v >> shift) & 0x0fu64).to_u8()
+        out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+    }
+    out.into_str_lossy()
+}
+
+priv fn make_span_hex_for_index(idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let v = idx + 1u64
+    for shift_i in 0..16u64 {
+        let shift = (15u64 - shift_i) * 4u64
+        let nib = ((v >> shift) & 0x0fu64).to_u8()
+        out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// 1. Runtime SipKey safety and config validation
+// ============================================================================
+
+test "rejects all-zero SipKey and opens with runtime random key" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("sipkey")?
+    defer cleanup_test_temp_dir(dir)
+
+    let bad_cfg = bdev.store_api.StoreConfig.new_with_runtime_key(0u64, 0u64)
+    let bad_path = std.path.join(dir, "bad.db")
+    let bad_res = try SqliteStore.open(OpenOptions {
+        db_path: bad_path,
+        config: bad_cfg,
+        initial_unix_ns: .Some(1_000u64),
+    })
+    match move bad_res {
+        .Ok(s) => {
+            SqliteStore.close(move s)
+            assert false
+        },
+        .Err(e) => assert e == .InvalidSipKey,
+    }
+
+    let good_path = std.path.join(dir, "good.db")
+    let store = SqliteStore.open_with_runtime_key(good_path)?
+    defer SqliteStore.close(move store)
+
+    let cfg = store.config()
+    assert cfg.sip_key_lo != 0u64 || cfg.sip_key_hi != 0u64
+    assert store.db_generation() == 1u64
+    assert store.reader_generation() == 1u64
+    }
+}
+
+// ============================================================================
+// 2. Exact u64 round-trips (0, >2^53, >i64::MAX, u64::MAX) & indexed ordering
+// ============================================================================
+
+test "exact u64 round-trips (0, >2^53, >i64::MAX, u64::MAX) and indexed numeric ordering across reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("u64rt")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "u64.db")
+    let cfg = new_runtime_store_config()?
+
+    let v0: u64 = 0u64
+    let v_js: u64 = 9_007_199_254_740_993u64
+    let v_above_i64: u64 = 9_223_372_036_854_775_808u64
+    let v_max: u64 = std.u64.MAX
+
+    let ev_max = make_contract_http_event(
+        "evt_u64_max",
+        "prod_u64",
+        v_max,
+        v_max,
+        .Some("run_u64"),
+        .Some(TEST_TRACE_A),
+        .Some(TEST_SPAN_1),
+        .None,
+        "/max",
+    )
+    ev_max.mono_ns = .Some(v_max)
+
+    let span_above_i64 = bdev.store_api.NormalizedSpan {
+        trace_id: TEST_TRACE_A,
+        span_id: TEST_SPAN_2,
+        name: "span_above_i64",
+        start_unix_ns: v_above_i64,
+        end_unix_ns: v_max,
+        attributes: [
+            bdev.store_api.TelemetryAttribute.u64("big.u64", v_max),
+            bdev.store_api.TelemetryAttribute.u64("mid.u64", v_above_i64),
+        ],
+        ids: .Some(bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_u64"),
+        }),
+    }
+
+    let log_js = bdev.store_api.NormalizedLog {
+        time_unix_ns: v_js,
+        observed_unix_ns: v_above_i64,
+        severity_number: 9u32,
+        body_summary: .Some("js_precision_boundary"),
+        body_omitted: true,
+        ids: .Some(bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_u64"),
+        }),
+    }
+
+    let metric_zero = bdev.store_api.NormalizedMetricPoint {
+        metric_name: "u64_exact_counter",
+        metric_kind: .Sum,
+        start_unix_ns: v0,
+        time_unix_ns: v0,
+        value: .Uint64(v_max),
+        attributes: [bdev.store_api.TelemetryAttribute.u64("exact", v_js)],
+        ids: .Some(bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_u64"),
+        }),
+    }
+
+    {
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(v_above_i64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let req = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_u64"),
+            producer_id: .Some("prod_u64"),
+            sent_unix_ns: v_above_i64,
+            received_unix_ns: v_max,
+            records: [
+                .ContractEvent(ev_max),
+                .GenericSpan(span_above_i64),
+                .GenericLog(log_js),
+                .GenericMetric(metric_zero),
+            ],
+        }
+        let wres = write_batch(mut store, req)?
+        assert wres.status == .Committed
+        assert wres.accepted_count == 4u64
+        assert wres.committed_unix_ns == .Some(v_max)
+    }
+
+    let store2 = SqliteStore.open(OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg.clone(),
+        initial_unix_ns: .Some(v_max),
+    })?
+    defer SqliteStore.close(move store2)
+
+    let page = query_records(
+        mut store2,
+        bdev.store_api.QueryScope { run_id: .Some("run_u64") },
+        bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+    )?
+    assert page.items.len() == 4u64
+    assert page.items[0].received_unix_ns == v_max
+
+    match page.items[0].record {
+        .GenericMetric(mp) => {
+            assert mp.time_unix_ns == v0
+            assert mp.start_unix_ns == v0
+            assert mp.value == .Uint64(v_max)
+            assert mp.attributes.len() == 1u64
+            assert mp.attributes[0].value == .Uint64(v_js)
+        },
+        _ => assert false,
+    }
+    match page.items[1].record {
+        .GenericLog(lg) => {
+            assert lg.time_unix_ns == v_js
+            assert lg.observed_unix_ns == v_above_i64
+        },
+        _ => assert false,
+    }
+    match page.items[2].record {
+        .GenericSpan(sp) => {
+            assert sp.start_unix_ns == v_above_i64
+            assert sp.end_unix_ns == v_max
+            assert sp.attributes.len() == 2u64
+            assert sp.attributes[0].value == .Uint64(v_max)
+            assert sp.attributes[1].value == .Uint64(v_above_i64)
+        },
+        _ => assert false,
+    }
+    match page.items[3].record {
+        .ContractEvent(ev) => {
+            assert ev.time_unix_ns == v_max
+            assert ev.producer_seq == v_max
+            assert ev.mono_ns == .Some(v_max)
+        },
+        _ => assert false,
+    }
+
+    let hi_page = query_records(
+        mut store2,
+        bdev.store_api.QueryScope {
+            run_id: .Some("run_u64"),
+            time_min_ns: .Some(v_above_i64),
+            time_max_ns: .Some(v_max),
+        },
+        bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+    )?
+    assert hi_page.items.len() == 2u64
+    assert hi_page.items[0].record.time_unix_ns() == v_above_i64
+    assert hi_page.items[1].record.time_unix_ns() == v_max
+    }
+}
+
+// ============================================================================
+// 3. Crash Matrix #2: Mixed-batch retry + post-commit/pre-ACK restart reconciliation
+// ============================================================================
+
+test "crash matrix 2: post-commit pre-ACK mixed-batch retry preserves conflicts and drop count after reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("crash2")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "mixed.db")
+    let cfg = new_runtime_store_config()?
+
+    let ev_seed = make_contract_http_event("evt_seed_1", "prod_mix", 1u64, 1_000u64, .Some("run_mix"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/seed")
+    let ev_new_2 = make_contract_http_event("evt_new_2", "prod_mix", 2u64, 2_000u64, .Some("run_mix"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_2), .Some(TEST_SPAN_1), "/ok-2")
+    let ev_conflict_1 = make_contract_http_event("evt_conflict_1", "prod_mix", 1u64, 2_500u64, .Some("run_mix"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_3), .None, "/conflicting")
+    let ev_new_3 = make_contract_http_event("evt_new_3", "prod_mix", 3u64, 3_000u64, .Some("run_mix"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_4), .Some(TEST_SPAN_2), "/ok-3")
+
+    let mixed_req = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("batch_mixed_1"),
+        producer_id: .Some("prod_mix"),
+        sent_unix_ns: 3_100u64,
+        received_unix_ns: 3_200u64,
+        dropped_before_batch: .Some(7u64),
+        records: [
+            .ContractEvent(ev_new_2.clone()),
+            .ContractEvent(ev_conflict_1.clone()),
+            .ContractEvent(ev_new_3.clone()),
+        ],
+    }
+
+    let seq2: u64 = 0u64
+    let seq3: u64 = 0u64
+
+    {
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let r0 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_seed"),
+                producer_id: .Some("prod_mix"),
+                sent_unix_ns: 1_100u64,
+                received_unix_ns: 1_200u64,
+                records: [.ContractEvent(ev_seed.clone())],
+            },
+        )?
+        assert r0.status == .Committed
+        assert r0.accepted_count == 1u64
+
+        let r1 = write_batch(mut store, mixed_req)?
+        assert r1.status == .Committed
+        assert r1.accepted_count == 2u64
+        assert r1.rejected_count == 1u64
+        assert r1.member_outcomes.len() == 3u64
+        match r1.member_outcomes[0] {
+            .Accepted { ingest_seq, .. } => { seq2 = ingest_seq },
+            _ => assert false,
+        }
+        match r1.member_outcomes[1] {
+            .DuplicateConflict { existing_id, incoming_id, .. } => {
+                assert existing_id == "evt_seed_1"
+                assert incoming_id == "evt_conflict_1"
+            },
+            _ => assert false,
+        }
+        match r1.member_outcomes[2] {
+            .Accepted { ingest_seq, .. } => { seq3 = ingest_seq },
+            _ => assert false,
+        }
+        assert store.loss_ledger().sdk_reported_drops == 7u64
+    }
+
+    let store2 = SqliteStore.open(OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg.clone(),
+        initial_unix_ns: .Some(5_000u64),
+    })?
+    defer SqliteStore.close(move store2)
+
+    let retry_req = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("batch_mixed_1"),
+        producer_id: .Some("prod_mix"),
+        sent_unix_ns: 5_100u64,
+        received_unix_ns: 5_200u64,
+        dropped_before_batch: .Some(7u64),
+        records: [
+            .ContractEvent(ev_new_2.clone()),
+            .ContractEvent(ev_conflict_1.clone()),
+            .ContractEvent(ev_new_3.clone()),
+        ],
+    }
+
+    let r2 = write_batch(mut store2, retry_req)?
+    assert r2.status == .DuplicateIdempotent
+    assert r2.accepted_count == 0u64
+    assert r2.duplicate_count == 2u64
+    assert r2.rejected_count == 1u64
+    assert r2.member_outcomes.len() == 3u64
+    match r2.member_outcomes[0] {
+        .DuplicateIdempotent { existing_ingest_seq, .. } => assert existing_ingest_seq == seq2,
+        _ => assert false,
+    }
+    match r2.member_outcomes[1] {
+        .DuplicateConflict { existing_id, incoming_id, .. } => {
+            assert existing_id == "evt_seed_1"
+            assert incoming_id == "evt_conflict_1"
+        },
+        _ => assert false,
+    }
+    match r2.member_outcomes[2] {
+        .DuplicateIdempotent { existing_ingest_seq, .. } => assert existing_ingest_seq == seq3,
+        _ => assert false,
+    }
+    assert store2.loss_ledger().sdk_reported_drops == 7u64
+    assert store2.retained_records() == 3u64
+
+    let conflict_reuse = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("batch_mixed_1"),
+        producer_id: .Some("prod_mix"),
+        sent_unix_ns: 6_000u64,
+        received_unix_ns: 6_100u64,
+        dropped_before_batch: .Some(99u64),
+        records: [
+            .ContractEvent(ev_new_2),
+            .ContractEvent(ev_conflict_1),
+            .ContractEvent(ev_new_3),
+        ],
+    }
+    let r3 = write_batch(mut store2, conflict_reuse)?
+    assert r3.status is .ConflictBatchReuse { .. }
+    assert store2.loss_ledger().sdk_reported_drops == 7u64
+    assert store2.retained_records() == 3u64
+    }
+}
+
+// ============================================================================
+// 4. Crash Matrix #1: Pre-commit rollback (zero partial rows or drop counts)
+// ============================================================================
+
+test "crash matrix 1: pre-commit rollback leaves zero partial rows or drop counts" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("crash1")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "precommit.db")
+    let cfg = new_runtime_store_config()?
+
+    let ev_committed = make_contract_http_event("evt_ok_1", "prod_rb", 1u64, 1_000u64, .Some("run_rb"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/committed")
+    let ev_aborted = make_contract_http_event("evt_abort_2", "prod_rb", 2u64, 2_000u64, .Some("run_rb"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_2), .Some(TEST_SPAN_1), "/aborted")
+
+    {
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let ok_res = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_ok"),
+                producer_id: .Some("prod_rb"),
+                sent_unix_ns: 1_000u64,
+                received_unix_ns: 1_000u64,
+                dropped_before_batch: .Some(2u64),
+                records: [.ContractEvent(ev_committed)],
+            },
+        )?
+        assert ok_res.status == .Committed
+        assert store.retained_records() == 1u64
+        assert store.loss_ledger().sdk_reported_drops == 2u64
+
+        let crash_res = try write_batch_abort_before_commit_for_test(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_aborted"),
+                producer_id: .Some("prod_rb"),
+                sent_unix_ns: 2_000u64,
+                received_unix_ns: 2_000u64,
+                dropped_before_batch: .Some(50u64),
+                records: [.ContractEvent(ev_aborted.clone())],
+            },
+        )
+        assert crash_res is .Err(.Io { .. })
+        assert store.retained_records() == 1u64
+        assert store.loss_ledger().sdk_reported_drops == 2u64
+    }
+
+    let store2 = SqliteStore.open(OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg.clone(),
+        initial_unix_ns: .Some(3_000u64),
+    })?
+    defer SqliteStore.close(move store2)
+
+    assert store2.retained_records() == 1u64
+    assert store2.loss_ledger().sdk_reported_drops == 2u64
+
+    let retry_after_rb = write_batch(
+        mut store2,
+        bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_aborted"),
+            producer_id: .Some("prod_rb"),
+            sent_unix_ns: 3_000u64,
+            received_unix_ns: 3_000u64,
+            dropped_before_batch: .Some(5u64),
+            records: [.ContractEvent(ev_aborted)],
+        },
+    )?
+    assert retry_after_rb.status == .Committed
+    assert retry_after_rb.accepted_count == 1u64
+    assert store2.retained_records() == 2u64
+    assert store2.loss_ledger().sdk_reported_drops == 7u64
+    }
+}
+
+// ============================================================================
+// 5. Bounded queue admission / Saturated backpressure + group commit recovery
+// ============================================================================
+
+test "bounded queue admission returns Saturated under backpressure and recovers on retry" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("sat")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "sat.db")
+    let (lo, hi) = random_sip_key_words()?
+    let cfg = bdev.store_api.StoreConfig {
+        max_batch_bytes: 8_192u64,
+        max_batch_events: 2u64,
+        max_queue_bytes: 12_000u64,
+        max_queue_events: 3u64,
+        sip_key_lo: lo,
+        sip_key_hi: hi,
+    }
+    let store = SqliteStore.open(OpenOptions {
+        db_path,
+        config: cfg,
+        initial_unix_ns: .Some(10_000u64),
+    })?
+    defer SqliteStore.close(move store)
+
+    let ev1 = make_contract_http_event("evt_g1", "prod_g", 1u64, 10_001u64, .Some("run_g"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/g1")
+    let ev2 = make_contract_http_event("evt_g2", "prod_g", 2u64, 10_002u64, .Some("run_g"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_2), .Some(TEST_SPAN_1), "/g2")
+    let ev3 = make_contract_http_event("evt_g3", "prod_g", 3u64, 10_003u64, .Some("run_g"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_3), .Some(TEST_SPAN_2), "/g3")
+    let ev4 = make_contract_http_event("evt_g4", "prod_g", 4u64, 10_004u64, .Some("run_g"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_4), .Some(TEST_SPAN_3), "/g4")
+
+    let b0 = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("bg_0"),
+        producer_id: .Some("prod_g"),
+        sent_unix_ns: 10_010u64,
+        received_unix_ns: 10_011u64,
+        records: [.ContractEvent(ev1), .ContractEvent(ev2)],
+    }
+    let b1 = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("bg_1"),
+        producer_id: .Some("prod_g"),
+        sent_unix_ns: 10_012u64,
+        received_unix_ns: 10_013u64,
+        records: [.ContractEvent(ev3)],
+    }
+    let b2 = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("bg_2"),
+        producer_id: .Some("prod_g"),
+        sent_unix_ns: 10_014u64,
+        received_unix_ns: 10_015u64,
+        records: [.ContractEvent(ev4)],
+    }
+
+    let gres = write_batches_group(mut store, [b0, b1, b2.clone()])?
+    assert gres.results.len() == 3u64
+    assert gres.results[0].status == .Committed
+    assert gres.results[0].accepted_count == 2u64
+    assert gres.results[1].status == .Committed
+    assert gres.results[1].accepted_count == 1u64
+    match gres.results[2].status {
+        .Saturated { retry_after_ms } => assert retry_after_ms > 0u64,
+        _ => assert false,
+    }
+    assert gres.total_accepted == 3u64
+    assert store.retained_records() == 3u64
+
+    let retry_b2 = write_batch(mut store, b2)?
+    assert retry_b2.status == .Committed
+    assert retry_b2.accepted_count == 1u64
+    assert store.retained_records() == 4u64
+
+    let big_req = bdev.store_api.BatchWriteRequest {
+        sent_unix_ns: 10_020u64,
+        received_unix_ns: 10_021u64,
+        records: [
+            .GenericLog(bdev.store_api.NormalizedLog { time_unix_ns: 1u64, observed_unix_ns: 1u64 }),
+            .GenericLog(bdev.store_api.NormalizedLog { time_unix_ns: 2u64, observed_unix_ns: 2u64 }),
+            .GenericLog(bdev.store_api.NormalizedLog { time_unix_ns: 3u64, observed_unix_ns: 3u64 }),
+        ],
+    }
+    let big_res = write_batch(mut store, big_req)?
+    assert big_res.status is .RejectedInvalid { .. }
+    assert store.retained_records() == 4u64
+    }
+}
+
+// ============================================================================
+// 6. Signal-partitioned OTLP dedupe (spans, repeated logs, metric series)
+// ============================================================================
+
+test "signal-partitioned OTLP dedupe preserves repeated logs and metric series while classifying span retries" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("otlpdedup")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "otlp.db")
+    let cfg = new_runtime_store_config()?
+    let store = SqliteStore.open(OpenOptions {
+        db_path,
+        config: cfg,
+        initial_unix_ns: .Some(100u64),
+    })?
+    defer SqliteStore.close(move store)
+
+    let sp1 = bdev.store_api.NormalizedSpan {
+        trace_id: TEST_TRACE_A,
+        span_id: TEST_SPAN_1,
+        name: "GET /orders",
+        start_unix_ns: 1_000u64,
+        end_unix_ns: 1_500u64,
+        ids: .Some(bdev.contract.CorrelationIds { run_id: .Some("run_otlp") }),
+    }
+    let sp1_mutated = bdev.store_api.NormalizedSpan {
+        trace_id: TEST_TRACE_A,
+        span_id: TEST_SPAN_1,
+        name: "POST /mutated",
+        start_unix_ns: 1_000u64,
+        end_unix_ns: 1_900u64,
+        ids: .Some(bdev.contract.CorrelationIds { run_id: .Some("run_otlp") }),
+    }
+
+    let r_sp1 = write_batch(
+        mut store,
+        bdev.store_api.BatchWriteRequest {
+            sent_unix_ns: 1_500u64,
+            received_unix_ns: 1_600u64,
+            records: [.GenericSpan(sp1.clone())],
+        },
+    )?
+    assert r_sp1.accepted_count == 1u64
+
+    let r_sp1_retry = write_batch(
+        mut store,
+        bdev.store_api.BatchWriteRequest {
+            sent_unix_ns: 1_700u64,
+            received_unix_ns: 1_800u64,
+            records: [.GenericSpan(sp1.clone()), .GenericSpan(sp1_mutated)],
+        },
+    )?
+    assert r_sp1_retry.member_outcomes[0] is .DuplicateIdempotent { .. }
+    assert r_sp1_retry.member_outcomes[1] is .DuplicateConflict { .. }
+
+    let same_log = bdev.store_api.NormalizedLog {
+        time_unix_ns: 2_000u64,
+        observed_unix_ns: 2_001u64,
+        severity_number: 9u32,
+        body_summary: .Some("cache_hit"),
+        body_omitted: true,
+        ids: .Some(bdev.contract.CorrelationIds { run_id: .Some("run_otlp") }),
+    }
+    let log_batch_1 = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("otlp_log_b1"),
+        producer_id: .Some("otlp_svc"),
+        sent_unix_ns: 2_100u64,
+        received_unix_ns: 2_101u64,
+        records: [.GenericLog(same_log.clone()), .GenericLog(same_log.clone())],
+    }
+    let r_lb1 = write_batch(mut store, log_batch_1)?
+    assert r_lb1.accepted_count == 2u64
+
+    let r_lb1_retry = write_batch(mut store, log_batch_1)?
+    assert r_lb1_retry.status == .DuplicateIdempotent
+    assert r_lb1_retry.accepted_count == 0u64
+
+    let log_batch_2 = bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("otlp_log_b2"),
+        producer_id: .Some("otlp_svc"),
+        sent_unix_ns: 2_200u64,
+        received_unix_ns: 2_201u64,
+        records: [.GenericLog(same_log)],
+    }
+    let r_lb2 = write_batch(mut store, log_batch_2)?
+    assert r_lb2.accepted_count == 1u64
+
+    let m1 = bdev.store_api.NormalizedMetricPoint {
+        metric_name: "http.server.duration",
+        metric_kind: .Gauge,
+        time_unix_ns: 3_000u64,
+        value: .Int64(42i64),
+        attributes: [bdev.store_api.TelemetryAttribute.str("route", "/a")],
+        ids: .Some(bdev.contract.CorrelationIds { run_id: .Some("run_otlp") }),
+    }
+    let m2 = bdev.store_api.NormalizedMetricPoint {
+        metric_name: "http.server.duration",
+        metric_kind: .Gauge,
+        time_unix_ns: 4_000u64,
+        value: .Int64(42i64),
+        attributes: [bdev.store_api.TelemetryAttribute.str("route", "/a")],
+        ids: .Some(bdev.contract.CorrelationIds { run_id: .Some("run_otlp") }),
+    }
+    let r_m = write_batch(
+        mut store,
+        bdev.store_api.BatchWriteRequest {
+            sent_unix_ns: 4_100u64,
+            received_unix_ns: 4_101u64,
+            records: [.GenericMetric(m1.clone()), .GenericMetric(m2), .GenericMetric(m1)],
+        },
+    )?
+    assert r_m.accepted_count == 2u64
+    assert r_m.duplicate_count == 1u64
+
+    let ledger = store.loss_ledger()
+    assert ledger.foreign_otlp_unknown_completeness_records == 6u64
+    assert !ledger.completeness_is_certain()
+    }
+}
+
+// ============================================================================
+// 7. Pre-persistence redaction + project-scoped synthetic opt-in + raw DB scan
+// ============================================================================
+
+test "pre-persistence redaction denies credentials and PG DETAIL before SQLite and enforces project-scoped synthetic opt-in" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("redact")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "redact.db")
+    let cfg = new_runtime_store_config()?
+
+    let synth_pol = bdev.redact.RedactionPolicy
+        .from_runtime_words(cfg.sip_key_lo, cfg.sip_key_hi)
+        .with_synthetic_opt_in("proj_synth", bdev.redact.SyntheticOptIn.all_for_local_test_target())
+
+    let store = SqliteStore.open(OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg,
+        redaction_policy: synth_pol,
+        initial_unix_ns: .Some(10_000u64),
+    })?
+    let scratch_dir = store.scratch_dir()
+    defer SqliteStore.close(move store)
+
+    let secret_bearer = "SUPER_SECRET_BEARER_TOKEN_987654321"
+    let secret_pg_detail = "PG_SENSITIVE_ROW_DETAIL_SSN_999"
+
+    let sp_synth = bdev.store_api.NormalizedSpan {
+        trace_id: TEST_TRACE_A,
+        span_id: TEST_SPAN_1,
+        name: "op_synth",
+        start_unix_ns: 10_001u64,
+        end_unix_ns: 10_002u64,
+        status_message: .Some("ERROR: duplicate key\nDETAIL: Key (ssn)=($secret_pg_detail) already exists."),
+        attributes: [
+            bdev.store_api.TelemetryAttribute.str("authorization", "Bearer $secret_bearer"),
+            bdev.store_api.TelemetryAttribute.str("http.request.body", "synthetic_allowed_payload"),
+            bdev.store_api.TelemetryAttribute.str("pg_detail", secret_pg_detail),
+        ],
+        ids: .Some(bdev.contract.CorrelationIds {
+            project_id: .Some("proj_synth"),
+            run_id: .Some("run_red"),
+        }),
+    }
+
+    let sp_other = bdev.store_api.NormalizedSpan {
+        trace_id: TEST_TRACE_B,
+        span_id: TEST_SPAN_2,
+        name: "op_other",
+        start_unix_ns: 10_003u64,
+        end_unix_ns: 10_004u64,
+        attributes: [
+            bdev.store_api.TelemetryAttribute.str("http.request.body", "OTHER_PROJECT_PRIVATE_BODY_XYZ"),
+        ],
+        ids: .Some(bdev.contract.CorrelationIds {
+            project_id: .Some("proj_other"),
+            run_id: .Some("run_red"),
+        }),
+    }
+
+    let wres = write_batch(
+        mut store,
+        bdev.store_api.BatchWriteRequest {
+            sent_unix_ns: 10_005u64,
+            received_unix_ns: 10_006u64,
+            records: [.GenericSpan(sp_synth), .GenericSpan(sp_other)],
+        },
+    )?
+    assert wres.accepted_count == 2u64
+    let _ = checkpoint_wal_truncate(mut store)?
+
+    let bearer_bytes = std.bytes.of_str(secret_bearer)
+    let pg_bytes = std.bytes.of_str(secret_pg_detail)
+    let other_body_bytes = std.bytes.of_str("OTHER_PROJECT_PRIVATE_BODY_XYZ")
+    assert scan_store_files_for_bytes(db_path, scratch_dir, bearer_bytes.view_of()).len() == 0u64
+    assert scan_store_files_for_bytes(db_path, scratch_dir, pg_bytes.view_of()).len() == 0u64
+    assert scan_store_files_for_bytes(db_path, scratch_dir, other_body_bytes.view_of()).len() == 0u64
+
+    let page = query_records(
+        mut store,
+        bdev.store_api.QueryScope { run_id: .Some("run_red") },
+        bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+    )?
+    assert page.items.len() == 2u64
+    match page.items[0].record {
+        .GenericSpan(sp) => {
+            assert sp.attributes[0].value == .Redacted
+            assert sp.attributes[1].value == .Str("synthetic_allowed_payload")
+            assert sp.attributes[2].value == .Redacted
+        },
+        _ => assert false,
+    }
+    match page.items[1].record {
+        .GenericSpan(sp) => {
+            assert sp.attributes[0].value == .Redacted
+        },
+        _ => assert false,
+    }
+
+    let exp = export_sanitized_json(
+        mut store,
+        bdev.store_api.ExportRequest {
+            scope: bdev.store_api.QueryScope { run_id: .Some("run_red") },
+            format: .EvidenceBundleJson,
+            max_records: 10u64,
+        },
+    )?
+    assert !exp.payload.contains("synthetic_allowed_payload")
+    assert !exp.payload.contains(secret_bearer)
+    assert !exp.payload.contains(secret_pg_detail)
+    assert exp.outcome.exported_records == 2u64
+    assert exp.outcome.redacted_fields_count > 0u64
+    }
+}
+
+// ============================================================================
+// 8. Atomic retention + pins + tombstones + Crash #4 (interrupted retention)
+// ============================================================================
+
+test "atomic retention honors pins, persists tombstones across reopen, distinguishes ParentEvicted vs ParentMissing, and recovers crash matrix 4" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("retention")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "ret.db")
+    let (lo, hi) = random_sip_key_words()?
+    let cfg = bdev.store_api.StoreConfig {
+        max_live_bytes: 700u64,
+        max_age_ns: 10_000u64,
+        tombstone_ttl_ns: 100_000u64,
+        sip_key_lo: lo,
+        sip_key_hi: hi,
+    }
+
+    let ev_pinned = make_contract_http_event("evt_pin_1", "prod_ret", 1u64, 1_000u64, .Some("run_pinned"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/pinned")
+    let ev_old_parent = make_contract_http_event("evt_old_parent", "prod_ret", 2u64, 2_000u64, .Some("run_evict"), .Some(TEST_TRACE_B), .Some(TEST_SPAN_2), .None, "/old-parent")
+    let ev_child_surviving = make_contract_http_event("evt_child_surv", "prod_ret", 3u64, 5_000u64, .Some("run_survive"), .Some(TEST_TRACE_B), .Some(TEST_SPAN_3), .Some(TEST_SPAN_2), "/child-of-evicted")
+    let ev_child_missing = make_contract_http_event("evt_child_miss", "prod_ret", 4u64, 6_000u64, .Some("run_survive"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_4), .Some("deadbeefdeadbeef"), "/child-missing-parent")
+
+    {
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let p1 = pin_active_run(mut store, "run_pinned", 1_000u64)?
+        assert p1 == .PinUpdated { target_id: "run_pinned", pinned: true }
+        let p2 = pin_replay_original(mut store, "run_survive", 1_001u64)?
+        assert p2 == .PinUpdated { target_id: "run_survive", pinned: true }
+
+        let w = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_ret_1"),
+                producer_id: .Some("prod_ret"),
+                sent_unix_ns: 6_100u64,
+                received_unix_ns: 6_200u64,
+                records: [
+                    .ContractEvent(ev_pinned),
+                    .ContractEvent(ev_old_parent.clone()),
+                    .ContractEvent(ev_child_surviving),
+                    .ContractEvent(ev_child_missing),
+                ],
+            },
+        )?
+        assert w.accepted_count == 4u64
+        assert store.live_bytes() > cfg.max_live_bytes
+
+        // CRASH MATRIX #4: Interrupted retention cycle rolls back cleanly.
+        let live_before = store.live_bytes()
+        let recs_before = store.retained_records()
+        let abort_r = try enforce_size_cap_abort_before_commit_for_test(mut store, 7_000u64)
+        assert abort_r is .Err(.Io { .. })
+        assert store.live_bytes() == live_before
+        assert store.retained_records() == recs_before
+        assert store.loss_ledger().evicted_events == 0u64
+
+        // Real atomic size-cap eviction.
+        let ev_res = enforce_size_cap(mut store, 8_000u64)?
+        match ev_res {
+            .EvictionApplied { evicted_unit_ids, evicted_records, blocked_by_pins, .. } => {
+                assert evicted_unit_ids.len() == 1u64
+                assert evicted_records == 1u64
+                assert blocked_by_pins
+            },
+            _ => assert false,
+        }
+        assert store.retained_records() == 3u64
+        assert store.loss_ledger().evicted_events == 1u64
+        assert store.loss_ledger().evicted_runs == 1u64
+    }
+
+    let store2 = SqliteStore.open(OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg.clone(),
+        initial_unix_ns: .Some(9_000u64),
+    })?
+    defer SqliteStore.close(move store2)
+
+    assert store2.retained_records() == 3u64
+    assert store2.loss_ledger().evicted_events == 1u64
+
+    let resurrect_res = write_batch(
+        mut store2,
+        bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_resurrect"),
+            producer_id: .Some("prod_ret"),
+            sent_unix_ns: 9_100u64,
+            received_unix_ns: 9_200u64,
+            records: [.ContractEvent(ev_old_parent)],
+        },
+    )?
+    assert resurrect_res.accepted_count == 0u64
+    assert resurrect_res.rejected_count == 1u64
+    assert resurrect_res.member_outcomes[0] is .RejectedEvicted { .. }
+    assert store2.retained_records() == 3u64
+
+    let rv_evicted = query_run_view(mut store2, "run_evict", .All, .All)?
+    assert rv_evicted.run_evicted
+
+    let rv_surv = query_run_view(mut store2, "run_survive", .All, .All)?
+    assert !rv_surv.run_evicted
+    assert rv_surv.attributed_events.len() == 2u64
+    let saw_parent_evicted = false
+    let saw_parent_missing = false
+    for ae in rv_surv.attributed_events {
+        if ae.event_id == "evt_child_surv" {
+            assert ae.link_state == .ParentEvicted
+            saw_parent_evicted = true
+        } else if ae.event_id == "evt_child_miss" {
+            assert ae.link_state == .ParentMissing
+            saw_parent_missing = true
+        }
+    }
+    assert saw_parent_evicted
+    assert saw_parent_missing
+
+    // Age-cap eviction after unpinning `run_pinned`.
+    let up = unpin_active_run(mut store2, "run_pinned", 20_000u64)?
+    assert up == .PinUpdated { target_id: "run_pinned", pinned: false }
+    let age_ev = enforce_age_cap(mut store2, 25_000u64)?
+    match age_ev {
+        .EvictionApplied { evicted_records, blocked_by_pins, .. } => {
+            assert evicted_records == 1u64
+            assert blocked_by_pins
+        },
+        _ => assert false,
+    }
+    assert store2.retained_records() == 2u64
+
+    let exp_r = expire_tombstones(mut store2, 250_000u64)?
+    match exp_r {
+        .TombstonesExpired { expired_count, remaining_count } => {
+            assert expired_count > 0u64
+            assert remaining_count == 0u64
+        },
+        _ => assert false,
+    }
+    }
+}
+
+// ============================================================================
+// 9. Forced slow-reader + proactive WAL checkpoint + Crash #3 (interrupted checkpoint)
+// ============================================================================
+
+test "forced slow-reader safety, proactive WAL checkpoint, and crash matrix 3 interrupted checkpoint recovery" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("slowrdr")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "wal.db")
+    let (lo, hi) = random_sip_key_words()?
+    let cfg = bdev.store_api.StoreConfig {
+        wal_checkpoint_frames: 4u64,
+        sip_key_lo: lo,
+        sip_key_hi: hi,
+    }
+
+    {
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let seed_ev = make_contract_http_event("evt_w_0", "prod_wal", 1u64, 1_001u64, .Some("run_wal"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/w0")
+        let r0 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                sent_unix_ns: 1_001u64,
+                received_unix_ns: 1_002u64,
+                records: [.ContractEvent(seed_ev)],
+            },
+        )?
+        assert r0.status == .Committed
+
+        {
+            let slow_reader = store.open_snapshot_reader()?
+            defer bsqlite.Database.close(move slow_reader)
+
+            let _ = slow_reader.exec("BEGIN")?
+            let pin_rs = slow_reader.query("SELECT COUNT(*) FROM telemetry_records")?
+            assert !pin_rs.is_empty()
+
+            for i in 1..9u64 {
+                let ev = make_contract_http_event(
+                    "evt_w_$i",
+                    "prod_wal",
+                    i + 1u64,
+                    1_000u64 + i * 10u64,
+                    .Some("run_wal"),
+                    .Some(TEST_TRACE_A),
+                    .Some(make_span_hex_for_index(i + 10u64)),
+                    .None,
+                    "/w$i",
+                )
+                let wr = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        sent_unix_ns: 1_000u64 + i * 10u64,
+                        received_unix_ns: 1_001u64 + i * 10u64,
+                        records: [.ContractEvent(ev)],
+                    },
+                )?
+                assert wr.status == .Committed
+            }
+
+            // Blocked/interrupted checkpoint while slow reader pins snapshot.
+            let blocked_ckpt = checkpoint_wal_truncate(mut store)?
+            assert !blocked_ckpt.truncated
+
+            let _ = slow_reader.exec("COMMIT")?
+        }
+
+        // After slow reader closes, proactive checkpoint truncates WAL cleanly.
+        let final_ev = make_contract_http_event("evt_w_9", "prod_wal", 10u64, 2_000u64, .Some("run_wal"), .Some(TEST_TRACE_A), .Some(make_span_hex_for_index(99u64)), .None, "/w9")
+        let g_final = write_batches_group(
+            mut store,
+            [bdev.store_api.BatchWriteRequest {
+                sent_unix_ns: 2_000u64,
+                received_unix_ns: 2_001u64,
+                records: [.ContractEvent(final_ev)],
+            }],
+        )?
+        assert g_final.total_accepted == 1u64
+        if !g_final.wal_checkpoint_ran {
+            let ck2 = checkpoint_wal_truncate(mut store)?
+            assert ck2.truncated
+        }
+
+        let snap = store.health_snapshot()?
+        assert snap.wal_frames == 0u64
+        assert snap.retained_records == 10u64
+    }
+
+    let store2 = SqliteStore.open(OpenOptions {
+        db_path,
+        config: cfg,
+        initial_unix_ns: .Some(3_000u64),
+    })?
+    defer SqliteStore.close(move store2)
+
+    let page = query_records(
+        mut store2,
+        bdev.store_api.QueryScope { run_id: .Some("run_wal") },
+        bdev.store_api.PageRequest { limit: 20u64, cursor: .None },
+    )?
+    assert page.items.len() == 10u64
+    }
+}
+
+// ============================================================================
+// 10. Runtime VACUUM vs Copy-Compact probe + Raw byte-scan physical deletion proof
+//     + Crash Matrix #5 (abandoned compaction temp cleanup on reopen)
+// ============================================================================
+
+test "physical deletion raw byte scan, VACUUM vs copy-compact probe, sanitized export, and crash matrix 5 abandoned temp cleanup" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("physdel")?
+    defer cleanup_test_temp_dir(dir)
+    let cfg = new_runtime_store_config()?
+
+    let canary = "BDEV_CANARY_9f4c2e8a71b0d35e6c8f1a4b9e2d70c3_SCRUB_PROOF"
+    let canary_bytes = std.bytes.of_str(canary)
+
+    // 1. Runtime probe comparing VACUUM MAIN + wal_checkpoint(TRUNCATE) vs copy-compaction.
+    let probe_dir = std.path.join(dir, "probe")
+    let probe = probe_vacuum_vs_copy_compact(probe_dir, canary, cfg.clone())?
+    assert !probe.copy_compact_left_canary_bytes
+    assert probe.copy_compact_main_bytes > 0u64
+
+    // 2. End-to-end delete_scope proof with surviving unrelated run + local path export scrub.
+    let db_path = std.path.join(dir, "live_del.db")
+    let scratch_dir: str = ""
+    {
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            force_copy_compact_on_delete: probe.vacuum_left_canary_bytes,
+            initial_unix_ns: .Some(10_000u64),
+        })?
+        scratch_dir = store.scratch_dir()
+        defer SqliteStore.close(move store)
+
+        let canary_log = bdev.store_api.NormalizedLog {
+            time_unix_ns: 10_010u64,
+            observed_unix_ns: 10_011u64,
+            severity_number: 17u32,
+            body_summary: .Some("sensitive_$canary"),
+            body_omitted: true,
+            attributes: [bdev.store_api.TelemetryAttribute.str("canary.attr", canary)],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_del"),
+                fork_id: .Some("fork_del"),
+                run_id: .Some("run_to_delete"),
+            }),
+        }
+        let keeper_log = bdev.store_api.NormalizedLog {
+            time_unix_ns: 10_020u64,
+            observed_unix_ns: 10_021u64,
+            severity_number: 9u32,
+            body_summary: .Some("error at /Users/alice/work/service/handler.ts:42"),
+            body_omitted: true,
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_keep"),
+                run_id: .Some("run_keep"),
+            }),
+        }
+
+        let w1 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_del_1"),
+                producer_id: .Some("prod_del"),
+                sent_unix_ns: 10_025u64,
+                received_unix_ns: 10_026u64,
+                records: [.GenericLog(canary_log)],
+            },
+        )?
+        assert w1.accepted_count == 1u64
+
+        let w2 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_keep_1"),
+                producer_id: .Some("prod_keep"),
+                sent_unix_ns: 10_030u64,
+                received_unix_ns: 10_031u64,
+                records: [.GenericLog(keeper_log)],
+            },
+        )?
+        assert w2.accepted_count == 1u64
+
+        let _ = checkpoint_wal_truncate(mut store)?
+        assert raw_file_contains_bytes(db_path, canary_bytes.view_of())
+
+        let del_out = delete_scope(
+            mut store,
+            bdev.store_api.DeletionRequest {
+                scope: .ByRunId("run_to_delete"),
+                requested_unix_ns: 10_050u64,
+                force_unpin: true,
+                compact_storage: true,
+            },
+        )?
+        assert del_out.status == .Completed
+        assert del_out.deleted_records == 1u64
+        assert del_out.db_generation == 2u64
+        assert del_out.wal_truncated
+        assert del_out.vacuum_ran || del_out.copy_compacted
+        assert del_out.physical_scrub_caveat == bdev.store_api.PHYSICAL_SCRUB_CAVEAT
+        assert store.db_generation() == 2u64
+        assert store.reader_generation() == 2u64
+
+        // Raw byte scan across DB file, -wal, -shm, -journal, scratch dir, abandoned/compact files.
+        let hits = scan_store_files_for_bytes(db_path, scratch_dir, canary_bytes.view_of())
+        assert hits.len() == 0u64
+
+        // Sanitized export (EvidenceBundleJson & JsonLines).
+        let exp_bundle = export_sanitized_json(
+            mut store,
+            bdev.store_api.ExportRequest {
+                scope: bdev.store_api.QueryScope {},
+                format: .EvidenceBundleJson,
+                max_records: 100u64,
+                include_loss_ledger: true,
+            },
+        )?
+        assert exp_bundle.outcome.exported_records == 1u64
+        assert exp_bundle.outcome.db_generation == 2u64
+        assert !exp_bundle.payload.contains(canary)
+        assert !exp_bundle.payload.contains("/Users/alice")
+        assert exp_bundle.payload.contains("<local-path>")
+
+        let exp_jsonl = export_sanitized_json(
+            mut store,
+            bdev.store_api.ExportRequest {
+                scope: bdev.store_api.QueryScope {},
+                format: .JsonLines,
+                max_records: 100u64,
+            },
+        )?
+        assert exp_jsonl.outcome.exported_records == 1u64
+        assert !exp_jsonl.payload.contains(canary)
+        assert !exp_jsonl.payload.contains("/Users/alice")
+    }
+
+    // 3. CRASH MATRIX #5: Interrupted copy-compaction abandoned temp cleanup on reopen.
+    let fake_compact = "${db_path}.compact.99"
+    let fake_compact_wal = "${db_path}.compact.99-wal"
+    let fake_abandoned = "${db_path}.abandoned.1"
+    let fake_scratch_file = std.path.join(scratch_dir, "orphan_spill.tmp")
+    std.sys.Fs.write(fake_compact, canary_bytes)?
+    std.sys.Fs.write(fake_compact_wal, canary_bytes)?
+    std.sys.Fs.write(fake_abandoned, canary_bytes)?
+    std.sys.Fs.write(fake_scratch_file, canary_bytes)?
+
+    assert scan_store_files_for_bytes(db_path, scratch_dir, canary_bytes.view_of()).len() == 4u64
+
+    let store2 = SqliteStore.open(OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg,
+        initial_unix_ns: .Some(20_000u64),
+    })?
+    defer SqliteStore.close(move store2)
+
+    assert scan_store_files_for_bytes(db_path, scratch_dir, canary_bytes.view_of()).len() == 0u64
+    assert store2.db_generation() == 2u64
+    assert store2.retained_records() == 1u64
+    }
+}
+
+// ============================================================================
+// 11. Scoped deletion by project, fork, and All with raw byte scan + reader reopen
+// ============================================================================
+
+test "delete_scope supports ByProjectId, ByForkId, and All with automatic reader generation reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("delscopes")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "scopes.db")
+    let cfg = new_runtime_store_config()?
+
+    let store = SqliteStore.open(OpenOptions {
+        db_path: db_path.clone(),
+        config: cfg,
+        force_copy_compact_on_delete: true,
+        initial_unix_ns: .Some(1_000u64),
+    })?
+    let scratch_dir = store.scratch_dir()
+    defer SqliteStore.close(move store)
+
+    let c_proj = "CANARY_PROJ_7e3a91c0d2f4"
+    let c_fork = "CANARY_FORK_5b8c24e9a1f3"
+    let c_all = "CANARY_ALL_3d9e60b7c2a8"
+
+    let r1 = bdev.store_api.NormalizedLog {
+        time_unix_ns: 1_001u64,
+        observed_unix_ns: 1_001u64,
+        body_summary: .Some(c_proj.clone()),
+        ids: .Some(bdev.contract.CorrelationIds { project_id: .Some("proj_1"), fork_id: .Some("fork_1"), run_id: .Some("run_1") }),
+    }
+    let r2 = bdev.store_api.NormalizedLog {
+        time_unix_ns: 1_002u64,
+        observed_unix_ns: 1_002u64,
+        body_summary: .Some(c_fork.clone()),
+        ids: .Some(bdev.contract.CorrelationIds { project_id: .Some("proj_2"), fork_id: .Some("fork_2"), run_id: .Some("run_2") }),
+    }
+    let r3 = bdev.store_api.NormalizedLog {
+        time_unix_ns: 1_003u64,
+        observed_unix_ns: 1_003u64,
+        body_summary: .Some(c_all.clone()),
+        ids: .Some(bdev.contract.CorrelationIds { project_id: .Some("proj_3"), fork_id: .Some("fork_3"), run_id: .Some("run_3") }),
+    }
+
+    let w = write_batch(
+        mut store,
+        bdev.store_api.BatchWriteRequest {
+            sent_unix_ns: 1_004u64,
+            received_unix_ns: 1_005u64,
+            records: [.GenericLog(r1), .GenericLog(r2), .GenericLog(r3)],
+        },
+    )?
+    assert w.accepted_count == 3u64
+
+    let d1 = delete_scope(mut store, bdev.store_api.DeletionRequest { scope: .ByProjectId("proj_1"), requested_unix_ns: 1_100u64 })?
+    assert d1.deleted_records == 1u64
+    assert d1.db_generation == 2u64
+    assert store.reader_generation() == 2u64
+    assert scan_store_files_for_bytes(db_path, scratch_dir, std.bytes.of_str(c_proj).view_of()).len() == 0u64
+
+    let d2 = delete_scope(mut store, bdev.store_api.DeletionRequest { scope: .ByForkId("fork_2"), requested_unix_ns: 1_200u64 })?
+    assert d2.deleted_records == 1u64
+    assert d2.db_generation == 3u64
+    assert store.reader_generation() == 3u64
+    assert scan_store_files_for_bytes(db_path, scratch_dir, std.bytes.of_str(c_fork).view_of()).len() == 0u64
+
+    let d3 = delete_scope(mut store, bdev.store_api.DeletionRequest { scope: .All, requested_unix_ns: 1_300u64 })?
+    assert d3.deleted_records == 1u64
+    assert d3.db_generation == 4u64
+    assert store.reader_generation() == 4u64
+    assert scan_store_files_for_bytes(db_path, scratch_dir, std.bytes.of_str(c_all).view_of()).len() == 0u64
+    assert store.retained_records() == 0u64
+    }
+}
+
+// ============================================================================
+// 12. Producer mismatch batch rejection and invalid cursor/time-bounds rejection
+// ============================================================================
+
+test "batch producer mismatch is rejected atomically and invalid query bounds or cursors fail cleanly" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("invalidq")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "inv.db")
+    let cfg = new_runtime_store_config()?
+    let store = SqliteStore.open(OpenOptions {
+        db_path,
+        config: cfg,
+        initial_unix_ns: .Some(100u64),
+    })?
+    defer SqliteStore.close(move store)
+
+    let ev_a = make_contract_http_event("evt_pm_1", "prod_A", 1u64, 100u64, .Some("run_pm"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/a")
+    let ev_b = make_contract_http_event("evt_pm_2", "prod_B", 1u64, 101u64, .Some("run_pm"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_2), .None, "/b")
+    let pm_res = write_batch(
+        mut store,
+        bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_pm"),
+            producer_id: .Some("prod_A"),
+            sent_unix_ns: 102u64,
+            received_unix_ns: 103u64,
+            dropped_before_batch: .Some(9u64),
+            records: [.ContractEvent(ev_a), .ContractEvent(ev_b)],
+        },
+    )?
+    assert pm_res.status is .RejectedProducerMismatch { .. }
+    assert store.retained_records() == 0u64
+    assert store.loss_ledger().sdk_reported_drops == 0u64
+
+    let bad_bounds = try query_records(
+        mut store,
+        bdev.store_api.QueryScope { time_min_ns: .Some(500u64), time_max_ns: .Some(100u64) },
+        bdev.store_api.PageRequest {},
+    )
+    assert bad_bounds is .Err(.InvalidQuery { .. })
+
+    let bad_cursor = try query_records(
+        mut store,
+        bdev.store_api.QueryScope {},
+        bdev.store_api.PageRequest { cursor: .Some("not-a-valid-cursor") },
+    )
+    assert bad_cursor is .Err(.InvalidCursor { .. })
+    }
+}
+
+// ============================================================================
+// 13. Bounded indexed query equivalence (restart, unrelated eviction, late conflict)
+//     + 500 unrelated runs selectivity proof + keyset cursor pagination
+// ============================================================================
+
+test "bounded indexed query equivalence across restart, unrelated eviction, late conflict, and 500-run selectivity" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+    let dir = new_test_temp_dir("selectivity")?
+    defer cleanup_test_temp_dir(dir)
+    let db_path = std.path.join(dir, "selectivity.db")
+    let (lo, hi) = random_sip_key_words()?
+    let cfg = bdev.store_api.StoreConfig {
+        max_live_bytes: 200_000u64,
+        max_batch_events: 1_000u64,
+        max_queue_events: 4_000u64,
+        sip_key_lo: lo,
+        sip_key_hi: hi,
+    }
+    let sip_key = cfg.sip_key()
+
+    let ev_root = make_contract_http_event("evt_t_root", "prod_target", 1u64, 100_000u64, .Some("run_target"), .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/checkout")
+    ev_root.ids.process_run_id = .Some("proc_target")
+    ev_root.ids.connection_id = .Some("conn_1")
+    ev_root.ids.tx_id = .Some("tx_target")
+
+    let ev_child_db = bdev.contract.ValidatedEvent {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: "evt_t_db",
+        producer_id: "prod_target",
+        producer_seq: 2u64,
+        kind: .DbChange,
+        evidence_source: .TxJournal,
+        completeness: .Complete,
+        durability: .Some(.Committed),
+        time_unix_ns: 100_100u64,
+        end_unix_ns: .None,
+        duration_ns: .None,
+        mono_ns: .None,
+        trace: bdev.contract.TraceContext {
+            trace_id: .Some(TEST_TRACE_A),
+            span_id: .Some(TEST_SPAN_2),
+            parent_span_id: .Some(TEST_SPAN_1),
+            trace_flags: .Some("01"),
+        },
+        ids: bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            connection_id: .Some("conn_1"),
+            tx_id: .Some("tx_target"),
+        },
+        replay: .None,
+        links: [],
+        carrier_conflicts: [],
+        payload: .DbChange(bdev.contract.DbChangePayload {
+            engine: .Sqlite,
+            table: "orders",
+            operation: .Insert,
+            primary_key_digest: TEST_DIGEST_A,
+            values_omitted: true,
+        }),
+    }
+
+    let ev_check = bdev.contract.ValidatedEvent {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: "evt_t_chk",
+        producer_id: "prod_target",
+        producer_seq: 3u64,
+        kind: .CheckInvariant,
+        evidence_source: .ExplicitCheck,
+        completeness: .Complete,
+        durability: .None,
+        time_unix_ns: 100_200u64,
+        end_unix_ns: .None,
+        duration_ns: .None,
+        mono_ns: .None,
+        trace: bdev.contract.TraceContext {
+            trace_id: .Some(TEST_TRACE_A),
+            span_id: .Some(TEST_SPAN_3),
+            parent_span_id: .Some(TEST_SPAN_1),
+            trace_flags: .Some("01"),
+        },
+        ids: bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_target"),
+        },
+        replay: .None,
+        links: [],
+        carrier_conflicts: [],
+        payload: .CheckInvariant(bdev.contract.CheckInvariantPayload {
+            check_name: "users_untouched",
+            check_kind: .RowUnchanged,
+            target_key: "users:42",
+            outcome: .Passed,
+            before_observed: true,
+            after_observed: true,
+            before_digest: .Some(TEST_DIGEST_B),
+            after_digest: .Some(TEST_DIGEST_B),
+        }),
+    }
+
+    let oracle = bdev.linkage.State.with_key(sip_key)
+    let _ = bdev.linkage.ingest_event(mut oracle, ev_root)
+    let _ = bdev.linkage.ingest_event(mut oracle, ev_child_db)
+    let _ = bdev.linkage.ingest_event(mut oracle, ev_check)
+    let oracle_before = bdev.linkage.query_run_scoped(oracle, "run_target", .All, .OnlyProject("proj_alpha"))
+
+    let noise_records: Vec<bdev.store_api.TelemetryRecord> = []
+    for i in 0..500u64 {
+        let ev_n = make_contract_http_event(
+            "evt_noise_$i",
+            "prod_noise",
+            i + 1u64,
+            1_000u64 + i,
+            .Some("run_noise_$i"),
+            .Some(make_trace_hex_for_index(i + 100u64)),
+            .Some(make_span_hex_for_index(i + 100u64)),
+            .None,
+            "/noise/$i",
+        )
+        noise_records.push(.ContractEvent(ev_n))
+    }
+
+    let rv_before_restart: bdev.linkage.RunView = oracle_before.clone()
+    {
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let _ = pin_active_run(mut store, "run_target", 1_000u64)?
+
+        let wn = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_noise_500"),
+                producer_id: .Some("prod_noise"),
+                sent_unix_ns: 50_000u64,
+                received_unix_ns: 50_001u64,
+                records: noise_records,
+            },
+        )?
+        assert wn.accepted_count == 500u64
+
+        let wt = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_target"),
+                producer_id: .Some("prod_target"),
+                sent_unix_ns: 100_300u64,
+                received_unix_ns: 100_301u64,
+                records: [
+                    .ContractEvent(ev_root.clone()),
+                    .ContractEvent(ev_child_db.clone()),
+                    .ContractEvent(ev_check.clone()),
+                ],
+            },
+        )?
+        assert wt.accepted_count == 3u64
+        assert store.retained_records() == 503u64
+
+        // SELECTIVITY PROOF: querying `run_target` loads ONLY its 3-event causal slice, NOT 503 rows!
+        let det1 = query_run_view_detailed(mut store, "run_target", .All, .OnlyProject("proj_alpha"))?
+        assert det1.loaded_record_count == 3u64
+        assert bdev.linkage.RunView.semantic_eq(det1.run_view, oracle_before)
+        rv_before_restart = det1.run_view
+
+        let proof = query_row_invariant_proof(mut store, "run_target", .All, .OnlyProject("proj_alpha"), "users:42")?
+        assert proof.status == .ProvenUnchanged
+
+        // Cursor pagination across all 503 records (limit=100 -> 6 pages, exact ordering, zero dups/skips).
+        let seen_total: u64 = 0u64
+        let prev_time: u64 = 0u64
+        let cursor_opt: Option<str> = .None
+        let pages: u64 = 0u64
+        while true {
+            let pg = query_records(
+                mut store,
+                bdev.store_api.QueryScope {},
+                bdev.store_api.PageRequest { limit: 100u64, cursor: cursor_opt.clone() },
+            )?
+            pages = pages + 1u64
+            for item in pg.items {
+                let ts = item.record.time_unix_ns()
+                assert ts >= prev_time
+                prev_time = ts
+                seen_total = seen_total + 1u64
+            }
+            match pg.next_cursor {
+                .Some(nc) => {
+                    assert pg.truncated_by_limit
+                    cursor_opt = .Some(nc)
+                },
+                .None => {
+                    assert !pg.truncated_by_limit
+                    break
+                },
+            }
+        }
+        assert seen_total == 503u64
+        assert pages == 6u64
+    }
+
+    // Reopen from disk, evict unrelated noise runs, and record late conflicting evidence.
+    let late_claims: Vec<bdev.contract.CarrierClaim> = [
+        bdev.contract.CarrierClaim { carrier: "http.header", value: "run_target" },
+        bdev.contract.CarrierClaim { carrier: "baggage", value: "run_conflicting_other" },
+    ]
+    bdev.linkage.record_carrier_conflict(mut oracle, "evt_t_root", .RunId, late_claims)
+    let oracle_after_conflict = bdev.linkage.query_run_scoped(oracle, "run_target", .All, .OnlyProject("proj_alpha"))
+
+    {
+        let store2 = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(110_000u64),
+        })?
+        defer SqliteStore.close(move store2)
+
+        let det_after_restart = query_run_view_detailed(mut store2, "run_target", .All, .OnlyProject("proj_alpha"))?
+        assert det_after_restart.loaded_record_count == 3u64
+        assert bdev.linkage.RunView.semantic_eq(det_after_restart.run_view, rv_before_restart)
+
+        let ev_out = enforce_size_cap(mut store2, 120_000u64)?
+        match ev_out {
+            .EvictionApplied { evicted_records, .. } => assert evicted_records > 0u64,
+            _ => assert false,
+        }
+
+        let det_after_evict = query_run_view_detailed(mut store2, "run_target", .All, .OnlyProject("proj_alpha"))?
+        assert det_after_evict.loaded_record_count == 3u64
+        assert bdev.linkage.RunView.semantic_eq(det_after_evict.run_view, rv_before_restart)
+
+        record_late_carrier_conflict(mut store2, "evt_t_root", .RunId, late_claims, 130_000u64)?
+        let det_conflict_1 = query_run_view_detailed(mut store2, "run_target", .All, .OnlyProject("proj_alpha"))?
+        assert det_conflict_1.run_view.conflicting_events.len() == oracle_after_conflict.conflicting_events.len()
+        assert det_conflict_1.run_view.conflicting_events.len() >= 1u64
+        assert bdev.linkage.RunView.semantic_eq(det_conflict_1.run_view, oracle_after_conflict)
+    }
+
+    let store3 = SqliteStore.open(OpenOptions {
+        db_path,
+        config: cfg,
+        initial_unix_ns: .Some(140_000u64),
+    })?
+    defer SqliteStore.close(move store3)
+
+    let det_conflict_2 = query_run_view_detailed(mut store3, "run_target", .All, .OnlyProject("proj_alpha"))?
+    assert bdev.linkage.RunView.semantic_eq(det_conflict_2.run_view, oracle_after_conflict)
+    }
+}
+
+// ============================================================================
+// 14. Default delete_scope under active slow reader falls back to copy-compaction
+// ============================================================================
+
+test "delete_scope falls back to copy-compaction under active slow reader and leaves zero canary bytes" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("delslow")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "delslow.db")
+        let cfg = new_runtime_store_config()?
+
+        let canary = "BDEV_SLOW_READER_CANARY_d4e7f1a09c2b8356"
+        let canary_bytes = std.bytes.of_str(canary)
+
+        // Probe multi-page VACUUM vs copy-compact directly and inspect empirical result.
+        let probe_dir = std.path.join(dir, "probe_emp")
+        let probe = probe_vacuum_vs_copy_compact(probe_dir, canary, cfg.clone())?
+        assert probe.vacuum_succeeded
+        assert probe.wal_truncated
+        assert !probe.vacuum_left_canary_bytes
+        assert !probe.copy_compact_left_canary_bytes
+        assert probe.vacuum_main_bytes > 0u64
+        assert probe.copy_compact_main_bytes > 0u64
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            force_copy_compact_on_delete: false,
+            initial_unix_ns: .Some(1_000u64),
+        })?
+        let scratch_dir = store.scratch_dir()
+        defer SqliteStore.close(move store)
+
+        let recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for i in 0..24u64 {
+            recs.push(.GenericLog(bdev.store_api.NormalizedLog {
+                time_unix_ns: 1_000u64 + i,
+                observed_unix_ns: 1_000u64 + i,
+                body_summary: .Some("entry_${i}_${canary}_padding_0123456789abcdef0123456789abcdef"),
+                ids: .Some(bdev.contract.CorrelationIds {
+                    project_id: .Some("proj_sr"),
+                    run_id: .Some("run_sr_del"),
+                }),
+            }))
+        }
+        recs.push(.GenericLog(bdev.store_api.NormalizedLog {
+            time_unix_ns: 2_000u64,
+            observed_unix_ns: 2_000u64,
+            body_summary: .Some("surviving_record"),
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_sr"),
+                run_id: .Some("run_sr_keep"),
+            }),
+        }))
+        let w = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                batch_id: .Some("batch_sr_1"),
+                producer_id: .Some("prod_sr"),
+                sent_unix_ns: 2_001u64,
+                received_unix_ns: 2_002u64,
+                records: recs,
+            },
+        )?
+        assert w.accepted_count == 25u64
+        let _ = checkpoint_wal_truncate(mut store)?
+        assert raw_file_contains_bytes(db_path, canary_bytes.view_of())
+
+        // Open an active slow reader pinning an older snapshot while delete_scope runs.
+        let slow_reader = store.open_snapshot_reader()?
+        defer bsqlite.Database.close(move slow_reader)
+        let _ = slow_reader.exec("BEGIN")?
+        let _ = slow_reader.query("SELECT COUNT(*) FROM telemetry_records")?
+
+        let del_out = delete_scope(
+            mut store,
+            bdev.store_api.DeletionRequest {
+                scope: .ByRunId("run_sr_del"),
+                requested_unix_ns: 3_000u64,
+                force_unpin: true,
+                compact_storage: true,
+            },
+        )?
+        assert del_out.status == .Completed
+        assert del_out.deleted_records == 24u64
+        assert del_out.copy_compacted
+        assert del_out.wal_truncated
+        assert del_out.db_generation == 2u64
+        assert store.reader_generation() == 2u64
+        assert del_out.physical_scrub_caveat == bdev.store_api.PHYSICAL_SCRUB_CAVEAT
+
+        // Active DB + sidecars + scratch MUST contain ZERO bytes of canary!
+        assert scan_store_files_for_bytes(db_path, scratch_dir, canary_bytes.view_of()).len() == 0u64
+
+        // New reader sees only surviving record; old slow reader cleanly finishes its tx.
+        let page = query_records(
+            mut store,
+            bdev.store_api.QueryScope {},
+            bdev.store_api.PageRequest { limit: 10u64, cursor: .None },
+        )?
+        assert page.items.len() == 1u64
+        let _ = slow_reader.exec("COMMIT")?
+    }
+}

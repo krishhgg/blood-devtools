@@ -1,0 +1,1449 @@
+namespace bdev.store
+
+/// Fixed-width 20-digit zero-padded decimal encoding for exact `u64` storage
+/// and lexicographic numeric ordering in SQLite `TEXT` B-tree indexes.
+pub fn u64_to_ord_text(v: u64) -> str {
+    let raw = std.bytes.Bytes.with_capacity(20u64)
+    raw.push_u64(v)
+    let len = raw.len()
+    if len >= 20u64 {
+        return raw.into_str_lossy()
+    }
+    let pad = 20u64 - len
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_bytes(raw.view_of())
+    out.into_str_lossy()
+}
+
+/// Unpadded canonical decimal string for JSON fields.
+pub fn u64_to_dec(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_u64(v)
+    out.into_str_lossy()
+}
+
+/// Parses an exact unsigned 64-bit decimal string (padded or unpadded, 1..20 digits)
+/// with explicit overflow checks and zero unsigned traps.
+pub fn parse_u64_exact(s: str, field: str) -> u64 fails { Error } {
+    let n = s.len()
+    if n == 0u64 || n > 20u64 {
+        fail Error.CorruptData {
+            field: field.clone(),
+            message: "expected 1..20 ASCII decimal digits",
+        }
+    }
+    let acc: u64 = 0u64
+    let max_div10: u64 = 1844674407370955161u64
+    let max_mod10: u64 = 5u64
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail Error.CorruptData {
+                field: field.clone(),
+                message: "non-digit byte in decimal u64",
+            }
+        }
+        let d = (b - '0').to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > max_mod10) {
+            fail Error.CorruptData {
+                field: field.clone(),
+                message: "decimal value overflows u64::MAX",
+            }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+pub fn i64_to_dec(v: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_i64(v)
+    out.into_str_lossy()
+}
+
+pub fn parse_i64_exact(s: str, field: str) -> i64 fails { Error } {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        _ => fail Error.CorruptData {
+            field: field.clone(),
+            message: "invalid decimal i64",
+        }
+    }
+}
+
+/// Encodes a keyset pagination cursor (`v1:<20-digit-time_ns>:<20-digit-ingest_seq>`).
+pub fn encode_page_cursor(time_unix_ns: u64, ingest_seq: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("v1:")
+    out.push_str(u64_to_ord_text(time_unix_ns))
+    out.push_byte(':')
+    out.push_str(u64_to_ord_text(ingest_seq))
+    out.into_str_lossy()
+}
+
+/// Decodes and strictly validates a keyset pagination cursor.
+pub fn decode_page_cursor(cursor: str) -> (u64, u64) fails { Error } {
+    if cursor.len() != 44u64 || !cursor.starts_with("v1:") || cursor.byte(23u64) != ':' {
+        fail Error.InvalidCursor { message: "malformed pagination cursor format" }
+    }
+    let t_part: view str = cursor[3u64..23u64]
+    let s_part: view str = cursor[24u64..44u64]
+    let t = try {
+        parse_u64_exact(t_part.to_owned(), "cursor.time_unix_ns")?
+    } catch {
+        _ => fail Error.InvalidCursor { message: "invalid timestamp in cursor" }
+    }
+    let seq = try {
+        parse_u64_exact(s_part.to_owned(), "cursor.ingest_seq")?
+    } catch {
+        _ => fail Error.InvalidCursor { message: "invalid ingest_seq in cursor" }
+    }
+    (t, seq)
+}
+
+/// Computes the canonical content digest for any `TelemetryRecord` family.
+pub fn telemetry_record_content_digest(rec: bdev.store_api.TelemetryRecord) -> str {
+    match rec {
+        .ContractEvent(ev) => bdev.linkage.event_content_digest(ev),
+        .GenericSpan(sp) => bdev.store_api.foreign_span_content_digest(sp),
+        .GenericLog(lg) => bdev.store_api.foreign_log_content_digest(lg),
+        .GenericMetric(mp) => bdev.store_api.foreign_metric_content_digest(mp),
+    }
+}
+
+/// Computes the deterministic SHA-256 digest of a `BatchWriteRequest` over its
+/// sanitized records and drop metadata (excluding `sent_unix_ns` and `received_unix_ns`).
+pub fn batch_write_content_digest(
+    req: bdev.store_api.BatchWriteRequest,
+    sanitized_records: Vec<bdev.store_api.TelemetryRecord>,
+) -> str {
+    let h = std.crypto.Sha256.new()
+    sha_str(mut h, "bdev.store.batch.v1")
+    sha_opt_str(mut h, req.producer_id)
+    sha_opt_str(mut h, req.batch_id)
+    sha_opt_u64(mut h, req.dropped_before_batch)
+    sha_u64(mut h, sanitized_records.len())
+    for rec in sanitized_records {
+        sha_str(mut h, rec.record_kind().as_str())
+        sha_str(mut h, telemetry_record_content_digest(rec))
+    }
+    format_sha256_prefixed(h.finish())
+}
+
+/// Derives a whole-run / whole-trace retention unit identifier matching
+/// `bdev.store_api.RetentionUnit` span tombstone scoping.
+pub fn derive_retention_unit_id(rec: bdev.store_api.TelemetryRecord, dedup_key: str) -> str {
+    let run_opt = rec.run_id()
+    let trace_opt = rec.trace_id()
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    match (run_opt, trace_opt) {
+        (.Some(rid), .Some(tid)) => {
+            out.push_str("rt:")
+            out.push_u64(rid.len())
+            out.push_byte(':')
+            out.push_str(rid)
+            out.push_byte(':')
+            out.push_u64(tid.len())
+            out.push_byte(':')
+            out.push_str(tid)
+        },
+        (.Some(rid), .None) => {
+            out.push_str("r:")
+            out.push_u64(rid.len())
+            out.push_byte(':')
+            out.push_str(rid)
+        },
+        (.None, .Some(tid)) => {
+            out.push_str("t:")
+            out.push_u64(tid.len())
+            out.push_byte(':')
+            out.push_str(tid)
+        },
+        (.None, .None) => {
+            out.push_str("u:")
+            out.push_u64(dedup_key.len())
+            out.push_byte(':')
+            out.push_str(dedup_key)
+        },
+    }
+    out.into_str_lossy()
+}
+
+/// Encodes any `TelemetryRecord` losslessly to JSON for SQLite storage.
+pub fn encode_telemetry_record_json(rec: bdev.store_api.TelemetryRecord) -> str {
+    match rec {
+        .ContractEvent(ev) => bdev.redact.encode_validated_event_json(ev),
+        .GenericSpan(sp) => encode_normalized_span_json(sp),
+        .GenericLog(lg) => encode_normalized_log_json(lg),
+        .GenericMetric(mp) => encode_normalized_metric_json(mp),
+    }
+}
+
+/// Decodes a stored `TelemetryRecord` JSON payload back into an exact typed value.
+pub fn decode_telemetry_record_json(
+    record_kind_str: str,
+    raw_json: str,
+) -> bdev.store_api.TelemetryRecord fails { Error } {
+    if record_kind_str == "contract_event" {
+        let ev = try {
+            bdev.contract.validate_ingest_event_json(raw_json)?
+        } catch {
+            ve => fail Error.CorruptData {
+                field: "telemetry_records.payload_json",
+                message: "invalid stored contract event (${ve.code.as_str()}): ${ve.message}",
+            }
+        }
+        return .ContractEvent(ev)
+    }
+    if record_kind_str == "generic_span" {
+        return .GenericSpan(decode_normalized_span_json(raw_json)?)
+    }
+    if record_kind_str == "generic_log" {
+        return .GenericLog(decode_normalized_log_json(raw_json)?)
+    }
+    if record_kind_str == "generic_metric" {
+        return .GenericMetric(decode_normalized_metric_json(raw_json)?)
+    }
+    fail Error.CorruptData {
+        field: "telemetry_records.record_kind",
+        message: "unknown record_kind '$record_kind_str'",
+    }
+}
+
+/// Encodes `Vec<RecordIngestOutcome>` losslessly for `accepted_batches`.
+pub fn encode_record_outcomes_json(outcomes: Vec<bdev.store_api.RecordIngestOutcome>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for item in outcomes {
+        w.begin_object()
+        match item {
+            .Accepted { ingest_seq, dedup_key } => {
+                w.field_str("k", "accepted")
+                w.field_str("ingest_seq", u64_to_dec(ingest_seq))
+                w.field_str("dedup_key", dedup_key)
+            },
+            .DuplicateIdempotent { existing_ingest_seq, dedup_key } => {
+                w.field_str("k", "duplicate_idempotent")
+                w.field_str("existing_ingest_seq", u64_to_dec(existing_ingest_seq))
+                w.field_str("dedup_key", dedup_key)
+            },
+            .DuplicateConflict { existing_id, incoming_id, reason } => {
+                w.field_str("k", "duplicate_conflict")
+                w.field_str("existing_id", existing_id)
+                w.field_str("incoming_id", incoming_id)
+                w.field_str("reason", reason)
+            },
+            .RejectedEvicted { target_id, reason } => {
+                w.field_str("k", "rejected_evicted")
+                w.field_str("target_id", target_id)
+                w.field_str("reason", reason)
+            },
+            .RejectedInvalid { code, reason } => {
+                w.field_str("k", "rejected_invalid")
+                w.field_str("code", code)
+                w.field_str("reason", reason)
+            },
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Decodes `Vec<RecordIngestOutcome>` from `accepted_batches`.
+pub fn decode_record_outcomes_json(raw_json: str) -> Vec<bdev.store_api.RecordIngestOutcome> fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        parse_record_outcomes_array(mut c)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData {
+            field: "accepted_batches.member_outcomes_json",
+            message: "malformed JSON at byte $at",
+        },
+        e => fail e,
+    }
+}
+
+priv fn parse_record_outcomes_array(
+    mut c: std.json.Cursor,
+) -> Vec<bdev.store_api.RecordIngestOutcome> fails { std.json.Bad, Error } {
+    let k = c.kind()?
+    if !(k is .Array) {
+        fail Error.CorruptData {
+            field: "member_outcomes_json",
+            message: "expected JSON array",
+        }
+    }
+    let out: Vec<bdev.store_api.RecordIngestOutcome> = []
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        let ek = elem.kind()?
+        if !(ek is .Object) {
+            fail Error.CorruptData {
+                field: "member_outcomes_json",
+                message: "expected object element",
+            }
+        }
+        let kind_s: str = ""
+        let seq_s: str = "0"
+        let dedup_key: str = ""
+        let existing_id: str = ""
+        let incoming_id: str = ""
+        let target_id: str = ""
+        let code: str = ""
+        let reason: str = ""
+        while true {
+            let .Some(f) = elem.next_field()? else { break }
+            let fk = f.key_str()?
+            if fk == "k" { kind_s = f.value.as_str()? }
+            else if fk == "ingest_seq" || fk == "existing_ingest_seq" { seq_s = f.value.as_str()? }
+            else if fk == "dedup_key" { dedup_key = f.value.as_str()? }
+            else if fk == "existing_id" { existing_id = f.value.as_str()? }
+            else if fk == "incoming_id" { incoming_id = f.value.as_str()? }
+            else if fk == "target_id" { target_id = f.value.as_str()? }
+            else if fk == "code" { code = f.value.as_str()? }
+            else if fk == "reason" { reason = f.value.as_str()? }
+            else { f.value.skip_value()? }
+        }
+        if kind_s == "accepted" {
+            let seq = parse_u64_exact(seq_s, "member_outcomes.ingest_seq")?
+            out.push(.Accepted { ingest_seq: seq, dedup_key })
+        } else if kind_s == "duplicate_idempotent" {
+            let seq = parse_u64_exact(seq_s, "member_outcomes.existing_ingest_seq")?
+            out.push(.DuplicateIdempotent { existing_ingest_seq: seq, dedup_key })
+        } else if kind_s == "duplicate_conflict" {
+            out.push(.DuplicateConflict { existing_id, incoming_id, reason })
+        } else if kind_s == "rejected_evicted" {
+            out.push(.RejectedEvicted { target_id, reason })
+        } else if kind_s == "rejected_invalid" {
+            out.push(.RejectedInvalid { code, reason })
+        } else {
+            fail Error.CorruptData {
+                field: "member_outcomes.k",
+                message: "unknown outcome kind '$kind_s'",
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_str_vec_json(xs: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for x in xs { w.str(x) }
+    w.end_array()
+    w.finish()
+}
+
+pub fn decode_str_vec_json(raw_json: str, field: str) -> Vec<str> fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        parse_str_vec(mut c, field)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: field.clone(), message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+pub fn encode_u64_vec_json(xs: Vec<u64>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for x in xs { w.str(u64_to_dec(x)) }
+    w.end_array()
+    w.finish()
+}
+
+pub fn decode_u64_vec_json(raw_json: str, field: str) -> Vec<u64> fails { Error } {
+    let strs = decode_str_vec_json(raw_json, field)?
+    let out: Vec<u64> = []
+    for s in strs {
+        out.push(parse_u64_exact(s, field)?)
+    }
+    out
+}
+
+pub fn encode_seq_refs_json(refs: Vec<bdev.store_api.ProducerSeqRef>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in refs {
+        w.begin_object()
+        w.field_str("p", r.producer_id)
+        w.field_str("s", u64_to_dec(r.producer_seq))
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn decode_seq_refs_json(raw_json: str, field: str) -> Vec<bdev.store_api.ProducerSeqRef> fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let k = c.kind()?
+        if !(k is .Array) {
+            fail Error.CorruptData { field: field.clone(), message: "expected array" }
+        }
+        let out: Vec<bdev.store_api.ProducerSeqRef> = []
+        while true {
+            let .Some(elem) = c.next_elem()? else { break }
+            let pid: str = ""
+            let seq_s: str = "0"
+            while true {
+                let .Some(f) = elem.next_field()? else { break }
+                let fk = f.key_str()?
+                if fk == "p" { pid = f.value.as_str()? }
+                else if fk == "s" { seq_s = f.value.as_str()? }
+                else { f.value.skip_value()? }
+            }
+            let seq = parse_u64_exact(seq_s, field)?
+            out.push(bdev.store_api.ProducerSeqRef { producer_id: pid, producer_seq: seq })
+        }
+        out
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: field.clone(), message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+pub fn encode_producer_gaps_json(gaps: Vec<bdev.linkage.ProducerGap>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for g in gaps {
+        w.begin_object()
+        w.field_str("p", g.producer_id)
+        w.field_str("a", u64_to_dec(g.start_seq))
+        w.field_str("b", u64_to_dec(g.end_seq))
+        w.field_str("m", u64_to_dec(g.missing_count))
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn decode_producer_gaps_json(raw_json: str, field: str) -> Vec<bdev.linkage.ProducerGap> fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let k = c.kind()?
+        if !(k is .Array) {
+            fail Error.CorruptData { field: field.clone(), message: "expected array" }
+        }
+        let out: Vec<bdev.linkage.ProducerGap> = []
+        while true {
+            let .Some(elem) = c.next_elem()? else { break }
+            let pid: str = ""
+            let a_s: str = "0"
+            let b_s: str = "0"
+            let m_s: str = "0"
+            while true {
+                let .Some(f) = elem.next_field()? else { break }
+                let fk = f.key_str()?
+                if fk == "p" { pid = f.value.as_str()? }
+                else if fk == "a" { a_s = f.value.as_str()? }
+                else if fk == "b" { b_s = f.value.as_str()? }
+                else if fk == "m" { m_s = f.value.as_str()? }
+                else { f.value.skip_value()? }
+            }
+            out.push(bdev.linkage.ProducerGap {
+                producer_id: pid,
+                start_seq: parse_u64_exact(a_s, field)?,
+                end_seq: parse_u64_exact(b_s, field)?,
+                missing_count: parse_u64_exact(m_s, field)?,
+            })
+        }
+        out
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: field.clone(), message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+pub struct BatchDropEntry {
+    pub batch_id: str,
+    pub drops: u64,
+}
+
+pub fn encode_batch_drop_entries_json(entries: Vec<BatchDropEntry>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("b", e.batch_id)
+        w.field_str("d", u64_to_dec(e.drops))
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn decode_batch_drop_entries_json(raw_json: str, field: str) -> Vec<BatchDropEntry> fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let k = c.kind()?
+        if !(k is .Array) {
+            fail Error.CorruptData { field: field.clone(), message: "expected array" }
+        }
+        let out: Vec<BatchDropEntry> = []
+        while true {
+            let .Some(elem) = c.next_elem()? else { break }
+            let bid: str = ""
+            let d_s: str = "0"
+            while true {
+                let .Some(f) = elem.next_field()? else { break }
+                let fk = f.key_str()?
+                if fk == "b" { bid = f.value.as_str()? }
+                else if fk == "d" { d_s = f.value.as_str()? }
+                else { f.value.skip_value()? }
+            }
+            out.push(BatchDropEntry {
+                batch_id: bid,
+                drops: parse_u64_exact(d_s, field)?,
+            })
+        }
+        out
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: field.clone(), message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+pub fn encode_carrier_claims_json(claims: Vec<bdev.contract.CarrierClaim>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for cl in claims {
+        w.begin_object()
+        w.field_str("c", cl.carrier)
+        w.field_str("v", cl.value)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn decode_carrier_claims_json(raw_json: str, field: str) -> Vec<bdev.contract.CarrierClaim> fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let k = c.kind()?
+        if !(k is .Array) {
+            fail Error.CorruptData { field: field.clone(), message: "expected array" }
+        }
+        let out: Vec<bdev.contract.CarrierClaim> = []
+        while true {
+            let .Some(elem) = c.next_elem()? else { break }
+            let carrier: str = ""
+            let value: str = ""
+            while true {
+                let .Some(f) = elem.next_field()? else { break }
+                let fk = f.key_str()?
+                if fk == "c" { carrier = f.value.as_str()? }
+                else if fk == "v" { value = f.value.as_str()? }
+                else { f.value.skip_value()? }
+            }
+            out.push(bdev.contract.CarrierClaim { carrier, value })
+        }
+        out
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: field.clone(), message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+// --- OTLP Span / Log / Metric JSON codecs ---
+
+priv fn write_opt_str_field(mut w: std.json.Writer, key: str, opt: Option<str>) {
+    if opt is .Some(v) {
+        w.field_str(key, v)
+    }
+}
+
+priv fn write_attr_value_json(mut w: std.json.Writer, v: bdev.store_api.TelemetryAttrValue) {
+    w.begin_object()
+    match v {
+        .Str(s) => {
+            w.field_str("t", "str")
+            w.field_str("v", s)
+        },
+        .Bool(b) => {
+            w.field_str("t", "bool")
+            w.field_bool("v", b)
+        },
+        .Int64(n) => {
+            w.field_str("t", "i64")
+            w.field_str("v", i64_to_dec(n))
+        },
+        .Uint64(n) => {
+            w.field_str("t", "u64")
+            w.field_str("v", u64_to_dec(n))
+        },
+        .Float64Bits(bits) => {
+            w.field_str("t", "f64")
+            w.field_str("v", u64_to_dec(bits))
+        },
+        .BytesDigest(d) => {
+            w.field_str("t", "bytes_digest")
+            w.field_str("v", d)
+        },
+        .StrArray(xs) => {
+            w.field_str("t", "str_arr")
+            w.key("v")
+            w.begin_array()
+            for x in xs { w.str(x) }
+            w.end_array()
+        },
+        .BoolArray(xs) => {
+            w.field_str("t", "bool_arr")
+            w.key("v")
+            w.begin_array()
+            for x in xs { w.bool(x) }
+            w.end_array()
+        },
+        .Int64Array(xs) => {
+            w.field_str("t", "i64_arr")
+            w.key("v")
+            w.begin_array()
+            for x in xs { w.str(i64_to_dec(x)) }
+            w.end_array()
+        },
+        .Float64BitsArray(xs) => {
+            w.field_str("t", "f64_arr")
+            w.key("v")
+            w.begin_array()
+            for x in xs { w.str(u64_to_dec(x)) }
+            w.end_array()
+        },
+        .Redacted => {
+            w.field_str("t", "redacted")
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_attrs_json(mut w: std.json.Writer, key: str, attrs: Vec<bdev.store_api.TelemetryAttribute>) {
+    w.key(key)
+    w.begin_array()
+    for a in attrs {
+        w.begin_object()
+        w.field_str("k", a.key)
+        w.key("v")
+        write_attr_value_json(mut w, a.value)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_scope_json(mut w: std.json.Writer, key: str, sc: bdev.store_api.InstrumentationScope) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("name", sc.name)
+    w.field_str("version", sc.version)
+    w.field_str("schema_url", sc.schema_url)
+    write_attrs_json(mut w, "attributes", sc.attributes)
+    w.field_str("dropped_attributes_count", u64_to_dec(sc.dropped_attributes_count))
+    w.end_object()
+}
+
+priv fn write_opt_correlation_ids_json(
+    mut w: std.json.Writer,
+    key: str,
+    opt: Option<bdev.contract.CorrelationIds>,
+) {
+    if opt is .Some(ids) {
+        w.key(key)
+        w.begin_object()
+        write_opt_str_field(mut w, "project_id", ids.project_id)
+        write_opt_str_field(mut w, "worktree_id", ids.worktree_id)
+        write_opt_str_field(mut w, "preview_id", ids.preview_id)
+        write_opt_str_field(mut w, "group_id", ids.group_id)
+        write_opt_str_field(mut w, "service_id", ids.service_id)
+        write_opt_str_field(mut w, "scenario_id", ids.scenario_id)
+        write_opt_str_field(mut w, "checkpoint_id", ids.checkpoint_id)
+        write_opt_str_field(mut w, "fork_id", ids.fork_id)
+        write_opt_str_field(mut w, "verification_id", ids.verification_id)
+        write_opt_str_field(mut w, "run_id", ids.run_id)
+        write_opt_str_field(mut w, "process_run_id", ids.process_run_id)
+        write_opt_str_field(mut w, "action_id", ids.action_id)
+        write_opt_str_field(mut w, "request_id", ids.request_id)
+        write_opt_str_field(mut w, "connection_id", ids.connection_id)
+        write_opt_str_field(mut w, "tx_id", ids.tx_id)
+        write_opt_str_field(mut w, "statement_id", ids.statement_id)
+        write_opt_str_field(mut w, "job_id", ids.job_id)
+        write_opt_str_field(mut w, "model_call_id", ids.model_call_id)
+        write_opt_str_field(mut w, "attempt_id", ids.attempt_id)
+        w.end_object()
+    }
+}
+
+priv fn encode_normalized_span_json(sp: bdev.store_api.NormalizedSpan) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_attrs_json(mut w, "resource_attrs", sp.resource_attrs)
+    write_opt_str_field(mut w, "resource_schema_url", sp.resource_schema_url)
+    w.field_str("resource_dropped_attributes_count", u64_to_dec(sp.resource_dropped_attributes_count))
+    write_scope_json(mut w, "scope", sp.scope)
+    w.field_str("trace_id", sp.trace_id)
+    w.field_str("span_id", sp.span_id)
+    write_opt_str_field(mut w, "parent_span_id", sp.parent_span_id)
+    write_opt_str_field(mut w, "trace_flags", sp.trace_flags)
+    write_opt_str_field(mut w, "tracestate", sp.tracestate)
+    w.field_str("name", sp.name)
+    w.field_i64("span_kind", sp.span_kind.to_i32().to_i64())
+    w.field_str("start_unix_ns", u64_to_dec(sp.start_unix_ns))
+    w.field_str("end_unix_ns", u64_to_dec(sp.end_unix_ns))
+    w.field_i64("status_code", sp.status_code.to_i32().to_i64())
+    write_opt_str_field(mut w, "status_message", sp.status_message)
+    write_attrs_json(mut w, "attributes", sp.attributes)
+    w.field_str("dropped_attributes_count", u64_to_dec(sp.dropped_attributes_count))
+    w.key("events")
+    w.begin_array()
+    for ev in sp.events {
+        w.begin_object()
+        w.field_str("name", ev.name)
+        w.field_str("time_unix_ns", u64_to_dec(ev.time_unix_ns))
+        write_attrs_json(mut w, "attributes", ev.attributes)
+        w.field_str("dropped_attributes_count", u64_to_dec(ev.dropped_attributes_count))
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("dropped_events_count", u64_to_dec(sp.dropped_events_count))
+    w.key("links")
+    w.begin_array()
+    for lk in sp.links {
+        w.begin_object()
+        w.field_str("trace_id", lk.trace_id)
+        w.field_str("span_id", lk.span_id)
+        write_opt_str_field(mut w, "trace_flags", lk.trace_flags)
+        write_opt_str_field(mut w, "tracestate", lk.tracestate)
+        write_attrs_json(mut w, "attributes", lk.attributes)
+        w.field_str("dropped_attributes_count", u64_to_dec(lk.dropped_attributes_count))
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("dropped_links_count", u64_to_dec(sp.dropped_links_count))
+    w.field_str("completeness", sp.completeness.as_str())
+    w.field_str("evidence_source", sp.evidence_source.as_str())
+    write_opt_correlation_ids_json(mut w, "ids", sp.ids)
+    w.field_str("event_id", sp.event_id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_normalized_log_json(lg: bdev.store_api.NormalizedLog) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_attrs_json(mut w, "resource_attrs", lg.resource_attrs)
+    write_opt_str_field(mut w, "resource_schema_url", lg.resource_schema_url)
+    w.field_str("resource_dropped_attributes_count", u64_to_dec(lg.resource_dropped_attributes_count))
+    write_scope_json(mut w, "scope", lg.scope)
+    w.field_str("time_unix_ns", u64_to_dec(lg.time_unix_ns))
+    w.field_str("observed_unix_ns", u64_to_dec(lg.observed_unix_ns))
+    w.field_u64("severity_number", lg.severity_number.to_u64())
+    write_opt_str_field(mut w, "severity_text", lg.severity_text)
+    write_opt_str_field(mut w, "body_summary", lg.body_summary)
+    w.field_bool("body_omitted", lg.body_omitted)
+    write_opt_str_field(mut w, "trace_id", lg.trace_id)
+    write_opt_str_field(mut w, "span_id", lg.span_id)
+    write_opt_str_field(mut w, "trace_flags", lg.trace_flags)
+    write_attrs_json(mut w, "attributes", lg.attributes)
+    w.field_str("dropped_attributes_count", u64_to_dec(lg.dropped_attributes_count))
+    w.field_str("completeness", lg.completeness.as_str())
+    w.field_str("evidence_source", lg.evidence_source.as_str())
+    write_opt_correlation_ids_json(mut w, "ids", lg.ids)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_normalized_metric_json(mp: bdev.store_api.NormalizedMetricPoint) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_attrs_json(mut w, "resource_attrs", mp.resource_attrs)
+    write_opt_str_field(mut w, "resource_schema_url", mp.resource_schema_url)
+    w.field_str("resource_dropped_attributes_count", u64_to_dec(mp.resource_dropped_attributes_count))
+    write_scope_json(mut w, "scope", mp.scope)
+    w.field_str("metric_name", mp.metric_name)
+    write_opt_str_field(mut w, "description", mp.description)
+    write_opt_str_field(mut w, "unit", mp.unit)
+    w.field_str("metric_kind", mp.metric_kind.as_str())
+    w.field_str("temporality", mp.temporality.as_str())
+    if mp.is_monotonic is .Some(m) {
+        w.field_bool("is_monotonic", m)
+    }
+    w.field_str("start_unix_ns", u64_to_dec(mp.start_unix_ns))
+    w.field_str("time_unix_ns", u64_to_dec(mp.time_unix_ns))
+    w.key("value")
+    w.begin_object()
+    match mp.value {
+        .Int64(n) => {
+            w.field_str("t", "i64")
+            w.field_str("v", i64_to_dec(n))
+        },
+        .Uint64(n) => {
+            w.field_str("t", "u64")
+            w.field_str("v", u64_to_dec(n))
+        },
+        .Float64Bits(bits) => {
+            w.field_str("t", "f64")
+            w.field_str("v", u64_to_dec(bits))
+        },
+        .Histogram { count, sum_bits, bucket_counts, explicit_bounds_bits } => {
+            w.field_str("t", "histogram")
+            w.field_str("count", u64_to_dec(count))
+            if sum_bits is .Some(sb) {
+                w.field_str("sum_bits", u64_to_dec(sb))
+            }
+            w.key("bucket_counts")
+            w.begin_array()
+            for c in bucket_counts { w.str(u64_to_dec(c)) }
+            w.end_array()
+            w.key("explicit_bounds_bits")
+            w.begin_array()
+            for b in explicit_bounds_bits { w.str(u64_to_dec(b)) }
+            w.end_array()
+        },
+        .Summary { count, sum_bits, quantiles } => {
+            w.field_str("t", "summary")
+            w.field_str("count", u64_to_dec(count))
+            if sum_bits is .Some(sb) {
+                w.field_str("sum_bits", u64_to_dec(sb))
+            }
+            w.key("quantiles")
+            w.begin_array()
+            for q in quantiles {
+                w.begin_object()
+                w.field_str("q", u64_to_dec(q.quantile_bits))
+                w.field_str("v", u64_to_dec(q.value_bits))
+                w.end_object()
+            }
+            w.end_array()
+        },
+    }
+    w.end_object()
+    write_attrs_json(mut w, "attributes", mp.attributes)
+    w.field_str("completeness", mp.completeness.as_str())
+    w.field_str("evidence_source", mp.evidence_source.as_str())
+    write_opt_correlation_ids_json(mut w, "ids", mp.ids)
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_str_vec(mut c: std.json.Cursor, field: str) -> Vec<str> fails { std.json.Bad, Error } {
+    let k = c.kind()?
+    if !(k is .Array) {
+        fail Error.CorruptData { field: field.clone(), message: "expected JSON array" }
+    }
+    let out: Vec<str> = []
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        out.push(elem.as_str()?)
+    }
+    out
+}
+
+priv fn parse_bool_vec(mut c: std.json.Cursor, field: str) -> Vec<bool> fails { std.json.Bad, Error } {
+    let k = c.kind()?
+    if !(k is .Array) {
+        fail Error.CorruptData { field: field.clone(), message: "expected JSON array" }
+    }
+    let out: Vec<bool> = []
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        out.push(elem.as_bool()?)
+    }
+    out
+}
+
+priv fn parse_u64_str_vec(mut c: std.json.Cursor, field: str) -> Vec<u64> fails { std.json.Bad, Error } {
+    let strs = parse_str_vec(mut c, field)?
+    let out: Vec<u64> = []
+    for s in strs { out.push(parse_u64_exact(s, field)?) }
+    out
+}
+
+priv fn parse_i64_str_vec(mut c: std.json.Cursor, field: str) -> Vec<i64> fails { std.json.Bad, Error } {
+    let strs = parse_str_vec(mut c, field)?
+    let out: Vec<i64> = []
+    for s in strs { out.push(parse_i64_exact(s, field)?) }
+    out
+}
+
+priv fn parse_attr_value(mut c: std.json.Cursor) -> bdev.store_api.TelemetryAttrValue fails { std.json.Bad, Error } {
+    let k = c.kind()?
+    if !(k is .Object) {
+        fail Error.CorruptData { field: "attr.value", message: "expected object" }
+    }
+    let tag: str = ""
+    let str_v: str = ""
+    let bool_v: bool = false
+    let str_arr: Vec<str> = []
+    let bool_arr: Vec<bool> = []
+    let i64_arr: Vec<i64> = []
+    let u64_arr: Vec<u64> = []
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "t" {
+            tag = f.value.as_str()?
+        } else if fk == "v" {
+            if tag == "bool" {
+                bool_v = f.value.as_bool()?
+            } else if tag == "str_arr" {
+                str_arr = parse_str_vec(mut f.value, "attr.str_arr")?
+            } else if tag == "bool_arr" {
+                bool_arr = parse_bool_vec(mut f.value, "attr.bool_arr")?
+            } else if tag == "i64_arr" {
+                i64_arr = parse_i64_str_vec(mut f.value, "attr.i64_arr")?
+            } else if tag == "f64_arr" {
+                u64_arr = parse_u64_str_vec(mut f.value, "attr.f64_arr")?
+            } else {
+                str_v = f.value.as_str()?
+            }
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    if tag == "str" { return .Str(str_v) }
+    if tag == "bool" { return .Bool(bool_v) }
+    if tag == "i64" { return .Int64(parse_i64_exact(str_v, "attr.i64")?) }
+    if tag == "u64" { return .Uint64(parse_u64_exact(str_v, "attr.u64")?) }
+    if tag == "f64" { return .Float64Bits(parse_u64_exact(str_v, "attr.f64")?) }
+    if tag == "bytes_digest" { return .BytesDigest(str_v) }
+    if tag == "str_arr" { return .StrArray(str_arr) }
+    if tag == "bool_arr" { return .BoolArray(bool_arr) }
+    if tag == "i64_arr" { return .Int64Array(i64_arr) }
+    if tag == "f64_arr" { return .Float64BitsArray(u64_arr) }
+    if tag == "redacted" { return .Redacted }
+    fail Error.CorruptData { field: "attr.t", message: "unknown attr value tag '$tag'" }
+}
+
+priv fn parse_attrs_array(mut c: std.json.Cursor) -> Vec<bdev.store_api.TelemetryAttribute> fails { std.json.Bad, Error } {
+    let k = c.kind()?
+    if !(k is .Array) {
+        fail Error.CorruptData { field: "attributes", message: "expected array" }
+    }
+    let out: Vec<bdev.store_api.TelemetryAttribute> = []
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        let akey: str = ""
+        let aval: bdev.store_api.TelemetryAttrValue = .Redacted
+        while true {
+            let .Some(f) = elem.next_field()? else { break }
+            let fk = f.key_str()?
+            if fk == "k" { akey = f.value.as_str()? }
+            else if fk == "v" { aval = parse_attr_value(mut f.value)? }
+            else { f.value.skip_value()? }
+        }
+        out.push(bdev.store_api.TelemetryAttribute { key: akey, value: aval })
+    }
+    out
+}
+
+priv fn parse_scope_obj(mut c: std.json.Cursor) -> bdev.store_api.InstrumentationScope fails { std.json.Bad, Error } {
+    let sc = bdev.store_api.InstrumentationScope {}
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "name" { sc.name = f.value.as_str()? }
+        else if fk == "version" { sc.version = f.value.as_str()? }
+        else if fk == "schema_url" { sc.schema_url = f.value.as_str()? }
+        else if fk == "attributes" { sc.attributes = parse_attrs_array(mut f.value)? }
+        else if fk == "dropped_attributes_count" {
+            sc.dropped_attributes_count = parse_u64_exact(f.value.as_str()?, "scope.dropped_attributes_count")?
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    sc
+}
+
+priv fn parse_correlation_ids_obj(mut c: std.json.Cursor) -> bdev.contract.CorrelationIds fails { std.json.Bad } {
+    let ids = bdev.contract.CorrelationIds {}
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "project_id" { ids.project_id = .Some(f.value.as_str()?) }
+        else if fk == "worktree_id" { ids.worktree_id = .Some(f.value.as_str()?) }
+        else if fk == "preview_id" { ids.preview_id = .Some(f.value.as_str()?) }
+        else if fk == "group_id" { ids.group_id = .Some(f.value.as_str()?) }
+        else if fk == "service_id" { ids.service_id = .Some(f.value.as_str()?) }
+        else if fk == "scenario_id" { ids.scenario_id = .Some(f.value.as_str()?) }
+        else if fk == "checkpoint_id" { ids.checkpoint_id = .Some(f.value.as_str()?) }
+        else if fk == "fork_id" { ids.fork_id = .Some(f.value.as_str()?) }
+        else if fk == "verification_id" { ids.verification_id = .Some(f.value.as_str()?) }
+        else if fk == "run_id" { ids.run_id = .Some(f.value.as_str()?) }
+        else if fk == "process_run_id" { ids.process_run_id = .Some(f.value.as_str()?) }
+        else if fk == "action_id" { ids.action_id = .Some(f.value.as_str()?) }
+        else if fk == "request_id" { ids.request_id = .Some(f.value.as_str()?) }
+        else if fk == "connection_id" { ids.connection_id = .Some(f.value.as_str()?) }
+        else if fk == "tx_id" { ids.tx_id = .Some(f.value.as_str()?) }
+        else if fk == "statement_id" { ids.statement_id = .Some(f.value.as_str()?) }
+        else if fk == "job_id" { ids.job_id = .Some(f.value.as_str()?) }
+        else if fk == "model_call_id" { ids.model_call_id = .Some(f.value.as_str()?) }
+        else if fk == "attempt_id" { ids.attempt_id = .Some(f.value.as_str()?) }
+        else { f.value.skip_value()? }
+    }
+    ids
+}
+
+priv fn decode_normalized_span_json(raw_json: str) -> bdev.store_api.NormalizedSpan fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        parse_normalized_span_obj(mut c)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: "generic_span.payload_json", message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+priv fn parse_normalized_span_obj(mut c: std.json.Cursor) -> bdev.store_api.NormalizedSpan fails { std.json.Bad, Error } {
+    let resource_attrs: Vec<bdev.store_api.TelemetryAttribute> = []
+    let resource_schema_url: Option<str> = .None
+    let resource_dropped: u64 = 0u64
+    let scope = bdev.store_api.InstrumentationScope {}
+    let trace_id: str = ""
+    let span_id: str = ""
+    let parent_span_id: Option<str> = .None
+    let trace_flags: Option<str> = .None
+    let tracestate: Option<str> = .None
+    let name: str = ""
+    let span_kind = bdev.store_api.OtlpSpanKind.Unspecified
+    let start_unix_ns: u64 = 0u64
+    let end_unix_ns: u64 = 0u64
+    let status_code = bdev.store_api.OtlpSpanStatusCode.Unset
+    let status_message: Option<str> = .None
+    let attributes: Vec<bdev.store_api.TelemetryAttribute> = []
+    let dropped_attributes_count: u64 = 0u64
+    let events: Vec<bdev.store_api.NormalizedSpanEvent> = []
+    let dropped_events_count: u64 = 0u64
+    let links: Vec<bdev.store_api.NormalizedSpanLink> = []
+    let dropped_links_count: u64 = 0u64
+    let completeness = bdev.contract.Completeness.Unknown
+    let evidence_source = bdev.contract.EvidenceSource.ExternalOtlp
+    let ids: Option<bdev.contract.CorrelationIds> = .None
+    let event_id: str = ""
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "resource_attrs" { resource_attrs = parse_attrs_array(mut f.value)? }
+        else if fk == "resource_schema_url" { resource_schema_url = .Some(f.value.as_str()?) }
+        else if fk == "resource_dropped_attributes_count" {
+            resource_dropped = parse_u64_exact(f.value.as_str()?, "span.resource_dropped_attributes_count")?
+        }
+        else if fk == "scope" { scope = parse_scope_obj(mut f.value)? }
+        else if fk == "trace_id" { trace_id = f.value.as_str()? }
+        else if fk == "span_id" { span_id = f.value.as_str()? }
+        else if fk == "parent_span_id" { parent_span_id = .Some(f.value.as_str()?) }
+        else if fk == "trace_flags" { trace_flags = .Some(f.value.as_str()?) }
+        else if fk == "tracestate" { tracestate = .Some(f.value.as_str()?) }
+        else if fk == "name" { name = f.value.as_str()? }
+        else if fk == "span_kind" { span_kind = bdev.store_api.OtlpSpanKind.from_i32(f.value.as_i64()?.to_i32()) }
+        else if fk == "start_unix_ns" { start_unix_ns = parse_u64_exact(f.value.as_str()?, "span.start_unix_ns")? }
+        else if fk == "end_unix_ns" { end_unix_ns = parse_u64_exact(f.value.as_str()?, "span.end_unix_ns")? }
+        else if fk == "status_code" { status_code = bdev.store_api.OtlpSpanStatusCode.from_i32(f.value.as_i64()?.to_i32()) }
+        else if fk == "status_message" { status_message = .Some(f.value.as_str()?) }
+        else if fk == "attributes" { attributes = parse_attrs_array(mut f.value)? }
+        else if fk == "dropped_attributes_count" {
+            dropped_attributes_count = parse_u64_exact(f.value.as_str()?, "span.dropped_attributes_count")?
+        }
+        else if fk == "events" {
+            while true {
+                let .Some(evc) = f.value.next_elem()? else { break }
+                let ev_name: str = ""
+                let ev_ts: u64 = 0u64
+                let ev_attrs: Vec<bdev.store_api.TelemetryAttribute> = []
+                let ev_drop: u64 = 0u64
+                while true {
+                    let .Some(ef) = evc.next_field()? else { break }
+                    let efk = ef.key_str()?
+                    if efk == "name" { ev_name = ef.value.as_str()? }
+                    else if efk == "time_unix_ns" { ev_ts = parse_u64_exact(ef.value.as_str()?, "span.event.time_unix_ns")? }
+                    else if efk == "attributes" { ev_attrs = parse_attrs_array(mut ef.value)? }
+                    else if efk == "dropped_attributes_count" {
+                        ev_drop = parse_u64_exact(ef.value.as_str()?, "span.event.dropped_attributes_count")?
+                    } else { ef.value.skip_value()? }
+                }
+                events.push(bdev.store_api.NormalizedSpanEvent {
+                    name: ev_name,
+                    time_unix_ns: ev_ts,
+                    attributes: ev_attrs,
+                    dropped_attributes_count: ev_drop,
+                })
+            }
+        }
+        else if fk == "dropped_events_count" {
+            dropped_events_count = parse_u64_exact(f.value.as_str()?, "span.dropped_events_count")?
+        }
+        else if fk == "links" {
+            while true {
+                let .Some(lkc) = f.value.next_elem()? else { break }
+                let l_tid: str = ""
+                let l_sid: str = ""
+                let l_tf: Option<str> = .None
+                let l_ts: Option<str> = .None
+                let l_attrs: Vec<bdev.store_api.TelemetryAttribute> = []
+                let l_drop: u64 = 0u64
+                while true {
+                    let .Some(lf) = lkc.next_field()? else { break }
+                    let lfk = lf.key_str()?
+                    if lfk == "trace_id" { l_tid = lf.value.as_str()? }
+                    else if lfk == "span_id" { l_sid = lf.value.as_str()? }
+                    else if lfk == "trace_flags" { l_tf = .Some(lf.value.as_str()?) }
+                    else if lfk == "tracestate" { l_ts = .Some(lf.value.as_str()?) }
+                    else if lfk == "attributes" { l_attrs = parse_attrs_array(mut lf.value)? }
+                    else if lfk == "dropped_attributes_count" {
+                        l_drop = parse_u64_exact(lf.value.as_str()?, "span.link.dropped_attributes_count")?
+                    } else { lf.value.skip_value()? }
+                }
+                links.push(bdev.store_api.NormalizedSpanLink {
+                    trace_id: l_tid,
+                    span_id: l_sid,
+                    trace_flags: l_tf,
+                    tracestate: l_ts,
+                    attributes: l_attrs,
+                    dropped_attributes_count: l_drop,
+                })
+            }
+        }
+        else if fk == "dropped_links_count" {
+            dropped_links_count = parse_u64_exact(f.value.as_str()?, "span.dropped_links_count")?
+        }
+        else if fk == "completeness" {
+            let s = f.value.as_str()?
+            completeness = bdev.contract.Completeness.from_str(s) ?? .Unknown
+        }
+        else if fk == "evidence_source" {
+            let s = f.value.as_str()?
+            evidence_source = bdev.contract.EvidenceSource.from_str(s) ?? .ExternalOtlp
+        }
+        else if fk == "ids" { ids = .Some(parse_correlation_ids_obj(mut f.value)?) }
+        else if fk == "event_id" { event_id = f.value.as_str()? }
+        else { f.value.skip_value()? }
+    }
+
+    bdev.store_api.NormalizedSpan {
+        resource_attrs,
+        resource_schema_url,
+        resource_dropped_attributes_count: resource_dropped,
+        scope,
+        trace_id,
+        span_id,
+        parent_span_id,
+        trace_flags,
+        tracestate,
+        name,
+        span_kind,
+        start_unix_ns,
+        end_unix_ns,
+        status_code,
+        status_message,
+        attributes,
+        dropped_attributes_count,
+        events,
+        dropped_events_count,
+        links,
+        dropped_links_count,
+        completeness,
+        evidence_source,
+        ids,
+        event_id,
+    }
+}
+
+priv fn decode_normalized_log_json(raw_json: str) -> bdev.store_api.NormalizedLog fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        parse_normalized_log_obj(mut c)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: "generic_log.payload_json", message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+priv fn parse_normalized_log_obj(mut c: std.json.Cursor) -> bdev.store_api.NormalizedLog fails { std.json.Bad, Error } {
+    let resource_attrs: Vec<bdev.store_api.TelemetryAttribute> = []
+    let resource_schema_url: Option<str> = .None
+    let resource_dropped: u64 = 0u64
+    let scope = bdev.store_api.InstrumentationScope {}
+    let time_unix_ns: u64 = 0u64
+    let observed_unix_ns: u64 = 0u64
+    let severity_number: u32 = 0u32
+    let severity_text: Option<str> = .None
+    let body_summary: Option<str> = .None
+    let body_omitted: bool = true
+    let trace_id: Option<str> = .None
+    let span_id: Option<str> = .None
+    let trace_flags: Option<str> = .None
+    let attributes: Vec<bdev.store_api.TelemetryAttribute> = []
+    let dropped_attributes_count: u64 = 0u64
+    let completeness = bdev.contract.Completeness.Unknown
+    let evidence_source = bdev.contract.EvidenceSource.ExternalOtlp
+    let ids: Option<bdev.contract.CorrelationIds> = .None
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "resource_attrs" { resource_attrs = parse_attrs_array(mut f.value)? }
+        else if fk == "resource_schema_url" { resource_schema_url = .Some(f.value.as_str()?) }
+        else if fk == "resource_dropped_attributes_count" {
+            resource_dropped = parse_u64_exact(f.value.as_str()?, "log.resource_dropped_attributes_count")?
+        }
+        else if fk == "scope" { scope = parse_scope_obj(mut f.value)? }
+        else if fk == "time_unix_ns" { time_unix_ns = parse_u64_exact(f.value.as_str()?, "log.time_unix_ns")? }
+        else if fk == "observed_unix_ns" { observed_unix_ns = parse_u64_exact(f.value.as_str()?, "log.observed_unix_ns")? }
+        else if fk == "severity_number" { severity_number = f.value.as_u64()?.to_u32() }
+        else if fk == "severity_text" { severity_text = .Some(f.value.as_str()?) }
+        else if fk == "body_summary" { body_summary = .Some(f.value.as_str()?) }
+        else if fk == "body_omitted" { body_omitted = f.value.as_bool()? }
+        else if fk == "trace_id" { trace_id = .Some(f.value.as_str()?) }
+        else if fk == "span_id" { span_id = .Some(f.value.as_str()?) }
+        else if fk == "trace_flags" { trace_flags = .Some(f.value.as_str()?) }
+        else if fk == "attributes" { attributes = parse_attrs_array(mut f.value)? }
+        else if fk == "dropped_attributes_count" {
+            dropped_attributes_count = parse_u64_exact(f.value.as_str()?, "log.dropped_attributes_count")?
+        }
+        else if fk == "completeness" {
+            let s = f.value.as_str()?
+            completeness = bdev.contract.Completeness.from_str(s) ?? .Unknown
+        }
+        else if fk == "evidence_source" {
+            let s = f.value.as_str()?
+            evidence_source = bdev.contract.EvidenceSource.from_str(s) ?? .ExternalOtlp
+        }
+        else if fk == "ids" { ids = .Some(parse_correlation_ids_obj(mut f.value)?) }
+        else { f.value.skip_value()? }
+    }
+
+    bdev.store_api.NormalizedLog {
+        resource_attrs,
+        resource_schema_url,
+        resource_dropped_attributes_count: resource_dropped,
+        scope,
+        time_unix_ns,
+        observed_unix_ns,
+        severity_number,
+        severity_text,
+        body_summary,
+        body_omitted,
+        trace_id,
+        span_id,
+        trace_flags,
+        attributes,
+        dropped_attributes_count,
+        completeness,
+        evidence_source,
+        ids,
+    }
+}
+
+priv fn metric_kind_from_str(s: str) -> bdev.store_api.MetricKind {
+    if s == "sum" { return .Sum }
+    if s == "histogram" { return .Histogram }
+    if s == "summary" { return .Summary }
+    .Gauge
+}
+
+priv fn temporality_from_str(s: str) -> bdev.store_api.AggregationTemporality {
+    if s == "delta" { return .Delta }
+    if s == "cumulative" { return .Cumulative }
+    .Unspecified
+}
+
+priv fn parse_metric_value_obj(mut c: std.json.Cursor) -> bdev.store_api.MetricValue fails { std.json.Bad, Error } {
+    let tag: str = ""
+    let v_str: str = "0"
+    let count: u64 = 0u64
+    let sum_bits: Option<u64> = .None
+    let bucket_counts: Vec<u64> = []
+    let explicit_bounds_bits: Vec<u64> = []
+    let quantiles: Vec<bdev.store_api.SummaryQuantile> = []
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "t" { tag = f.value.as_str()? }
+        else if fk == "v" { v_str = f.value.as_str()? }
+        else if fk == "count" { count = parse_u64_exact(f.value.as_str()?, "metric.count")? }
+        else if fk == "sum_bits" { sum_bits = .Some(parse_u64_exact(f.value.as_str()?, "metric.sum_bits")?) }
+        else if fk == "bucket_counts" { bucket_counts = parse_u64_str_vec(mut f.value, "metric.bucket_counts")? }
+        else if fk == "explicit_bounds_bits" {
+            explicit_bounds_bits = parse_u64_str_vec(mut f.value, "metric.explicit_bounds_bits")?
+        }
+        else if fk == "quantiles" {
+            while true {
+                let .Some(qc) = f.value.next_elem()? else { break }
+                let q_bits: u64 = 0u64
+                let q_val: u64 = 0u64
+                while true {
+                    let .Some(qf) = qc.next_field()? else { break }
+                    let qfk = qf.key_str()?
+                    if qfk == "q" { q_bits = parse_u64_exact(qf.value.as_str()?, "metric.quantile")? }
+                    else if qfk == "v" { q_val = parse_u64_exact(qf.value.as_str()?, "metric.quantile_val")? }
+                    else { qf.value.skip_value()? }
+                }
+                quantiles.push(bdev.store_api.SummaryQuantile {
+                    quantile_bits: q_bits,
+                    value_bits: q_val,
+                })
+            }
+        } else {
+            f.value.skip_value()?
+        }
+    }
+
+    if tag == "i64" { return .Int64(parse_i64_exact(v_str, "metric.i64")?) }
+    if tag == "u64" { return .Uint64(parse_u64_exact(v_str, "metric.u64")?) }
+    if tag == "f64" { return .Float64Bits(parse_u64_exact(v_str, "metric.f64")?) }
+    if tag == "histogram" {
+        return .Histogram { count, sum_bits, bucket_counts, explicit_bounds_bits }
+    }
+    if tag == "summary" {
+        return .Summary { count, sum_bits, quantiles }
+    }
+    fail Error.CorruptData { field: "metric.value.t", message: "unknown metric value tag '$tag'" }
+}
+
+priv fn decode_normalized_metric_json(raw_json: str) -> bdev.store_api.NormalizedMetricPoint fails { Error } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        parse_normalized_metric_obj(mut c)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.CorruptData { field: "generic_metric.payload_json", message: "malformed JSON at byte $at" },
+        e => fail e,
+    }
+}
+
+priv fn parse_normalized_metric_obj(mut c: std.json.Cursor) -> bdev.store_api.NormalizedMetricPoint fails { std.json.Bad, Error } {
+    let resource_attrs: Vec<bdev.store_api.TelemetryAttribute> = []
+    let resource_schema_url: Option<str> = .None
+    let resource_dropped: u64 = 0u64
+    let scope = bdev.store_api.InstrumentationScope {}
+    let metric_name: str = ""
+    let description: Option<str> = .None
+    let unit: Option<str> = .None
+    let metric_kind = bdev.store_api.MetricKind.Gauge
+    let temporality = bdev.store_api.AggregationTemporality.Unspecified
+    let is_monotonic: Option<bool> = .None
+    let start_unix_ns: u64 = 0u64
+    let time_unix_ns: u64 = 0u64
+    let value = bdev.store_api.MetricValue.Uint64(0u64)
+    let attributes: Vec<bdev.store_api.TelemetryAttribute> = []
+    let completeness = bdev.contract.Completeness.Unknown
+    let evidence_source = bdev.contract.EvidenceSource.ExternalOtlp
+    let ids: Option<bdev.contract.CorrelationIds> = .None
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "resource_attrs" { resource_attrs = parse_attrs_array(mut f.value)? }
+        else if fk == "resource_schema_url" { resource_schema_url = .Some(f.value.as_str()?) }
+        else if fk == "resource_dropped_attributes_count" {
+            resource_dropped = parse_u64_exact(f.value.as_str()?, "metric.resource_dropped_attributes_count")?
+        }
+        else if fk == "scope" { scope = parse_scope_obj(mut f.value)? }
+        else if fk == "metric_name" { metric_name = f.value.as_str()? }
+        else if fk == "description" { description = .Some(f.value.as_str()?) }
+        else if fk == "unit" { unit = .Some(f.value.as_str()?) }
+        else if fk == "metric_kind" { metric_kind = metric_kind_from_str(f.value.as_str()?) }
+        else if fk == "temporality" { temporality = temporality_from_str(f.value.as_str()?) }
+        else if fk == "is_monotonic" { is_monotonic = .Some(f.value.as_bool()?) }
+        else if fk == "start_unix_ns" { start_unix_ns = parse_u64_exact(f.value.as_str()?, "metric.start_unix_ns")? }
+        else if fk == "time_unix_ns" { time_unix_ns = parse_u64_exact(f.value.as_str()?, "metric.time_unix_ns")? }
+        else if fk == "value" { value = parse_metric_value_obj(mut f.value)? }
+        else if fk == "attributes" { attributes = parse_attrs_array(mut f.value)? }
+        else if fk == "completeness" {
+            let s = f.value.as_str()?
+            completeness = bdev.contract.Completeness.from_str(s) ?? .Unknown
+        }
+        else if fk == "evidence_source" {
+            let s = f.value.as_str()?
+            evidence_source = bdev.contract.EvidenceSource.from_str(s) ?? .ExternalOtlp
+        }
+        else if fk == "ids" { ids = .Some(parse_correlation_ids_obj(mut f.value)?) }
+        else { f.value.skip_value()? }
+    }
+
+    bdev.store_api.NormalizedMetricPoint {
+        resource_attrs,
+        resource_schema_url,
+        resource_dropped_attributes_count: resource_dropped,
+        scope,
+        metric_name,
+        description,
+        unit,
+        metric_kind,
+        temporality,
+        is_monotonic,
+        start_unix_ns,
+        time_unix_ns,
+        value,
+        attributes,
+        completeness,
+        evidence_source,
+        ids,
+    }
+}
+
+// --- Internal SHA-256 helpers ---
+
+priv fn hex_digit_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'a' + (nibble - 10u8) }
+}
+
+priv fn format_sha256_prefixed(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(71u64)
+    out.push_str("sha256:")
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_digit_lower(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn sha_tag(mut h: std.crypto.Sha256, tag: u8) {
+    let buf: [u8; 1] = [tag]
+    h.update(buf)
+}
+
+priv fn sha_u64(mut h: std.crypto.Sha256, v: u64) {
+    let buf = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_u64_be(v)
+    h.update(buf.view_of())
+}
+
+priv fn sha_str(mut h: std.crypto.Sha256, s: str) {
+    let raw = std.bytes.of_str(s)
+    let v = raw.view_of()
+    sha_u64(mut h, v.len)
+    h.update(v)
+}
+
+priv fn sha_opt_str(mut h: std.crypto.Sha256, opt: Option<str>) {
+    match opt {
+        .None => sha_tag(mut h, 0u8),
+        .Some(s) => {
+            sha_tag(mut h, 1u8)
+            sha_str(mut h, s)
+        },
+    }
+}
+
+priv fn sha_opt_u64(mut h: std.crypto.Sha256, opt: Option<u64>) {
+    match opt {
+        .None => sha_tag(mut h, 0u8),
+        .Some(v) => {
+            sha_tag(mut h, 1u8)
+            sha_u64(mut h, v)
+        },
+    }
+}

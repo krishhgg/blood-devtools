@@ -1,0 +1,886 @@
+namespace bdev.store
+
+/// Indexed cursor-paginated query over `telemetry_records`.
+///
+/// Uses explicit SQLite B-tree indexes (`run_id`, `trace_id`, `project_id`,
+/// `fork_id`, `record_kind`, `time_unix_ns`, `ingest_seq`) with keyset cursor
+/// pagination and `LIMIT` — never performs an unbounded full-history scan.
+pub fn query_records(
+    mut store: SqliteStore,
+    scope: bdev.store_api.QueryScope,
+    page: bdev.store_api.PageRequest,
+) -> bdev.store_api.PagedResult<StoredTelemetryRecord> needs { std.sys.Fs } fails { Error } {
+    if !scope.has_valid_time_bounds() {
+        fail Error.InvalidQuery { message: "time_min_ns exceeds time_max_ns" }
+    }
+    let cursor_opt: Option<(u64, u64)> = match page.cursor {
+        .Some(c) => .Some(decode_page_cursor(c)?),
+        .None => .None,
+    }
+    let limit = page.clamped_limit()
+    let fetch_limit = bdev.linkage.saturating_add_u64(limit, 1u64)
+
+    ensure_fresh_reader(mut store)?
+    let r_db = pop_reader_db(mut store)?
+    let q_res = try execute_paged_query(mut r_db, scope, cursor_opt, fetch_limit)
+    store.reader.push_linear(move r_db)
+    let fetched = match move q_res {
+        .Ok(rows) => rows,
+        .Err(e) => fail e,
+    }
+
+    let has_more = fetched.len() > limit
+    let take_count = if has_more { limit } else { fetched.len() }
+    let items: Vec<StoredTelemetryRecord> = []
+    for i in 0..take_count {
+        items.push(fetched[i].clone())
+    }
+    let next_cursor: Option<str> = if has_more && take_count > 0u64 {
+        let last = items[take_count - 1u64]
+        .Some(encode_page_cursor(last.record.time_unix_ns(), last.ingest_seq))
+    } else {
+        .None
+    }
+
+    bdev.store_api.PagedResult<StoredTelemetryRecord> {
+        items,
+        next_cursor,
+        db_generation: store.db_generation,
+        loss_ledger: store.loss_ledger(),
+        truncated_by_limit: has_more,
+    }
+}
+
+priv fn execute_paged_query(
+    mut db: bsqlite.Database,
+    scope: bdev.store_api.QueryScope,
+    cursor_opt: Option<(u64, u64)>,
+    fetch_limit: u64,
+) -> Vec<StoredTelemetryRecord> needs { std.sys.Fs } fails { Error } {
+    let sql = std.bytes.Bytes.with_capacity(512u64)
+    sql.push_str(
+        "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE 1 = 1",
+    )
+    let params: Vec<bsqlite.OwnedVal> = []
+
+    match scope.project_filter {
+        .All => (),
+        .OnlyProject(pid) => {
+            sql.push_str(" AND project_id = ?")
+            params.push(sql_text(pid))
+        },
+        .ProjectlessOnly => {
+            sql.push_str(" AND project_id IS NULL")
+        },
+    }
+    match scope.fork_filter {
+        .All => (),
+        .OnlyFork(fid) => {
+            sql.push_str(" AND fork_id = ?")
+            params.push(sql_text(fid))
+        },
+        .ForklessOnly => {
+            sql.push_str(" AND fork_id IS NULL")
+        },
+    }
+    if scope.run_id is .Some(rid) {
+        sql.push_str(" AND run_id = ?")
+        params.push(sql_text(rid))
+    }
+    if scope.trace_id is .Some(tid) {
+        sql.push_str(" AND trace_id = ?")
+        params.push(sql_text(tid))
+    }
+    if scope.record_kind_filter is .Some(rk) {
+        sql.push_str(" AND record_kind = ?")
+        params.push(sql_text(rk.as_str()))
+    }
+    if scope.kind_filter is .Some(ek) {
+        sql.push_str(" AND record_kind = 'contract_event' AND event_kind = ?")
+        params.push(sql_text(ek.as_str()))
+    }
+    if scope.evidence_source_filter is .Some(es) {
+        sql.push_str(" AND evidence_source = ?")
+        params.push(sql_text(es.as_str()))
+    }
+    if scope.time_min_ns is .Some(lo) {
+        sql.push_str(" AND time_unix_ns >= ?")
+        params.push(sql_u64_ord(lo))
+    }
+    if scope.time_max_ns is .Some(hi) {
+        sql.push_str(" AND time_unix_ns <= ?")
+        params.push(sql_u64_ord(hi))
+    }
+    if cursor_opt is .Some((cur_time, cur_seq)) {
+        sql.push_str(" AND (time_unix_ns > ? OR (time_unix_ns = ? AND ingest_seq > ?))")
+        params.push(sql_u64_ord(cur_time))
+        params.push(sql_u64_ord(cur_time))
+        params.push(sql_u64_ord(cur_seq))
+    }
+
+    sql.push_str(" ORDER BY time_unix_ns ASC, ingest_seq ASC LIMIT ?")
+    let limit_i64 = if fetch_limit > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        fetch_limit.to_i64()
+    }
+    params.push(bsqlite.OwnedVal.Int(limit_i64))
+
+    let sql_str = sql.into_str_lossy()
+    let rs = try {
+        db.query_params(sql_str, params.view_of())?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    decode_stored_records_rowset(rs)?
+}
+
+/// Computes a `bdev.linkage.RunView` from ONLY the bounded indexed causal slice
+/// of `run_id` (its matching events, linked `trace_id`/`tx_id`/`job_id`/
+/// `process_run_id`/replay/link neighborhood, active tombstones, and scoped
+/// conflicts/gaps) without scanning unrelated runs in the full database.
+pub fn query_run_view(
+    mut store: SqliteStore,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+) -> bdev.linkage.RunView needs { std.sys.Fs } fails { Error } {
+    let detailed = query_run_view_detailed(mut store, run_id, fork_filter, project_filter)?
+    detailed.run_view
+}
+
+/// Detailed version of `query_run_view` returning bounded causal slice counts
+/// alongside the resolved `RunView` (verifying selectivity against large histories).
+pub fn query_run_view_detailed(
+    mut store: SqliteStore,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+) -> RunViewQueryResult needs { std.sys.Fs } fails { Error } {
+    ensure_fresh_reader(mut store)?
+    let r_db = pop_reader_db(mut store)?
+    let res = try compute_bounded_run_view(
+        mut r_db,
+        store.sip_key,
+        store.db_generation,
+        run_id,
+        fork_filter,
+        project_filter,
+    )
+    store.reader.push_linear(move r_db)
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Evaluates row-invariant proof status (`bdev.linkage.query_row_invariant_proof_scoped`)
+/// over the bounded indexed causal slice for `run_id`.
+pub fn query_row_invariant_proof(
+    mut store: SqliteStore,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+    target_key: str,
+) -> bdev.linkage.InvariantProof needs { std.sys.Fs } fails { Error } {
+    ensure_fresh_reader(mut store)?
+    let r_db = pop_reader_db(mut store)?
+    let res = try compute_bounded_row_proof(
+        mut r_db,
+        store.sip_key,
+        run_id,
+        fork_filter,
+        project_filter,
+        target_key,
+    )
+    store.reader.push_linear(move r_db)
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv struct BoundedSliceBundle {
+    pub lstate: bdev.linkage.State,
+    pub loaded_record_count: u64,
+    pub loaded_tombstone_count: u64,
+    pub events_by_id: std.SecureMap<str, bdev.contract.ValidatedEvent>,
+}
+
+priv fn compute_bounded_row_proof(
+    mut db: bsqlite.Database,
+    sip_key: std.crypto.SipKey,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+    target_key: str,
+) -> bdev.linkage.InvariantProof needs { std.sys.Fs } fails { Error } {
+    let bundle = build_bounded_linkage_slice(mut db, sip_key, run_id, fork_filter, project_filter)?
+    bdev.linkage.query_row_invariant_proof_scoped(
+        bundle.lstate,
+        run_id,
+        fork_filter,
+        project_filter,
+        target_key,
+    )
+}
+
+priv fn compute_bounded_run_view(
+    mut db: bsqlite.Database,
+    sip_key: std.crypto.SipKey,
+    db_generation: u64,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+) -> RunViewQueryResult needs { std.sys.Fs } fails { Error } {
+    let bundle = build_bounded_linkage_slice(mut db, sip_key, run_id, fork_filter, project_filter)?
+    let base_view = bdev.linkage.query_run_scoped(
+        bundle.lstate,
+        run_id,
+        fork_filter,
+        project_filter,
+    )
+
+    // Reconcile `producer_gaps` and `duplicate_conflicts` from indexed SQLite
+    // `producer_windows` and `duplicate_conflicts` tables for touched producers
+    // only, so sequences emitted for unrelated runs never appear as false gaps.
+    let touched_producers: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let scoped_producer_seqs: std.SecureMap<str, Vec<u64>> = std.SecureMap.with_key(sip_key)
+    collect_touched_producers_from_list(base_view.attributed_events, bundle.events_by_id, mut touched_producers, mut scoped_producer_seqs)
+    collect_touched_producers_from_list(base_view.observed_during_run, bundle.events_by_id, mut touched_producers, mut scoped_producer_seqs)
+    collect_touched_producers_from_list(base_view.conflicting_events, bundle.events_by_id, mut touched_producers, mut scoped_producer_seqs)
+
+    let narrowed_scope = !(fork_filter is .All) || !(project_filter is .All)
+    let reconciled_gaps: Vec<bdev.linkage.ProducerGap> = []
+    let reconciled_dup_conflicts: Vec<bdev.linkage.DuplicateConflictRecord> = []
+
+    let prod_ids = touched_producers.keys_view()
+    for pid in prod_ids {
+        let pw_row = load_producer_persist_row(mut db, pid)?
+        for g in pw_row.known_gaps {
+            if !narrowed_scope {
+                reconciled_gaps.push(g.clone())
+            } else if scoped_producer_seqs.get_cloned_str(pid) is .Some(sseqs) {
+                if sseqs.len() >= 2u64 {
+                    sseqs.sort_u64()
+                    let min_s = sseqs[0]
+                    let max_s = sseqs[bdev.linkage.saturating_sub_u64(sseqs.len(), 1u64)]
+                    if g.start_seq > min_s && g.end_seq < max_s {
+                        reconciled_gaps.push(g.clone())
+                    }
+                }
+            }
+        }
+
+        // Load duplicate conflicts for this touched producer via `idx_dup_conflicts_producer`.
+        let dc_rs = try {
+            db.query_params(
+                "SELECT producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id FROM duplicate_conflicts WHERE producer_id = ?",
+                [sql_text(pid)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        for i in 0..dc_rs.len() {
+            let pseq = row_u64_ord(dc_rs, i, 0u64, "duplicate_conflicts.producer_seq")?
+            let ex_eid = row_str(dc_rs, i, 1u64, "duplicate_conflicts.existing_event_id")?
+            let in_eid = row_str(dc_rs, i, 2u64, "duplicate_conflicts.incoming_event_id")?
+            let ex_dig = row_str(dc_rs, i, 3u64, "duplicate_conflicts.existing_content_digest")?
+            let in_dig = row_str(dc_rs, i, 4u64, "duplicate_conflicts.incoming_content_digest")?
+            let reason = row_str(dc_rs, i, 5u64, "duplicate_conflicts.reason")?
+            let ex_run = row_opt_str(dc_rs, i, 6u64, "duplicate_conflicts.existing_run_id")?
+            let ex_fork = row_opt_str(dc_rs, i, 7u64, "duplicate_conflicts.existing_fork_id")?
+            let ex_proj = row_opt_str(dc_rs, i, 8u64, "duplicate_conflicts.existing_project_id")?
+            let in_run = row_opt_str(dc_rs, i, 9u64, "duplicate_conflicts.incoming_run_id")?
+            let in_fork = row_opt_str(dc_rs, i, 10u64, "duplicate_conflicts.incoming_fork_id")?
+            let in_proj = row_opt_str(dc_rs, i, 11u64, "duplicate_conflicts.incoming_project_id")?
+
+            let run_match = ex_run == .Some(run_id.clone())
+                || in_run == .Some(run_id.clone())
+                || (ex_run.is_none() && in_run.is_none())
+            if !run_match {
+                continue
+            }
+            if narrowed_scope {
+                let ex_fork_ok = matches_fork_opt(ex_fork, fork_filter)
+                let in_fork_ok = matches_fork_opt(in_fork, fork_filter)
+                let ex_proj_ok = matches_project_opt(ex_proj, project_filter)
+                let in_proj_ok = matches_project_opt(in_proj, project_filter)
+                if !(ex_fork_ok && in_fork_ok && ex_proj_ok && in_proj_ok) {
+                    continue
+                }
+            }
+            reconciled_dup_conflicts.push(bdev.linkage.DuplicateConflictRecord {
+                producer_id: pid.clone(),
+                producer_seq: pseq,
+                existing_event_id: ex_eid,
+                incoming_event_id: in_eid,
+                existing_content_digest: ex_dig,
+                incoming_content_digest: in_dig,
+                reason,
+            })
+        }
+    }
+
+    reconciled_gaps.sort_by { (a: bdev.linkage.ProducerGap, b: bdev.linkage.ProducerGap) -> Ordering =>
+        let c1 = std.text.cmp(a.producer_id, b.producer_id)
+        if !(c1 is .Equal) { return c1 }
+        if a.start_seq < b.start_seq { return .Less }
+        if a.start_seq > b.start_seq { return .Greater }
+        if a.end_seq < b.end_seq { .Less } else if a.end_seq > b.end_seq { .Greater } else { .Equal }
+    }
+    reconciled_dup_conflicts.sort_by { (a: bdev.linkage.DuplicateConflictRecord, b: bdev.linkage.DuplicateConflictRecord) -> Ordering =>
+        let c1 = std.text.cmp(a.producer_id, b.producer_id)
+        if !(c1 is .Equal) { return c1 }
+        if a.producer_seq < b.producer_seq { return .Less }
+        if a.producer_seq > b.producer_seq { return .Greater }
+        let c2 = std.text.cmp(a.existing_event_id, b.existing_event_id)
+        if !(c2 is .Equal) { return c2 }
+        let c3 = std.text.cmp(a.incoming_event_id, b.incoming_event_id)
+        if !(c3 is .Equal) { return c3 }
+        std.text.cmp(a.incoming_content_digest, b.incoming_content_digest)
+    }
+
+    let final_view = bdev.linkage.RunView {
+        run_id: base_view.run_id,
+        fork_filter: base_view.fork_filter,
+        project_filter: base_view.project_filter,
+        run_evicted: base_view.run_evicted,
+        attributed_events: base_view.attributed_events,
+        causal_trees: base_view.causal_trees,
+        observed_during_run: base_view.observed_during_run,
+        conflicting_events: base_view.conflicting_events,
+        jobs: base_view.jobs,
+        actions: base_view.actions,
+        replays: base_view.replays,
+        transactions: base_view.transactions,
+        snapshot_diffs: base_view.snapshot_diffs,
+        invariant_checks: base_view.invariant_checks,
+        producer_gaps: reconciled_gaps,
+        duplicate_conflicts: reconciled_dup_conflicts,
+    }
+
+    RunViewQueryResult {
+        run_view: final_view,
+        loaded_record_count: bundle.loaded_record_count,
+        loaded_tombstone_count: bundle.loaded_tombstone_count,
+        db_generation,
+    }
+}
+
+priv fn build_bounded_linkage_slice(
+    mut db: bsqlite.Database,
+    sip_key: std.crypto.SipKey,
+    run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+) -> BoundedSliceBundle needs { std.sys.Fs } fails { Error } {
+    let loaded_seqs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let loaded_records: Vec<StoredTelemetryRecord> = []
+
+    let visited_traces: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let visited_txs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let visited_jobs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let visited_events: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let visited_procs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+
+    let next_traces: Vec<str> = []
+    let next_txs: Vec<str> = []
+    let next_jobs: Vec<str> = []
+    let next_events: Vec<str> = []
+    let next_procs: Vec<str> = []
+
+    // Seed 1: Direct `run_id` index lookup (`idx_records_run_time_seq`).
+    let seed_direct = query_records_by_sql(
+        mut db,
+        "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        [sql_text(run_id)],
+    )?
+    ingest_slice_candidates(
+        seed_direct,
+        run_id,
+        fork_filter,
+        project_filter,
+        mut loaded_seqs,
+        mut loaded_records,
+        mut visited_traces,
+        mut visited_txs,
+        mut visited_jobs,
+        mut visited_events,
+        mut visited_procs,
+        mut next_traces,
+        mut next_txs,
+        mut next_jobs,
+        mut next_events,
+        mut next_procs,
+    )
+
+    // Seed 2: Secondary `record_run_refs` index lookup (links, replay_of_run_id, RunId carrier conflicts).
+    let seed_refs = query_records_by_sql(
+        mut db,
+        "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_run_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_run_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+        [sql_text(run_id)],
+    )?
+    ingest_slice_candidates(
+        seed_refs,
+        run_id,
+        fork_filter,
+        project_filter,
+        mut loaded_seqs,
+        mut loaded_records,
+        mut visited_traces,
+        mut visited_txs,
+        mut visited_jobs,
+        mut visited_events,
+        mut visited_procs,
+        mut next_traces,
+        mut next_txs,
+        mut next_jobs,
+        mut next_events,
+        mut next_procs,
+    )
+
+    // Bounded multi-hop indexed BFS expansion across trace_id, tx_id, job_id, event_id, process_run_id.
+    for _ in 0..MAX_CAUSAL_SLICE_HOPS {
+        if loaded_records.len() >= MAX_CAUSAL_SLICE_RECORDS {
+            break
+        }
+        if next_traces.len() == 0u64
+            && next_txs.len() == 0u64
+            && next_jobs.len() == 0u64
+            && next_events.len() == 0u64
+            && next_procs.len() == 0u64
+        {
+            break
+        }
+        let cur_traces = move next_traces
+        let cur_txs = move next_txs
+        let cur_jobs = move next_jobs
+        let cur_events = move next_events
+        let cur_procs = move next_procs
+        next_traces = []
+        next_txs = []
+        next_jobs = []
+        next_events = []
+        next_procs = []
+
+        for tid in cur_traces {
+            if loaded_records.len() >= MAX_CAUSAL_SLICE_RECORDS { break }
+            let rows_t = query_records_by_sql(
+                mut db,
+                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event'",
+                [sql_text(tid)],
+            )?
+            ingest_slice_candidates(
+                rows_t,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut loaded_seqs,
+                mut loaded_records,
+                mut visited_traces,
+                mut visited_txs,
+                mut visited_jobs,
+                mut visited_events,
+                mut visited_procs,
+                mut next_traces,
+                mut next_txs,
+                mut next_jobs,
+                mut next_events,
+                mut next_procs,
+            )
+            let rows_tref = query_records_by_sql(
+                mut db,
+                "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_trace_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_trace_id = ? AND t.record_kind = 'contract_event'",
+                [sql_text(tid)],
+            )?
+            ingest_slice_candidates(
+                rows_tref,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut loaded_seqs,
+                mut loaded_records,
+                mut visited_traces,
+                mut visited_txs,
+                mut visited_jobs,
+                mut visited_events,
+                mut visited_procs,
+                mut next_traces,
+                mut next_txs,
+                mut next_jobs,
+                mut next_events,
+                mut next_procs,
+            )
+        }
+
+        for txid in cur_txs {
+            if loaded_records.len() >= MAX_CAUSAL_SLICE_RECORDS { break }
+            let rows_tx = query_records_by_sql(
+                mut db,
+                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE tx_id = ? AND record_kind = 'contract_event'",
+                [sql_text(txid)],
+            )?
+            ingest_slice_candidates(
+                rows_tx,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut loaded_seqs,
+                mut loaded_records,
+                mut visited_traces,
+                mut visited_txs,
+                mut visited_jobs,
+                mut visited_events,
+                mut visited_procs,
+                mut next_traces,
+                mut next_txs,
+                mut next_jobs,
+                mut next_events,
+                mut next_procs,
+            )
+        }
+
+        for jid in cur_jobs {
+            if loaded_records.len() >= MAX_CAUSAL_SLICE_RECORDS { break }
+            let rows_j = query_records_by_sql(
+                mut db,
+                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE job_id = ? AND record_kind = 'contract_event'",
+                [sql_text(jid)],
+            )?
+            ingest_slice_candidates(
+                rows_j,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut loaded_seqs,
+                mut loaded_records,
+                mut visited_traces,
+                mut visited_txs,
+                mut visited_jobs,
+                mut visited_events,
+                mut visited_procs,
+                mut next_traces,
+                mut next_txs,
+                mut next_jobs,
+                mut next_events,
+                mut next_procs,
+            )
+        }
+
+        for eid in cur_events {
+            if loaded_records.len() >= MAX_CAUSAL_SLICE_RECORDS { break }
+            let rows_e = query_records_by_sql(
+                mut db,
+                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event'",
+                [sql_text(eid)],
+            )?
+            ingest_slice_candidates(
+                rows_e,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut loaded_seqs,
+                mut loaded_records,
+                mut visited_traces,
+                mut visited_txs,
+                mut visited_jobs,
+                mut visited_events,
+                mut visited_procs,
+                mut next_traces,
+                mut next_txs,
+                mut next_jobs,
+                mut next_events,
+                mut next_procs,
+            )
+            let rows_eref = query_records_by_sql(
+                mut db,
+                "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_event_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_event_id = ? AND t.record_kind = 'contract_event'",
+                [sql_text(eid)],
+            )?
+            ingest_slice_candidates(
+                rows_eref,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut loaded_seqs,
+                mut loaded_records,
+                mut visited_traces,
+                mut visited_txs,
+                mut visited_jobs,
+                mut visited_events,
+                mut visited_procs,
+                mut next_traces,
+                mut next_txs,
+                mut next_jobs,
+                mut next_events,
+                mut next_procs,
+            )
+        }
+
+        for prid in cur_procs {
+            if loaded_records.len() >= MAX_CAUSAL_SLICE_RECORDS { break }
+            let rows_p = query_records_by_sql(
+                mut db,
+                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE process_run_id = ? AND run_id IS NULL AND record_kind = 'contract_event'",
+                [sql_text(prid)],
+            )?
+            ingest_slice_candidates(
+                rows_p,
+                run_id,
+                fork_filter,
+                project_filter,
+                mut loaded_seqs,
+                mut loaded_records,
+                mut visited_traces,
+                mut visited_txs,
+                mut visited_jobs,
+                mut visited_events,
+                mut visited_procs,
+                mut next_traces,
+                mut next_txs,
+                mut next_jobs,
+                mut next_events,
+                mut next_procs,
+            )
+        }
+    }
+
+    // Sort loaded records by durable `ingest_seq` and feed into `bdev.linkage.State`.
+    loaded_records.sort_by { (a: StoredTelemetryRecord, b: StoredTelemetryRecord) -> Ordering =>
+        if a.ingest_seq < b.ingest_seq { .Less }
+        else if a.ingest_seq > b.ingest_seq { .Greater }
+        else { .Equal }
+    }
+
+    let lstate = bdev.linkage.State.with_key(sip_key)
+    let events_by_id: std.SecureMap<str, bdev.contract.ValidatedEvent> = std.SecureMap.with_key(sip_key)
+    let parent_span_checks: Vec<(str, str)> = []
+    let parent_span_seen: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+
+    for rec in loaded_records {
+        if rec.record is .ContractEvent(ev) {
+            let _ = bdev.linkage.ingest_event(mut lstate, ev)
+            events_by_id.insert(ev.event_id.clone(), ev.clone())
+
+            if ev.trace.trace_id is .Some(tid) {
+                if ev.trace.parent_span_id is .Some(psid) {
+                    let stid = bdev.store_api.span_target_id(tid, psid)
+                    if !parent_span_seen.contains_str(stid) {
+                        parent_span_seen.insert(stid, true)
+                        parent_span_checks.push((tid.clone(), psid.clone()))
+                    }
+                }
+            }
+
+            // Load any late carrier conflicts for this event via `idx_late_conflicts_event_id`.
+            let lc_rs = try {
+                db.query_params(
+                    "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id ASC",
+                    [sql_text(ev.event_id)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            for i in 0..lc_rs.len() {
+                let f_str = row_str(lc_rs, i, 0u64, "late_carrier_conflicts.field")?
+                let c_json = row_str(lc_rs, i, 1u64, "late_carrier_conflicts.claims_json")?
+                if bdev.contract.CarrierField.from_str(f_str) is .Some(cf) {
+                    let claims = decode_carrier_claims_json(c_json, "late_carrier_conflicts.claims_json")?
+                    bdev.linkage.record_carrier_conflict(mut lstate, ev.event_id, cf, claims)
+                }
+            }
+        }
+    }
+
+    // Load ONLY relevant eviction tombstones via `idx_tombstones_kind_target`.
+    let loaded_tombstones: u64 = 0u64
+    let run_tomb_rs = try {
+        db.query_params(
+            "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ?",
+            [sql_text(run_id)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if !run_tomb_rs.is_empty() {
+        bdev.linkage.record_evicted_run(mut lstate, run_id)
+        loaded_tombstones = bdev.linkage.saturating_add_u64(loaded_tombstones, 1u64)
+    }
+
+    for pair in parent_span_checks {
+        let stid = bdev.store_api.span_target_id(pair.0, pair.1)
+        let sp_tomb_rs = try {
+            db.query_params(
+                "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ?",
+                [sql_text(stid)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        if !sp_tomb_rs.is_empty() {
+            bdev.linkage.record_evicted_span(mut lstate, pair.0, pair.1)
+            loaded_tombstones = bdev.linkage.saturating_add_u64(loaded_tombstones, 1u64)
+        }
+    }
+
+    BoundedSliceBundle {
+        lstate,
+        loaded_record_count: loaded_records.len(),
+        loaded_tombstone_count: loaded_tombstones,
+        events_by_id,
+    }
+}
+
+priv fn ingest_slice_candidates(
+    candidates: Vec<StoredTelemetryRecord>,
+    target_run_id: str,
+    fork_filter: bdev.linkage.ForkFilter,
+    project_filter: bdev.linkage.ProjectFilter,
+    mut loaded_seqs: std.SecureMap<str, bool>,
+    mut loaded_records: Vec<StoredTelemetryRecord>,
+    mut visited_traces: std.SecureMap<str, bool>,
+    mut visited_txs: std.SecureMap<str, bool>,
+    mut visited_jobs: std.SecureMap<str, bool>,
+    mut visited_events: std.SecureMap<str, bool>,
+    mut visited_procs: std.SecureMap<str, bool>,
+    mut next_traces: Vec<str>,
+    mut next_txs: Vec<str>,
+    mut next_jobs: Vec<str>,
+    mut next_events: Vec<str>,
+    mut next_procs: Vec<str>,
+) {
+    for rec in candidates {
+        if loaded_records.len() >= MAX_CAUSAL_SLICE_RECORDS {
+            return
+        }
+        let seq_k = u64_to_ord_text(rec.ingest_seq)
+        if loaded_seqs.contains_str(seq_k) {
+            continue
+        }
+        loaded_seqs.insert(move seq_k, true)
+        if rec.record is .ContractEvent(ev) {
+            if ev.trace.trace_id is .Some(tid) {
+                enqueue_unique(mut visited_traces, mut next_traces, tid)
+            }
+            if ev.ids.tx_id is .Some(txid) {
+                enqueue_unique(mut visited_txs, mut next_txs, txid)
+            }
+            if ev.ids.job_id is .Some(jid) {
+                enqueue_unique(mut visited_jobs, mut next_jobs, jid)
+            }
+            enqueue_unique(mut visited_events, mut next_events, ev.event_id)
+            if ev.replay is .Some(rp) {
+                if rp.replay_of_trace_id is .Some(rtid) {
+                    enqueue_unique(mut visited_traces, mut next_traces, rtid)
+                }
+                if rp.replay_of_event_id is .Some(reid) {
+                    enqueue_unique(mut visited_events, mut next_events, reid)
+                }
+            }
+            for lk in ev.links {
+                if lk.trace_id is .Some(ltid) {
+                    enqueue_unique(mut visited_traces, mut next_traces, ltid)
+                }
+                if lk.job_id is .Some(ljid) {
+                    enqueue_unique(mut visited_jobs, mut next_jobs, ljid)
+                }
+                if lk.event_id is .Some(leid) {
+                    enqueue_unique(mut visited_events, mut next_events, leid)
+                }
+            }
+            // Only expand `process_run_id` from events belonging to `target_run_id` within scope.
+            if ev.ids.run_id == .Some(target_run_id.clone())
+                && matches_fork_opt(ev.ids.fork_id, fork_filter)
+                && matches_project_opt(ev.ids.project_id, project_filter)
+            {
+                if ev.ids.process_run_id is .Some(prid) {
+                    enqueue_unique(mut visited_procs, mut next_procs, prid)
+                }
+            }
+        }
+        loaded_records.push(rec.clone())
+    }
+}
+
+priv fn enqueue_unique(
+    mut visited: std.SecureMap<str, bool>,
+    mut queue: Vec<str>,
+    id: str,
+) {
+    if !visited.contains_str(id) {
+        visited.insert(id.clone(), true)
+        queue.push(id.clone())
+    }
+}
+
+priv fn collect_touched_producers_from_list(
+    items: Vec<bdev.linkage.ResolvedAttribution>,
+    events_by_id: std.SecureMap<str, bdev.contract.ValidatedEvent>,
+    mut touched_producers: std.SecureMap<str, bool>,
+    mut scoped_producer_seqs: std.SecureMap<str, Vec<u64>>,
+) {
+    for item in items {
+        if events_by_id.get_view_str(item.event_id) is .Some(ev) {
+            touched_producers.insert(ev.producer_id.clone(), true)
+            let slot = scoped_producer_seqs.ensure_str(ev.producer_id, [])
+            scoped_producer_seqs.push_at(slot, ev.producer_seq)
+        }
+    }
+}
+
+priv fn matches_fork_opt(val: Option<str>, filter: bdev.linkage.ForkFilter) -> bool {
+    match filter {
+        .All => true,
+        .OnlyFork(want) => val == .Some(want.clone()),
+        .ForklessOnly => val.is_none(),
+    }
+}
+
+priv fn matches_project_opt(val: Option<str>, filter: bdev.linkage.ProjectFilter) -> bool {
+    match filter {
+        .All => true,
+        .OnlyProject(want) => val == .Some(want.clone()),
+        .ProjectlessOnly => val.is_none(),
+    }
+}
+
+priv fn query_records_by_sql(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> Vec<StoredTelemetryRecord> needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    decode_stored_records_rowset(rs)?
+}
+
+priv fn decode_stored_records_rowset(
+    rs: bsqlite.RowSet,
+) -> Vec<StoredTelemetryRecord> fails { Error } {
+    let out: Vec<StoredTelemetryRecord> = []
+    for i in 0..rs.len() {
+        let ingest_seq = row_u64_ord(rs, i, 0u64, "telemetry_records.ingest_seq")?
+        let rec_kind_s = row_str(rs, i, 1u64, "telemetry_records.record_kind")?
+        let received_ns = row_u64_ord(rs, i, 2u64, "telemetry_records.received_unix_ns")?
+        let dedup_key = row_str(rs, i, 3u64, "telemetry_records.dedup_key")?
+        let content_digest = row_str(rs, i, 4u64, "telemetry_records.content_digest")?
+        let unit_id = row_str(rs, i, 5u64, "telemetry_records.unit_id")?
+        let byte_size = row_u64_ord(rs, i, 6u64, "telemetry_records.byte_size")?
+        let payload_json = row_str(rs, i, 7u64, "telemetry_records.payload_json")?
+        let record = decode_telemetry_record_json(rec_kind_s, payload_json)?
+        out.push(StoredTelemetryRecord {
+            ingest_seq,
+            received_unix_ns: received_ns,
+            dedup_key,
+            content_digest,
+            unit_id,
+            byte_size,
+            record,
+        })
+    }
+    out
+}

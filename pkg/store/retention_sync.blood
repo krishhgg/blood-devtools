@@ -1,0 +1,714 @@
+namespace bdev.store
+
+/// Helper wrapping `RetentionAction.IngestUnit` with explicit collector timestamp.
+priv fn make_ingest_unit_action(
+    unit: bdev.store_api.RetentionUnit,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionAction {
+    bdev.store_api.RetentionAction.IngestUnit {
+        unit: unit.clone(),
+        now_unix_ns,
+    }
+}
+
+/// Computes the canonical signal-partitioned deduplication key string for a
+/// sanitized `TelemetryRecord` using `bdev.store_api.telemetry_record_dedup_key`.
+pub fn compute_record_dedup_key(
+    rec: bdev.store_api.TelemetryRecord,
+    batch_identity: str,
+    batch_record_index: u64,
+) -> str {
+    bdev.store_api.telemetry_record_dedup_key(rec, batch_identity, batch_record_index).canonical_key()
+}
+
+/// Companion per-producer sequence-state record persisted in `producer_windows`
+/// so exact disjoint sequence sets survive restarts.
+priv struct ProducerPersistRow {
+    pub producer_id: str,
+    pub stored_seqs: Vec<u64>,
+    pub evicted_seqs: Vec<u64>,
+    pub deleted_seqs: Vec<u64>,
+    pub rejected_seqs: Vec<u64>,
+    pub highest_seq: u64,
+    pub has_any_seq: bool,
+    pub known_gaps: Vec<bdev.linkage.ProducerGap>,
+    pub reported_drops: u64,
+    pub accepted_batches: Vec<BatchDropEntry>,
+}
+
+/// Hydrated metadata loaded from SQLite on store open or rollback recovery.
+priv struct HydratedStoreMeta {
+    pub db_generation: u64,
+    pub next_ingest_seq: u64,
+    pub pending_deletion: bool,
+    pub retention: bdev.store_api.RetentionState,
+    pub persisted_ledger: bdev.store_api.LossLedger,
+    pub truncated_fields_total: u64,
+    pub foreign_otlp_unknown_total: u64,
+    pub extra_rejected_events: u64,
+    pub extra_evicted_events: u64,
+    pub extra_evicted_runs: u64,
+    pub extra_evicted_traces: u64,
+    pub extra_sdk_drops: u64,
+    pub refused_resurrections_extra: u64,
+    pub user_deleted_units_extra: u64,
+    pub user_deleted_records_extra: u64,
+}
+
+/// Reads a single `store_meta` u64 value with default fallback when missing.
+priv fn read_meta_u64(
+    mut db: bsqlite.Database,
+    key: str,
+    fallback: u64,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query_params("SELECT value FROM store_meta WHERE key = ?", [sql_text(key)])?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return fallback
+    }
+    row_u64_ord(rs, 0u64, 0u64, "store_meta.$key")?
+}
+
+/// Reads a single `store_meta` text value with default fallback when missing.
+priv fn read_meta_str(
+    mut db: bsqlite.Database,
+    key: str,
+    fallback: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query_params("SELECT value FROM store_meta WHERE key = ?", [sql_text(key)])?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return fallback.clone()
+    }
+    row_str(rs, 0u64, 0u64, "store_meta.$key")?
+}
+
+/// Updates one `store_meta` key inside an active transaction using an explicit timestamp.
+priv fn write_meta_u64(
+    mut db: bsqlite.Database,
+    key: str,
+    val: u64,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+            [sql_text(key), sql_u64_ord(val), sql_u64_ord(now_unix_ns)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+priv fn write_meta_str(
+    mut db: bsqlite.Database,
+    key: str,
+    val: str,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+            [sql_text(key), sql_text(val), sql_u64_ord(now_unix_ns)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Reads the persisted `loss_ledger` singleton row from SQLite.
+priv fn read_persisted_loss_ledger(
+    mut db: bsqlite.Database,
+) -> bdev.store_api.LossLedger needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query(
+            "SELECT sdk_reported_drops, sequence_gaps, rejected_events, truncated_fields, evicted_events, evicted_runs, evicted_traces, foreign_otlp_unknown FROM loss_ledger WHERE id = 1",
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return bdev.store_api.LossLedger.zero()
+    }
+    bdev.store_api.LossLedger {
+        sdk_reported_drops: row_u64_ord(rs, 0u64, 0u64, "loss_ledger.sdk_reported_drops")?,
+        sequence_gaps: row_u64_ord(rs, 0u64, 1u64, "loss_ledger.sequence_gaps")?,
+        rejected_events: row_u64_ord(rs, 0u64, 2u64, "loss_ledger.rejected_events")?,
+        truncated_fields: row_u64_ord(rs, 0u64, 3u64, "loss_ledger.truncated_fields")?,
+        evicted_events: row_u64_ord(rs, 0u64, 4u64, "loss_ledger.evicted_events")?,
+        evicted_runs: row_u64_ord(rs, 0u64, 5u64, "loss_ledger.evicted_runs")?,
+        evicted_traces: row_u64_ord(rs, 0u64, 6u64, "loss_ledger.evicted_traces")?,
+        foreign_otlp_unknown_completeness_records: row_u64_ord(rs, 0u64, 7u64, "loss_ledger.foreign_otlp_unknown")?,
+    }
+}
+
+/// Persists the exact `LossLedger` row inside an active transaction.
+priv fn write_persisted_loss_ledger(
+    mut db: bsqlite.Database,
+    ledger: bdev.store_api.LossLedger,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO loss_ledger (id, sdk_reported_drops, sequence_gaps, rejected_events, truncated_fields, evicted_events, evicted_runs, evicted_traces, foreign_otlp_unknown, updated_unix_ns) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql_u64_ord(ledger.sdk_reported_drops),
+                sql_u64_ord(ledger.sequence_gaps),
+                sql_u64_ord(ledger.rejected_events),
+                sql_u64_ord(ledger.truncated_fields),
+                sql_u64_ord(ledger.evicted_events),
+                sql_u64_ord(ledger.evicted_runs),
+                sql_u64_ord(ledger.evicted_traces),
+                sql_u64_ord(ledger.foreign_otlp_unknown_completeness_records),
+                sql_u64_ord(now_unix_ns),
+            ],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Upserts one live `RetentionUnit` into `retention_units`.
+priv fn upsert_retention_unit_row(
+    mut db: bsqlite.Database,
+    unit: bdev.store_api.RetentionUnit,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO retention_units (unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql_text(unit.unit_id),
+                sql_opt_text(unit.project_id),
+                sql_opt_text(unit.fork_id),
+                sql_opt_text(unit.run_id),
+                sql_opt_text(unit.trace_id),
+                sql_u64_ord(unit.oldest_unix_ns),
+                sql_u64_ord(unit.newest_unix_ns),
+                sql_u64_ord(unit.byte_size),
+                sql_u64_ord(unit.record_count),
+                sql_bool(unit.pinned_active_run),
+                sql_bool(unit.pinned_replay_original),
+                sql_text(encode_str_vec_json(unit.span_ids)),
+                sql_text(encode_seq_refs_json(unit.seq_refs)),
+                sql_u64_ord(now_unix_ns),
+            ],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Loads one `RetentionUnit` row from SQLite by `unit_id`.
+priv fn load_retention_unit_row(
+    mut db: bsqlite.Database,
+    unit_id: str,
+) -> Option<bdev.store_api.RetentionUnit> needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query_params(
+            "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json FROM retention_units WHERE unit_id = ?",
+            [sql_text(unit_id)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(parse_retention_unit_row(rs, 0u64)?)
+}
+
+priv fn parse_retention_unit_row(
+    rs: bsqlite.RowSet,
+    row: u64,
+) -> bdev.store_api.RetentionUnit fails { Error } {
+    bdev.store_api.RetentionUnit {
+        unit_id: row_str(rs, row, 0u64, "retention_units.unit_id")?,
+        project_id: row_opt_str(rs, row, 1u64, "retention_units.project_id")?,
+        fork_id: row_opt_str(rs, row, 2u64, "retention_units.fork_id")?,
+        run_id: row_opt_str(rs, row, 3u64, "retention_units.run_id")?,
+        trace_id: row_opt_str(rs, row, 4u64, "retention_units.trace_id")?,
+        oldest_unix_ns: row_u64_ord(rs, row, 5u64, "retention_units.oldest_unix_ns")?,
+        newest_unix_ns: row_u64_ord(rs, row, 6u64, "retention_units.newest_unix_ns")?,
+        byte_size: row_u64_ord(rs, row, 7u64, "retention_units.byte_size")?,
+        record_count: row_u64_ord(rs, row, 8u64, "retention_units.record_count")?,
+        pinned_active_run: row_bool(rs, row, 9u64, "retention_units.pinned_active_run")?,
+        pinned_replay_original: row_bool(rs, row, 10u64, "retention_units.pinned_replay_original")?,
+        span_ids: decode_str_vec_json(
+            row_str(rs, row, 11u64, "retention_units.span_ids_json")?,
+            "retention_units.span_ids_json",
+        )?,
+        seq_refs: decode_seq_refs_json(
+            row_str(rs, row, 12u64, "retention_units.seq_refs_json")?,
+            "retention_units.seq_refs_json",
+        )?,
+    }
+}
+
+/// Persists an evicted unit's compact tombstone-reconstruction metadata row.
+priv fn insert_evicted_unit_meta_row(
+    mut db: bsqlite.Database,
+    unit: bdev.store_api.RetentionUnit,
+    evicted_at_unix_ns: u64,
+    expires_at_unix_ns: u64,
+    reason: bdev.store_api.EvictionReason,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO evicted_units_meta (unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, seq_refs_json, evicted_at_unix_ns, expires_at_unix_ns, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql_text(unit.unit_id),
+                sql_opt_text(unit.project_id),
+                sql_opt_text(unit.fork_id),
+                sql_opt_text(unit.run_id),
+                sql_opt_text(unit.trace_id),
+                sql_u64_ord(unit.byte_size),
+                sql_u64_ord(unit.record_count),
+                sql_text(encode_str_vec_json(unit.span_ids)),
+                sql_text(encode_seq_refs_json(unit.seq_refs)),
+                sql_u64_ord(evicted_at_unix_ns),
+                sql_u64_ord(expires_at_unix_ns),
+                sql_text(reason.as_str()),
+            ],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Inserts or updates one tombstone row in `eviction_tombstones`.
+priv fn upsert_tombstone_row(
+    mut db: bsqlite.Database,
+    t: bdev.store_api.EvictionTombstone,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+    run_id: Option<str>,
+) needs { std.sys.Fs } fails { Error } {
+    let tkey = make_sql_tombstone_key(t.target_kind, t.target_id)
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO eviction_tombstones (tombstone_key, target_kind, target_id, evicted_at_unix_ns, expires_at_unix_ns, reason, project_id, fork_id, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql_text(tkey),
+                sql_text(t.target_kind.as_str()),
+                sql_text(t.target_id),
+                sql_u64_ord(t.evicted_at_unix_ns),
+                sql_u64_ord(t.expires_at_unix_ns),
+                sql_text(t.reason.as_str()),
+                sql_opt_text(project_id),
+                sql_opt_text(fork_id),
+                sql_opt_text(run_id),
+            ],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+priv fn make_sql_tombstone_key(kind: bdev.store_api.TombstoneTargetKind, target_id: str) -> str {
+    let kstr = kind.as_str()
+    let cap = bdev.linkage.saturating_add_u64(
+        bdev.linkage.saturating_add_u64(kstr.len(), target_id.len()),
+        24u64,
+    )
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    buf.push_str(kstr)
+    buf.push_byte(':')
+    buf.push_u64(target_id.len())
+    buf.push_byte(':')
+    buf.push_str(target_id)
+    buf.into_str_lossy()
+}
+
+/// Loads one `producer_windows` row from SQLite (or returns an empty initial row).
+priv fn load_producer_persist_row(
+    mut db: bsqlite.Database,
+    producer_id: str,
+) -> ProducerPersistRow needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query_params(
+            "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json FROM producer_windows WHERE producer_id = ?",
+            [sql_text(producer_id)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return ProducerPersistRow {
+            producer_id: producer_id.clone(),
+            stored_seqs: [],
+            evicted_seqs: [],
+            deleted_seqs: [],
+            rejected_seqs: [],
+            highest_seq: 0u64,
+            has_any_seq: false,
+            known_gaps: [],
+            reported_drops: 0u64,
+            accepted_batches: [],
+        }
+    }
+    ProducerPersistRow {
+        producer_id: producer_id.clone(),
+        stored_seqs: decode_u64_vec_json(
+            row_str(rs, 0u64, 0u64, "producer_windows.stored_seqs_json")?,
+            "producer_windows.stored_seqs_json",
+        )?,
+        evicted_seqs: decode_u64_vec_json(
+            row_str(rs, 0u64, 1u64, "producer_windows.evicted_seqs_json")?,
+            "producer_windows.evicted_seqs_json",
+        )?,
+        deleted_seqs: decode_u64_vec_json(
+            row_str(rs, 0u64, 2u64, "producer_windows.deleted_seqs_json")?,
+            "producer_windows.deleted_seqs_json",
+        )?,
+        rejected_seqs: decode_u64_vec_json(
+            row_str(rs, 0u64, 3u64, "producer_windows.rejected_seqs_json")?,
+            "producer_windows.rejected_seqs_json",
+        )?,
+        highest_seq: row_u64_ord(rs, 0u64, 4u64, "producer_windows.highest_seq")?,
+        has_any_seq: row_bool(rs, 0u64, 5u64, "producer_windows.has_any_seq")?,
+        known_gaps: decode_producer_gaps_json(
+            row_str(rs, 0u64, 6u64, "producer_windows.known_gaps_json")?,
+            "producer_windows.known_gaps_json",
+        )?,
+        reported_drops: row_u64_ord(rs, 0u64, 7u64, "producer_windows.reported_drops")?,
+        accepted_batches: decode_batch_drop_entries_json(
+            row_str(rs, 0u64, 8u64, "producer_windows.accepted_batches_json")?,
+            "producer_windows.accepted_batches_json",
+        )?,
+    }
+}
+
+/// Writes one `producer_windows` row atomically inside an active transaction.
+priv fn save_producer_persist_row(
+    mut db: bsqlite.Database,
+    row: ProducerPersistRow,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO producer_windows (producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql_text(row.producer_id),
+                sql_text(encode_u64_vec_json(row.stored_seqs)),
+                sql_text(encode_u64_vec_json(row.evicted_seqs)),
+                sql_text(encode_u64_vec_json(row.deleted_seqs)),
+                sql_text(encode_u64_vec_json(row.rejected_seqs)),
+                sql_u64_ord(row.highest_seq),
+                sql_bool(row.has_any_seq),
+                sql_text(encode_producer_gaps_json(row.known_gaps)),
+                sql_u64_ord(row.reported_drops),
+                sql_text(encode_batch_drop_entries_json(row.accepted_batches)),
+                sql_u64_ord(now_unix_ns),
+            ],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Syncs `highest_seq`, `known_gaps`, and `reported_drops` on a `ProducerPersistRow`
+/// directly from `bdev.store_api.RetentionState`.
+priv fn sync_producer_row_from_retention(
+    state: bdev.store_api.RetentionState,
+    mut row: ProducerPersistRow,
+) {
+    if state.producer_window(row.producer_id) is .Some(pw) {
+        row.highest_seq = pw.highest_seq
+        row.has_any_seq = pw.seen_seqs.len() > 0u64
+        row.known_gaps = pw.known_gaps
+        row.reported_drops = pw.reported_drops
+    }
+}
+
+priv fn add_unique_u64(mut xs: Vec<u64>, val: u64) {
+    for x in xs {
+        if x == val { return }
+    }
+    xs.push(val)
+    xs.sort_by { (a: u64, b: u64) -> Ordering =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+
+priv fn remove_u64_val(mut xs: Vec<u64>, val: u64) -> bool {
+    let found = false
+    let kept: Vec<u64> = []
+    for x in xs {
+        if !found && x == val {
+            found = true
+        } else {
+            kept.push(x)
+        }
+    }
+    if found {
+        xs = kept
+    }
+    found
+}
+
+priv fn add_unique_batch_drop(mut xs: Vec<BatchDropEntry>, batch_id: str, drops: u64) {
+    for x in xs {
+        if x.batch_id == batch_id { return }
+    }
+    xs.push(BatchDropEntry { batch_id: batch_id.clone(), drops })
+}
+
+priv fn eviction_reason_from_str(s: str) -> bdev.store_api.EvictionReason {
+    if s == "age_cap" { return .AgeCap }
+    if s == "user_delete" { return .UserDelete }
+    .SizeCap
+}
+
+/// Hydrates `bdev.store_api.RetentionState` and durable store metadata directly
+/// from SQLite tables (`store_meta`, `loss_ledger`, `retention_units`,
+/// `retention_pins`, `evicted_units_meta`, `producer_windows`).
+priv fn hydrate_store_state(
+    mut db: bsqlite.Database,
+    config: bdev.store_api.StoreConfig,
+) -> HydratedStoreMeta needs { std.sys.Fs } fails { Error } {
+    let db_generation = read_meta_u64(mut db, "db_generation", 1u64)?
+    let next_ingest_seq = read_meta_u64(mut db, "next_ingest_seq", 1u64)?
+    let pending_del_str = read_meta_str(mut db, "pending_deletion", "0")?
+    let pending_deletion = pending_del_str == "1"
+    let persisted_refused = read_meta_u64(mut db, "refused_resurrections", 0u64)?
+    let persisted_del_units = read_meta_u64(mut db, "total_user_deleted_units", 0u64)?
+    let persisted_del_recs = read_meta_u64(mut db, "total_user_deleted_records", 0u64)?
+    let persisted_ledger = read_persisted_loss_ledger(mut db)?
+
+    let state = bdev.store_api.RetentionState.with_config(config.clone())
+
+    // 1. Hydrate producer windows: batch drops, rejected sequences, deleted sequences.
+    let pw_rs = try {
+        db.query(
+            "SELECT producer_id, deleted_seqs_json, rejected_seqs_json, accepted_batches_json FROM producer_windows ORDER BY producer_id ASC",
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let all_deleted_refs: Vec<bdev.store_api.ProducerSeqRef> = []
+    for i in 0..pw_rs.len() {
+        let pid = row_str(pw_rs, i, 0u64, "producer_windows.producer_id")?
+        let del_seqs = decode_u64_vec_json(
+            row_str(pw_rs, i, 1u64, "producer_windows.deleted_seqs_json")?,
+            "producer_windows.deleted_seqs_json",
+        )?
+        let rej_seqs = decode_u64_vec_json(
+            row_str(pw_rs, i, 2u64, "producer_windows.rejected_seqs_json")?,
+            "producer_windows.rejected_seqs_json",
+        )?
+        let bdrops = decode_batch_drop_entries_json(
+            row_str(pw_rs, i, 3u64, "producer_windows.accepted_batches_json")?,
+            "producer_windows.accepted_batches_json",
+        )?
+        for bd in bdrops {
+            let _ = bdev.store_api.apply_retention_action(
+                mut state,
+                .RecordBatchDrops {
+                    producer_id: pid.clone(),
+                    batch_id: bd.batch_id,
+                    dropped_before_batch: bd.drops,
+                },
+            )
+        }
+        for s in rej_seqs {
+            let _ = bdev.store_api.apply_retention_action(
+                mut state,
+                .RecordSeq {
+                    producer_id: pid.clone(),
+                    producer_seq: s,
+                    unit_id: .None,
+                    rejected: true,
+                },
+            )
+        }
+        for s in del_seqs {
+            all_deleted_refs.push(bdev.store_api.ProducerSeqRef {
+                producer_id: pid.clone(),
+                producer_seq: s,
+            })
+        }
+    }
+    if all_deleted_refs.len() > 0u64 {
+        let synth_del_unit = bdev.store_api.RetentionUnit {
+            unit_id: "__bdev_hydrate_deleted__",
+            run_id: .Some("__bdev_hydrate_deleted__"),
+            oldest_unix_ns: 0u64,
+            newest_unix_ns: 0u64,
+            byte_size: 0u64,
+            record_count: 0u64,
+            seq_refs: all_deleted_refs,
+        }
+        let _ = bdev.store_api.apply_retention_action(
+            mut state,
+            make_ingest_unit_action(synth_del_unit, 0u64),
+        )
+        let _ = bdev.store_api.apply_retention_action(
+            mut state,
+            .UserDelete {
+                scope: .ByRunId("__bdev_hydrate_deleted__"),
+                now_unix_ns: 0u64,
+            },
+        )
+    }
+
+    // 2. Hydrate live retention units FIRST (temporarily pinned so replaying
+    //    evicted units never evicts live units AND `any_live_unit_has_run` /
+    //    `any_live_unit_has_trace` match exact pre-restart reality!).
+    let unit_rs = try {
+        db.query(
+            "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json FROM retention_units ORDER BY oldest_unix_ns ASC, unit_id ASC",
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let temp_pinned_unit_ids: Vec<str> = []
+    for i in 0..unit_rs.len() {
+        let u = parse_retention_unit_row(unit_rs, i)?
+        let uid = u.unit_id.clone()
+        let base_u = bdev.store_api.RetentionUnit {
+            unit_id: u.unit_id,
+            project_id: u.project_id,
+            fork_id: u.fork_id,
+            run_id: u.run_id,
+            trace_id: u.trace_id,
+            oldest_unix_ns: u.oldest_unix_ns,
+            newest_unix_ns: u.newest_unix_ns,
+            byte_size: u.byte_size,
+            record_count: u.record_count,
+            pinned_active_run: false,
+            pinned_replay_original: false,
+            span_ids: u.span_ids,
+            seq_refs: u.seq_refs,
+        }
+        let _ = bdev.store_api.apply_retention_action(
+            mut state,
+            make_ingest_unit_action(base_u, 0u64),
+        )
+        let _ = bdev.store_api.apply_retention_action(
+            mut state,
+            .PinReplayOriginal { target_id: uid.clone() },
+        )
+        temp_pinned_unit_ids.push(move uid)
+    }
+
+    // 3. Hydrate active evicted units (recreating exact tombstones and evicted seq states).
+    let ev_rs = try {
+        db.query(
+            "SELECT unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, seq_refs_json, evicted_at_unix_ns, reason FROM evicted_units_meta ORDER BY evicted_at_unix_ns ASC, unit_id ASC",
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    for i in 0..ev_rs.len() {
+        let uid = row_str(ev_rs, i, 0u64, "evicted_units_meta.unit_id")?
+        let proj = row_opt_str(ev_rs, i, 1u64, "evicted_units_meta.project_id")?
+        let fork = row_opt_str(ev_rs, i, 2u64, "evicted_units_meta.fork_id")?
+        let run = row_opt_str(ev_rs, i, 3u64, "evicted_units_meta.run_id")?
+        let trace = row_opt_str(ev_rs, i, 4u64, "evicted_units_meta.trace_id")?
+        let rec_count = row_u64_ord(ev_rs, i, 6u64, "evicted_units_meta.record_count")?
+        let span_ids = decode_str_vec_json(
+            row_str(ev_rs, i, 7u64, "evicted_units_meta.span_ids_json")?,
+            "evicted_units_meta.span_ids_json",
+        )?
+        let seq_refs = decode_seq_refs_json(
+            row_str(ev_rs, i, 8u64, "evicted_units_meta.seq_refs_json")?,
+            "evicted_units_meta.seq_refs_json",
+        )?
+        let evicted_at = row_u64_ord(ev_rs, i, 9u64, "evicted_units_meta.evicted_at_unix_ns")?
+        let reason = eviction_reason_from_str(row_str(ev_rs, i, 10u64, "evicted_units_meta.reason")?)
+
+        let replay_bytes = if reason == .SizeCap {
+            bdev.linkage.saturating_add_u64(config.max_live_bytes, 1u64)
+        } else {
+            1u64
+        }
+        let replay_unit = bdev.store_api.RetentionUnit {
+            unit_id: uid,
+            project_id: proj,
+            fork_id: fork,
+            run_id: run,
+            trace_id: trace,
+            oldest_unix_ns: 0u64,
+            newest_unix_ns: 0u64,
+            byte_size: replay_bytes,
+            record_count: rec_count,
+            span_ids,
+            seq_refs,
+        }
+        let _ = bdev.store_api.apply_retention_action(
+            mut state,
+            make_ingest_unit_action(replay_unit, evicted_at),
+        )
+        if reason == .AgeCap {
+            let _ = bdev.store_api.apply_retention_action(
+                mut state,
+                .EnforceAgeCap { now_unix_ns: evicted_at },
+            )
+        } else {
+            let _ = bdev.store_api.apply_retention_action(
+                mut state,
+                .EnforceSizeCap { now_unix_ns: evicted_at },
+            )
+        }
+    }
+
+    // 4. Remove temporary hydration pins and apply the exact persisted `retention_pins`.
+    for uid in temp_pinned_unit_ids {
+        let _ = bdev.store_api.apply_retention_action(
+            mut state,
+            .UnpinReplayOriginal { target_id: uid.clone() },
+        )
+    }
+    let pin_rs = try {
+        db.query("SELECT pin_kind, target_id FROM retention_pins ORDER BY pin_kind ASC, target_id ASC")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    for i in 0..pin_rs.len() {
+        let pkind = row_str(pin_rs, i, 0u64, "retention_pins.pin_kind")?
+        let tid = row_str(pin_rs, i, 1u64, "retention_pins.target_id")?
+        if pkind == "active_run" {
+            let _ = bdev.store_api.apply_retention_action(mut state, .PinActiveRun { run_id: tid })
+        } else if pkind == "replay_original" {
+            let _ = bdev.store_api.apply_retention_action(mut state, .PinReplayOriginal { target_id: tid })
+        }
+    }
+
+    // Compute exact baseline offsets between persisted SQLite ledger and hydrated RetentionState
+    // (preserving counts that survive tombstone expiration or non-sequenced rejections).
+    let hyd_ledger = state.loss_ledger()
+    let extra_rejected = bdev.linkage.saturating_sub_u64(persisted_ledger.rejected_events, hyd_ledger.rejected_events)
+    let extra_evicted_events = bdev.linkage.saturating_sub_u64(persisted_ledger.evicted_events, hyd_ledger.evicted_events)
+    let extra_evicted_runs = bdev.linkage.saturating_sub_u64(persisted_ledger.evicted_runs, hyd_ledger.evicted_runs)
+    let extra_evicted_traces = bdev.linkage.saturating_sub_u64(persisted_ledger.evicted_traces, hyd_ledger.evicted_traces)
+    let extra_sdk_drops = bdev.linkage.saturating_sub_u64(persisted_ledger.sdk_reported_drops, hyd_ledger.sdk_reported_drops)
+
+    let refused_extra = bdev.linkage.saturating_sub_u64(persisted_refused, state.refused_resurrections())
+    let del_units_extra = bdev.linkage.saturating_sub_u64(persisted_del_units, state.total_user_deleted_units())
+    let del_recs_extra = bdev.linkage.saturating_sub_u64(persisted_del_recs, state.total_user_deleted_records())
+
+    HydratedStoreMeta {
+        db_generation,
+        next_ingest_seq,
+        pending_deletion,
+        retention: state,
+        persisted_ledger,
+        truncated_fields_total: persisted_ledger.truncated_fields,
+        foreign_otlp_unknown_total: persisted_ledger.foreign_otlp_unknown_completeness_records,
+        extra_rejected_events: extra_rejected,
+        extra_evicted_events,
+        extra_evicted_runs,
+        extra_evicted_traces,
+        extra_sdk_drops,
+        refused_resurrections_extra: refused_extra,
+        user_deleted_units_extra: del_units_extra,
+        user_deleted_records_extra: del_recs_extra,
+    }
+}

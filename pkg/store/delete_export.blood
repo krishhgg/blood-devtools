@@ -1,0 +1,1091 @@
+namespace bdev.store
+
+/// Deletes records matching `req.scope` atomically in SQLite and `RetentionState`,
+/// bumps `db_generation`, and physically scrubs deleted bytes using `VACUUM MAIN`
+/// + `wal_checkpoint(TRUNCATE)` and/or copy-compaction to a fresh SQLite DB file
+/// with atomic swap, sidecar/scratch cleanup, and automatic reader reopen.
+pub fn delete_scope(
+    mut store: SqliteStore,
+    req: bdev.store_api.DeletionRequest,
+) -> bdev.store_api.DeletionOutcome needs { std.sys.Fs } fails { Error } {
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, req.requested_unix_ns)
+
+    let tx_res = try run_immediate_tx(mut w_db) { mut tx =>
+        let (deleted_rows, deleted_units) = delete_scope_rows_in_tx(
+            mut tx,
+            mut store,
+            req.scope,
+            req.requested_unix_ns,
+            req.compact_storage,
+        )?
+        (deleted_rows, deleted_units)
+    }
+    store.writer.push_linear(move w_db)
+
+    let (deleted_records, deleted_units) = match tx_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            match (try rehydrate_from_writer(mut store)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            fail e
+        },
+    }
+
+    let vacuum_ran = false
+    let copy_compacted = false
+    let wal_truncated = false
+    let status = bdev.store_api.DeletionStatus.Completed
+
+    if req.compact_storage {
+        // Always close the store's own internal reader before physical compaction so it
+        // cannot pin an old WAL snapshot or stay attached to an unlinked inode.
+        close_linear_db_vec(mut store.reader)
+
+        let need_copy_compact = store.force_copy_compact_on_delete
+        if !need_copy_compact {
+            let (vac_ok, ckpt_ok, freelist_zero) = try_vacuum_and_truncate(mut store)
+            vacuum_ran = vac_ok
+            wal_truncated = ckpt_ok
+            // Fall back to copy-compaction whenever VACUUM fails, an external reader
+            // blocks WAL truncation, or dead freelist/page bytes could survive.
+            if !vac_ok || !ckpt_ok || !freelist_zero {
+                need_copy_compact = true
+            }
+        }
+
+        if need_copy_compact {
+            let swapped = try copy_compact_and_swap(mut store, req.requested_unix_ns)
+            match swapped {
+                .Ok(_) => {
+                    copy_compacted = true
+                    wal_truncated = true
+                    store.pending_deletion = false
+                },
+                .Err(e) => {
+                    // Leave pending_deletion = true and reopen reader cleanly before failing.
+                    match (try ensure_fresh_reader(mut store)) {
+                        .Ok(_) | .Err(_) => (),
+                    }
+                    fail e
+                },
+            }
+        } else {
+            store.pending_deletion = false
+            clear_pending_deletion_flag(mut store, req.requested_unix_ns)?
+            let ck_after = checkpoint_wal_truncate(mut store)?
+            wal_truncated = ck_after.truncated
+            cleanup_abandoned_compaction_files(store.db_path, store.scratch_dir)
+        }
+    }
+
+    // Reopen internal reader stamped with the bumped `db_generation`.
+    ensure_fresh_reader(mut store)?
+
+    bdev.store_api.DeletionOutcome {
+        status,
+        deleted_records,
+        deleted_units,
+        db_generation: store.db_generation,
+        vacuum_ran,
+        copy_compacted,
+        wal_truncated,
+        physical_scrub_caveat: bdev.store_api.PHYSICAL_SCRUB_CAVEAT,
+    }
+}
+
+priv fn delete_scope_rows_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    scope: bdev.store_api.DeletionScope,
+    now_unix_ns: u64,
+    compact_storage: bool,
+) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    // 1. Collect matched telemetry rows and units BEFORE applying mutations so
+    //    we can clean every secondary table, pin, tombstone, and batch reference atomically.
+    let matched_seqs: Vec<str> = []
+    let matched_event_ids: Vec<str> = []
+    let deleted_units_meta: Vec<bdev.store_api.RetentionUnit> = []
+    let deleted_seq_refs: Vec<bdev.store_api.ProducerSeqRef> = []
+
+    match scope {
+        .All => {
+            let cnt_rs = try {
+                tx.query("SELECT COUNT(*) FROM telemetry_records")?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            let total_rows = if !cnt_rs.is_empty() {
+                let n = row_i64(cnt_rs, 0u64, 0u64, "count")?
+                if n > 0i64 { n.to_u64() } else { 0u64 }
+            } else {
+                0u64
+            }
+            let ret_res = bdev.store_api.apply_retention_action(
+                mut store.retention,
+                .UserDelete { scope: .All, now_unix_ns },
+            )
+            let del_units = match ret_res {
+                .UserDeleteApplied { deleted_units, .. } => deleted_units,
+                _ => 0u64,
+            }
+            try {
+                let _ = tx.exec("DELETE FROM telemetry_records;")?
+                let _ = tx.exec("DELETE FROM record_run_refs;")?
+                let _ = tx.exec("DELETE FROM record_trace_refs;")?
+                let _ = tx.exec("DELETE FROM record_event_refs;")?
+                let _ = tx.exec("DELETE FROM foreign_span_index;")?
+                let _ = tx.exec("DELETE FROM accepted_batches;")?
+                let _ = tx.exec("DELETE FROM batch_record_refs;")?
+                let _ = tx.exec("DELETE FROM late_carrier_conflicts;")?
+                let _ = tx.exec("DELETE FROM duplicate_conflicts;")?
+                let _ = tx.exec("DELETE FROM retention_units;")?
+                let _ = tx.exec("DELETE FROM retention_pins;")?
+                let _ = tx.exec("DELETE FROM eviction_tombstones;")?
+                let _ = tx.exec("DELETE FROM evicted_units_meta;")?
+                let _ = tx.exec("DELETE FROM producer_windows;")?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            store.db_generation = bdev.linkage.saturating_add_u64(store.db_generation, 1u64)
+            store.pending_deletion = compact_storage
+            flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+            return (total_rows, del_units)
+        },
+        .ByRunId(rid) => {
+            let rs = try {
+                tx.query_params(
+                    "SELECT ingest_seq, event_id FROM telemetry_records WHERE run_id = ?",
+                    [sql_text(rid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            for i in 0..rs.len() {
+                matched_seqs.push(row_str(rs, i, 0u64, "telemetry_records.ingest_seq")?)
+                if row_opt_str(rs, i, 1u64, "telemetry_records.event_id")? is .Some(eid) {
+                    matched_event_ids.push(eid)
+                }
+            }
+            let u_rs = try {
+                tx.query_params(
+                    "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json FROM retention_units WHERE run_id = ?",
+                    [sql_text(rid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            for i in 0..u_rs.len() {
+                let u = parse_retention_unit_row(u_rs, i)?
+                for sr in u.seq_refs { deleted_seq_refs.push(sr.clone()) }
+                deleted_units_meta.push(u)
+            }
+            try {
+                let _ = tx.exec_params("DELETE FROM record_run_refs WHERE ref_run_id = ?", [sql_text(rid)])?
+                let _ = tx.exec_params("DELETE FROM duplicate_conflicts WHERE existing_run_id = ? OR incoming_run_id = ?", [sql_text(rid), sql_text(rid)])?
+                let _ = tx.exec_params("DELETE FROM retention_units WHERE run_id = ?", [sql_text(rid)])?
+                let _ = tx.exec_params("DELETE FROM retention_pins WHERE target_id = ?", [sql_text(rid)])?
+                let _ = tx.exec_params("DELETE FROM eviction_tombstones WHERE run_id = ? OR (target_kind = 'run' AND target_id = ?)", [sql_text(rid), sql_text(rid)])?
+                let _ = tx.exec_params("DELETE FROM evicted_units_meta WHERE run_id = ?", [sql_text(rid)])?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+        },
+        .ByProjectId(pid) => {
+            let rs = try {
+                tx.query_params(
+                    "SELECT ingest_seq, event_id FROM telemetry_records WHERE project_id = ?",
+                    [sql_text(pid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            for i in 0..rs.len() {
+                matched_seqs.push(row_str(rs, i, 0u64, "telemetry_records.ingest_seq")?)
+                if row_opt_str(rs, i, 1u64, "telemetry_records.event_id")? is .Some(eid) {
+                    matched_event_ids.push(eid)
+                }
+            }
+            let u_rs = try {
+                tx.query_params(
+                    "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json FROM retention_units WHERE project_id = ?",
+                    [sql_text(pid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            for i in 0..u_rs.len() {
+                let u = parse_retention_unit_row(u_rs, i)?
+                for sr in u.seq_refs { deleted_seq_refs.push(sr.clone()) }
+                deleted_units_meta.push(u)
+            }
+            try {
+                let _ = tx.exec_params("DELETE FROM duplicate_conflicts WHERE existing_project_id = ? OR incoming_project_id = ?", [sql_text(pid), sql_text(pid)])?
+                let _ = tx.exec_params("DELETE FROM retention_units WHERE project_id = ?", [sql_text(pid)])?
+                let _ = tx.exec_params("DELETE FROM eviction_tombstones WHERE project_id = ?", [sql_text(pid)])?
+                let _ = tx.exec_params("DELETE FROM evicted_units_meta WHERE project_id = ?", [sql_text(pid)])?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+        },
+        .ByForkId(fid) => {
+            let rs = try {
+                tx.query_params(
+                    "SELECT ingest_seq, event_id FROM telemetry_records WHERE fork_id = ?",
+                    [sql_text(fid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            for i in 0..rs.len() {
+                matched_seqs.push(row_str(rs, i, 0u64, "telemetry_records.ingest_seq")?)
+                if row_opt_str(rs, i, 1u64, "telemetry_records.event_id")? is .Some(eid) {
+                    matched_event_ids.push(eid)
+                }
+            }
+            let u_rs = try {
+                tx.query_params(
+                    "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json FROM retention_units WHERE fork_id = ?",
+                    [sql_text(fid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            for i in 0..u_rs.len() {
+                let u = parse_retention_unit_row(u_rs, i)?
+                for sr in u.seq_refs { deleted_seq_refs.push(sr.clone()) }
+                deleted_units_meta.push(u)
+            }
+            try {
+                let _ = tx.exec_params("DELETE FROM duplicate_conflicts WHERE existing_fork_id = ? OR incoming_fork_id = ?", [sql_text(fid), sql_text(fid)])?
+                let _ = tx.exec_params("DELETE FROM retention_units WHERE fork_id = ?", [sql_text(fid)])?
+                let _ = tx.exec_params("DELETE FROM eviction_tombstones WHERE fork_id = ?", [sql_text(fid)])?
+                let _ = tx.exec_params("DELETE FROM evicted_units_meta WHERE fork_id = ?", [sql_text(fid)])?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+        },
+    }
+
+    // 1b. Clean pins and tombstones associated with every deleted unit so SQLite
+    //     matches `bdev.store_api.RetentionState`'s `UserDelete` reducer across restarts.
+    let deleted_target_ids: Vec<str> = []
+    match scope {
+        .ByRunId(rid) => deleted_target_ids.push(rid.clone()),
+        .ByProjectId(pid) => deleted_target_ids.push(pid.clone()),
+        .ByForkId(fid) => deleted_target_ids.push(fid.clone()),
+        .All => (),
+    }
+    for u in deleted_units_meta {
+        deleted_target_ids.push(u.unit_id.clone())
+        try {
+            let _ = tx.exec_params(
+                "DELETE FROM retention_pins WHERE pin_kind = 'replay_original' AND target_id = ?",
+                [sql_text(u.unit_id)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM eviction_tombstones WHERE target_kind = 'unit' AND target_id = ?",
+                [sql_text(u.unit_id)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        if u.run_id is .Some(rid) {
+            let rem_r = try {
+                tx.query_params("SELECT COUNT(*) FROM retention_units WHERE run_id = ?", [sql_text(rid)])?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            let has_live_run = !rem_r.is_empty() && row_i64(rem_r, 0u64, 0u64, "count")? > 0i64
+            if !has_live_run {
+                deleted_target_ids.push(rid.clone())
+                try {
+                    let _ = tx.exec_params("DELETE FROM retention_pins WHERE target_id = ?", [sql_text(rid)])?
+                    let _ = tx.exec_params(
+                        "DELETE FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ?",
+                        [sql_text(rid)],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+            }
+        }
+        if u.trace_id is .Some(tid) {
+            let rem_t = try {
+                tx.query_params("SELECT COUNT(*) FROM retention_units WHERE trace_id = ?", [sql_text(tid)])?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            let has_live_trace = !rem_t.is_empty() && row_i64(rem_t, 0u64, 0u64, "count")? > 0i64
+            if !has_live_trace {
+                deleted_target_ids.push(tid.clone())
+                try {
+                    let _ = tx.exec_params(
+                        "DELETE FROM retention_pins WHERE pin_kind = 'replay_original' AND target_id = ?",
+                        [sql_text(tid)],
+                    )?
+                    let _ = tx.exec_params(
+                        "DELETE FROM eviction_tombstones WHERE target_kind = 'trace' AND target_id = ?",
+                        [sql_text(tid)],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+            }
+        }
+        let span_trace_prefix = match u.trace_id {
+            .Some(tid) => tid.clone(),
+            .None => "",
+        }
+        for sid in u.span_ids {
+            let starget = bdev.store_api.span_target_id(span_trace_prefix, sid)
+            try {
+                let _ = tx.exec_params(
+                    "DELETE FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ?",
+                    [sql_text(starget)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+        }
+        for sr in u.seq_refs {
+            let ptarget = bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq)
+            try {
+                let _ = tx.exec_params(
+                    "DELETE FROM eviction_tombstones WHERE target_kind = 'producer_seq' AND target_id = ?",
+                    [sql_text(ptarget)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+        }
+    }
+
+    // 2. Delete every matched telemetry row, its causal/span refs, late conflicts,
+    //    and any `accepted_batches` entries referencing deleted rows (ensuring zero
+    //    deleted identifiers survive inside `member_outcomes_json`).
+    let affected_batches: Vec<(str, str)> = []
+    for seq_s in matched_seqs {
+        let br_rs = try {
+            tx.query_params(
+                "SELECT producer_id, batch_id FROM batch_record_refs WHERE ingest_seq = ?",
+                [sql_text(seq_s)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        for j in 0..br_rs.len() {
+            let bp = row_str(br_rs, j, 0u64, "batch_record_refs.producer_id")?
+            let bb = row_str(br_rs, j, 1u64, "batch_record_refs.batch_id")?
+            affected_batches.push((bp, bb))
+        }
+        try {
+            let _ = tx.exec_params("DELETE FROM batch_record_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM record_run_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM record_trace_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM record_event_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM foreign_span_index WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM telemetry_records WHERE ingest_seq = ?", [sql_text(seq_s)])?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+    }
+    for eid in matched_event_ids {
+        try {
+            let _ = tx.exec_params("DELETE FROM late_carrier_conflicts WHERE event_id = ?", [sql_text(eid)])?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+    }
+    for bp_pair in affected_batches {
+        let rem_rs = try {
+            tx.query_params(
+                "SELECT COUNT(*) FROM batch_record_refs WHERE producer_id = ? AND batch_id = ?",
+                [sql_text(bp_pair.0), sql_text(bp_pair.1)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        let rem_cnt = if !rem_rs.is_empty() {
+            row_i64(rem_rs, 0u64, 0u64, "count")?
+        } else {
+            0i64
+        }
+        if rem_cnt == 0i64 {
+            try {
+                let _ = tx.exec_params(
+                    "DELETE FROM accepted_batches WHERE producer_id = ? AND batch_id = ?",
+                    [sql_text(bp_pair.0), sql_text(bp_pair.1)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+        } else {
+            // Mixed-scope batch: scrub any deleted member identifiers from preserved outcomes.
+            let ab_rs = try {
+                tx.query_params(
+                    "SELECT member_outcomes_json FROM accepted_batches WHERE producer_id = ? AND batch_id = ?",
+                    [sql_text(bp_pair.0), sql_text(bp_pair.1)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if !ab_rs.is_empty() {
+                let raw_o = row_str(ab_rs, 0u64, 0u64, "accepted_batches.member_outcomes_json")?
+                let decoded = decode_record_outcomes_json(raw_o)?
+                let scrubbed: Vec<bdev.store_api.RecordIngestOutcome> = []
+                for mo in decoded {
+                    match mo {
+                        .Accepted { ingest_seq, dedup_key } => {
+                            let seq_str = u64_to_ord_text(ingest_seq)
+                            if vec_has_str(matched_seqs, seq_str) {
+                                scrubbed.push(.Accepted {
+                                    ingest_seq,
+                                    dedup_key: "[DELETED]",
+                                })
+                            } else {
+                                scrubbed.push(.Accepted {
+                                    ingest_seq,
+                                    dedup_key: dedup_key.clone(),
+                                })
+                            }
+                        },
+                        .DuplicateIdempotent { existing_ingest_seq, dedup_key } => {
+                            let seq_str = u64_to_ord_text(existing_ingest_seq)
+                            if vec_has_str(matched_seqs, seq_str) {
+                                scrubbed.push(.DuplicateIdempotent {
+                                    existing_ingest_seq,
+                                    dedup_key: "[DELETED]",
+                                })
+                            } else {
+                                scrubbed.push(.DuplicateIdempotent {
+                                    existing_ingest_seq,
+                                    dedup_key: dedup_key.clone(),
+                                })
+                            }
+                        },
+                        .DuplicateConflict { existing_id, incoming_id, reason } => {
+                            if vec_has_str(matched_event_ids, existing_id)
+                                || vec_has_str(matched_event_ids, incoming_id)
+                            {
+                                scrubbed.push(.DuplicateConflict {
+                                    existing_id: "[DELETED]",
+                                    incoming_id: "[DELETED]",
+                                    reason: "[DELETED]",
+                                })
+                            } else {
+                                scrubbed.push(.DuplicateConflict {
+                                    existing_id: existing_id.clone(),
+                                    incoming_id: incoming_id.clone(),
+                                    reason: reason.clone(),
+                                })
+                            }
+                        },
+                        .RejectedEvicted { target_id, reason } => {
+                            if vec_has_str(deleted_target_ids, target_id)
+                                || vec_has_str(matched_event_ids, target_id)
+                            {
+                                scrubbed.push(.RejectedEvicted {
+                                    target_id: "[DELETED]",
+                                    reason: "[DELETED]",
+                                })
+                            } else {
+                                scrubbed.push(.RejectedEvicted {
+                                    target_id: target_id.clone(),
+                                    reason: reason.clone(),
+                                })
+                            }
+                        },
+                        other => scrubbed.push(other.clone()),
+                    }
+                }
+                let new_json = encode_record_outcomes_json(scrubbed)
+                try {
+                    let _ = tx.exec_params(
+                        "UPDATE accepted_batches SET member_outcomes_json = ? WHERE producer_id = ? AND batch_id = ?",
+                        [sql_text(new_json), sql_text(bp_pair.0), sql_text(bp_pair.1)],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+            }
+        }
+    }
+
+    // 3. Apply `UserDelete` to `bdev.store_api.RetentionState` and persist updated
+    //    `producer_windows`, `store_meta`, and `loss_ledger`.
+    let ret_res = bdev.store_api.apply_retention_action(
+        mut store.retention,
+        .UserDelete { scope: scope.clone(), now_unix_ns },
+    )
+    let del_units = match ret_res {
+        .UserDeleteApplied { deleted_units, .. } => deleted_units,
+        _ => 0u64,
+    }
+
+    let touched_producers: std.SecureMap<str, ProducerPersistRow> = std.SecureMap.with_key(store.sip_key)
+    for sr in deleted_seq_refs {
+        let prow = ensure_touched_producer_row(mut tx, sr.producer_id, mut touched_producers)?
+        let _ = remove_u64_val(mut prow.stored_seqs, sr.producer_seq)
+        add_unique_u64(mut prow.deleted_seqs, sr.producer_seq)
+        touched_producers.insert(sr.producer_id.clone(), move prow)
+    }
+    let prod_keys = touched_producers.keys_view()
+    for pid in prod_keys {
+        if touched_producers.get_cloned_str(pid) is .Some(prow) {
+            sync_producer_row_from_retention(store.retention, mut prow)
+            save_producer_persist_row(mut tx, prow, now_unix_ns)?
+        }
+    }
+
+    store.db_generation = bdev.linkage.saturating_add_u64(store.db_generation, 1u64)
+    store.pending_deletion = compact_storage
+    flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+
+    (matched_seqs.len(), del_units)
+}
+
+priv fn clear_pending_deletion_flag(
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, now_unix_ns)
+    let res = try run_immediate_tx(mut w_db) { mut tx =>
+        write_meta_str(mut tx, "pending_deletion", "0", now_unix_ns)?
+    }
+    store.writer.push_linear(move w_db)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn try_vacuum_and_truncate(
+    mut store: SqliteStore,
+) -> (bool, bool, bool) needs { std.sys.Fs } {
+    let w_res = try pop_writer_db(mut store)
+    let w_db = match move w_res {
+        .Ok(d) => d,
+        .Err(_) => return (false, false, false),
+    }
+    let vac_ok = match (try w_db.exec("VACUUM MAIN")) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let ckpt_ok = false
+    let freelist_zero = false
+    if vac_ok {
+        match (try run_wal_checkpoint_on_db(mut w_db, store.db_path, store.page_size)) {
+            .Ok(ck) => {
+                ckpt_ok = ck.truncated
+            },
+            .Err(_) => {
+                ckpt_ok = false
+            },
+        }
+        match (try query_sqlite_page_stats(mut w_db)) {
+            .Ok((ps, pc, fc)) => {
+                store.page_size = ps
+                let expected_main_bytes = bdev.linkage.saturating_add_u64(0u64, pc * ps)
+                let actual_main_bytes = match (try std.sys.Fs.stat(store.db_path)) {
+                    .Ok(st) => st.len,
+                    .Err(_) => 0u64,
+                }
+                // Ensure zero freelist pages AND no trailing un-truncated bytes in main DB file.
+                freelist_zero = fc == 0u64 && actual_main_bytes <= expected_main_bytes
+            },
+            .Err(_) => {
+                freelist_zero = false
+            },
+        }
+    }
+    store.writer.push_linear(move w_db)
+    (vac_ok, ckpt_ok, freelist_zero)
+}
+
+/// Copies all live tables into a brand-new SQLite database file, checkpoints and
+/// closes it cleanly, atomically swaps it over `store.db_path`, removes old
+/// WAL/SHM/journal/abandoned/scratch artifacts, and reopens the writer handle.
+priv fn copy_compact_and_swap(
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let staging_path = "${store.db_path}.compact.${u64_to_dec(store.db_generation)}"
+    let staging_scratch = "${store.db_path}.compact.${u64_to_dec(store.db_generation)}.scratch"
+    remove_file_if_exists(staging_path)
+    remove_file_if_exists("${staging_path}-wal")
+    remove_file_if_exists("${staging_path}-shm")
+    remove_file_if_exists("${staging_path}-journal")
+    match (try std.sys.Fs.remove_tree(staging_scratch)) {
+        .Ok(_) | .Err(_) => (),
+    }
+    ensure_dir_exists(staging_scratch)?
+
+    let w_db = pop_writer_db(mut store)?
+
+    // 1. Copy every live table from `w_db` into brand-new `dst_db`.
+    let copy_res = try {
+        let dst_db = try {
+            bsqlite.Database.open_writer_with_key(staging_path, staging_scratch, store.sip_key)?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        let inner = try {
+            configure_writer_connection(mut dst_db, now_unix_ns)?
+            initialize_schema(mut dst_db, now_unix_ns)?
+            copy_all_live_tables(mut w_db, mut dst_db, now_unix_ns)?
+            let _ = run_wal_checkpoint_on_db(mut dst_db, staging_path, store.page_size)?
+        }
+        bsqlite.Database.close(move dst_db)
+        match inner {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+    if copy_res is .Err(e) {
+        store.writer.push_linear(move w_db)
+        remove_file_if_exists(staging_path)
+        remove_file_if_exists("${staging_path}-wal")
+        remove_file_if_exists("${staging_path}-shm")
+        remove_file_if_exists("${staging_path}-journal")
+        match (try std.sys.Fs.remove_tree(staging_scratch)) {
+        .Ok(_) | .Err(_) => (),
+    }
+        fail e
+    }
+
+    // 2. Close old writer and internal reader before swapping inode.
+    bsqlite.Database.close(move w_db)
+    close_linear_db_vec(mut store.reader)
+
+    // Remove staging sidecars and scratch so only the clean main file is swapped in.
+    remove_file_if_exists("${staging_path}-wal")
+    remove_file_if_exists("${staging_path}-shm")
+    remove_file_if_exists("${staging_path}-journal")
+    match (try std.sys.Fs.remove_tree(staging_scratch)) {
+        .Ok(_) | .Err(_) => (),
+    }
+
+    // Remove old WAL/SHM/journal sidecars, atomically replace main DB file via rename,
+    // and scrub any abandoned or scratch files.
+    remove_file_if_exists("${store.db_path}-wal")
+    remove_file_if_exists("${store.db_path}-shm")
+    remove_file_if_exists("${store.db_path}-journal")
+    try {
+        std.sys.Fs.rename(staging_path, store.db_path)?
+    } catch {
+        e => {
+            // Reopen old writer if rename failed so store remains valid.
+            if (try bsqlite.Database.open_writer_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
+                store.writer.push_linear(move re_w)
+            }
+            fail Error.Io { message: "atomic swap rename failed: $e" }
+        }
+    }
+    // Remove any sidecars recreated or left over and wipe scratch dir.
+    remove_file_if_exists("${store.db_path}-wal")
+    remove_file_if_exists("${store.db_path}-shm")
+    remove_file_if_exists("${store.db_path}-journal")
+    cleanup_abandoned_compaction_files(store.db_path, store.scratch_dir)
+
+    // 3. Reopen writer on the clean compacted DB file.
+    let new_w = try {
+        bsqlite.Database.open_writer_with_key(store.db_path, store.scratch_dir, store.sip_key)?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let cfg_res = try {
+        configure_writer_connection(mut new_w, now_unix_ns)?
+        let (ps, _, _) = query_sqlite_page_stats(mut new_w)?
+        ps
+    }
+    match cfg_res {
+        .Ok(ps) => {
+            store.page_size = ps
+            store.writer.push_linear(move new_w)
+        },
+        .Err(e) => {
+            bsqlite.Database.close(move new_w)
+            fail e
+        },
+    }
+}
+
+priv fn copy_all_live_tables(
+    mut src: bsqlite.Database,
+    mut dst: bsqlite.Database,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    run_immediate_tx(mut dst) { mut tx =>
+        copy_table_rows(mut src, mut tx, "SELECT key, value, updated_unix_ns FROM store_meta", "INSERT OR REPLACE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)")?
+        write_meta_str(mut tx, "pending_deletion", "0", now_unix_ns)?
+        copy_table_rows(mut src, mut tx, "SELECT id, sdk_reported_drops, sequence_gaps, rejected_events, truncated_fields, evicted_events, evicted_runs, evicted_traces, foreign_otlp_unknown, updated_unix_ns FROM loss_ledger", "INSERT OR REPLACE INTO loss_ledger (id, sdk_reported_drops, sequence_gaps, rejected_events, truncated_fields, evicted_events, evicted_runs, evicted_traces, foreign_otlp_unknown, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT ingest_seq, record_kind, event_kind, evidence_source, completeness, time_unix_ns, received_unix_ns, project_id, fork_id, run_id, process_run_id, trace_id, span_id, parent_span_id, connection_id, tx_id, job_id, action_id, request_id, producer_id, producer_seq, event_id, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records", "INSERT INTO telemetry_records (ingest_seq, record_kind, event_kind, evidence_source, completeness, time_unix_ns, received_unix_ns, project_id, fork_id, run_id, process_run_id, trace_id, span_id, parent_span_id, connection_id, tx_id, job_id, action_id, request_id, producer_id, producer_seq, event_id, dedup_key, content_digest, unit_id, byte_size, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT ref_run_id, ingest_seq FROM record_run_refs", "INSERT INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT ref_trace_id, ingest_seq FROM record_trace_refs", "INSERT INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT ref_event_id, ingest_seq FROM record_event_refs", "INSERT INTO record_event_refs (ref_event_id, ingest_seq) VALUES (?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT trace_id, span_id, content_digest, ingest_seq, event_id FROM foreign_span_index", "INSERT INTO foreign_span_index (trace_id, span_id, content_digest, ingest_seq, event_id) VALUES (?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT producer_id, batch_id, content_digest, dropped_before_batch, member_outcomes_json, committed_unix_ns FROM accepted_batches", "INSERT INTO accepted_batches (producer_id, batch_id, content_digest, dropped_before_batch, member_outcomes_json, committed_unix_ns) VALUES (?, ?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT producer_id, batch_id, ingest_seq FROM batch_record_refs", "INSERT INTO batch_record_refs (producer_id, batch_id, ingest_seq) VALUES (?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT id, event_id, field, claims_json, created_unix_ns FROM late_carrier_conflicts", "INSERT INTO late_carrier_conflicts (id, event_id, field, claims_json, created_unix_ns) VALUES (?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT id, producer_id, producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id, created_unix_ns FROM duplicate_conflicts", "INSERT INTO duplicate_conflicts (id, producer_id, producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id, created_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json, updated_unix_ns FROM retention_units", "INSERT INTO retention_units (unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT pin_kind, target_id, updated_unix_ns FROM retention_pins", "INSERT INTO retention_pins (pin_kind, target_id, updated_unix_ns) VALUES (?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT tombstone_key, target_kind, target_id, evicted_at_unix_ns, expires_at_unix_ns, reason, project_id, fork_id, run_id FROM eviction_tombstones", "INSERT INTO eviction_tombstones (tombstone_key, target_kind, target_id, evicted_at_unix_ns, expires_at_unix_ns, reason, project_id, fork_id, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, seq_refs_json, evicted_at_unix_ns, expires_at_unix_ns, reason FROM evicted_units_meta", "INSERT INTO evicted_units_meta (unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, seq_refs_json, evicted_at_unix_ns, expires_at_unix_ns, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        copy_table_rows(mut src, mut tx, "SELECT producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns FROM producer_windows", "INSERT INTO producer_windows (producer_id, stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, highest_seq, has_any_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+    }?
+}
+
+priv fn copy_table_rows(
+    mut src: bsqlite.Database,
+    mut dst: bsqlite.Database,
+    select_sql: str,
+    insert_sql: str,
+) needs { std.sys.Fs } fails { Error } {
+    let rs = try { src.query(select_sql)? } catch { e => fail Error.Sqlite(e) }
+    for i in 0..rs.len() {
+        let row_vals = rs.rows[i].vals.clone()
+        try {
+            let _ = dst.exec_params(insert_sql, row_vals.view_of())?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+    }
+}
+
+priv fn remove_file_if_exists(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn vec_has_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Scans raw bytes of a file for `needle`, returning `true` if found.
+pub fn raw_file_contains_bytes(path: str, needle: [u8]) -> bool needs { std.sys.Fs } {
+    if needle.len == 0u64 {
+        return false
+    }
+    let data = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes,
+        .Err(_) => return false,
+    }
+    bytes_contains_subslice(data.view_of(), needle)
+}
+
+/// Scans raw bytes of the DB file, `-wal`, `-shm`, `-journal`, scratch dir, and
+/// any sibling `.compact.*` / `.abandoned.*` files for `needle`.
+/// Returns a list of paths that still contain `needle` (empty means 0 occurrences).
+pub fn scan_store_files_for_bytes(
+    db_path: str,
+    scratch_dir: str,
+    needle: [u8],
+) -> Vec<str> needs { std.sys.Fs } {
+    let hits: Vec<str> = []
+    let candidates: Vec<str> = [
+        db_path.clone(),
+        "${db_path}-wal",
+        "${db_path}-shm",
+        "${db_path}-journal",
+    ]
+    for path in candidates {
+        if raw_file_contains_bytes(path, needle) {
+            hits.push(path.clone())
+        }
+    }
+
+    let parent = match (try std.path.parent(db_path)) {
+        .Ok(p) => p,
+        .Err(_) => ".",
+    }
+    let base = file_basename(db_path)
+    let compact_prefix = "${base}.compact."
+    let abandoned_prefix = "${base}.abandoned."
+    if (try std.sys.Fs.list(parent)) is .Ok(entries) {
+        for entry in entries {
+            if entry.name.starts_with(compact_prefix) || entry.name.starts_with(abandoned_prefix) {
+                let full = std.path.join(parent, entry.name)
+                if raw_file_contains_bytes(full, needle) {
+                    hits.push(full)
+                }
+            }
+        }
+    }
+
+    if (try std.sys.Fs.list(scratch_dir)) is .Ok(sentries) {
+        for entry in sentries {
+            let full = std.path.join(scratch_dir, entry.name)
+            if raw_file_contains_bytes(full, needle) {
+                hits.push(full)
+            }
+        }
+    }
+
+    hits
+}
+
+pub fn bytes_contains_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 || haystack.len < needle.len {
+        return false
+    }
+    let last_start = haystack.len - needle.len
+    let i: u64 = 0u64
+    while i <= last_start {
+        let matched = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Runtime probe empirically comparing `VACUUM MAIN` + `wal_checkpoint(TRUNCATE)`
+/// vs copy-compaction to a fresh SQLite DB file + atomic swap on `bsqlite`.
+pub fn probe_vacuum_vs_copy_compact(
+    probe_dir: str,
+    canary: str,
+    config: bdev.store_api.StoreConfig,
+) -> VacuumProbeResult needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    ensure_dir_exists(probe_dir)?
+    let needle = std.bytes.of_str(canary)
+
+    // Probe A: VACUUM MAIN + wal_checkpoint(TRUNCATE).
+    let path_a = std.path.join(probe_dir, "probe_vacuum.db")
+    let opts_a = OpenOptions {
+        db_path: path_a.clone(),
+        config: config.clone(),
+        force_copy_compact_on_delete: false,
+        initial_unix_ns: .Some(100_000u64),
+    }
+    let store_a = SqliteStore.open(opts_a)?
+    let scratch_a = store_a.scratch_dir()
+    let probe_res_a = try {
+        let _ = write_batch(mut store_a, make_probe_canary_batch("run_probe_vac", canary, 100_001u64))?
+        let _ = checkpoint_wal_truncate(mut store_a)?
+        // Delete via VACUUM path without copy-compact fallback.
+        let w_db = pop_writer_db(mut store_a)?
+        let del_r = try run_immediate_tx(mut w_db) { mut tx =>
+            delete_scope_rows_in_tx(mut tx, mut store_a, .ByRunId("run_probe_vac"), 100_002u64, true)?
+        }
+        store_a.writer.push_linear(move w_db)
+        let _ = match del_r {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        close_linear_db_vec(mut store_a.reader)
+        let (vac_ok, wal_trunc, _) = try_vacuum_and_truncate(mut store_a)
+        let hits_a = scan_store_files_for_bytes(path_a, scratch_a, needle.view_of())
+        let size_a = match (try std.sys.Fs.stat(path_a)) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+        (vac_ok, wal_trunc, hits_a.len() > 0u64, size_a)
+    }
+    SqliteStore.close(move store_a)
+    let (vac_ok, wal_trunc, vac_left_canary, vac_size) = match probe_res_a {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+
+    // Probe B: Copy-compaction to fresh SQLite DB file + atomic swap.
+    let path_b = std.path.join(probe_dir, "probe_copy_compact.db")
+    let opts_b = OpenOptions {
+        db_path: path_b.clone(),
+        config: config.clone(),
+        force_copy_compact_on_delete: true,
+        initial_unix_ns: .Some(200_000u64),
+    }
+    let store_b = SqliteStore.open(opts_b)?
+    let scratch_b = store_b.scratch_dir()
+    let probe_res_b = try {
+        let _ = write_batch(mut store_b, make_probe_canary_batch("run_probe_cc", canary, 200_001u64))?
+        let _ = checkpoint_wal_truncate(mut store_b)?
+        let _ = delete_scope(
+            mut store_b,
+            bdev.store_api.DeletionRequest {
+                scope: .ByRunId("run_probe_cc"),
+                requested_unix_ns: 200_002u64,
+                force_unpin: true,
+                compact_storage: true,
+            },
+        )?
+        let hits_b = scan_store_files_for_bytes(path_b, scratch_b, needle.view_of())
+        let size_b = match (try std.sys.Fs.stat(path_b)) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+        (hits_b.len() > 0u64, size_b)
+    }
+    SqliteStore.close(move store_b)
+    let (cc_left_canary, cc_size) = match probe_res_b {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+
+    VacuumProbeResult {
+        vacuum_succeeded: vac_ok,
+        wal_truncated: wal_trunc,
+        vacuum_left_canary_bytes: vac_left_canary,
+        copy_compact_left_canary_bytes: cc_left_canary,
+        vacuum_main_bytes: vac_size,
+        copy_compact_main_bytes: cc_size,
+    }
+}
+
+priv fn make_probe_canary_batch(
+    run_id: str,
+    canary: str,
+    ts_ns: u64,
+) -> bdev.store_api.BatchWriteRequest {
+    let records: Vec<bdev.store_api.TelemetryRecord> = []
+    for i in 0..20u64 {
+        let log = bdev.store_api.NormalizedLog {
+            time_unix_ns: bdev.linkage.saturating_add_u64(ts_ns, i),
+            observed_unix_ns: bdev.linkage.saturating_add_u64(ts_ns, i),
+            severity_number: 9u32,
+            severity_text: .Some("INFO"),
+            body_summary: .Some("probe_${i}_${canary}_0123456789abcdef0123456789abcdef"),
+            body_omitted: true,
+            attributes: [
+                bdev.store_api.TelemetryAttribute.str("probe.marker", canary),
+                bdev.store_api.TelemetryAttribute.str("probe.pad", "${canary}_${i}_padding_block_0123456789abcdef"),
+            ],
+            ids: .Some(bdev.contract.CorrelationIds {
+                project_id: .Some("proj_probe"),
+                run_id: .Some(run_id.clone()),
+            }),
+        }
+        records.push(.GenericLog(log))
+    }
+    bdev.store_api.BatchWriteRequest {
+        batch_id: .Some("batch_$run_id"),
+        producer_id: .Some("prod_probe"),
+        sent_unix_ns: ts_ns,
+        received_unix_ns: ts_ns,
+        records,
+    }
+}
+
+/// Exports records within `req.scope` after unconditionally re-running
+/// `bdev.redact` at the `PreExport` boundary (stripping synthetic opt-in,
+/// denying credentials and PG `DETAIL`, and scrubbing local paths).
+pub fn export_sanitized_json(
+    mut store: SqliteStore,
+    req: bdev.store_api.ExportRequest,
+) -> SanitizedExportPayload needs { std.sys.Fs } fails { Error } {
+    if !req.scope.has_valid_time_bounds() {
+        fail Error.InvalidQuery { message: "export scope time_min_ns exceeds time_max_ns" }
+    }
+    let max_records = if req.max_records == 0u64 {
+        bdev.store_api.DEFAULT_PAGE_LIMIT
+    } else if req.max_records > bdev.store_api.MAX_PAGE_LIMIT {
+        bdev.store_api.MAX_PAGE_LIMIT
+    } else {
+        req.max_records
+    }
+
+    let page = query_records(
+        mut store,
+        req.scope,
+        bdev.store_api.PageRequest { limit: max_records, cursor: .None },
+    )?
+
+    let export_policy = store.redaction_policy.for_boundary(.PreExport)
+    let combined_report = bdev.redact.RedactionReport.new(0u64)
+    let sanitized_jsons: Vec<str> = []
+
+    for item in page.items {
+        // Double-boundary PreExport sanitization: typed record sanitizer + JSON export scrubber.
+        let san_rec = sanitize_telemetry_record(item.record, export_policy, .PreExport)
+        combined_report.merge(san_rec.report)
+        let red_json = bdev.redact.sanitize_for_export(san_rec.payload_json, export_policy)
+        combined_report.merge(red_json.report)
+        sanitized_jsons.push(red_json.json)
+    }
+
+    let payload = match req.format {
+        .JsonLines => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..sanitized_jsons.len() {
+                if i > 0u64 {
+                    out.push_byte('\n')
+                }
+                out.push_str(sanitized_jsons[i])
+            }
+            out.into_str_lossy()
+        },
+        .EvidenceBundleJson => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"db_generation\":\"")
+            out.push_str(u64_to_dec(page.db_generation))
+            out.push_str("\",\"exported_records\":")
+            out.push_u64(sanitized_jsons.len())
+            out.push_str(",\"truncated_by_limit\":")
+            out.push_str(if page.truncated_by_limit { "true" } else { "false" })
+            if req.include_loss_ledger {
+                out.push_str(",\"loss_ledger\":")
+                out.push_str(encode_loss_ledger_json(page.loss_ledger))
+            }
+            out.push_str(",\"records\":[")
+            for i in 0..sanitized_jsons.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                out.push_str(sanitized_jsons[i])
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        },
+    }
+
+    let outcome = bdev.store_api.ExportOutcome {
+        exported_records: sanitized_jsons.len(),
+        redacted_fields_count: combined_report.redacted_fields.len(),
+        truncated_by_limit: page.truncated_by_limit,
+        db_generation: page.db_generation,
+        loss_ledger: page.loss_ledger,
+    }
+
+    SanitizedExportPayload {
+        payload,
+        outcome,
+        redaction_report: combined_report,
+    }
+}
+
+priv fn encode_loss_ledger_json(l: bdev.store_api.LossLedger) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("sdk_reported_drops", u64_to_dec(l.sdk_reported_drops))
+    w.field_str("sequence_gaps", u64_to_dec(l.sequence_gaps))
+    w.field_str("rejected_events", u64_to_dec(l.rejected_events))
+    w.field_str("truncated_fields", u64_to_dec(l.truncated_fields))
+    w.field_str("evicted_events", u64_to_dec(l.evicted_events))
+    w.field_str("evicted_runs", u64_to_dec(l.evicted_runs))
+    w.field_str("evicted_traces", u64_to_dec(l.evicted_traces))
+    w.field_str(
+        "foreign_otlp_unknown_completeness_records",
+        u64_to_dec(l.foreign_otlp_unknown_completeness_records),
+    )
+    w.end_object()
+    w.finish()
+}

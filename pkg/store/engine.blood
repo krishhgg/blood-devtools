@@ -1,0 +1,2111 @@
+namespace bdev.store
+
+/// Single-writer `bsqlite` WAL telemetry store with a separate generation-stamped
+/// reader handle, pre-persistence redaction, immediate group-commit durability,
+/// atomic `bdev.store_api` retention, proactive WAL checkpointing, and physical
+/// deletion scrubbing.
+pub linear struct SqliteStore {
+    priv db_path: str,
+    priv scratch_dir: str,
+    priv config: bdev.store_api.StoreConfig,
+    priv sip_key: std.crypto.SipKey,
+    priv redaction_policy: bdev.redact.RedactionPolicy,
+    priv force_copy_compact_on_delete: bool,
+    priv writer: Vec<bsqlite.Database>,
+    priv reader: Vec<bsqlite.Database>,
+    priv reader_generation: u64,
+    priv db_generation: u64,
+    priv next_ingest_seq: u64,
+    priv pending_deletion: bool,
+    priv retention: bdev.store_api.RetentionState,
+    priv truncated_fields_total: u64,
+    priv foreign_otlp_unknown_total: u64,
+    priv extra_rejected_events: u64,
+    priv extra_evicted_events: u64,
+    priv extra_evicted_runs: u64,
+    priv extra_evicted_traces: u64,
+    priv extra_sdk_drops: u64,
+    priv refused_resurrections_extra: u64,
+    priv user_deleted_units_extra: u64,
+    priv user_deleted_records_extra: u64,
+    priv queued_bytes: u64,
+    priv queued_events: u64,
+    priv page_size: u64,
+}
+
+/// Opens (or creates) a single-writer `bsqlite` WAL store using explicit options.
+///
+/// Cleans up any abandoned copy-compaction or previous-generation temp files
+/// left by an earlier interrupted compaction before opening the writer and
+/// generation-stamped reader handles.
+pub fn SqliteStore.open(
+    options: OpenOptions,
+) -> SqliteStore needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    try {
+        options.config.validate()?
+    } catch {
+        e => fail Error.InvalidConfig(e)
+    }
+    if options.config.sip_key_lo == 0u64 && options.config.sip_key_hi == 0u64 {
+        fail Error.InvalidSipKey
+    }
+
+    let sip_key = options.config.sip_key()
+    let eff_policy = if options.redaction_policy.sip_key_lo == 0u64 && options.redaction_policy.sip_key_hi == 0u64 {
+        options.redaction_policy.with_sip_key_words(options.config.sip_key_lo, options.config.sip_key_hi)
+    } else {
+        options.redaction_policy.clone()
+    }
+
+    let now_ns = match options.initial_unix_ns {
+        .Some(ts) => ts,
+        .None => current_wall_unix_ns(),
+    }
+
+    let scratch_dir = match options.scratch_dir {
+        .Some(dir) => dir.clone(),
+        .None => "${options.db_path}.bdev-scratch",
+    }
+
+    ensure_dir_exists_for_path(options.db_path)?
+    ensure_dir_exists(scratch_dir)?
+    cleanup_abandoned_compaction_files(options.db_path, scratch_dir)
+
+    let w_db = try {
+        bsqlite.Database.open_writer_with_key(options.db_path, scratch_dir, sip_key)?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let init_res = try {
+        configure_writer_connection(mut w_db, now_ns)?
+        initialize_schema(mut w_db, now_ns)?
+        let (page_size, _, _) = query_sqlite_page_stats(mut w_db)?
+        let hyd = hydrate_store_state(mut w_db, options.config)?
+        (page_size, hyd)
+    }
+    let (page_size, hyd) = match move init_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            bsqlite.Database.close(move w_db)
+            fail e
+        },
+    }
+
+    let writer_vec = Vec.new_linear<bsqlite.Database>()
+    writer_vec.push_linear(move w_db)
+
+    let reader_vec = Vec.new_linear<bsqlite.Database>()
+    let r_open_res = try bsqlite.Database.open_with_key(options.db_path, sip_key)
+    match move r_open_res {
+        .Ok(r_db) => reader_vec.push_linear(move r_db),
+        .Err(e) => {
+            drop_linear_db_vec(move reader_vec)
+            drop_linear_db_vec(move writer_vec)
+            fail Error.Sqlite(e)
+        },
+    }
+
+    SqliteStore {
+        db_path: options.db_path.clone(),
+        scratch_dir,
+        config: options.config.clone(),
+        sip_key,
+        redaction_policy: eff_policy,
+        force_copy_compact_on_delete: options.force_copy_compact_on_delete,
+        writer: move writer_vec,
+        reader: move reader_vec,
+        reader_generation: hyd.db_generation,
+        db_generation: hyd.db_generation,
+        next_ingest_seq: hyd.next_ingest_seq,
+        pending_deletion: hyd.pending_deletion,
+        retention: hyd.retention,
+        truncated_fields_total: hyd.truncated_fields_total,
+        foreign_otlp_unknown_total: hyd.foreign_otlp_unknown_total,
+        extra_rejected_events: hyd.extra_rejected_events,
+        extra_evicted_events: hyd.extra_evicted_events,
+        extra_evicted_runs: hyd.extra_evicted_runs,
+        extra_evicted_traces: hyd.extra_evicted_traces,
+        extra_sdk_drops: hyd.extra_sdk_drops,
+        refused_resurrections_extra: hyd.refused_resurrections_extra,
+        user_deleted_units_extra: hyd.user_deleted_units_extra,
+        user_deleted_records_extra: hyd.user_deleted_records_extra,
+        queued_bytes: 0u64,
+        queued_events: 0u64,
+        page_size,
+    }
+}
+
+/// Convenience constructor minting a fresh 128-bit random SipKey via `.Random`.
+pub fn SqliteStore.open_with_runtime_key(
+    db_path: str,
+) -> SqliteStore needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let options = OpenOptions.with_runtime_key(db_path)?
+    SqliteStore.open(options)?
+}
+
+/// Closes both reader and writer handles cleanly (flushing WAL on writer close).
+pub fn SqliteStore.close(move store: SqliteStore) needs { std.sys.Fs } {
+    let SqliteStore { reader, writer, .. } = move store
+    drop_linear_db_vec(move reader)
+    drop_linear_db_vec(move writer)
+}
+
+/// Opens an independent keyed read-only `bsqlite.Database` handle on the active
+/// DB file (useful for concurrent snapshot reads and slow-reader testing).
+pub fn SqliteStore.open_snapshot_reader(
+    store: SqliteStore,
+) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    try {
+        bsqlite.Database.open_with_key(store.db_path, store.sip_key)?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+pub fn SqliteStore.db_path(store: SqliteStore) -> str {
+    store.db_path.clone()
+}
+
+pub fn SqliteStore.scratch_dir(store: SqliteStore) -> str {
+    store.scratch_dir.clone()
+}
+
+pub fn SqliteStore.config(store: SqliteStore) -> bdev.store_api.StoreConfig {
+    store.config.clone()
+}
+
+pub fn SqliteStore.db_generation(store: SqliteStore) -> u64 {
+    store.db_generation
+}
+
+pub fn SqliteStore.reader_generation(store: SqliteStore) -> u64 {
+    store.reader_generation
+}
+
+pub fn SqliteStore.live_bytes(store: SqliteStore) -> u64 {
+    store.retention.live_bytes()
+}
+
+pub fn SqliteStore.retained_records(store: SqliteStore) -> u64 {
+    store.retention.retained_records()
+}
+
+pub fn SqliteStore.redaction_policy(store: SqliteStore) -> bdev.redact.RedactionPolicy {
+    store.redaction_policy.clone()
+}
+
+pub fn SqliteStore.set_redaction_policy(
+    mut store: SqliteStore,
+    policy: bdev.redact.RedactionPolicy,
+) {
+    let eff = if policy.sip_key_lo == 0u64 && policy.sip_key_hi == 0u64 {
+        policy.with_sip_key_words(store.config.sip_key_lo, store.config.sip_key_hi)
+    } else {
+        policy.clone()
+    }
+    store.redaction_policy = eff
+}
+
+/// Returns the combined authoritative `LossLedger` (matching durable SQLite).
+pub fn SqliteStore.loss_ledger(store: SqliteStore) -> bdev.store_api.LossLedger {
+    let base = store.retention.loss_ledger()
+    bdev.store_api.LossLedger {
+        sdk_reported_drops: bdev.linkage.saturating_add_u64(base.sdk_reported_drops, store.extra_sdk_drops),
+        sequence_gaps: base.sequence_gaps,
+        rejected_events: bdev.linkage.saturating_add_u64(base.rejected_events, store.extra_rejected_events),
+        truncated_fields: store.truncated_fields_total,
+        evicted_events: bdev.linkage.saturating_add_u64(base.evicted_events, store.extra_evicted_events),
+        evicted_runs: bdev.linkage.saturating_add_u64(base.evicted_runs, store.extra_evicted_runs),
+        evicted_traces: bdev.linkage.saturating_add_u64(base.evicted_traces, store.extra_evicted_traces),
+        foreign_otlp_unknown_completeness_records: store.foreign_otlp_unknown_total,
+    }
+}
+
+/// Returns a `StoreHealthSnapshot` combining live retention stats, SQLite page
+/// stats, and on-disk WAL frame count.
+pub fn SqliteStore.health_snapshot(
+    mut store: SqliteStore,
+) -> bdev.store_api.StoreHealthSnapshot needs { std.sys.Fs } fails { Error } {
+    ensure_fresh_reader(mut store)?
+    let r_db = pop_reader_db(mut store)?
+    let stats_res = try query_sqlite_page_stats(mut r_db)
+    store.reader.push_linear(move r_db)
+    let (page_size, page_count, freelist_count) = match stats_res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    store.page_size = page_size
+    let wal_frames = measure_wal_frames_on_disk(store.db_path, page_size)
+    let snap = store.retention.health_snapshot(
+        page_count,
+        freelist_count,
+        wal_frames,
+        store.pending_deletion,
+    )
+    bdev.store_api.StoreHealthSnapshot {
+        db_generation: store.db_generation,
+        live_bytes: snap.live_bytes,
+        page_count: snap.page_count,
+        freelist_count: snap.freelist_count,
+        wal_frames: snap.wal_frames,
+        retained_records: snap.retained_records,
+        oldest_unix_ns: snap.oldest_unix_ns,
+        newest_unix_ns: snap.newest_unix_ns,
+        pending_deletion: store.pending_deletion,
+        loss_ledger: store.loss_ledger(),
+    }
+}
+
+/// Reserves bounded in-flight ingest queue capacity (`2E` HTTP ingest backpressure).
+/// Returns `false` when adding `(bytes, events)` would exceed `max_queue_bytes` or `max_queue_events`.
+pub fn SqliteStore.try_reserve_queue_budget(
+    mut store: SqliteStore,
+    bytes: u64,
+    events: u64,
+) -> bool {
+    let next_bytes = bdev.linkage.checked_add_u64(store.queued_bytes, bytes)
+    let next_events = bdev.linkage.checked_add_u64(store.queued_events, events)
+    match (next_bytes, next_events) {
+        (.Some(nb), .Some(ne)) => {
+            if nb > store.config.max_queue_bytes || ne > store.config.max_queue_events {
+                return false
+            }
+            store.queued_bytes = nb
+            store.queued_events = ne
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Releases previously reserved in-flight ingest queue capacity.
+pub fn SqliteStore.release_queue_budget(mut store: SqliteStore, bytes: u64, events: u64) {
+    store.queued_bytes = bdev.linkage.saturating_sub_u64(store.queued_bytes, bytes)
+    store.queued_events = bdev.linkage.saturating_sub_u64(store.queued_events, events)
+}
+
+/// Writes a single `BatchWriteRequest` atomically inside an immediate WAL
+/// transaction and acknowledges only after commit succeeds.
+pub fn write_batch(
+    mut store: SqliteStore,
+    req: bdev.store_api.BatchWriteRequest,
+) -> bdev.store_api.BatchWriteResult needs { std.sys.Fs } fails { Error } {
+    let group = write_batches_group(mut store, [req.clone()])?
+    group.results[0].clone()
+}
+
+/// Zero-delay opportunistic group commit: drains all ready admitted batches
+/// into ONE `BEGIN IMMEDIATE ... COMMIT` WAL transaction, persisting redaction,
+/// deduplication, retention units, producer windows, and loss ledger atomically,
+/// and acknowledges every batch ONLY after `COMMIT` succeeds.
+pub fn write_batches_group(
+    mut store: SqliteStore,
+    reqs: Vec<bdev.store_api.BatchWriteRequest>,
+) -> BatchWriteGroupResult needs { std.sys.Fs } fails { Error } {
+    if reqs.len() == 0u64 {
+        return BatchWriteGroupResult {
+            results: [],
+            db_generation: store.db_generation,
+            committed_unix_ns: .None,
+        }
+    }
+
+    // Phase 1: Bounded admission and pre-persistence redaction before taking SQLite write lock.
+    let admitted_indices: Vec<u64> = []
+    let sanitized_batches: Vec<Vec<SanitizedTelemetryRecord>> = []
+    let batch_digests: Vec<str> = []
+    let results: Vec<bdev.store_api.BatchWriteResult> = []
+    let reserved_bytes: u64 = 0u64
+    let reserved_events: u64 = 0u64
+    let latest_received_ns: u64 = 0u64
+
+    for idx in 0..reqs.len() {
+        let req = reqs[idx]
+        if req.received_unix_ns > latest_received_ns {
+            latest_received_ns = req.received_unix_ns
+        }
+        let rec_count = req.records.len()
+
+        // Pre-sanitize to compute exact persisted byte footprint and run PrePersistence redaction.
+        let san_list: Vec<SanitizedTelemetryRecord> = []
+        let computed_bytes: u64 = 0u64
+        for rec in req.records {
+            let san = sanitize_telemetry_record(rec, store.redaction_policy, .PrePersistence)
+            computed_bytes = bdev.linkage.saturating_add_u64(computed_bytes, san.byte_size)
+            san_list.push(move san)
+        }
+        let eff_bytes = if req.estimated_bytes > computed_bytes {
+            req.estimated_bytes
+        } else {
+            computed_bytes
+        }
+
+        // Reject permanently oversized single batches.
+        if rec_count > store.config.max_batch_events || eff_bytes > store.config.max_batch_bytes {
+            results.push(bdev.store_api.BatchWriteResult {
+                status: .RejectedInvalid {
+                    code: "batch_limit_exceeded",
+                    reason: "batch exceeds configured max_batch_events or max_batch_bytes",
+                },
+                member_outcomes: [],
+                db_generation: store.db_generation,
+                committed_unix_ns: .None,
+                rejected_count: rec_count,
+            })
+            sanitized_batches.push([])
+            batch_digests.push("")
+            continue
+        }
+
+        // Enforce bounded queue capacity (503/429 Saturated without dropping committed data).
+        if !store.try_reserve_queue_budget(eff_bytes, rec_count) {
+            results.push(bdev.store_api.BatchWriteResult {
+                status: .Saturated { retry_after_ms: DEFAULT_SATURATED_RETRY_AFTER_MS },
+                member_outcomes: [],
+                db_generation: store.db_generation,
+                committed_unix_ns: .None,
+            })
+            sanitized_batches.push([])
+            batch_digests.push("")
+            continue
+        }
+
+        reserved_bytes = bdev.linkage.saturating_add_u64(reserved_bytes, eff_bytes)
+        reserved_events = bdev.linkage.saturating_add_u64(reserved_events, rec_count)
+
+        let clean_recs: Vec<bdev.store_api.TelemetryRecord> = []
+        for s in san_list {
+            clean_recs.push(s.record.clone())
+        }
+        let digest = batch_write_content_digest(req, clean_recs)
+
+        admitted_indices.push(idx)
+        sanitized_batches.push(move san_list)
+        batch_digests.push(move digest)
+        // Placeholder slot updated after transaction commit.
+        results.push(bdev.store_api.BatchWriteResult {
+            status: .Committed,
+            member_outcomes: [],
+            db_generation: store.db_generation,
+            committed_unix_ns: .None,
+        })
+    }
+
+    defer store.release_queue_budget(reserved_bytes, reserved_events)
+
+    if admitted_indices.len() == 0u64 {
+        let tot_rej: u64 = 0u64
+        for r in results {
+            tot_rej = bdev.linkage.saturating_add_u64(tot_rej, r.rejected_count)
+        }
+        return BatchWriteGroupResult {
+            results,
+            db_generation: store.db_generation,
+            committed_unix_ns: .None,
+            total_rejected: tot_rej,
+        }
+    }
+
+    // Phase 2: Execute ONE immediate transaction covering every admitted batch.
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, latest_received_ns)
+
+    let commit_ts = latest_received_ns
+    let tx_outcome = try run_immediate_tx(mut w_db) { mut tx =>
+        let inner_results: Vec<(u64, bdev.store_api.BatchWriteResult)> = []
+        let touched_units: std.SecureMap<str, bool> = std.SecureMap.with_key(store.sip_key)
+        let touched_producers: std.SecureMap<str, ProducerPersistRow> = std.SecureMap.with_key(store.sip_key)
+
+        for adm_idx in admitted_indices {
+            let bres = process_one_batch_in_tx(
+                mut tx,
+                mut store,
+                reqs[adm_idx],
+                sanitized_batches[adm_idx],
+                batch_digests[adm_idx],
+                commit_ts,
+                mut touched_units,
+                mut touched_producers,
+            )?
+            inner_results.push((adm_idx, bres))
+        }
+
+        // Persist all touched retention_units, producer_windows, store_meta, and loss_ledger atomically.
+        let unit_keys = touched_units.keys_view()
+        for uid in unit_keys {
+            if store.retention.get_unit_cloned(uid) is .Some(u) {
+                upsert_retention_unit_row(mut tx, u, commit_ts)?
+            }
+        }
+        let prod_keys = touched_producers.keys_view()
+        for pid in prod_keys {
+            if touched_producers.get_cloned_str(pid) is .Some(prow) {
+                sync_producer_row_from_retention(store.retention, mut prow)
+                save_producer_persist_row(mut tx, prow, commit_ts)?
+            }
+        }
+        flush_store_meta_and_ledger_in_tx(mut tx, store, commit_ts)?
+        inner_results
+    }
+    store.writer.push_linear(move w_db)
+
+    let committed_pairs = match move tx_outcome {
+        .Ok(v) => v,
+        .Err(e) => {
+            // Re-hydrate in-memory mirror from durable SQLite so rollback leaves zero stale state.
+            match (try rehydrate_from_writer(mut store)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            fail e
+        },
+    }
+
+    for pair in committed_pairs {
+        results[pair.0] = pair.1
+    }
+
+    let total_accepted: u64 = 0u64
+    let total_duplicates: u64 = 0u64
+    let total_rejected: u64 = 0u64
+    for r in results {
+        total_accepted = bdev.linkage.saturating_add_u64(total_accepted, r.accepted_count)
+        total_duplicates = bdev.linkage.saturating_add_u64(total_duplicates, r.duplicate_count)
+        total_rejected = bdev.linkage.saturating_add_u64(total_rejected, r.rejected_count)
+    }
+
+    // Phase 3: Proactive WAL checkpoint if WAL frame count reached configured threshold.
+    let ckpt_ran = maybe_run_proactive_wal_checkpoint(mut store)
+
+    BatchWriteGroupResult {
+        results,
+        db_generation: store.db_generation,
+        committed_unix_ns: .Some(commit_ts),
+        total_accepted,
+        total_duplicates,
+        total_rejected,
+        wal_checkpoint_ran: ckpt_ran,
+    }
+}
+
+priv fn process_one_batch_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    req: bdev.store_api.BatchWriteRequest,
+    sanitized: Vec<SanitizedTelemetryRecord>,
+    incoming_digest: str,
+    commit_ts: u64,
+    mut touched_units: std.SecureMap<str, bool>,
+    mut touched_producers: std.SecureMap<str, ProducerPersistRow>,
+) -> bdev.store_api.BatchWriteResult needs { std.sys.Fs } fails { Error } {
+    // 1. Validate producer_id consistency across ContractEvent batch members.
+    if req.producer_id is .Some(batch_pid) {
+        for san in sanitized {
+            if san.record is .ContractEvent(ev) {
+                if ev.producer_id != batch_pid {
+                    return bdev.store_api.BatchWriteResult {
+                        status: .RejectedProducerMismatch {
+                            event_id: ev.event_id.clone(),
+                            event_producer_id: ev.producer_id.clone(),
+                        },
+                        member_outcomes: [],
+                        db_generation: store.db_generation,
+                        committed_unix_ns: .None,
+                        rejected_count: sanitized.len(),
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check durable batch-level idempotence & conflict reuse in `accepted_batches`.
+    let has_batch_key = req.producer_id.is_some() && req.batch_id.is_some()
+    if req.producer_id is .Some(b_pid) {
+        if req.batch_id is .Some(b_id) {
+            let b_rs = try {
+                tx.query_params(
+                    "SELECT content_digest, dropped_before_batch, member_outcomes_json, committed_unix_ns FROM accepted_batches WHERE producer_id = ? AND batch_id = ?",
+                    [sql_text(b_pid), sql_text(b_id)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if !b_rs.is_empty() {
+                let ex_digest = row_str(b_rs, 0u64, 0u64, "accepted_batches.content_digest")?
+                let ex_dropped = row_opt_u64_ord(b_rs, 0u64, 1u64, "accepted_batches.dropped_before_batch")?
+                let ex_outcomes_json = row_str(b_rs, 0u64, 2u64, "accepted_batches.member_outcomes_json")?
+                let ex_committed = row_u64_ord(b_rs, 0u64, 3u64, "accepted_batches.committed_unix_ns")?
+                if ex_digest == incoming_digest && ex_dropped == req.dropped_before_batch {
+                    let retry_outcomes = decode_record_outcomes_json(ex_outcomes_json)?
+                    let dup_cnt: u64 = 0u64
+                    let rej_cnt: u64 = 0u64
+                    for mo in retry_outcomes {
+                        if mo is .DuplicateIdempotent { .. } {
+                            dup_cnt = bdev.linkage.saturating_add_u64(dup_cnt, 1u64)
+                        } else if mo is .DuplicateConflict { .. } | .RejectedEvicted { .. } | .RejectedInvalid { .. } {
+                            rej_cnt = bdev.linkage.saturating_add_u64(rej_cnt, 1u64)
+                        }
+                    }
+                    return bdev.store_api.BatchWriteResult {
+                        status: .DuplicateIdempotent,
+                        member_outcomes: retry_outcomes,
+                        db_generation: store.db_generation,
+                        committed_unix_ns: .Some(ex_committed),
+                        accepted_count: 0u64,
+                        duplicate_count: dup_cnt,
+                        rejected_count: rej_cnt,
+                    }
+                }
+                let reason = if ex_dropped != req.dropped_before_batch && ex_digest != incoming_digest {
+                    "conflicting records and dropped_before_batch for (producer_id, batch_id)"
+                } else if ex_dropped != req.dropped_before_batch {
+                    "conflicting dropped_before_batch for (producer_id, batch_id)"
+                } else {
+                    "conflicting batch record contents for (producer_id, batch_id)"
+                }
+                return bdev.store_api.BatchWriteResult {
+                    status: .ConflictBatchReuse { reason },
+                    member_outcomes: [],
+                    db_generation: store.db_generation,
+                    committed_unix_ns: .None,
+                    rejected_count: sanitized.len(),
+                }
+            }
+        }
+    }
+
+    // 3. Record `dropped_before_batch` once (idempotently via RetentionState).
+    if req.dropped_before_batch is .Some(drops) {
+        if req.producer_id is .Some(b_pid) {
+            if req.batch_id is .Some(b_id) {
+                let drop_res = bdev.store_api.apply_retention_action(
+                    mut store.retention,
+                    .RecordBatchDrops {
+                        producer_id: b_pid.clone(),
+                        batch_id: b_id.clone(),
+                        dropped_before_batch: drops,
+                    },
+                )
+                if drop_res is .BatchDropsRecorded { .. } {
+                    let prow = ensure_touched_producer_row(mut tx, b_pid, mut touched_producers)?
+                    add_unique_batch_drop(mut prow.accepted_batches, b_id, drops)
+                    touched_producers.insert(b_pid.clone(), move prow)
+                }
+            } else if drops > 0u64 {
+                store.extra_sdk_drops = bdev.linkage.saturating_add_u64(store.extra_sdk_drops, drops)
+            }
+        } else if drops > 0u64 {
+            store.extra_sdk_drops = bdev.linkage.saturating_add_u64(store.extra_sdk_drops, drops)
+        }
+    }
+
+    // Compute batch identity used for batch/position-aware foreign OTLP log dedupe.
+    let batch_identity = match (req.producer_id, req.batch_id) {
+        (.Some(p), .Some(b)) => "pb:${p.len()}:$p:${b.len()}:$b",
+        (.None, .Some(b)) => "b:${b.len()}:$b",
+        _ => "u:${u64_to_dec(req.received_unix_ns)}:${u64_to_dec(store.next_ingest_seq)}:$incoming_digest",
+    }
+
+    let member_outcomes: Vec<bdev.store_api.RecordIngestOutcome> = []
+    let retry_outcomes: Vec<bdev.store_api.RecordIngestOutcome> = []
+    let accepted_seqs: Vec<u64> = []
+    let accepted_count: u64 = 0u64
+    let duplicate_count: u64 = 0u64
+    let rejected_count: u64 = 0u64
+
+    for i in 0..sanitized.len() {
+        let san = sanitized[i]
+        let out = ingest_one_record_in_tx(
+            mut tx,
+            mut store,
+            san,
+            req.received_unix_ns,
+            batch_identity,
+            i,
+            mut touched_units,
+            mut touched_producers,
+        )?
+        match out {
+            .Accepted { ingest_seq, dedup_key } => {
+                accepted_count = bdev.linkage.saturating_add_u64(accepted_count, 1u64)
+                accepted_seqs.push(ingest_seq)
+                retry_outcomes.push(.DuplicateIdempotent {
+                    existing_ingest_seq: ingest_seq,
+                    dedup_key: dedup_key.clone(),
+                })
+            },
+            .DuplicateIdempotent { existing_ingest_seq, dedup_key } => {
+                duplicate_count = bdev.linkage.saturating_add_u64(duplicate_count, 1u64)
+                retry_outcomes.push(.DuplicateIdempotent {
+                    existing_ingest_seq,
+                    dedup_key: dedup_key.clone(),
+                })
+            },
+            .DuplicateConflict { existing_id, incoming_id, reason } => {
+                rejected_count = bdev.linkage.saturating_add_u64(rejected_count, 1u64)
+                retry_outcomes.push(.DuplicateConflict {
+                    existing_id: existing_id.clone(),
+                    incoming_id: incoming_id.clone(),
+                    reason: reason.clone(),
+                })
+            },
+            .RejectedEvicted { target_id, reason } => {
+                rejected_count = bdev.linkage.saturating_add_u64(rejected_count, 1u64)
+                retry_outcomes.push(.RejectedEvicted {
+                    target_id: target_id.clone(),
+                    reason: reason.clone(),
+                })
+            },
+            .RejectedInvalid { code, reason } => {
+                rejected_count = bdev.linkage.saturating_add_u64(rejected_count, 1u64)
+                retry_outcomes.push(.RejectedInvalid {
+                    code: code.clone(),
+                    reason: reason.clone(),
+                })
+            },
+        }
+        member_outcomes.push(move out)
+    }
+
+    // 4. Persist batch record with exact retry outcomes for crash/lost-ACK idempotence.
+    if has_batch_key {
+        if req.producer_id is .Some(b_pid) {
+            if req.batch_id is .Some(b_id) {
+                let outcomes_json = encode_record_outcomes_json(retry_outcomes)
+                try {
+                    let _ = tx.exec_params(
+                        "INSERT INTO accepted_batches (producer_id, batch_id, content_digest, dropped_before_batch, member_outcomes_json, committed_unix_ns) VALUES (?, ?, ?, ?, ?, ?)",
+                        [
+                            sql_text(b_pid),
+                            sql_text(b_id),
+                            sql_text(incoming_digest),
+                            sql_opt_u64_ord(req.dropped_before_batch),
+                            sql_text(outcomes_json),
+                            sql_u64_ord(commit_ts),
+                        ],
+                    )?
+                    for aseq in accepted_seqs {
+                        let _ = tx.exec_params(
+                            "INSERT OR IGNORE INTO batch_record_refs (producer_id, batch_id, ingest_seq) VALUES (?, ?, ?)",
+                            [sql_text(b_pid), sql_text(b_id), sql_u64_ord(aseq)],
+                        )?
+                    }
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+            }
+        }
+    }
+
+    bdev.store_api.BatchWriteResult {
+        status: .Committed,
+        member_outcomes,
+        db_generation: store.db_generation,
+        committed_unix_ns: .Some(commit_ts),
+        accepted_count,
+        duplicate_count,
+        rejected_count,
+    }
+}
+
+priv fn ingest_one_record_in_tx(
+    mut tx: bsqlite.Database,
+    mut store: SqliteStore,
+    san: SanitizedTelemetryRecord,
+    received_unix_ns: u64,
+    batch_identity: str,
+    batch_record_index: u64,
+    mut touched_units: std.SecureMap<str, bool>,
+    mut touched_producers: std.SecureMap<str, ProducerPersistRow>,
+) -> bdev.store_api.RecordIngestOutcome needs { std.sys.Fs } fails { Error } {
+    let rec = san.record
+    let content_digest = telemetry_record_content_digest(rec)
+    let dedup_key = compute_record_dedup_key(rec, batch_identity, batch_record_index)
+
+    // 1. Validate contract events before dedupe or persistence.
+    if rec is .ContractEvent(ev) {
+        let valid_res = bdev.contract.validate_ingest_event_json(san.payload_json)
+        if valid_res is .Err(ve) {
+            let foreign_unseq = ev.evidence_source == .ExternalOtlp && ev.producer_seq == 0u64
+            if !foreign_unseq {
+                let sres = bdev.store_api.apply_retention_action(
+                    mut store.retention,
+                    .RecordSeq {
+                        producer_id: ev.producer_id.clone(),
+                        producer_seq: ev.producer_seq,
+                        unit_id: .None,
+                        rejected: true,
+                    },
+                )
+                if sres is .SeqRecorded { .. } {
+                    let prow = ensure_touched_producer_row(mut tx, ev.producer_id, mut touched_producers)?
+                    add_unique_u64(mut prow.rejected_seqs, ev.producer_seq)
+                    touched_producers.insert(ev.producer_id.clone(), move prow)
+                } else {
+                    store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+                }
+            } else {
+                store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+            }
+            return .RejectedInvalid {
+                code: ve.code.as_str(),
+                reason: ve.message,
+            }
+        }
+    }
+
+    // 2. Signal-partitioned deduplication checks against durable SQLite indexes.
+    match rec {
+        .ContractEvent(ev) => {
+            let foreign_unseq = ev.evidence_source == .ExternalOtlp && ev.producer_seq == 0u64
+            if !foreign_unseq {
+                let pseq_rs = try {
+                    tx.query_params(
+                        "SELECT ingest_seq, event_id, content_digest, dedup_key, run_id, fork_id, project_id FROM telemetry_records WHERE producer_id = ? AND producer_seq = ?",
+                        [sql_text(ev.producer_id), sql_u64_ord(ev.producer_seq)],
+                    )?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                if !pseq_rs.is_empty() {
+                    let ex_seq = row_u64_ord(pseq_rs, 0u64, 0u64, "telemetry_records.ingest_seq")?
+                    let ex_id = row_str(pseq_rs, 0u64, 1u64, "telemetry_records.event_id")?
+                    let ex_dig = row_str(pseq_rs, 0u64, 2u64, "telemetry_records.content_digest")?
+                    let ex_dk = row_str(pseq_rs, 0u64, 3u64, "telemetry_records.dedup_key")?
+                    let ex_run = row_opt_str(pseq_rs, 0u64, 4u64, "telemetry_records.run_id")?
+                    let ex_fork = row_opt_str(pseq_rs, 0u64, 5u64, "telemetry_records.fork_id")?
+                    let ex_proj = row_opt_str(pseq_rs, 0u64, 6u64, "telemetry_records.project_id")?
+                    if ex_id == ev.event_id && ex_dig == content_digest {
+                        return .DuplicateIdempotent {
+                            existing_ingest_seq: ex_seq,
+                            dedup_key: ex_dk,
+                        }
+                    }
+                    let reason = if ex_id != ev.event_id {
+                        "conflicting event_id for (producer_id, producer_seq)"
+                    } else {
+                        "conflicting payload or envelope digest for (producer_id, producer_seq)"
+                    }
+                    insert_duplicate_conflict_row(
+                        mut tx,
+                        DuplicateConflictInsert {
+                            producer_id: ev.producer_id.clone(),
+                            producer_seq: ev.producer_seq,
+                            existing_event_id: ex_id.clone(),
+                            incoming_event_id: ev.event_id.clone(),
+                            existing_content_digest: ex_dig,
+                            incoming_content_digest: content_digest,
+                            reason: reason.clone(),
+                            existing_run_id: ex_run,
+                            existing_fork_id: ex_fork,
+                            existing_project_id: ex_proj,
+                            incoming_run_id: ev.ids.run_id.clone(),
+                            incoming_fork_id: ev.ids.fork_id.clone(),
+                            incoming_project_id: ev.ids.project_id.clone(),
+                            created_unix_ns: received_unix_ns,
+                        },
+                    )?
+                    store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+                    return .DuplicateConflict {
+                        existing_id: ex_id,
+                        incoming_id: ev.event_id.clone(),
+                        reason,
+                    }
+                }
+            }
+
+            let ev_rs = try {
+                tx.query_params(
+                    "SELECT ingest_seq, producer_seq, evidence_source, content_digest, dedup_key, run_id, fork_id, project_id FROM telemetry_records WHERE event_id = ?",
+                    [sql_text(ev.event_id)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if !ev_rs.is_empty() {
+                let ex_seq = row_u64_ord(ev_rs, 0u64, 0u64, "telemetry_records.ingest_seq")?
+                let ex_pseq = row_opt_u64_ord(ev_rs, 0u64, 1u64, "telemetry_records.producer_seq")?
+                let ex_src = row_str(ev_rs, 0u64, 2u64, "telemetry_records.evidence_source")?
+                let ex_dig = row_str(ev_rs, 0u64, 3u64, "telemetry_records.content_digest")?
+                let ex_dk = row_str(ev_rs, 0u64, 4u64, "telemetry_records.dedup_key")?
+                let ex_run = row_opt_str(ev_rs, 0u64, 5u64, "telemetry_records.run_id")?
+                let ex_fork = row_opt_str(ev_rs, 0u64, 6u64, "telemetry_records.fork_id")?
+                let ex_proj = row_opt_str(ev_rs, 0u64, 7u64, "telemetry_records.project_id")?
+                let ex_otlp_unseq = ex_src == "external_otlp" && ex_pseq == .Some(0u64)
+                if foreign_unseq && ex_otlp_unseq && ex_dig == content_digest {
+                    return .DuplicateIdempotent {
+                        existing_ingest_seq: ex_seq,
+                        dedup_key: ex_dk,
+                    }
+                }
+                let reason = if foreign_unseq {
+                    "conflicting content digest for external_otlp event_id"
+                } else {
+                    "duplicate event_id with distinct (producer_id, producer_seq) or content"
+                }
+                insert_duplicate_conflict_row(
+                    mut tx,
+                    DuplicateConflictInsert {
+                        producer_id: ev.producer_id.clone(),
+                        producer_seq: ev.producer_seq,
+                        existing_event_id: ev.event_id.clone(),
+                        incoming_event_id: ev.event_id.clone(),
+                        existing_content_digest: ex_dig,
+                        incoming_content_digest: content_digest,
+                        reason: reason.clone(),
+                        existing_run_id: ex_run,
+                        existing_fork_id: ex_fork,
+                        existing_project_id: ex_proj,
+                        incoming_run_id: ev.ids.run_id.clone(),
+                        incoming_fork_id: ev.ids.fork_id.clone(),
+                        incoming_project_id: ev.ids.project_id.clone(),
+                        created_unix_ns: received_unix_ns,
+                    },
+                )?
+                if !foreign_unseq {
+                    let sres = bdev.store_api.apply_retention_action(
+                        mut store.retention,
+                        .RecordSeq {
+                            producer_id: ev.producer_id.clone(),
+                            producer_seq: ev.producer_seq,
+                            unit_id: .None,
+                            rejected: true,
+                        },
+                    )
+                    if sres is .SeqRecorded { .. } {
+                        let prow = ensure_touched_producer_row(mut tx, ev.producer_id, mut touched_producers)?
+                        add_unique_u64(mut prow.rejected_seqs, ev.producer_seq)
+                        touched_producers.insert(ev.producer_id.clone(), move prow)
+                    } else {
+                        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+                    }
+                } else {
+                    store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+                }
+                return .DuplicateConflict {
+                    existing_id: ev.event_id.clone(),
+                    incoming_id: ev.event_id.clone(),
+                    reason,
+                }
+            }
+        },
+        .GenericSpan(sp) => {
+            let sp_rs = try {
+                tx.query_params(
+                    "SELECT content_digest, ingest_seq, event_id FROM foreign_span_index WHERE trace_id = ? AND span_id = ?",
+                    [sql_text(sp.trace_id), sql_text(sp.span_id)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if !sp_rs.is_empty() {
+                let ex_dig = row_str(sp_rs, 0u64, 0u64, "foreign_span_index.content_digest")?
+                let ex_seq = row_u64_ord(sp_rs, 0u64, 1u64, "foreign_span_index.ingest_seq")?
+                let ex_eid = row_str(sp_rs, 0u64, 2u64, "foreign_span_index.event_id")?
+                match bdev.store_api.classify_foreign_span_retry(ex_dig, content_digest) {
+                    .IdempotentExactRetry => {
+                        return .DuplicateIdempotent {
+                            existing_ingest_seq: ex_seq,
+                            dedup_key,
+                        }
+                    },
+                    .ConflictDifferentContentSameSpanId => {
+                        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+                        return .DuplicateConflict {
+                            existing_id: ex_eid,
+                            incoming_id: sp.event_id.clone(),
+                            reason: "conflicting content digest for OTLP (trace_id, span_id)",
+                        }
+                    },
+                }
+            }
+        },
+        .GenericLog(_) | .GenericMetric(_) => {
+            let dk_rs = try {
+                tx.query_params(
+                    "SELECT ingest_seq FROM telemetry_records WHERE dedup_key = ?",
+                    [sql_text(dedup_key)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+            if !dk_rs.is_empty() {
+                let ex_seq = row_u64_ord(dk_rs, 0u64, 0u64, "telemetry_records.ingest_seq")?
+                return .DuplicateIdempotent {
+                    existing_ingest_seq: ex_seq,
+                    dedup_key,
+                }
+            }
+        },
+    }
+
+    // 3. Guard against silent resurrection of evicted spans, units, runs, traces, or seqs.
+    let unit_id = derive_retention_unit_id(rec, dedup_key)
+    let rec_time = rec.time_unix_ns()
+    if rec.trace_id() is .Some(tid) {
+        if rec.span_id() is .Some(sid) {
+            let span_retry = bdev.store_api.apply_retention_action(
+                mut store.retention,
+                .RetryAfterEviction {
+                    target: .Span { trace_id: tid.clone(), span_id: sid.clone() },
+                    now_unix_ns: received_unix_ns,
+                },
+            )
+            if span_retry is .RetryRefusedEvicted { target_id, reason, evicted_at_unix_ns } {
+                store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+                return .RejectedEvicted {
+                    target_id,
+                    reason: "evicted span (${reason.as_str()}) at $evicted_at_unix_ns",
+                }
+            }
+        }
+    }
+
+    let span_ids: Vec<str> = match rec.span_id() {
+        .Some(sid) => [sid],
+        .None => [],
+    }
+    let seq_refs: Vec<bdev.store_api.ProducerSeqRef> = match rec {
+        .ContractEvent(ev) => {
+            let foreign_unseq = ev.evidence_source == .ExternalOtlp && ev.producer_seq == 0u64
+            if !foreign_unseq {
+                [bdev.store_api.ProducerSeqRef {
+                    producer_id: ev.producer_id.clone(),
+                    producer_seq: ev.producer_seq,
+                }]
+            } else {
+                []
+            }
+        },
+        _ => [],
+    }
+
+    let unit_delta = bdev.store_api.RetentionUnit {
+        unit_id: unit_id.clone(),
+        project_id: rec.project_id(),
+        fork_id: rec.fork_id(),
+        run_id: rec.run_id(),
+        trace_id: rec.trace_id(),
+        oldest_unix_ns: rec_time,
+        newest_unix_ns: rec_time,
+        byte_size: san.byte_size,
+        record_count: 1u64,
+        span_ids,
+        seq_refs: seq_refs.clone(),
+    }
+
+    let ret_res = bdev.store_api.apply_retention_action(
+        mut store.retention,
+        make_ingest_unit_action(unit_delta, received_unix_ns),
+    )
+    if ret_res is .IngestRefusedEvicted { unit_id: ev_uid, reason, evicted_at_unix_ns } {
+        store.extra_rejected_events = bdev.linkage.saturating_add_u64(store.extra_rejected_events, 1u64)
+        return .RejectedEvicted {
+            target_id: ev_uid,
+            reason: "evicted (${reason.as_str()}) at $evicted_at_unix_ns",
+        }
+    }
+
+    // 4. Allocate durable ingest_seq and insert into `telemetry_records` + secondary index tables.
+    let ingest_seq = store.next_ingest_seq
+    store.next_ingest_seq = bdev.linkage.saturating_add_u64(store.next_ingest_seq, 1u64)
+
+    insert_telemetry_record_row(
+        mut tx,
+        ingest_seq,
+        rec,
+        received_unix_ns,
+        dedup_key,
+        content_digest,
+        unit_id,
+        san.byte_size,
+        san.payload_json,
+    )?
+
+    if san.report.truncated_fields.len() > 0u64 {
+        store.truncated_fields_total = bdev.linkage.saturating_add_u64(
+            store.truncated_fields_total,
+            san.report.truncated_fields.len(),
+        )
+    }
+    if rec.counts_as_foreign_otlp_unknown_completeness() {
+        store.foreign_otlp_unknown_total = bdev.linkage.saturating_add_u64(
+            store.foreign_otlp_unknown_total,
+            1u64,
+        )
+    }
+
+    touched_units.insert(unit_id.clone(), true)
+    for sr in seq_refs {
+        let prow = ensure_touched_producer_row(mut tx, sr.producer_id, mut touched_producers)?
+        add_unique_u64(mut prow.stored_seqs, sr.producer_seq)
+        touched_producers.insert(sr.producer_id.clone(), move prow)
+    }
+
+    .Accepted { ingest_seq, dedup_key }
+}
+
+priv fn insert_telemetry_record_row(
+    mut tx: bsqlite.Database,
+    ingest_seq: u64,
+    rec: bdev.store_api.TelemetryRecord,
+    received_unix_ns: u64,
+    dedup_key: str,
+    content_digest: str,
+    unit_id: str,
+    byte_size: u64,
+    payload_json: str,
+) needs { std.sys.Fs } fails { Error } {
+    let record_kind_str = rec.record_kind().as_str()
+    let event_kind_opt: Option<str> = match rec {
+        .ContractEvent(ev) => .Some(ev.kind.as_str()),
+        _ => .None,
+    }
+    let evidence_src_str = rec.evidence_source().as_str()
+    let completeness_str = rec.completeness().as_str()
+    let time_ns = rec.time_unix_ns()
+    let ids_opt = rec.correlation_ids()
+    let project_id: Option<str> = match ids_opt { .Some(i) => i.project_id.clone(), .None => .None }
+    let fork_id: Option<str> = match ids_opt { .Some(i) => i.fork_id.clone(), .None => .None }
+    let run_id: Option<str> = match ids_opt { .Some(i) => i.run_id.clone(), .None => .None }
+    let process_run_id: Option<str> = match ids_opt { .Some(i) => i.process_run_id.clone(), .None => .None }
+    let connection_id: Option<str> = match ids_opt { .Some(i) => i.connection_id.clone(), .None => .None }
+    let tx_id: Option<str> = match ids_opt { .Some(i) => i.tx_id.clone(), .None => .None }
+    let job_id: Option<str> = match ids_opt { .Some(i) => i.job_id.clone(), .None => .None }
+    let action_id: Option<str> = match ids_opt { .Some(i) => i.action_id.clone(), .None => .None }
+    let request_id: Option<str> = match ids_opt { .Some(i) => i.request_id.clone(), .None => .None }
+    let trace_id = rec.trace_id()
+    let span_id = rec.span_id()
+    let parent_span_id: Option<str> = match rec {
+        .ContractEvent(ev) => ev.trace.parent_span_id.clone(),
+        .GenericSpan(sp) => sp.parent_span_id.clone(),
+        _ => .None,
+    }
+    let producer_id: Option<str> = match rec {
+        .ContractEvent(ev) => .Some(ev.producer_id.clone()),
+        _ => .None,
+    }
+    let producer_seq: Option<u64> = match rec {
+        .ContractEvent(ev) => .Some(ev.producer_seq),
+        _ => .None,
+    }
+    let event_id: Option<str> = match rec {
+        .ContractEvent(ev) => .Some(ev.event_id.clone()),
+        .GenericSpan(sp) => .Some(sp.event_id.clone()),
+        _ => .None,
+    }
+
+    let seq_val = sql_u64_ord(ingest_seq)
+    try {
+        let _ = tx.exec_params(
+            "INSERT INTO telemetry_records (ingest_seq, record_kind, event_kind, evidence_source, completeness, time_unix_ns, received_unix_ns, project_id, fork_id, run_id, process_run_id, trace_id, span_id, parent_span_id, connection_id, tx_id, job_id, action_id, request_id, producer_id, producer_seq, event_id, dedup_key, content_digest, unit_id, byte_size, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                seq_val.clone(),
+                sql_text(record_kind_str),
+                sql_opt_text(event_kind_opt),
+                sql_text(evidence_src_str),
+                sql_text(completeness_str),
+                sql_u64_ord(time_ns),
+                sql_u64_ord(received_unix_ns),
+                sql_opt_text(project_id),
+                sql_opt_text(fork_id),
+                sql_opt_text(run_id),
+                sql_opt_text(process_run_id),
+                sql_opt_text(trace_id),
+                sql_opt_text(span_id),
+                sql_opt_text(parent_span_id),
+                sql_opt_text(connection_id),
+                sql_opt_text(tx_id),
+                sql_opt_text(job_id),
+                sql_opt_text(action_id),
+                sql_opt_text(request_id),
+                sql_opt_text(producer_id),
+                sql_opt_u64_ord(producer_seq),
+                sql_opt_text(event_id),
+                sql_text(dedup_key),
+                sql_text(content_digest),
+                sql_text(unit_id),
+                sql_u64_ord(byte_size),
+                sql_text(payload_json),
+            ],
+        )?
+
+        if rec is .GenericSpan(sp) {
+            let _ = tx.exec_params(
+                "INSERT INTO foreign_span_index (trace_id, span_id, content_digest, ingest_seq, event_id) VALUES (?, ?, ?, ?, ?)",
+                [
+                    sql_text(sp.trace_id),
+                    sql_text(sp.span_id),
+                    sql_text(content_digest),
+                    seq_val.clone(),
+                    sql_text(sp.event_id),
+                ],
+            )?
+        }
+
+        // Index secondary causal references for bounded indexed RunView retrieval.
+        if run_id is .Some(rid) {
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)",
+                [sql_text(rid), seq_val.clone()],
+            )?
+        }
+        if trace_id is .Some(tid) {
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)",
+                [sql_text(tid), seq_val.clone()],
+            )?
+        }
+        if rec is .ContractEvent(ev) {
+            if ev.replay is .Some(rp) {
+                if rp.replay_of_run_id is .Some(rrid) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(rrid), seq_val.clone()],
+                    )?
+                }
+                if rp.replay_of_trace_id is .Some(rtid) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(rtid), seq_val.clone()],
+                    )?
+                }
+                if rp.replay_of_event_id is .Some(reid) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_event_refs (ref_event_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(reid), seq_val.clone()],
+                    )?
+                }
+            }
+            for lk in ev.links {
+                if lk.run_id is .Some(lrid) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(lrid), seq_val.clone()],
+                    )?
+                }
+                if lk.trace_id is .Some(ltid) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(ltid), seq_val.clone()],
+                    )?
+                }
+                if lk.event_id is .Some(leid) {
+                    let _ = tx.exec_params(
+                        "INSERT OR IGNORE INTO record_event_refs (ref_event_id, ingest_seq) VALUES (?, ?)",
+                        [sql_text(leid), seq_val.clone()],
+                    )?
+                }
+            }
+            for cc in ev.carrier_conflicts {
+                if cc.field == .RunId {
+                    for cl in cc.claims {
+                        let _ = tx.exec_params(
+                            "INSERT OR IGNORE INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)",
+                            [sql_text(cl.value), seq_val.clone()],
+                        )?
+                    }
+                } else if cc.field == .TraceId {
+                    for cl in cc.claims {
+                        let _ = tx.exec_params(
+                            "INSERT OR IGNORE INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)",
+                            [sql_text(cl.value), seq_val.clone()],
+                        )?
+                    }
+                }
+            }
+        }
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+priv struct DuplicateConflictInsert {
+    pub producer_id: str,
+    pub producer_seq: u64,
+    pub existing_event_id: str,
+    pub incoming_event_id: str,
+    pub existing_content_digest: str,
+    pub incoming_content_digest: str,
+    pub reason: str,
+    pub existing_run_id: Option<str>,
+    pub existing_fork_id: Option<str>,
+    pub existing_project_id: Option<str>,
+    pub incoming_run_id: Option<str>,
+    pub incoming_fork_id: Option<str>,
+    pub incoming_project_id: Option<str>,
+    pub created_unix_ns: u64,
+}
+
+priv fn insert_duplicate_conflict_row(
+    mut tx: bsqlite.Database,
+    rec: DuplicateConflictInsert,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = tx.exec_params(
+            "INSERT INTO duplicate_conflicts (producer_id, producer_seq, existing_event_id, incoming_event_id, existing_content_digest, incoming_content_digest, reason, existing_run_id, existing_fork_id, existing_project_id, incoming_run_id, incoming_fork_id, incoming_project_id, created_unix_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql_text(rec.producer_id),
+                sql_u64_ord(rec.producer_seq),
+                sql_text(rec.existing_event_id),
+                sql_text(rec.incoming_event_id),
+                sql_text(rec.existing_content_digest),
+                sql_text(rec.incoming_content_digest),
+                sql_text(rec.reason),
+                sql_opt_text(rec.existing_run_id),
+                sql_opt_text(rec.existing_fork_id),
+                sql_opt_text(rec.existing_project_id),
+                sql_opt_text(rec.incoming_run_id),
+                sql_opt_text(rec.incoming_fork_id),
+                sql_opt_text(rec.incoming_project_id),
+                sql_u64_ord(rec.created_unix_ns),
+            ],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Records late-arriving contradictory carrier evidence for an event atomically
+/// in SQLite (order-independent and indexed for `query_run_view`).
+pub fn record_late_carrier_conflict(
+    mut store: SqliteStore,
+    event_id: str,
+    field: bdev.contract.CarrierField,
+    claims: Vec<bdev.contract.CarrierClaim>,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    if claims.len() == 0u64 {
+        return
+    }
+    // Sanitize claim values before persistence.
+    let eff = store.redaction_policy.for_boundary(.PrePersistence)
+    let clean_claims: Vec<bdev.contract.CarrierClaim> = []
+    for cl in claims {
+        let r_car = bdev.redact.redact_error_text_at(cl.carrier, eff, .PrePersistence)
+        let r_val = bdev.redact.redact_error_text_at(cl.value, eff, .PrePersistence)
+        clean_claims.push(bdev.contract.CarrierClaim {
+            carrier: r_car.text,
+            value: r_val.text,
+        })
+    }
+    let claims_json = encode_carrier_claims_json(clean_claims)
+
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, now_unix_ns)
+    let res = try run_immediate_tx(mut w_db) { mut tx =>
+        try {
+            let _ = tx.exec_params(
+                "INSERT INTO late_carrier_conflicts (event_id, field, claims_json, created_unix_ns) VALUES (?, ?, ?, ?)",
+                [
+                    sql_text(event_id),
+                    sql_text(field.as_str()),
+                    sql_text(claims_json),
+                    sql_u64_ord(now_unix_ns),
+                ],
+            )?
+            let seq_rs = tx.query_params(
+                "SELECT ingest_seq FROM telemetry_records WHERE event_id = ?",
+                [sql_text(event_id)],
+            )?
+            if !seq_rs.is_empty() {
+                if seq_rs.cell(0u64, 0u64) is .Some(seq_cell) {
+                    let owned_seq: bsqlite.OwnedVal = seq_cell.to_owned()
+                    if field == .RunId {
+                        for cl in clean_claims {
+                            let _ = tx.exec_params(
+                                "INSERT OR IGNORE INTO record_run_refs (ref_run_id, ingest_seq) VALUES (?, ?)",
+                                [sql_text(cl.value), owned_seq.clone()],
+                            )?
+                        }
+                    } else if field == .TraceId {
+                        for cl in clean_claims {
+                            let _ = tx.exec_params(
+                                "INSERT OR IGNORE INTO record_trace_refs (ref_trace_id, ingest_seq) VALUES (?, ?)",
+                                [sql_text(cl.value), owned_seq.clone()],
+                            )?
+                        }
+                    }
+                }
+            }
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+    }
+    store.writer.push_linear(move w_db)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Pins an active run so retention never evicts its units.
+pub fn pin_active_run(
+    mut store: SqliteStore,
+    run_id: str,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    apply_pin_mutation(mut store, "active_run", run_id, true, now_unix_ns)?
+}
+
+/// Unpins an active run, making its units eligible for retention eviction.
+pub fn unpin_active_run(
+    mut store: SqliteStore,
+    run_id: str,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    apply_pin_mutation(mut store, "active_run", run_id, false, now_unix_ns)?
+}
+
+/// Pins a replay original (by unit_id, run_id, or trace_id) against eviction.
+pub fn pin_replay_original(
+    mut store: SqliteStore,
+    target_id: str,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    apply_pin_mutation(mut store, "replay_original", target_id, true, now_unix_ns)?
+}
+
+/// Unpins a replay original.
+pub fn unpin_replay_original(
+    mut store: SqliteStore,
+    target_id: str,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    apply_pin_mutation(mut store, "replay_original", target_id, false, now_unix_ns)?
+}
+
+priv fn apply_pin_mutation(
+    mut store: SqliteStore,
+    pin_kind: str,
+    target_id: str,
+    pinned: bool,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    let action: bdev.store_api.RetentionAction = if pin_kind == "active_run" {
+        if pinned { .PinActiveRun { run_id: target_id.clone() } }
+        else { .UnpinActiveRun { run_id: target_id.clone() } }
+    } else {
+        if pinned { .PinReplayOriginal { target_id: target_id.clone() } }
+        else { .UnpinReplayOriginal { target_id: target_id.clone() } }
+    }
+
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, now_unix_ns)
+    let tx_res = try run_immediate_tx(mut w_db) { mut tx =>
+        let out_res = bdev.store_api.apply_retention_action(mut store.retention, action)
+        try {
+            if pinned {
+                let _ = tx.exec_params(
+                    "INSERT OR REPLACE INTO retention_pins (pin_kind, target_id, updated_unix_ns) VALUES (?, ?, ?)",
+                    [sql_text(pin_kind), sql_text(target_id), sql_u64_ord(now_unix_ns)],
+                )?
+            } else {
+                let _ = tx.exec_params(
+                    "DELETE FROM retention_pins WHERE pin_kind = ? AND target_id = ?",
+                    [sql_text(pin_kind), sql_text(target_id)],
+                )?
+            }
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        let matching_rs = try {
+            if pin_kind == "active_run" {
+                tx.query_params(
+                    "SELECT unit_id FROM retention_units WHERE run_id = ?",
+                    [sql_text(target_id)],
+                )?
+            } else {
+                tx.query_params(
+                    "SELECT unit_id FROM retention_units WHERE unit_id = ? OR run_id = ? OR trace_id = ?",
+                    [sql_text(target_id), sql_text(target_id), sql_text(target_id)],
+                )?
+            }
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        for i in 0..matching_rs.len() {
+            let uid = row_str(matching_rs, i, 0u64, "retention_units.unit_id")?
+            if store.retention.get_unit_cloned(uid) is .Some(u) {
+                upsert_retention_unit_row(mut tx, u, now_unix_ns)?
+            }
+        }
+        flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+        out_res
+    }
+    store.writer.push_linear(move w_db)
+    match move tx_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            match (try rehydrate_from_writer(mut store)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            fail e
+        },
+    }
+}
+
+/// Executes atomic size-cap retention eviction driven by `bdev.store_api.apply_retention_action`,
+/// deleting evicted telemetry rows and persisting tombstones, producer windows,
+/// and loss ledger inside ONE immediate SQLite transaction.
+pub fn enforce_size_cap(
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    run_eviction_cycle(mut store, .SizeCap, now_unix_ns)?
+}
+
+/// Executes atomic age-cap retention eviction driven by `bdev.store_api.apply_retention_action`.
+pub fn enforce_age_cap(
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    run_eviction_cycle(mut store, .AgeCap, now_unix_ns)?
+}
+
+/// Expires stale eviction tombstones atomically in SQLite and `RetentionState`.
+pub fn expire_tombstones(
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, now_unix_ns)
+    let tx_res = try run_immediate_tx(mut w_db) { mut tx =>
+        let out_res = bdev.store_api.apply_retention_action(
+            mut store.retention,
+            .ExpireTombstones { now_unix_ns },
+        )
+        try {
+            let _ = tx.exec_params(
+                "DELETE FROM eviction_tombstones WHERE expires_at_unix_ns <= ?",
+                [sql_u64_ord(now_unix_ns)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM evicted_units_meta WHERE expires_at_unix_ns <= ?",
+                [sql_u64_ord(now_unix_ns)],
+            )?
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+        flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+        out_res
+    }
+    store.writer.push_linear(move w_db)
+    match move tx_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            match (try rehydrate_from_writer(mut store)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            fail e
+        },
+    }
+}
+
+priv fn run_eviction_cycle(
+    mut store: SqliteStore,
+    reason: bdev.store_api.EvictionReason,
+    now_unix_ns: u64,
+) -> bdev.store_api.RetentionActionResult needs { std.sys.Fs } fails { Error } {
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, now_unix_ns)
+    let tx_res = try run_immediate_tx(mut w_db) { mut tx =>
+        let action: bdev.store_api.RetentionAction = match reason {
+            .AgeCap => .EnforceAgeCap { now_unix_ns },
+            _ => .EnforceSizeCap { now_unix_ns },
+        }
+        let res = bdev.store_api.apply_retention_action(mut store.retention, action)
+        if res is .EvictionApplied { evicted_unit_ids, .. } {
+            if evicted_unit_ids.len() > 0u64 {
+                let touched_producers: std.SecureMap<str, ProducerPersistRow> = std.SecureMap.with_key(store.sip_key)
+                let expires_at = bdev.linkage.saturating_add_u64(now_unix_ns, store.config.tombstone_ttl_ns)
+
+                for uid in evicted_unit_ids {
+                    let unit_opt = load_retention_unit_row(mut tx, uid)?
+                    delete_telemetry_rows_for_unit_in_tx(mut tx, uid)?
+                    try {
+                        let _ = tx.exec_params(
+                            "DELETE FROM retention_units WHERE unit_id = ?",
+                            [sql_text(uid)],
+                        )?
+                    } catch {
+                        e => fail Error.Sqlite(e)
+                    }
+
+                    if unit_opt is .Some(u) {
+                        insert_evicted_unit_meta_row(mut tx, u, now_unix_ns, expires_at, reason)?
+
+                        upsert_tombstone_row(
+                            mut tx,
+                            bdev.store_api.EvictionTombstone {
+                                target_kind: .Unit,
+                                target_id: u.unit_id.clone(),
+                                evicted_at_unix_ns: now_unix_ns,
+                                expires_at_unix_ns: expires_at,
+                                reason,
+                            },
+                            u.project_id,
+                            u.fork_id,
+                            u.run_id,
+                        )?
+                        if u.run_id is .Some(rid) {
+                            if store.retention.has_active_tombstone(.Run { run_id: rid.clone() }, now_unix_ns) {
+                                upsert_tombstone_row(
+                                    mut tx,
+                                    bdev.store_api.EvictionTombstone {
+                                        target_kind: .Run,
+                                        target_id: rid.clone(),
+                                        evicted_at_unix_ns: now_unix_ns,
+                                        expires_at_unix_ns: expires_at,
+                                        reason,
+                                    },
+                                    u.project_id,
+                                    u.fork_id,
+                                    u.run_id,
+                                )?
+                            }
+                        }
+                        if u.trace_id is .Some(tid) {
+                            if store.retention.has_active_tombstone(.Trace { trace_id: tid.clone() }, now_unix_ns) {
+                                upsert_tombstone_row(
+                                    mut tx,
+                                    bdev.store_api.EvictionTombstone {
+                                        target_kind: .Trace,
+                                        target_id: tid.clone(),
+                                        evicted_at_unix_ns: now_unix_ns,
+                                        expires_at_unix_ns: expires_at,
+                                        reason,
+                                    },
+                                    u.project_id,
+                                    u.fork_id,
+                                    u.run_id,
+                                )?
+                            }
+                        }
+                        let span_trace = match u.trace_id {
+                            .Some(tid) => tid.clone(),
+                            .None => "",
+                        }
+                        for sid in u.span_ids {
+                            let stid = bdev.store_api.span_target_id(span_trace, sid)
+                            upsert_tombstone_row(
+                                mut tx,
+                                bdev.store_api.EvictionTombstone {
+                                    target_kind: .Span,
+                                    target_id: stid,
+                                    evicted_at_unix_ns: now_unix_ns,
+                                    expires_at_unix_ns: expires_at,
+                                    reason,
+                                },
+                                u.project_id,
+                                u.fork_id,
+                                u.run_id,
+                            )?
+                        }
+                        for sr in u.seq_refs {
+                            let ptid = bdev.store_api.seq_target_id(sr.producer_id, sr.producer_seq)
+                            upsert_tombstone_row(
+                                mut tx,
+                                bdev.store_api.EvictionTombstone {
+                                    target_kind: .ProducerSeq,
+                                    target_id: ptid,
+                                    evicted_at_unix_ns: now_unix_ns,
+                                    expires_at_unix_ns: expires_at,
+                                    reason,
+                                },
+                                u.project_id,
+                                u.fork_id,
+                                u.run_id,
+                            )?
+                            let prow = ensure_touched_producer_row(mut tx, sr.producer_id, mut touched_producers)?
+                            let _ = remove_u64_val(mut prow.stored_seqs, sr.producer_seq)
+                            add_unique_u64(mut prow.evicted_seqs, sr.producer_seq)
+                            touched_producers.insert(sr.producer_id.clone(), move prow)
+                        }
+                    }
+                }
+
+                let prod_keys = touched_producers.keys_view()
+                for pid in prod_keys {
+                    if touched_producers.get_cloned_str(pid) is .Some(prow) {
+                        sync_producer_row_from_retention(store.retention, mut prow)
+                        save_producer_persist_row(mut tx, prow, now_unix_ns)?
+                    }
+                }
+                flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+            }
+        }
+        res
+    }
+    store.writer.push_linear(move w_db)
+    match move tx_res {
+        .Ok(r) => {
+            let _ = maybe_run_proactive_wal_checkpoint(mut store)
+            r
+        },
+        .Err(e) => {
+            match (try rehydrate_from_writer(mut store)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            fail e
+        },
+    }
+}
+
+priv fn delete_telemetry_rows_for_unit_in_tx(
+    mut tx: bsqlite.Database,
+    unit_id: str,
+) needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        tx.query_params(
+            "SELECT ingest_seq, event_id FROM telemetry_records WHERE unit_id = ?",
+            [sql_text(unit_id)],
+        )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    for i in 0..rs.len() {
+        let seq_s = row_str(rs, i, 0u64, "telemetry_records.ingest_seq")?
+        let eid_opt = row_opt_str(rs, i, 1u64, "telemetry_records.event_id")?
+        try {
+            let _ = tx.exec_params("DELETE FROM record_run_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM record_trace_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM record_event_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM foreign_span_index WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            let _ = tx.exec_params("DELETE FROM batch_record_refs WHERE ingest_seq = ?", [sql_text(seq_s)])?
+            if eid_opt is .Some(eid) {
+                let _ = tx.exec_params("DELETE FROM late_carrier_conflicts WHERE event_id = ?", [sql_text(eid)])?
+            }
+        } catch {
+            e => fail Error.Sqlite(e)
+        }
+    }
+    try {
+        let _ = tx.exec_params("DELETE FROM telemetry_records WHERE unit_id = ?", [sql_text(unit_id)])?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection.
+pub fn checkpoint_wal_truncate(
+    mut store: SqliteStore,
+) -> WalCheckpointResult needs { std.sys.Fs } fails { Error } {
+    let w_db = pop_writer_db(mut store)?
+    let res = try run_wal_checkpoint_on_db(mut w_db, store.db_path, store.page_size)
+    store.writer.push_linear(move w_db)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_wal_checkpoint_on_db(
+    mut db: bsqlite.Database,
+    db_path: str,
+    page_size: u64,
+) -> WalCheckpointResult needs { std.sys.Fs } fails { Error } {
+    // Use zero busy_timeout for checkpointing so a slow reader pinning an older
+    // snapshot never stalls active writes; restore default writer timeout on exit.
+    db.set_busy_timeout(std.time.Duration { ns: 0i64 })
+    defer db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+
+    // Step 1: Non-blocking PASSIVE checkpoint advances backfill up to oldest reader mark.
+    let passive_res = try db.query("PRAGMA wal_checkpoint(PASSIVE)")
+    match passive_res {
+        .Err(bsqlite.Error.Busy) => {
+            return WalCheckpointResult {
+                busy: 1i64,
+                log_frames: measure_wal_frames_on_disk(db_path, page_size).to_i64(),
+                checkpointed_frames: 0i64,
+                truncated: false,
+            }
+        },
+        .Err(e) => fail Error.Sqlite(e),
+        .Ok(prs) => {
+            if !prs.is_empty() {
+                let p_busy = row_i64(prs, 0u64, 0u64, "wal_checkpoint.busy")?
+                let p_log = row_i64(prs, 0u64, 1u64, "wal_checkpoint.log")?
+                let p_ckpt = row_i64(prs, 0u64, 2u64, "wal_checkpoint.checkpointed")?
+                if p_busy != 0i64 || (p_log > 0i64 && p_ckpt < p_log) {
+                    return WalCheckpointResult {
+                        busy: 1i64,
+                        log_frames: p_log,
+                        checkpointed_frames: p_ckpt,
+                        truncated: false,
+                    }
+                }
+            }
+        },
+    }
+
+    // Step 2: No reader blocks the end of the WAL; run TRUNCATE non-blockingly.
+    let rs_res = try db.query("PRAGMA wal_checkpoint(TRUNCATE)")
+    match rs_res {
+        .Err(bsqlite.Error.Busy) => WalCheckpointResult {
+            busy: 1i64,
+            log_frames: measure_wal_frames_on_disk(db_path, page_size).to_i64(),
+            checkpointed_frames: 0i64,
+            truncated: false,
+        },
+        .Err(e) => fail Error.Sqlite(e),
+        .Ok(rs) => {
+            if rs.is_empty() {
+                WalCheckpointResult { busy: 0i64, log_frames: 0i64, checkpointed_frames: 0i64, truncated: false }
+            } else {
+                let busy = row_i64(rs, 0u64, 0u64, "wal_checkpoint.busy")?
+                let log_f = row_i64(rs, 0u64, 1u64, "wal_checkpoint.log")?
+                let ckpt_f = row_i64(rs, 0u64, 2u64, "wal_checkpoint.checkpointed")?
+                let wal_after = measure_wal_frames_on_disk(db_path, page_size)
+                WalCheckpointResult {
+                    busy,
+                    log_frames: log_f,
+                    checkpointed_frames: ckpt_f,
+                    truncated: busy == 0i64 && wal_after == 0u64,
+                }
+            }
+        },
+    }
+}
+
+priv fn maybe_run_proactive_wal_checkpoint(mut store: SqliteStore) -> bool needs { std.sys.Fs } {
+    let threshold = if store.config.wal_checkpoint_frames > MAX_SAFE_WAL_CHECKPOINT_FRAMES {
+        MAX_SAFE_WAL_CHECKPOINT_FRAMES
+    } else {
+        store.config.wal_checkpoint_frames
+    }
+    if threshold == 0u64 {
+        return false
+    }
+    let current_frames = measure_wal_frames_on_disk(store.db_path, store.page_size)
+    if current_frames < threshold {
+        return false
+    }
+    match (try checkpoint_wal_truncate(mut store)) {
+        .Ok(r) => r.truncated,
+        .Err(_) => false,
+    }
+}
+
+// --- Shared internal helpers used across pkg/store modules ---
+
+priv fn flush_store_meta_and_ledger_in_tx(
+    mut tx: bsqlite.Database,
+    store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    write_meta_u64(mut tx, "db_generation", store.db_generation, now_unix_ns)?
+    write_meta_u64(mut tx, "next_ingest_seq", store.next_ingest_seq, now_unix_ns)?
+    write_meta_u64(mut tx, "live_bytes", store.retention.live_bytes(), now_unix_ns)?
+    write_meta_u64(mut tx, "retained_records", store.retention.retained_records(), now_unix_ns)?
+    write_meta_u64(
+        mut tx,
+        "refused_resurrections",
+        bdev.linkage.saturating_add_u64(store.retention.refused_resurrections(), store.refused_resurrections_extra),
+        now_unix_ns,
+    )?
+    write_meta_u64(
+        mut tx,
+        "total_user_deleted_units",
+        bdev.linkage.saturating_add_u64(store.retention.total_user_deleted_units(), store.user_deleted_units_extra),
+        now_unix_ns,
+    )?
+    write_meta_u64(
+        mut tx,
+        "total_user_deleted_records",
+        bdev.linkage.saturating_add_u64(store.retention.total_user_deleted_records(), store.user_deleted_records_extra),
+        now_unix_ns,
+    )?
+    write_meta_str(mut tx, "pending_deletion", if store.pending_deletion { "1" } else { "0" }, now_unix_ns)?
+    write_persisted_loss_ledger(mut tx, store.loss_ledger(), now_unix_ns)?
+}
+
+priv fn ensure_touched_producer_row(
+    mut tx: bsqlite.Database,
+    producer_id: str,
+    mut touched: std.SecureMap<str, ProducerPersistRow>,
+) -> ProducerPersistRow needs { std.sys.Fs } fails { Error } {
+    if touched.get_cloned_str(producer_id) is .Some(row) {
+        return row
+    }
+    load_producer_persist_row(mut tx, producer_id)?
+}
+
+priv fn pop_writer_db(mut store: SqliteStore) -> bsqlite.Database fails { Error } {
+    if store.writer.is_empty_linear() {
+        fail Error.StoreClosed
+    }
+    match move (try store.writer.pop_linear()) {
+        .Ok(db) => db,
+        .Err(_) => fail Error.StoreClosed,
+    }
+}
+
+priv fn pop_reader_db(mut store: SqliteStore) -> bsqlite.Database fails { Error } {
+    if store.reader.is_empty_linear() {
+        fail Error.StoreClosed
+    }
+    match move (try store.reader.pop_linear()) {
+        .Ok(db) => db,
+        .Err(_) => fail Error.StoreClosed,
+    }
+}
+
+priv fn ensure_fresh_reader(mut store: SqliteStore) needs { std.sys.Fs } fails { Error } {
+    if !store.reader.is_empty_linear() && store.reader_generation == store.db_generation {
+        return
+    }
+    close_linear_db_vec(mut store.reader)
+    let r_db = try {
+        bsqlite.Database.open_with_key(store.db_path, store.sip_key)?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    store.reader.push_linear(move r_db)
+    store.reader_generation = store.db_generation
+}
+
+priv fn close_linear_db_vec(mut vec: Vec<bsqlite.Database>) needs { std.sys.Fs } {
+    while !vec.is_empty_linear() {
+        match move (try vec.pop_linear()) {
+            .Ok(db) => bsqlite.Database.close(move db),
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn drop_linear_db_vec(move vec: Vec<bsqlite.Database>) needs { std.sys.Fs } {
+    for db in move vec {
+        bsqlite.Database.close(move db)
+    }
+}
+
+/// Runs `body` inside `BEGIN IMMEDIATE ... COMMIT` and normalizes `bsqlite.Error`
+/// into `Error.Sqlite` so callers have a single error type.
+@inline
+priv fn run_immediate_tx<T>(
+    mut db: bsqlite.Database,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { Error, E } {
+    try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            let _ = try db.exec("ROLLBACK")
+        }
+    }
+    let value = body(mut db)?
+    try {
+        let _ = db.exec("COMMIT")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    committed = true
+    value
+}
+
+priv fn rehydrate_from_writer(mut store: SqliteStore) needs { std.sys.Fs } fails { Error } {
+    let w_db = pop_writer_db(mut store)?
+    let res = try hydrate_store_state(mut w_db, store.config)
+    store.writer.push_linear(move w_db)
+    let hyd = match move res {
+        .Ok(h) => h,
+        .Err(e) => fail e,
+    }
+    store.db_generation = hyd.db_generation
+    store.next_ingest_seq = hyd.next_ingest_seq
+    store.pending_deletion = hyd.pending_deletion
+    store.retention = hyd.retention
+    store.truncated_fields_total = hyd.truncated_fields_total
+    store.foreign_otlp_unknown_total = hyd.foreign_otlp_unknown_total
+    store.extra_rejected_events = hyd.extra_rejected_events
+    store.extra_evicted_events = hyd.extra_evicted_events
+    store.extra_evicted_runs = hyd.extra_evicted_runs
+    store.extra_evicted_traces = hyd.extra_evicted_traces
+    store.extra_sdk_drops = hyd.extra_sdk_drops
+    store.refused_resurrections_extra = hyd.refused_resurrections_extra
+    store.user_deleted_units_extra = hyd.user_deleted_units_extra
+    store.user_deleted_records_extra = hyd.user_deleted_records_extra
+}
+
+priv fn ensure_dir_exists(dir: str) needs { std.sys.Fs } fails { Error } {
+    if dir.is_empty() || dir == "." {
+        return
+    }
+    let ex = try std.sys.Fs.exists(dir)
+    if ex is .Ok(true) {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail Error.Io { message: "failed to create directory '$dir': $e" }
+    }
+}
+
+priv fn ensure_dir_exists_for_path(path: str) needs { std.sys.Fs } fails { Error } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        ensure_dir_exists(parent)?
+    }
+}
+
+/// Removes abandoned copy-compaction staging files, abandoned previous-generation
+/// files, and scratch temp files without touching the active database files.
+priv fn cleanup_abandoned_compaction_files(db_path: str, scratch_dir: str) needs { std.sys.Fs } {
+    let parent = match (try std.path.parent(db_path)) {
+        .Ok(p) => p,
+        .Err(_) => ".",
+    }
+    let base = file_basename(db_path)
+    let compact_prefix = "${base}.compact."
+    let abandoned_prefix = "${base}.abandoned."
+
+    if (try std.sys.Fs.list(parent)) is .Ok(entries) {
+        for entry in entries {
+            if entry.name.starts_with(compact_prefix) || entry.name.starts_with(abandoned_prefix) {
+                let full = std.path.join(parent, entry.name)
+                match (try std.sys.Fs.remove(full)) {
+                    .Ok(_) | .Err(_) => (),
+                }
+                match (try std.sys.Fs.remove_tree(full)) {
+                    .Ok(_) | .Err(_) => (),
+                }
+            }
+        }
+    }
+
+    if (try std.sys.Fs.list(scratch_dir)) is .Ok(sentries) {
+        for entry in sentries {
+            let full = std.path.join(scratch_dir, entry.name)
+            match (try std.sys.Fs.remove(full)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            match (try std.sys.Fs.remove_tree(full)) {
+                .Ok(_) | .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn file_basename(path: str) -> str {
+    let n = path.len()
+    let last_sep: Option<u64> = .None
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(pos) => {
+            let start = bdev.linkage.saturating_add_u64(pos, 1u64)
+            if start >= n { return "" }
+            let slice: view str = path[start..n]
+            slice.to_owned()
+        },
+        .None => path.clone(),
+    }
+}
+
+/// Package-private crash-injection helper simulating a failure AFTER executing
+/// batch inserts/drop accounting inside `BEGIN IMMEDIATE` and BEFORE `COMMIT`.
+/// Rolls back SQLite atomically and re-hydrates in-memory state.
+priv fn write_batch_abort_before_commit_for_test(
+    mut store: SqliteStore,
+    req: bdev.store_api.BatchWriteRequest,
+) needs { std.sys.Fs } fails { Error } {
+    let san_list: Vec<SanitizedTelemetryRecord> = []
+    let clean_recs: Vec<bdev.store_api.TelemetryRecord> = []
+    for rec in req.records {
+        let san = sanitize_telemetry_record(rec, store.redaction_policy, .PrePersistence)
+        clean_recs.push(san.record.clone())
+        san_list.push(move san)
+    }
+    let digest = batch_write_content_digest(req, clean_recs)
+
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, req.received_unix_ns)
+    let tx_outcome = try run_immediate_tx(mut w_db) { mut tx =>
+        let touched_units: std.SecureMap<str, bool> = std.SecureMap.with_key(store.sip_key)
+        let touched_producers: std.SecureMap<str, ProducerPersistRow> = std.SecureMap.with_key(store.sip_key)
+        let _ = process_one_batch_in_tx(
+            mut tx,
+            mut store,
+            req,
+            san_list,
+            digest,
+            req.received_unix_ns,
+            mut touched_units,
+            mut touched_producers,
+        )?
+        flush_store_meta_and_ledger_in_tx(mut tx, store, req.received_unix_ns)?
+        // Simulated crash before COMMIT: forces defer ROLLBACK.
+        fail Error.Io { message: "injected pre-commit crash" }
+    }
+    store.writer.push_linear(move w_db)
+    match (try rehydrate_from_writer(mut store)) {
+        .Ok(_) | .Err(_) => (),
+    }
+    match tx_outcome {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Package-private crash-injection helper simulating an interrupted retention
+/// cycle that deletes telemetry rows and writes tombstones inside `BEGIN IMMEDIATE`
+/// and crashes BEFORE `COMMIT`.
+priv fn enforce_size_cap_abort_before_commit_for_test(
+    mut store: SqliteStore,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let w_db = pop_writer_db(mut store)?
+    stamp_db_clock(mut w_db, now_unix_ns)
+    let tx_outcome = try run_immediate_tx(mut w_db) { mut tx =>
+        let res = bdev.store_api.apply_retention_action(
+            mut store.retention,
+            .EnforceSizeCap { now_unix_ns },
+        )
+        if res is .EvictionApplied { evicted_unit_ids, .. } {
+            let expires_at = bdev.linkage.saturating_add_u64(now_unix_ns, store.config.tombstone_ttl_ns)
+            for uid in evicted_unit_ids {
+                let unit_opt = load_retention_unit_row(mut tx, uid)?
+                delete_telemetry_rows_for_unit_in_tx(mut tx, uid)?
+                try {
+                    let _ = tx.exec_params("DELETE FROM retention_units WHERE unit_id = ?", [sql_text(uid)])?
+                } catch {
+                    e => fail Error.Sqlite(e)
+                }
+                if unit_opt is .Some(u) {
+                    upsert_tombstone_row(
+                        mut tx,
+                        bdev.store_api.EvictionTombstone {
+                            target_kind: .Unit,
+                            target_id: u.unit_id.clone(),
+                            evicted_at_unix_ns: now_unix_ns,
+                            expires_at_unix_ns: expires_at,
+                            reason: .SizeCap,
+                        },
+                        u.project_id,
+                        u.fork_id,
+                        u.run_id,
+                    )?
+                }
+            }
+            flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+        }
+        fail Error.Io { message: "injected mid-retention crash" }
+    }
+    store.writer.push_linear(move w_db)
+    match (try rehydrate_from_writer(mut store)) {
+        .Ok(_) | .Err(_) => (),
+    }
+    match tx_outcome {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
