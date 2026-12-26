@@ -11,7 +11,23 @@ priv struct ProducerStreamState {
     pub reported_dropped: u64,
 }
 
-/// Pure, order-independent event and tombstone store.
+priv struct AcceptedBatchRecord {
+    pub content_digest: str,
+    pub dropped_before_batch: Option<u64>,
+    pub event_ingest_seqs: Vec<u64>,
+}
+
+priv struct StoredDuplicateConflict {
+    pub record: DuplicateConflictRecord,
+    pub existing_run_id: Option<str>,
+    pub existing_fork_id: Option<str>,
+    pub existing_project_id: Option<str>,
+    pub incoming_run_id: Option<str>,
+    pub incoming_fork_id: Option<str>,
+    pub incoming_project_id: Option<str>,
+}
+
+/// Pure, order-independent event, batch, and tombstone store.
 /// Attribution and link state are never frozen on arrival; they are always derived at read time.
 pub struct State {
     priv sip_key: std.crypto.SipKey,
@@ -20,13 +36,17 @@ pub struct State {
     priv event_index: std.SecureMap<str, u64>,
     priv producer_seq_index: std.SecureMap<str, u64>,
     priv producer_streams: std.SecureMap<str, ProducerStreamState>,
+    priv accepted_batches: std.SecureMap<str, AcceptedBatchRecord>,
     priv span_index: std.SecureMap<str, Vec<u64>>,
     priv tx_index: std.SecureMap<str, Vec<u64>>,
     priv evicted_spans: std.SecureMap<str, bool>,
     priv evicted_runs: std.SecureMap<str, bool>,
-    priv late_carrier_conflicts: std.SecureMap<str, Vec<bdev.contract.CarrierConflict>>,
+    priv late_carrier_conflicts: std.SecureMap<str, Vec<bdev.contract.DerivedConflict>>,
     priv conflict_duplicates: u64,
-    priv duplicate_conflicts: Vec<DuplicateConflictRecord>,
+    priv duplicate_conflicts: Vec<StoredDuplicateConflict>,
+    priv conflict_batches: u64,
+    priv rejected_batches: u64,
+    priv batch_conflicts: Vec<BatchConflictRecord>,
 }
 
 /// Deterministic default SipHash key for pure callers, tests, and formal models.
@@ -47,6 +67,7 @@ pub fn State.with_key(key: std.crypto.SipKey) -> State {
         event_index: std.SecureMap.with_key(key),
         producer_seq_index: std.SecureMap.with_key(key),
         producer_streams: std.SecureMap.with_key(key),
+        accepted_batches: std.SecureMap.with_key(key),
         span_index: std.SecureMap.with_key(key),
         tx_index: std.SecureMap.with_key(key),
         evicted_spans: std.SecureMap.with_key(key),
@@ -54,6 +75,9 @@ pub fn State.with_key(key: std.crypto.SipKey) -> State {
         late_carrier_conflicts: std.SecureMap.with_key(key),
         conflict_duplicates: 0,
         duplicate_conflicts: [],
+        conflict_batches: 0,
+        rejected_batches: 0,
+        batch_conflicts: [],
     }
 }
 
@@ -72,10 +96,11 @@ priv fn record_duplicate_conflict(
     incoming_digest: str,
     reason: str,
 ) -> IngestOutcome {
-    let existing_event_id = state.events[existing_idx].event.event_id.clone()
+    let existing_ev = state.events[existing_idx].event
+    let existing_event_id = existing_ev.event_id.clone()
     let existing_digest = state.events[existing_idx].content_digest.clone()
     state.conflict_duplicates = saturating_add_u64(state.conflict_duplicates, 1)
-    state.duplicate_conflicts.push(DuplicateConflictRecord {
+    let rec = DuplicateConflictRecord {
         producer_id: event.producer_id.clone(),
         producer_seq: event.producer_seq,
         existing_event_id: existing_event_id.clone(),
@@ -83,6 +108,15 @@ priv fn record_duplicate_conflict(
         existing_content_digest: existing_digest,
         incoming_content_digest: incoming_digest.clone(),
         reason: reason.clone(),
+    }
+    state.duplicate_conflicts.push(StoredDuplicateConflict {
+        record: rec,
+        existing_run_id: existing_ev.ids.run_id.clone(),
+        existing_fork_id: existing_ev.ids.fork_id.clone(),
+        existing_project_id: existing_ev.ids.project_id.clone(),
+        incoming_run_id: event.ids.run_id.clone(),
+        incoming_fork_id: event.ids.fork_id.clone(),
+        incoming_project_id: event.ids.project_id.clone(),
     })
     .DuplicateConflict {
         existing_event_id,
@@ -179,8 +213,71 @@ pub fn ingest_event(mut state: State, event: bdev.contract.ValidatedEvent) -> In
     .Accepted { ingest_seq }
 }
 
-/// Ingests an entire validated batch, recording any producer-reported drops and returning per-event outcomes.
-pub fn ingest_batch(mut state: State, batch: bdev.contract.IngestBatch) -> Vec<IngestOutcome> {
+/// Validates producer consistency across all batch members and deduplicates by `(producer_id, batch_id)`.
+/// Idempotent retries do not double-count `dropped_before_batch`. Conflicting reuse and producer
+/// mismatches are rejected atomically without mutating `reported_dropped` or ingesting partial events.
+pub fn ingest_batch_detailed(mut state: State, batch: bdev.contract.IngestBatch) -> BatchIngestOutcome {
+    for ev in batch.events {
+        if ev.producer_id != batch.producer_id {
+            state.rejected_batches = saturating_add_u64(state.rejected_batches, 1)
+            return BatchIngestOutcome {
+                batch_id: batch.batch_id.clone(),
+                producer_id: batch.producer_id.clone(),
+                status: .RejectedProducerMismatch {
+                    event_id: ev.event_id.clone(),
+                    event_producer_id: ev.producer_id.clone(),
+                },
+                event_outcomes: [],
+            }
+        }
+    }
+
+    let bkey = make_pair_key(batch.producer_id, batch.batch_id)
+    let incoming_digest = batch_content_digest(batch)
+
+    if state.accepted_batches.get_cloned_str(bkey) is .Some(existing) {
+        if existing.content_digest == incoming_digest
+            && existing.dropped_before_batch == batch.dropped_before_batch
+        {
+            let idempotent_outcomes: Vec<IngestOutcome> = []
+            for seq in existing.event_ingest_seqs {
+                idempotent_outcomes.push(.DuplicateIdempotent { existing_ingest_seq: seq })
+            }
+            return BatchIngestOutcome {
+                batch_id: batch.batch_id.clone(),
+                producer_id: batch.producer_id.clone(),
+                status: .DuplicateIdempotent,
+                event_outcomes: idempotent_outcomes,
+            }
+        }
+
+        let reason = if existing.dropped_before_batch != batch.dropped_before_batch
+            && existing.content_digest != incoming_digest
+        {
+            "conflicting events and dropped_before_batch for (producer_id, batch_id)"
+        } else if existing.dropped_before_batch != batch.dropped_before_batch {
+            "conflicting dropped_before_batch for (producer_id, batch_id)"
+        } else {
+            "conflicting batch event contents for (producer_id, batch_id)"
+        }
+        state.conflict_batches = saturating_add_u64(state.conflict_batches, 1)
+        state.batch_conflicts.push(BatchConflictRecord {
+            producer_id: batch.producer_id.clone(),
+            batch_id: batch.batch_id.clone(),
+            existing_content_digest: existing.content_digest,
+            incoming_content_digest: incoming_digest,
+            existing_dropped_before_batch: existing.dropped_before_batch,
+            incoming_dropped_before_batch: batch.dropped_before_batch,
+            reason: reason.clone(),
+        })
+        return BatchIngestOutcome {
+            batch_id: batch.batch_id.clone(),
+            producer_id: batch.producer_id.clone(),
+            status: .ConflictBatchReuse { reason },
+            event_outcomes: [],
+        }
+    }
+
     if batch.dropped_before_batch is .Some(dropped) {
         if dropped > 0 {
             let stream_slot = state.producer_streams.ensure_str(
@@ -192,12 +289,46 @@ pub fn ingest_batch(mut state: State, batch: bdev.contract.IngestBatch) -> Vec<I
             }
         }
     }
+
     let outcomes: Vec<IngestOutcome> = []
+    let ingest_seqs: Vec<u64> = []
     for ev in batch.events {
         let out = ingest_event(mut state, ev)
+        match out {
+            .Accepted { ingest_seq } => ingest_seqs.push(ingest_seq),
+            .DuplicateIdempotent { existing_ingest_seq } => ingest_seqs.push(existing_ingest_seq),
+            .DuplicateConflict { existing_event_id, .. } => {
+                if state.event_index.get_cloned_str(existing_event_id) is .Some(eidx) {
+                    ingest_seqs.push(state.events[eidx].ingest_seq)
+                } else {
+                    ingest_seqs.push(0)
+                }
+            },
+        }
         outcomes.push(move out)
     }
-    outcomes
+
+    state.accepted_batches.insert(
+        move bkey,
+        AcceptedBatchRecord {
+            content_digest: incoming_digest,
+            dropped_before_batch: batch.dropped_before_batch,
+            event_ingest_seqs: ingest_seqs,
+        },
+    )
+
+    BatchIngestOutcome {
+        batch_id: batch.batch_id.clone(),
+        producer_id: batch.producer_id.clone(),
+        status: .Accepted,
+        event_outcomes: outcomes,
+    }
+}
+
+/// Convenience wrapper returning per-event outcomes from `ingest_batch_detailed`.
+/// Returns an empty vector when a batch is rejected due to producer mismatch or conflicting reuse.
+pub fn ingest_batch(mut state: State, batch: bdev.contract.IngestBatch) -> Vec<IngestOutcome> {
+    ingest_batch_detailed(mut state, batch).event_outcomes
 }
 
 /// Records an eviction tombstone for `(trace_id, span_id)` so missing parents resolve to `LinkState.ParentEvicted`.
@@ -221,9 +352,14 @@ pub fn record_carrier_conflict(
     if claims.len() == 0 {
         return
     }
-    let entry = bdev.contract.CarrierConflict {
+    let derived_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    for cl in claims {
+        derived_claims.push(make_derived_claim(cl.carrier, cl.value))
+    }
+    let entry = bdev.contract.DerivedConflict {
         field,
-        claims: sort_and_dedup_claims(claims),
+        claims: sort_and_dedup_derived_claims(derived_claims),
+        claims_truncated: .None,
     }
     let slot = state.late_carrier_conflicts.ensure_str(event_id, [])
     state.late_carrier_conflicts.push_at(slot, move entry)
@@ -233,6 +369,7 @@ pub fn record_carrier_conflict(
 pub fn apply_action(mut state: State, action: Action) -> ActionResult {
     match action {
         .IngestEvent(ev) => .Ingested(ingest_event(mut state, ev)),
+        .IngestBatch(batch) => .BatchIngested(ingest_batch_detailed(mut state, batch)),
         .RecordEvictedSpan { trace_id, span_id } => {
             record_evicted_span(mut state, trace_id, span_id)
             .EvictedSpanRecorded
@@ -260,6 +397,18 @@ pub fn conflict_duplicate_count(state: State) -> u64 {
     state.conflict_duplicates
 }
 
+pub fn accepted_batch_count(state: State) -> u64 {
+    state.accepted_batches.len()
+}
+
+pub fn conflict_batch_count(state: State) -> u64 {
+    state.conflict_batches
+}
+
+pub fn rejected_batch_count(state: State) -> u64 {
+    state.rejected_batches
+}
+
 pub fn is_span_evicted(state: State, trace_id: str, span_id: str) -> bool {
     let skey = make_span_key(trace_id, span_id)
     state.evicted_spans.contains_str(skey)
@@ -282,9 +431,28 @@ priv fn cmp_duplicate_conflict(a: DuplicateConflictRecord, b: DuplicateConflictR
 }
 
 pub fn duplicate_conflicts(state: State) -> Vec<DuplicateConflictRecord> {
-    let out = state.duplicate_conflicts.clone()
+    let out: Vec<DuplicateConflictRecord> = []
+    for item in state.duplicate_conflicts {
+        out.push(item.record.clone())
+    }
     out.sort_by { (a: DuplicateConflictRecord, b: DuplicateConflictRecord) -> Ordering =>
         cmp_duplicate_conflict(a, b)
+    }
+    out
+}
+
+priv fn cmp_batch_conflict(a: BatchConflictRecord, b: BatchConflictRecord) -> Ordering {
+    let c1 = std.text.cmp(a.producer_id, b.producer_id)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = std.text.cmp(a.batch_id, b.batch_id)
+    if !(c2 is .Equal) { return c2 }
+    std.text.cmp(a.incoming_content_digest, b.incoming_content_digest)
+}
+
+pub fn batch_conflicts(state: State) -> Vec<BatchConflictRecord> {
+    let out = state.batch_conflicts.clone()
+    out.sort_by { (a: BatchConflictRecord, b: BatchConflictRecord) -> Ordering =>
+        cmp_batch_conflict(a, b)
     }
     out
 }
