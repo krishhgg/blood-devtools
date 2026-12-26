@@ -1,0 +1,1612 @@
+namespace bdev.app
+
+priv fn make_raw_request(method: str, target: str, headers: str, body: str) -> http.Request fails { AppError } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(method)
+    rx.push_str(" ")
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\n")
+    rx.push_str(headers)
+    if body.len() > 0u64 {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    rx.push_str(body)
+    let scan: u64 = 0u64
+    let parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        http.Parsed.Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => fail AppError.Usage { message: "test helper received malformed HTTP request" },
+    }
+}
+
+priv fn make_test_actor_wiring(
+    mut store: bdev.store.SqliteStore,
+    policy: bdev.redact.RedactionPolicy,
+    ch_cap: u64,
+) -> (StoreClient, std.sync.Channel<StoreMsg>, StoreActorSync) needs { std.sys.Fs } {
+    let initial_stats = snapshot_runtime_stats_from_store(mut store)
+    let read_cfg = StoreReadConfig {
+        db_path: store.db_path(),
+        store_config: store.config(),
+        redaction_policy: policy.clone(),
+        synthetic_project: .None,
+        synthetic_active: false,
+    }
+    let actor_sync = StoreActorSync {
+        read_gate: ReadGate.new(),
+        stats: StoreStatsHandle.new(initial_stats),
+    }
+    let client_sync = actor_sync.share()
+    let store_ch = std.sync.Channel.new<StoreMsg>(ch_cap)
+    let store_client = StoreClient.new(store_ch.sink(), move client_sync, move read_cfg)
+    (store_client, move store_ch, actor_sync)
+}
+
+priv fn sample_native_event_scoped_json(
+    event_id: str,
+    run_id: str,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+    seq: str,
+    time_ns: u64,
+) -> str {
+    let ts = bdev.store.u64_to_dec(time_ns)
+    let proj_field = match project_id {
+        .Some(p) => "\"project_id\":\"$p\",",
+        .None => "",
+    }
+    let fork_field = match fork_id {
+        .Some(f) => "\"fork_id\":\"$f\",",
+        .None => "",
+    }
+    "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"$event_id\",\"producer_id\":\"prod_scope_test\",\"producer_seq\":\"$seq\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"$ts\",$proj_field$fork_field\"run_id\":\"$run_id\",\"payload\":{\"method\":\"GET\",\"route\":\"/scoped\",\"status_code\":200,\"body_omitted\":true}}"
+}
+
+priv fn sample_native_event_json(event_id: str, run_id: str, route: str, seq: str, time_ns: u64) -> str {
+    let ts = bdev.store.u64_to_dec(time_ns)
+    "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"$event_id\",\"producer_id\":\"prod_test_app\",\"producer_seq\":\"$seq\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"$ts\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"00f067aa0ba902b7\",\"trace_flags\":\"01\",\"project_id\":\"proj_app_test\",\"run_id\":\"$run_id\",\"request_id\":\"req_$event_id\",\"payload\":{\"method\":\"GET\",\"route\":\"$route\",\"status_code\":200,\"body_omitted\":true}}"
+}
+
+priv fn raw_tcp_http_exchange(port: u16, raw_request: str) -> str needs { std.sys.Net } fails { AppError } {
+    let fd = try {
+        std.sys.Net.connect(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+            .None,
+        )?
+    } catch {
+        e => fail AppError.Http { message: "raw connect failed: $e" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.send(fd, raw_request)?
+    } catch {
+        e => fail AppError.Http { message: "raw send failed: $e" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut out, 8192u64)?
+        } catch {
+            e => fail AppError.Http { message: "raw recv failed: $e" }
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    out.into_str_lossy()
+}
+
+test "loopback host parser accepts only loopback addresses and rejects external binds" {
+    assert (try parse_loopback_host("127.0.0.1")) == .Ok(.Ipv4Loopback)
+    assert (try parse_loopback_host("::1")) == .Ok(.Ipv6Loopback)
+    assert (try parse_loopback_host("[::1]")) == .Ok(.Ipv6Loopback)
+    assert (try parse_loopback_host("LOCALHOST")) == .Ok(.Localhost)
+
+    assert (try parse_loopback_host("0.0.0.0")).is_err()
+    assert (try parse_loopback_host("::")).is_err()
+    assert (try parse_loopback_host("127.0.0.2")).is_err()
+    assert (try parse_loopback_host("192.168.1.10")).is_err()
+    assert (try parse_loopback_host("example.com")).is_err()
+    assert (try parse_loopback_host("")).is_err()
+}
+
+test "CLI parser validates serve, doctor, status, runs, run, delete, export, and shutdown" {
+    let cmd_serve = parse_cli_args([
+        "serve",
+        "--data-dir",
+        "/tmp/bdev-test",
+        "--port=0",
+        "--max-queue-bytes",
+        "8192",
+    ])?
+    match cmd_serve {
+        .Serve(cfg) => {
+            assert cfg.port == 0u16
+            assert cfg.max_queue_bytes == 8192u64
+            assert cfg.max_batch_bytes == 8192u64
+            assert !cfg.synthetic_opt_in.is_active()
+        },
+        _ => assert false,
+    }
+
+    // Synthetic opt-in fails closed unless both project and category flag are explicitly set.
+    assert (try parse_cli_args([
+        "serve",
+        "--data-dir",
+        "/tmp/bdev-test",
+        "--synthetic-opt-in-project",
+        "proj_local",
+    ])).is_err()
+    assert (try parse_cli_args([
+        "serve",
+        "--data-dir",
+        "/tmp/bdev-test",
+        "--allow-http-bodies",
+    ])).is_err()
+    let opt_in_cmd = parse_cli_args([
+        "serve",
+        "--data-dir",
+        "/tmp/bdev-test",
+        "--synthetic-opt-in-project",
+        "proj_local",
+        "--allow-http-bodies",
+    ])?
+    match opt_in_cmd {
+        .Serve(cfg) => {
+            assert cfg.synthetic_opt_in_project == .Some("proj_local")
+            assert cfg.synthetic_opt_in.is_active()
+            assert cfg.synthetic_opt_in.allow_http_bodies
+            assert !cfg.synthetic_opt_in.allow_sql_params
+        },
+        _ => assert false,
+    }
+
+    // Delete requires exactly one scope flag.
+    assert (try parse_cli_args([
+        "delete",
+        "--url",
+        "http://127.0.0.1:4318",
+        "--token-file",
+        "/tmp/admin.token",
+    ])).is_err()
+    assert (try parse_cli_args([
+        "delete",
+        "--run-id",
+        "run_1",
+        "--all",
+        "--url",
+        "http://127.0.0.1:4318",
+        "--token-file",
+        "/tmp/admin.token",
+    ])).is_err()
+
+    // Status rejects combining --url and --data-dir.
+    assert (try parse_cli_args([
+        "status",
+        "--url",
+        "http://127.0.0.1:4318",
+        "--token-file",
+        "/tmp/admin.token",
+        "--data-dir",
+        "/tmp/bdev",
+    ])).is_err()
+
+    // Overflowing max-age-seconds fails cleanly without trapping.
+    assert (try parse_cli_args([
+        "serve",
+        "--data-dir",
+        "/tmp/bdev",
+        "--max-age-seconds",
+        "18446744073709551615",
+    ])).is_err()
+}
+
+test "Host, Origin, and Bearer role security boundaries fail closed" {
+    let tokens = TokenPair {
+        producer: "1111111111111111111111111111111111111111111111111111111111111111",
+        admin: "2222222222222222222222222222222222222222222222222222222222222222",
+    }
+
+    // Valid Host & Origin forms.
+    let req_ok = make_raw_request(
+        "GET",
+        "/healthz",
+        "Host: LOCALHOST:4318\r\nOrigin: http://127.0.0.1:4318\r\n",
+        "",
+    )?
+    let scan_ok = scan_request_headers(req_ok)
+    assert validate_host_header(scan_ok, req_ok.head, req_ok.rx.view_of(), 4318u16).is_ok()
+    assert validate_origin_header(scan_ok, 4318u16).is_ok()
+
+    // IPv6 loopback Host & Origin.
+    let req_v6 = make_raw_request(
+        "GET",
+        "/healthz",
+        "Host: [::1]:4318\r\nOrigin: http://[::1]:4318\r\n",
+        "",
+    )?
+    let scan_v6 = scan_request_headers(req_v6)
+    assert validate_host_header(scan_v6, req_v6.head, req_v6.rx.view_of(), 4318u16).is_ok()
+    assert validate_origin_header(scan_v6, 4318u16).is_ok()
+
+    // Wrong port, spoofed Host, or mismatched absolute-form authority rejected.
+    let req_bad_host = make_raw_request("GET", "/healthz", "Host: evil.example:4318\r\n", "")?
+    assert validate_host_header(scan_request_headers(req_bad_host), req_bad_host.head, req_bad_host.rx.view_of(), 4318u16).is_err()
+    let req_bad_port = make_raw_request("GET", "/healthz", "Host: 127.0.0.1:9999\r\n", "")?
+    assert validate_host_header(scan_request_headers(req_bad_port), req_bad_port.head, req_bad_port.rx.view_of(), 4318u16).is_err()
+    let req_bad_abs = make_raw_request("GET", "http://evil.example:4318/healthz", "Host: 127.0.0.1:4318\r\n", "")?
+    assert validate_host_header(scan_request_headers(req_bad_abs), req_bad_abs.head, req_bad_abs.rx.view_of(), 4318u16).is_err()
+
+    // Cross-site Origin and trailing slash Origin rejected.
+    let req_bad_orig = make_raw_request(
+        "GET",
+        "/healthz",
+        "Host: 127.0.0.1:4318\r\nOrigin: https://evil.example\r\n",
+        "",
+    )?
+    assert validate_origin_header(scan_request_headers(req_bad_orig), 4318u16).is_err()
+    let req_dup_orig = make_raw_request(
+        "GET",
+        "/healthz",
+        "Host: 127.0.0.1:4318\r\nOrigin: http://127.0.0.1:4318\r\nOrigin: https://evil.example\r\n",
+        "",
+    )?
+    assert validate_origin_header(scan_request_headers(req_dup_orig), 4318u16).is_err()
+
+    // Strict Producer vs Admin role separation.
+    let req_prod = make_raw_request(
+        "POST",
+        "/v1/bdev/events",
+        "Host: 127.0.0.1:4318\r\nAuthorization: Bearer ${tokens.producer}\r\n",
+        "{}",
+    )?
+    let scan_prod = scan_request_headers(req_prod)
+    assert authenticate_bearer(scan_prod, tokens, .ProducerOnly) == .Allowed
+    assert authenticate_bearer(scan_prod, tokens, .AdminOnly) is .Forbidden { .. }
+
+    let req_admin = make_raw_request(
+        "GET",
+        "/v1/admin/status",
+        "Host: 127.0.0.1:4318\r\nAuthorization: Bearer ${tokens.admin}\r\n",
+        "",
+    )?
+    let scan_admin = scan_request_headers(req_admin)
+    assert authenticate_bearer(scan_admin, tokens, .AdminOnly) == .Allowed
+    assert authenticate_bearer(scan_admin, tokens, .ProducerOnly) is .Forbidden { .. }
+
+    let req_bad_tok = make_raw_request(
+        "GET",
+        "/v1/admin/status",
+        "Host: 127.0.0.1:4318\r\nAuthorization: Bearer 3333333333333333333333333333333333333333333333333333333333333333\r\n",
+        "",
+    )?
+    assert authenticate_bearer(scan_request_headers(req_bad_tok), tokens, .AdminOnly) is .Unauthorized { .. }
+
+    // Loopback URL validation for CLI client refuses non-loopback targets.
+    assert (try validate_loopback_base_url("http://127.0.0.1:4318")).is_ok()
+    assert (try validate_loopback_base_url("http://localhost:4318")).is_ok()
+    assert (try validate_loopback_base_url("http://[::1]:4318")).is_ok()
+    assert (try validate_loopback_base_url("http://example.com:4318")).is_err()
+    assert (try validate_loopback_base_url("http://10.0.0.5:4318")).is_err()
+    assert (try validate_loopback_base_url("http://user:pass@127.0.0.1:4318")).is_err()
+}
+
+test "JSON admin decoders validate strictly and never trap on malformed input" {
+    let del_ok = decode_delete_request_json(std.bytes.of_str("{\"run_id\":\"run_a\"}").view_of())?
+    assert del_ok.scope == .ByRunId("run_a")
+    assert del_ok.compact_storage
+
+    assert (try decode_delete_request_json(std.bytes.of_str("{\"run_id\":\"run_a\",\"all\":true}").view_of())).is_err()
+    assert (try decode_delete_request_json(std.bytes.of_str("{\"unknown\":1}").view_of())).is_err()
+    assert (try decode_delete_request_json(std.bytes.of_str("{\"all\":true} trailing").view_of())).is_err()
+
+    let conf_ok = decode_late_conflict_json(
+        std.bytes.of_str("{\"event_id\":\"evt_1\",\"field\":\"run_id\",\"claims\":[{\"carrier\":\"header\",\"value\":\"run_a\"},{\"carrier\":\"late\",\"value\":\"run_b\"}]}").view_of(),
+    )?
+    assert conf_ok.event_id == "evt_1"
+    assert conf_ok.field == .RunId
+    assert conf_ok.claims.len() == 2u64
+
+    assert (try decode_late_conflict_json(std.bytes.of_str("{\"event_id\":\"evt_1\",\"field\":\"run_id\",\"claims\":[]}").view_of())).is_err()
+    assert (try parse_query_params(b"a=%ZZ")).is_err()
+}
+
+test "token generation creates distinct 0600 files and reuses them across restarts" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-tokens")?
+        defer dir.close_quiet()
+
+        let pair1 = load_or_create_tokens(dir.path(), .None, .None)?
+        assert pair1.producer.len() == 64u64
+        assert pair1.admin.len() == 64u64
+        assert !constant_time_token_eq(pair1.producer, pair1.admin)
+
+        let prod_stat = std.sys.Fs.stat(std.path.join(dir.path(), DEFAULT_PRODUCER_TOKEN_FILENAME))?
+        let admin_stat = std.sys.Fs.stat(std.path.join(dir.path(), DEFAULT_ADMIN_TOKEN_FILENAME))?
+        if prod_stat.mode != 0u16 {
+            assert (prod_stat.mode & 0o777u16) == 0o600u16
+        }
+        if admin_stat.mode != 0u16 {
+            assert (admin_stat.mode & 0o777u16) == 0o600u16
+        }
+
+        // Second call reuses existing files without rotating.
+        let pair2 = load_or_create_tokens(dir.path(), .None, .None)?
+        assert pair2 == pair1
+    }
+}
+
+test "live loopback collector enforces auth, Host/Origin, 413, 503 backpressure, ingest, conflicts, delete, and shutdown" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-live")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            port: 0u16,
+            max_compressed_bytes: 2_048u64,
+            max_expanded_bytes: 8_192u64,
+            max_queue_bytes: 4_096u64,
+            max_batch_bytes: 4_096u64,
+            max_queue_events: 16u64,
+            max_batch_events: 16u64,
+        }
+        let tokens = load_or_create_tokens(cfg.data_dir, .None, .None)?
+        let (store, policy) = open_collector_store(cfg)?
+        let (store_client, store_ch, actor_sync) = make_test_actor_wiring(mut store, policy, 64u64)
+        defer store_client.release()
+
+        let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
+            .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
+        )
+        defer cleanup_store_handoff(move store_handoff)
+
+        let (bound_server, server_handle) = bind_loopback_server(cfg)?
+        defer server_handle.release()
+
+        let bound_port = server_handle.port()
+        let rt_cfg = CollectorRuntimeConfig {
+            bound_port,
+            tokens: tokens.clone(),
+            codec_limits: cfg.codec_limits(),
+            redaction_policy: policy,
+            trusted_project_id: .None,
+        }
+
+        let shutdown_trigger = ShutdownTrigger.from_server_handle(server_handle.share())
+        defer shutdown_trigger.release()
+
+        let pool_res = try http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: .Some(1u64) },
+            workers: 2u64,
+        })
+        let pool = match move pool_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                bound_server.close()
+                fail AppError.Http { message: "worker pool failed: $e" }
+            },
+        }
+        defer pool.release()
+
+        let close_sink = store_client.share()
+        defer close_sink.release()
+
+        let base_url = "http://127.0.0.1:$bound_port"
+
+        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            scope {
+                let t_store = fork {
+                    let boot_opt = std.sync.Mutex.with<Option<StoreActorBoot>, Option<StoreActorBoot>>(store_handoff) { mut slot =>
+                        std.mem.replace<Option<StoreActorBoot>>(mut slot, .None)
+                    }
+                    match move boot_opt {
+                        .Some(boot) => {
+                            let StoreActorBoot { store: s, ch: c, sync } = move boot
+                            run_store_actor(move s, move c, .None, move sync)
+                        },
+                        .None => (),
+                    }
+                }
+                let t_pool = fork {
+                    let wc = store_client.share()
+                    defer wc.release()
+                    let wt = shutdown_trigger.share()
+                    defer wt.release()
+                    let wcfg = rt_cfg.clone_cfg()
+                    provide { CollectorWorker(wcfg, wc, wt) } {
+                        pool.run()
+                    }
+                }
+                let t_client = fork {
+                    let h_client = server_handle.share()
+                    defer h_client.release()
+                    let sc = store_client.share()
+                    defer sc.release()
+                    let prod_tok = tokens.producer.clone()
+                    let admin_tok = tokens.admin.clone()
+
+                    // Listener is already bound before fork, so requests queue cleanly in the OS listen backlog.
+                    let _ = h_client.port()
+
+                    // 1. Minimal unauthenticated /healthz (no tokens, no store paths).
+                    let (hz_st, hz_body) = cli_loopback_http(.Get, base_url, "/healthz", .None, .None)?
+                    assert hz_st == 200u16
+                    assert hz_body.contains("\"ok\":true")
+                    assert !hz_body.contains(prod_tok)
+                    assert !hz_body.contains(admin_tok)
+                    assert !hz_body.contains("bdev.sqlite")
+
+                    // 2. Spoofed Host & cross-site Origin rejected with 403 even on /healthz.
+                    let bad_host_resp = raw_tcp_http_exchange(
+                        bound_port,
+                        "GET /healthz HTTP/1.1\r\nHost: evil.example:$bound_port\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert bad_host_resp.starts_with("HTTP/1.1 403")
+                    let bad_orig_resp = raw_tcp_http_exchange(
+                        bound_port,
+                        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert bad_orig_resp.starts_with("HTTP/1.1 403")
+
+                    // 3. Auth role separation: missing -> 401 + WWW-Authenticate, wrong role -> 403.
+                    let unauth_resp = raw_tcp_http_exchange(
+                        bound_port,
+                        "GET /v1/admin/status HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert unauth_resp.starts_with("HTTP/1.1 401")
+                    assert unauth_resp.contains("WWW-Authenticate: Bearer")
+
+                    let (st_prod_on_admin, _) = cli_loopback_http(.Get, base_url, "/v1/admin/status", .Some(prod_tok.clone()), .None)?
+                    assert st_prod_on_admin == 403u16
+
+                    let now_ns = bdev.store.current_wall_unix_ns()
+                    let ev1 = sample_native_event_json("evt_live_1", "run_live_1", "/api/items", "1", now_ns)
+                    let (st_admin_on_prod, _) = cli_loopback_http(.Post, base_url, "/v1/bdev/events", .Some(admin_tok.clone()), .Some(ev1.clone()))?
+                    assert st_admin_on_prod == 403u16
+
+                    // 4. Oversized payload rejected with 413 reporting limit_bytes.
+                    let big = std.bytes.Bytes.with_capacity(3000u64)
+                    for _ in 0..3000u64 { big.push_byte('a') }
+                    let big_str = big.into_str_lossy()
+                    let (st_big, body_big) = cli_loopback_http(.Post, base_url, "/v1/bdev/events", .Some(prod_tok.clone()), .Some(big_str))?
+                    assert st_big == 413u16
+                    assert body_big.contains("\"limit_bytes\":2048")
+
+                    // 5. Queue saturation -> 503 with Retry-After, then recovers after release.
+                    assert sc.try_reserve_budget(4_096u64, 16u64)
+                    let sat_raw = raw_tcp_http_exchange(
+                        bound_port,
+                        "POST /v1/bdev/events HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\nAuthorization: Bearer $prod_tok\r\nContent-Type: application/json\r\nContent-Length: ${ev1.len()}\r\nConnection: close\r\n\r\n$ev1",
+                    )?
+                    assert sat_raw.starts_with("HTTP/1.1 503")
+                    assert sat_raw.contains("Retry-After:")
+                    sc.release_budget(4_096u64, 16u64)
+
+                    // 6. Valid native ingest commits durably and is visible via admin APIs.
+                    let (st_ing, body_ing) = cli_loopback_http(.Post, base_url, "/v1/bdev/events", .Some(prod_tok.clone()), .Some(ev1.clone()))?
+                    assert st_ing == 200u16
+                    assert body_ing.contains("\"status\":\"committed\"")
+
+                    let (st_runs, body_runs) = cli_loopback_http(.Get, base_url, "/v1/admin/runs", .Some(admin_tok.clone()), .None)?
+                    assert st_runs == 200u16
+                    assert body_runs.contains("\"run_id\":\"run_live_1\"")
+
+                    // 7. Record late conflict and verify conflicting_events surfaces it.
+                    let conf_body = "{\"event_id\":\"evt_live_1\",\"field\":\"run_id\",\"claims\":[{\"carrier\":\"header\",\"value\":\"run_live_1\"},{\"carrier\":\"late\",\"value\":\"run_conflict_2\"}]}"
+                    let (st_conf, _) = cli_loopback_http(.Post, base_url, "/v1/admin/conflicts", .Some(admin_tok.clone()), .Some(conf_body))?
+                    assert st_conf == 200u16
+
+                    let (st_rv, body_rv) = cli_loopback_http(.Get, base_url, "/v1/admin/runs/run_live_1", .Some(admin_tok.clone()), .None)?
+                    assert st_rv == 200u16
+                    assert body_rv.contains("\"conflicting_events\":[{")
+                    assert body_rv.contains("\"event_id\":\"evt_live_1\"")
+
+                    // 8. Export returns sanitized JSON bundle.
+                    let (st_exp, body_exp) = cli_loopback_http(.Post, base_url, "/v1/admin/export", .Some(admin_tok.clone()), .Some("{\"run_id\":\"run_live_1\"}"))?
+                    assert st_exp == 200u16
+                    assert body_exp.contains("\"exported_records\":1")
+
+                    // 9. Scoped deletion increments db_generation and removes run.
+                    let (st_del, body_del) = cli_loopback_http(.Post, base_url, "/v1/admin/delete", .Some(admin_tok.clone()), .Some("{\"run_id\":\"run_live_1\"}"))?
+                    assert st_del == 200u16
+                    assert body_del.contains("\"deleted_records\":1")
+
+                    let (st_runs_after, body_runs_after) = cli_loopback_http(.Get, base_url, "/v1/admin/runs", .Some(admin_tok.clone()), .None)?
+                    assert st_runs_after == 200u16
+                    assert !body_runs_after.contains("run_live_1")
+
+                    // 10. Graceful shutdown via admin endpoint.
+                    let (st_shut, body_shut) = cli_loopback_http(.Post, base_url, "/v1/admin/shutdown", .Some(admin_tok.clone()), .None)?
+                    assert st_shut == 200u16
+                    assert body_shut.contains("\"shutting_down\":true")
+                }
+
+                let srv_err: Option<AppError> = provide {
+                    http.WorkerLane.FromPool(pool),
+                    CollectorExchange(rt_cfg, store_client, shutdown_trigger),
+                } {
+                    try {
+                        bound_server.run()?
+                        Option<AppError>.None
+                    } catch {
+                        std.sys.IoError { kind, .. } => Option<AppError>.Some(AppError.Http {
+                            message: "io_error:$kind",
+                        }),
+                        _ => Option<AppError>.Some(AppError.Http {
+                            message: "route_conflict",
+                        }),
+                    }
+                }
+
+                let cli_res = std.tasks.Task.join(move t_client)
+                pool.close()
+                let _ = std.tasks.Task.join(move t_pool)
+                close_store_client_sink(close_sink)
+                let _ = std.tasks.Task.join(move t_store)
+                assert srv_err.is_none()
+                assert cli_res.is_ok()
+            }
+        }
+    }
+}
+
+test "store_maintenance_after_write enforces age cap and retains fresh records" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-ret")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 60u64,
+        }
+        let (store, policy) = open_collector_store(cfg)?
+        defer bdev.store.SqliteStore.close(move store)
+        let now_ns = bdev.store.current_wall_unix_ns()
+        let stale_ns = bdev.linkage.saturating_sub_u64(now_ns, 3_600_000_000_000u64)
+
+        let stale_json = sample_native_event_json("evt_stale_1", "run_stale", "/old", "1", stale_ns)
+        let fresh_json = sample_native_event_json("evt_fresh_1", "run_fresh", "/new", "2", now_ns)
+        let opts = bdev.otlp.DecodeOptions.default().with_policy(policy)
+        let d_stale = bdev.otlp.decode_native_event_json(stale_json, opts)
+        let d_fresh = bdev.otlp.decode_native_event_json(fresh_json, opts)
+        assert d_stale.is_ok() && d_fresh.is_ok()
+
+        let _ = bdev.store.write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                sent_unix_ns: now_ns,
+                received_unix_ns: now_ns,
+                records: d_stale.telemetry_records(),
+            },
+        )?
+        let _ = bdev.store.write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                sent_unix_ns: now_ns,
+                received_unix_ns: now_ns,
+                records: d_fresh.telemetry_records(),
+            },
+        )?
+        assert store.retained_records() == 2u64
+
+        let ckpt_counter: u64 = 0u64
+        let did_evict = store_maintenance_after_write(mut store, now_ns, mut ckpt_counter)
+        assert did_evict
+        assert store.retained_records() == 1u64
+        assert store.loss_ledger().evicted_events >= 1u64
+        let runs_pg = store_list_runs(mut store, 10u64, .None, .All, .All)?
+        assert runs_pg.runs.len() == 1u64
+        assert runs_pg.runs[0].run_id == "run_fresh"
+    }
+}
+
+test "trusted project SyntheticOptIn applies strictly to configured project and strips at PreExport" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-optin")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            synthetic_opt_in_project: .Some("proj_trusted"),
+            synthetic_opt_in: bdev.redact.SyntheticOptIn {
+                synthetic_opt_in: true,
+                local_test_target: true,
+                allow_http_bodies: true,
+            },
+        }
+        let (store, policy) = open_collector_store(cfg)?
+        defer bdev.store.SqliteStore.close(move store)
+
+        let now_ns = bdev.store.current_wall_unix_ns()
+        let ts = bdev.store.u64_to_dec(now_ns)
+        let trusted_ev = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_trusted_1\",\"producer_id\":\"prod_optin\",\"producer_seq\":\"1\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"$ts\",\"project_id\":\"proj_trusted\",\"run_id\":\"run_trusted\",\"payload\":{\"method\":\"POST\",\"route\":\"/v1/echo\",\"status_code\":200,\"body_omitted\":false,\"synthetic_payload_allowed\":true}}"
+        let other_ev = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_other_1\",\"producer_id\":\"prod_optin\",\"producer_seq\":\"2\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"$ts\",\"project_id\":\"proj_untrusted\",\"run_id\":\"run_other\",\"payload\":{\"method\":\"POST\",\"route\":\"/v1/echo\",\"status_code\":200,\"body_omitted\":false,\"synthetic_payload_allowed\":true}}"
+
+        let opts = bdev.otlp.DecodeOptions.default()
+            .with_policy(policy)
+            .with_trusted_project_id("proj_trusted")
+        let d1 = bdev.otlp.decode_native_event_json(trusted_ev, opts)
+        let d2 = bdev.otlp.decode_native_event_json(other_ev, opts)
+        assert d1.is_ok() && d2.is_ok()
+
+        let _ = bdev.store.write_batch_for_trusted_project(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                sent_unix_ns: now_ns,
+                received_unix_ns: now_ns,
+                records: d1.telemetry_records(),
+            },
+            .Some("proj_trusted"),
+        )?
+        let _ = bdev.store.write_batch_for_trusted_project(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                sent_unix_ns: now_ns,
+                received_unix_ns: now_ns,
+                records: d2.telemetry_records(),
+            },
+            .Some("proj_trusted"),
+        )?
+
+        let q1 = bdev.store.query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_trusted") },
+            bdev.store_api.PageRequest {},
+        )?
+        assert q1.items.len() == 1u64
+        match q1.items[0].record {
+            .ContractEvent(ev) => match ev.payload {
+                .HttpRequest(h) => assert !h.body_omitted,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+
+        let q2 = bdev.store.query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("run_other") },
+            bdev.store_api.PageRequest {},
+        )?
+        assert q2.items.len() == 1u64
+        match q2.items[0].record {
+            .ContractEvent(ev) => match ev.payload {
+                .HttpRequest(h) => assert h.body_omitted,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+
+        // PreExport unconditionally strips synthetic opt-in even for proj_trusted.
+        let exp_pg = store_export_page(
+            mut store,
+            ExportInput {
+                scope: bdev.store_api.QueryScope { run_id: .Some("run_trusted") },
+            },
+        )?
+        assert exp_pg.payload.contains("\"body_omitted\":true")
+    }
+}
+
+test "OTLP protobuf response encoder emits valid ExportServiceResponse wire bytes" {
+    // Full success -> empty protobuf message.
+    let ok_empty = encode_otlp_export_response_protobuf(0u64, .None)
+    assert ok_empty.len() == 0u64
+
+    // Partial success with rejected count and error message:
+    // inner: 0x08 0x02 (rejected=2) + 0x12 0x03 'b' 'a' 'd' -> 7 bytes
+    // outer: 0x0A 0x07 + inner
+    let partial = encode_otlp_export_response_protobuf(2u64, .Some("bad"))
+    assert partial == [0x0Au8, 0x07u8, 0x08u8, 0x02u8, 0x12u8, 0x03u8, 98u8, 97u8, 100u8]
+
+    // Multi-byte varint (300 -> 0xAC 0x02) with no message.
+    let multi = encode_otlp_export_response_protobuf(300u64, .None)
+    assert multi == [0x0Au8, 0x03u8, 0x08u8, 0xACu8, 0x02u8]
+}
+
+test "runs pagination advances underlying scan cursor past the scan window cap" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-runpage")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 86_400u64,
+        }
+        let (store, policy) = open_collector_store(cfg)?
+        defer bdev.store.SqliteStore.close(move store)
+
+        let base_ns = bdev.store.current_wall_unix_ns()
+        let opts = bdev.otlp.DecodeOptions.default().with_policy(policy)
+        let run_names = ["run_p01", "run_p02", "run_p03", "run_p04", "run_p05", "run_p06"]
+        for i in 0..6u64 {
+            let rid = run_names[i]
+            let seq = bdev.store.u64_to_dec(i + 1u64)
+            let eid = "evt_rp_$seq"
+            let ev_json = sample_native_event_json(eid, rid, "/items", seq, base_ns + i * 1_000u64)
+            let dec = bdev.otlp.decode_native_event_json(ev_json, opts)
+            assert dec.is_ok()
+            let _ = bdev.store.write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    sent_unix_ns: base_ns,
+                    received_unix_ns: base_ns,
+                    records: dec.telemetry_records(),
+                },
+            )?
+        }
+
+        // Use a tiny scan window cap of 3 records and page limit of 2 runs to force
+        // BOTH within-window pagination AND cross-window scan cursor advancement.
+        let seen: Vec<str> = []
+        let cursor: Option<str> = .None
+        let pages: u64 = 0u64
+        while pages < 10u64 {
+            pages = pages + 1u64
+            let pg = store_list_runs_with_scan_cap(mut store, 2u64, cursor, .All, .All, 3u64)?
+            for r in pg.runs {
+                if !seen.contains(r.run_id) {
+                    seen.push(r.run_id.clone())
+                }
+            }
+            if pg.next_cursor is .Some(nc) {
+                assert pg.truncated_by_limit
+                cursor = .Some(nc)
+            } else {
+                assert !pg.truncated_by_limit
+                break
+            }
+        }
+        assert seen.len() == 6u64
+        for expected in run_names {
+            assert seen.contains(expected)
+        }
+
+        // Malformed structured cursor fails cleanly with Usage error.
+        assert (try parse_runs_cursor("v2~bad_scan~run_p01")).is_err()
+        assert (try parse_runs_cursor("v2~~")).is_err()
+        assert (try parse_runs_cursor("v2~missing_second_sep")).is_err()
+    }
+}
+
+test "OTLP protobuf encoding, log retry dedup, and durable decode-stage rejections work end-to-end" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-otlp")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            port: 0u16,
+            max_age_seconds: 315_360_000u64,
+        }
+        let tokens = load_or_create_tokens(cfg.data_dir, .None, .None)?
+        let (store, policy) = open_collector_store(cfg)?
+        let (store_client, store_ch, actor_sync) = make_test_actor_wiring(mut store, policy, 64u64)
+        defer store_client.release()
+
+        let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
+            .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
+        )
+        defer cleanup_store_handoff(move store_handoff)
+
+        let (bound_server, server_handle) = bind_loopback_server(cfg)?
+        defer server_handle.release()
+
+        let bound_port = server_handle.port()
+        let rt_cfg = CollectorRuntimeConfig {
+            bound_port,
+            tokens: tokens.clone(),
+            codec_limits: cfg.codec_limits(),
+            redaction_policy: policy,
+            trusted_project_id: .None,
+        }
+        let shutdown_trigger = ShutdownTrigger.from_server_handle(server_handle.share())
+        defer shutdown_trigger.release()
+
+        let pool_res = try http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: .Some(1u64) },
+            workers: 2u64,
+        })
+        let pool = match move pool_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                bound_server.close()
+                fail AppError.Http { message: "worker pool failed: $e" }
+            },
+        }
+        defer pool.release()
+
+        let close_sink = store_client.share()
+        defer close_sink.release()
+        let base_url = "http://127.0.0.1:$bound_port"
+
+        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            scope {
+                let t_store = fork {
+                    let boot_opt = std.sync.Mutex.with<Option<StoreActorBoot>, Option<StoreActorBoot>>(store_handoff) { mut slot =>
+                        std.mem.replace<Option<StoreActorBoot>>(mut slot, .None)
+                    }
+                    match move boot_opt {
+                        .Some(boot) => {
+                            let StoreActorBoot { store: s, ch: c, sync } = move boot
+                            run_store_actor(move s, move c, .None, move sync)
+                        },
+                        .None => (),
+                    }
+                }
+                let t_pool = fork {
+                    let wc = store_client.share()
+                    defer wc.release()
+                    let wt = shutdown_trigger.share()
+                    defer wt.release()
+                    let wcfg = rt_cfg.clone_cfg()
+                    provide { CollectorWorker(wcfg, wc, wt) } {
+                        pool.run()
+                    }
+                }
+                let t_client = fork {
+                    let prod_tok = tokens.producer.clone()
+                    let admin_tok = tokens.admin.clone()
+
+                    // 1. Protobuf empty-record OTLP request returns Content-Type: application/x-protobuf and empty body.
+                    let pb_resp = raw_tcp_http_exchange(
+                        bound_port,
+                        "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\nAuthorization: Bearer $prod_tok\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert pb_resp.starts_with("HTTP/1.1 200")
+                    assert pb_resp.contains("Content-Type: application/x-protobuf")
+                    assert pb_resp.contains("Content-Length: 0")
+                    assert pb_resp.ends_with("\r\n\r\n")
+
+                    // 2. Identical /v1/logs retry deduplicates cleanly via preserved log_batch_identity.
+                    let now_ns = bdev.store.current_wall_unix_ns()
+                    let ts = bdev.store.u64_to_dec(now_ns)
+                    let log_body = "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$ts\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"retryable log\"}}]}]}]}"
+                    let (st_l1, body_l1) = cli_loopback_http(.Post, base_url, "/v1/logs", .Some(prod_tok.clone()), .Some(log_body.clone()))?
+                    assert st_l1 == 200u16
+                    assert body_l1.contains("\"accepted\":1")
+                    assert body_l1.contains("\"duplicates\":0")
+
+                    let (st_l2, body_l2) = cli_loopback_http(.Post, base_url, "/v1/logs", .Some(prod_tok.clone()), .Some(log_body))?
+                    assert st_l2 == 200u16
+                    assert body_l2.contains("\"accepted\":0")
+                    assert body_l2.contains("\"duplicates\":1")
+
+                    // 3. Mixed valid + invalid OTLP trace batch persists decode-stage rejection in loss_ledger.
+                    let mixed_traces = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"good_span\",\"startTimeUnixNano\":\"$ts\",\"endTimeUnixNano\":\"$ts\"},{\"traceId\":\"bad\",\"spanId\":\"00f067aa0ba902b8\",\"name\":\"bad_span\",\"startTimeUnixNano\":\"$ts\",\"endTimeUnixNano\":\"$ts\"}]}]}]}"
+                    let (st_mix, body_mix) = cli_loopback_http(.Post, base_url, "/v1/traces", .Some(prod_tok.clone()), .Some(mixed_traces))?
+                    assert st_mix == 200u16
+                    assert body_mix.contains("\"accepted\":1")
+                    assert body_mix.contains("\"rejected\":1")
+                    assert body_mix.contains("\"rejectedSpans\":1")
+
+                    // Status must show 2 retained records (1 log + 1 valid span) and rejected_events = 1.
+                    let (st_s, body_s) = cli_loopback_http(.Get, base_url, "/v1/admin/status", .Some(admin_tok.clone()), .None)?
+                    assert st_s == 200u16
+                    assert body_s.contains("\"retained_records\":2")
+                    assert body_s.contains("\"rejected_events\":\"1\"")
+
+                    // Export must also surface rejected_events = 1 and only the 2 valid records.
+                    let (st_e, body_e) = cli_loopback_http(.Post, base_url, "/v1/admin/export", .Some(admin_tok.clone()), .Some("{}"))?
+                    assert st_e == 200u16
+                    assert body_e.contains("\"exported_records\":2")
+                    assert body_e.contains("\"rejected_events\":\"1\"")
+
+                    let (st_sh, _) = cli_loopback_http(.Post, base_url, "/v1/admin/shutdown", .Some(admin_tok.clone()), .None)?
+                    assert st_sh == 200u16
+                }
+
+                let srv_err: Option<AppError> = provide {
+                    http.WorkerLane.FromPool(pool),
+                    CollectorExchange(rt_cfg, store_client, shutdown_trigger),
+                } {
+                    try {
+                        bound_server.run()?
+                        Option<AppError>.None
+                    } catch {
+                        std.sys.IoError { kind, .. } => Option<AppError>.Some(AppError.Http {
+                            message: "io_error:$kind",
+                        }),
+                        _ => Option<AppError>.Some(AppError.Http {
+                            message: "route_conflict",
+                        }),
+                    }
+                }
+                let cli_res = std.tasks.Task.join(move t_client)
+                pool.close()
+                let _ = std.tasks.Task.join(move t_pool)
+                close_store_client_sink(close_sink)
+                let _ = std.tasks.Task.join(move t_store)
+                assert srv_err.is_none()
+                assert cli_res.is_ok()
+            }
+        }
+
+        // Reopen store after shutdown to prove decode-stage rejection persisted durably across restart.
+        let (reopened, _) = open_collector_store(cfg)?
+        defer bdev.store.SqliteStore.close(move reopened)
+        assert reopened.retained_records() == 2u64
+        assert reopened.loss_ledger().rejected_events == 1u64
+    }
+}
+
+test "age retention evicts expired records on startup and on idle read queries without new ingests" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-idle-age")?
+        defer dir.close_quiet()
+
+        let now_ns = bdev.store.current_wall_unix_ns()
+        let stale_ns = bdev.linkage.saturating_sub_u64(now_ns, 3_600_000_000_000u64)
+
+        // Phase 1: Persist a stale record under a generous cap, close store, then reopen
+        // with max_age_seconds = 60 and verify startup maintenance evicts it immediately.
+        let wide_cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 86_400u64,
+        }
+        {
+            let (s1, p1) = open_collector_store(wide_cfg)?
+            defer bdev.store.SqliteStore.close(move s1)
+            let d1 = bdev.otlp.decode_native_event_json(
+                sample_native_event_json("evt_startup_stale", "run_startup_stale", "/old", "1", stale_ns),
+                bdev.otlp.DecodeOptions.default().with_policy(p1),
+            )
+            assert d1.is_ok()
+            let _ = bdev.store.write_batch(
+                mut s1,
+                bdev.store_api.BatchWriteRequest {
+                    sent_unix_ns: now_ns,
+                    received_unix_ns: now_ns,
+                    records: d1.telemetry_records(),
+                },
+            )?
+            assert s1.retained_records() == 1u64
+        }
+
+        let tight_cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 60u64,
+        }
+        {
+            let (s_reopened, _) = open_collector_store(tight_cfg)?
+            defer bdev.store.SqliteStore.close(move s_reopened)
+            assert s_reopened.retained_records() == 0u64
+            assert s_reopened.loss_ledger().evicted_events >= 1u64
+        }
+
+        // Phase 2: In a fresh store, insert a stale record directly and start the store
+        // actor with startup pass skipped; verify idle read queries (status/runs/export)
+        // evict expired data immediately without any subsequent ingest write.
+        let dir2 = std.r#test.TempDir.with_prefix("bdev-app-idle-age2")?
+        defer dir2.close_quiet()
+
+        let tight_cfg2 = ServeConfig {
+            data_dir: dir2.path(),
+            max_age_seconds: 60u64,
+        }
+        let (s2, p2) = open_collector_store(tight_cfg2)?
+        let d2 = bdev.otlp.decode_native_event_json(
+            sample_native_event_json("evt_idle_stale", "run_idle_stale", "/idle", "2", stale_ns),
+            bdev.otlp.DecodeOptions.default().with_policy(p2),
+        )
+        let setup_res = try {
+            assert s2.retained_records() == 0u64
+            assert d2.is_ok()
+            let _ = bdev.store.write_batch(
+                mut s2,
+                bdev.store_api.BatchWriteRequest {
+                    sent_unix_ns: now_ns,
+                    received_unix_ns: now_ns,
+                    records: d2.telemetry_records(),
+                },
+            )?
+            assert s2.retained_records() == 1u64
+        }
+        if setup_res is .Err(e) {
+            bdev.store.SqliteStore.close(move s2)
+            fail e
+        }
+
+        let (client, store_ch, actor_sync) = make_test_actor_wiring(mut s2, p2, 16u64)
+        defer client.release()
+        let close_sink = client.share()
+        defer close_sink.release()
+
+        let handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
+            .Some(StoreActorBoot { store: move s2, ch: move store_ch, sync: actor_sync }),
+        )
+        defer cleanup_store_handoff(move handoff)
+
+        scope {
+            let t_actor = fork {
+                let boot_opt = std.sync.Mutex.with<Option<StoreActorBoot>, Option<StoreActorBoot>>(handoff) { mut slot =>
+                    std.mem.replace<Option<StoreActorBoot>>(mut slot, .None)
+                }
+                match move boot_opt {
+                    .Some(boot) => {
+                        let StoreActorBoot { store: s, ch: c, sync } = move boot
+                        run_store_actor_with_opts(move s, move c, .None, move sync, 250_000_000u64, false)
+                    },
+                    .None => (),
+                }
+            }
+
+            let status_json = match client.status_json() {
+                .Ok(js) => js,
+                .Err(err) => {
+                    close_store_client_sink(close_sink)
+                    let _ = std.tasks.Task.join(move t_actor)
+                    fail AppError.Store { message: err.message() }
+                },
+            }
+            assert status_json.contains("\"retained_records\":0")
+
+            let runs_json = match client.list_runs_json(10u64, .None, .All, .All) {
+                .Ok(js) => js,
+                .Err(err) => {
+                    close_store_client_sink(close_sink)
+                    let _ = std.tasks.Task.join(move t_actor)
+                    fail AppError.Store { message: err.message() }
+                },
+            }
+            assert !runs_json.contains("run_idle_stale")
+
+            close_store_client_sink(close_sink)
+            let _ = std.tasks.Task.join(move t_actor)
+        }
+    }
+}
+
+test "runs listing groups by composite (run_id, project_id, fork_id) across projects, forks, and forkless scopes" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-composite")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 86_400u64,
+        }
+        let (store, policy) = open_collector_store(cfg)?
+        defer bdev.store.SqliteStore.close(move store)
+
+        let now_ns = bdev.store.current_wall_unix_ns()
+        let opts = bdev.otlp.DecodeOptions.default().with_policy(policy)
+
+        // Five records sharing `run_shared` across 4 distinct composite scopes:
+        // 1. (project=None, fork=None)       -> 1 record
+        // 2. (project=proj_1, fork=None)     -> 1 record
+        // 3. (project=proj_1, fork=fork_1)   -> 2 records
+        // 4. (project=proj_2, fork=fork_2)   -> 1 record
+        let specs: Vec<(str, Option<str>, Option<str>, str, u64)> = [
+            ("evt_sc_1", .Some("proj_1"), .Some("fork_1"), "1", now_ns + 10u64),
+            ("evt_sc_2", .Some("proj_2"), .Some("fork_2"), "2", now_ns + 20u64),
+            ("evt_sc_3", .Some("proj_1"), .Some("fork_1"), "3", now_ns + 30u64),
+            ("evt_sc_4", .Some("proj_1"), .None, "4", now_ns + 40u64),
+            ("evt_sc_5", .None, .None, "5", now_ns + 50u64),
+        ]
+        for sp in specs {
+            let ev_json = sample_native_event_scoped_json(sp.0, "run_shared", sp.1, sp.2, sp.3, sp.4)
+            let dec = bdev.otlp.decode_native_event_json(ev_json, opts)
+            assert dec.is_ok()
+            let _ = bdev.store.write_batch(
+                mut store,
+                bdev.store_api.BatchWriteRequest {
+                    sent_unix_ns: now_ns,
+                    received_unix_ns: now_ns,
+                    records: dec.telemetry_records(),
+                },
+            )?
+        }
+
+        // Single-page listing must return 4 distinct summaries in deterministic composite order.
+        let full = store_list_runs(mut store, 10u64, .None, .All, .All)?
+        assert full.runs.len() == 4u64
+        assert !full.truncated_by_limit
+        assert full.runs[0].project_id == .None && full.runs[0].fork_id == .None && full.runs[0].record_count == 1u64
+        assert full.runs[1].project_id == .Some("proj_1") && full.runs[1].fork_id == .None && full.runs[1].record_count == 1u64
+        assert full.runs[2].project_id == .Some("proj_1") && full.runs[2].fork_id == .Some("fork_1") && full.runs[2].record_count == 2u64
+        assert full.runs[3].project_id == .Some("proj_2") && full.runs[3].fork_id == .Some("fork_2") && full.runs[3].record_count == 1u64
+
+        // Paginate with limit=1 across all 4 shared-run_id scopes: zero drops, zero duplicates.
+        let collected: Vec<RunSummary> = []
+        let cur: Option<str> = .None
+        let guard: u64 = 0u64
+        while guard < 10u64 {
+            guard = guard + 1u64
+            let pg = store_list_runs(mut store, 1u64, cur, .All, .All)?
+            for r in pg.runs {
+                collected.push(r.clone())
+            }
+            if pg.next_cursor is .Some(nc) {
+                assert nc.starts_with("v3~")
+                cur = .Some(nc)
+            } else {
+                break
+            }
+        }
+        assert collected.len() == 4u64
+        assert collected[0].project_id == .None && collected[0].fork_id == .None
+        assert collected[1].project_id == .Some("proj_1") && collected[1].fork_id == .None
+        assert collected[2].project_id == .Some("proj_1") && collected[2].fork_id == .Some("fork_1")
+        assert collected[3].project_id == .Some("proj_2") && collected[3].fork_id == .Some("fork_2")
+
+        // Malformed v3 cursor fails cleanly.
+        assert (try parse_runs_cursor("v3~~")).is_err()
+        assert (try parse_runs_cursor("v3~~999:short~0~0")).is_err()
+        assert (try parse_runs_cursor("v3~~3:abc~9~0")).is_err()
+    }
+}
+
+test "startup enforces reduced --max-live-bytes size cap immediately on restart" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-sizecap")?
+        defer dir.close_quiet()
+
+        let now_ns = bdev.store.current_wall_unix_ns()
+        let initial_live: u64 = 0u64
+        {
+            let big_cfg = ServeConfig {
+                data_dir: dir.path(),
+                max_live_bytes: 1_048_576u64,
+                max_age_seconds: 86_400u64,
+            }
+            let (s1, p1) = open_collector_store(big_cfg)?
+            defer bdev.store.SqliteStore.close(move s1)
+            let opts = bdev.otlp.DecodeOptions.default().with_policy(p1)
+            for i in 0..20u64 {
+                let seq = bdev.store.u64_to_dec(i + 1u64)
+                let eid = "evt_sz_$seq"
+                let rid = "run_sz_$seq"
+                let ev_json = sample_native_event_json(
+                    eid,
+                    rid,
+                    "/api/size-cap-padding/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    seq,
+                    now_ns + i * 1_000u64,
+                )
+                let dec = bdev.otlp.decode_native_event_json(ev_json, opts)
+                assert dec.is_ok()
+                let _ = bdev.store.write_batch(
+                    mut s1,
+                    bdev.store_api.BatchWriteRequest {
+                        sent_unix_ns: now_ns,
+                        received_unix_ns: now_ns,
+                        records: dec.telemetry_records(),
+                    },
+                )?
+            }
+            initial_live = s1.live_bytes()
+            assert s1.retained_records() == 20u64
+            assert initial_live > 4_096u64
+        }
+
+        // Reopen with reduced max_live_bytes = 1024; startup maintenance must enforce it
+        // immediately before any new ingest arrives.
+        let small_cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_live_bytes: 1_024u64,
+            max_age_seconds: 86_400u64,
+        }
+        let (s2, _) = open_collector_store(small_cfg)?
+        defer bdev.store.SqliteStore.close(move s2)
+        assert s2.live_bytes() <= 1_024u64
+        assert s2.retained_records() < 20u64
+        assert s2.loss_ledger().evicted_events > 0u64
+    }
+}
+
+priv fn run_concurrent_read_write_burst(
+    base_url: str,
+    tokens: TokenPair,
+    now_ns: u64,
+) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    scope {
+        let t_writer = fork {
+            let ptok = tokens.producer.clone()
+            for i in 0..12u64 {
+                let seq = bdev.store.u64_to_dec(i + 1u64)
+                let ev = sample_native_event_json("evt_cw_$seq", "run_cw", "/cw", seq, now_ns + i * 100u64)
+                let (st_w, _) = cli_loopback_http(.Post, base_url, "/v1/bdev/events", .Some(ptok.clone()), .Some(ev))?
+                assert st_w == 200u16
+            }
+        }
+        let t_reader = fork {
+            let atok = tokens.admin.clone()
+            for _ in 0..8u64 {
+                let (st_s, _) = cli_loopback_http(.Get, base_url, "/v1/admin/status", .Some(atok.clone()), .None)?
+                assert st_s == 200u16
+                let (st_r, _) = cli_loopback_http(.Get, base_url, "/v1/admin/runs/run_sdk_01", .Some(atok.clone()), .None)?
+                assert st_r == 200u16
+            }
+        }
+        let wr = std.tasks.Task.join(move t_writer)
+        let rr = std.tasks.Task.join(move t_reader)
+        assert wr.is_ok()
+        assert rr.is_ok()
+    }
+}
+
+test "OTLP-only run view exposes generic_records, concurrent WAL reads work alongside writes, and export paginates cleanly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-concurrent")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            port: 0u16,
+            max_age_seconds: 315_360_000u64,
+        }
+        let tokens = load_or_create_tokens(cfg.data_dir, .None, .None)?
+        let (store, policy) = open_collector_store(cfg)?
+        let (store_client, store_ch, actor_sync) = make_test_actor_wiring(mut store, policy, 128u64)
+        defer store_client.release()
+
+        let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
+            .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
+        )
+        defer cleanup_store_handoff(move store_handoff)
+
+        let (bound_server, server_handle) = bind_loopback_server(cfg)?
+        defer server_handle.release()
+
+        let bound_port = server_handle.port()
+        let rt_cfg = CollectorRuntimeConfig {
+            bound_port,
+            tokens: tokens.clone(),
+            codec_limits: cfg.codec_limits(),
+            redaction_policy: policy,
+            trusted_project_id: .None,
+        }
+        let shutdown_trigger = ShutdownTrigger.from_server_handle(server_handle.share())
+        defer shutdown_trigger.release()
+
+        let pool_res = try http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 32u64, retry_after_secs: .Some(1u64) },
+            workers: 4u64,
+        })
+        let pool = match move pool_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                bound_server.close()
+                fail AppError.Http { message: "worker pool failed: $e" }
+            },
+        }
+        defer pool.release()
+
+        let close_sink = store_client.share()
+        defer close_sink.release()
+        let base_url = "http://127.0.0.1:$bound_port"
+
+        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            scope {
+                let t_store = fork {
+                    let boot_opt = std.sync.Mutex.with<Option<StoreActorBoot>, Option<StoreActorBoot>>(store_handoff) { mut slot =>
+                        std.mem.replace<Option<StoreActorBoot>>(mut slot, .None)
+                    }
+                    match move boot_opt {
+                        .Some(boot) => {
+                            let StoreActorBoot { store: s, ch: c, sync } = move boot
+                            run_store_actor(move s, move c, .None, move sync)
+                        },
+                        .None => (),
+                    }
+                }
+                let t_pool = fork {
+                    let wc = store_client.share()
+                    defer wc.release()
+                    let wt = shutdown_trigger.share()
+                    defer wt.release()
+                    let wcfg = rt_cfg.clone_cfg()
+                    provide { CollectorWorker(wcfg, wc, wt) } {
+                        pool.run()
+                    }
+                }
+                let t_client = fork {
+                    let prod_tok = tokens.producer.clone()
+                    let admin_tok = tokens.admin.clone()
+                    let now_ns = bdev.store.current_wall_unix_ns()
+                    let ts = bdev.store.u64_to_dec(now_ns)
+
+                    // 1. P2.4: Ingest OTLP-only span associated with `run_sdk_01` (zero ContractEvents).
+                    let otlp_run_body = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"bdev.run_id\",\"value\":{\"stringValue\":\"run_sdk_01\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"otlp_only_span\",\"startTimeUnixNano\":\"$ts\",\"endTimeUnixNano\":\"$ts\"}]}]}]}"
+                    let (st_o, _) = cli_loopback_http(.Post, base_url, "/v1/traces", .Some(prod_tok), .Some(otlp_run_body))?
+                    assert st_o == 200u16
+
+                    let (st_rv, body_rv) = cli_loopback_http(.Get, base_url, "/v1/admin/runs/run_sdk_01", .Some(admin_tok.clone()), .None)?
+                    assert st_rv == 200u16
+                    assert body_rv.contains("\"attributed_events\":[]")
+                    assert body_rv.contains("\"generic_record_count\":1")
+                    assert body_rv.contains("\"generic_records_truncated\":false")
+                    assert body_rv.contains("\"record_kind\":\"generic_span\"")
+
+                    // 2. P1.5: Run concurrent writer task + concurrent WAL reader task simultaneously.
+                    run_concurrent_read_write_burst(base_url, tokens.clone(), now_ns)
+
+                    // 3. P2.5: HTTP paginated JSONL export exposes explicit headers and drains cleanly across pages.
+                    let (st_e1, hdr_e1, body_e1) = cli_loopback_http_full(
+                        .Post,
+                        base_url,
+                        "/v1/admin/export",
+                        .Some(admin_tok.clone()),
+                        .Some("{\"run_id\":\"run_cw\",\"format\":\"jsonl\",\"max_records\":5}"),
+                    )?
+                    assert st_e1 == 200u16
+                    assert hdr_e1.get("x-bdev-export-truncated") == .Some("true")
+                    assert hdr_e1.get("x-bdev-export-count") == .Some("5")
+                    let .Some(cur1) = hdr_e1.get("x-bdev-next-cursor") else {
+                        assert false
+                        ""
+                    }
+                    assert !body_e1.is_empty()
+
+                    let (st_e2, hdr_e2, _) = cli_loopback_http_full(
+                        .Post,
+                        base_url,
+                        "/v1/admin/export",
+                        .Some(admin_tok.clone()),
+                        .Some("{\"run_id\":\"run_cw\",\"format\":\"jsonl\",\"max_records\":10,\"cursor\":\"$cur1\"}"),
+                    )?
+                    assert st_e2 == 200u16
+                    assert hdr_e2.get("x-bdev-export-truncated") == .Some("false")
+                    assert hdr_e2.get("x-bdev-export-count") == .Some("7")
+                    assert hdr_e2.get("x-bdev-next-cursor").is_none()
+
+                    let (st_sh, _) = cli_loopback_http(.Post, base_url, "/v1/admin/shutdown", .Some(admin_tok.clone()), .None)?
+                    assert st_sh == 200u16
+                }
+
+                let srv_err: Option<AppError> = provide {
+                    http.WorkerLane.FromPool(pool),
+                    CollectorExchange(rt_cfg, store_client, shutdown_trigger),
+                } {
+                    try {
+                        bound_server.run()?
+                        Option<AppError>.None
+                    } catch {
+                        std.sys.IoError { kind, .. } => Option<AppError>.Some(AppError.Http {
+                            message: "io_error:$kind",
+                        }),
+                        _ => Option<AppError>.Some(AppError.Http {
+                            message: "route_conflict",
+                        }),
+                    }
+                }
+                let cli_res = std.tasks.Task.join(move t_client)
+                pool.close()
+                let _ = std.tasks.Task.join(move t_pool)
+                close_store_client_sink(close_sink)
+                let _ = std.tasks.Task.join(move t_store)
+                assert srv_err.is_none()
+                assert cli_res.is_ok()
+            }
+        }
+    }
+}
+
+test "export pagination drains over 1,000 JSONL records without silent truncation" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-app-bulkexp")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            max_age_seconds: 86_400u64,
+        }
+        let now_ns = bdev.store.current_wall_unix_ns()
+        {
+            let (store, policy) = open_collector_store(cfg)?
+            defer bdev.store.SqliteStore.close(move store)
+            let opts = bdev.otlp.DecodeOptions.default().with_policy(policy)
+            // Insert 1,200 events in 12 batches of 100.
+            let seq_num: u64 = 1u64
+            for b in 0..12u64 {
+                let batch_recs: Vec<bdev.store_api.TelemetryRecord> = []
+                for _ in 0..100u64 {
+                    let s = bdev.store.u64_to_dec(seq_num)
+                    let ev_json = sample_native_event_json("evt_bk_$s", "run_bulk_exp", "/bulk", s, now_ns + seq_num)
+                    let dec = bdev.otlp.decode_native_event_json(ev_json, opts)
+                    assert dec.is_ok()
+                    for r in dec.telemetry_records() {
+                        batch_recs.push(r.clone())
+                    }
+                    seq_num = seq_num + 1u64
+                }
+                let _ = bdev.store.write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        sent_unix_ns: now_ns,
+                        received_unix_ns: now_ns,
+                        records: batch_recs,
+                    },
+                )?
+                let _ = b
+            }
+            assert store.retained_records() == 1_200u64
+        }
+
+        // Run offline CLI export without --max-records and confirm all 1,200 JSONL lines are written.
+        let out_jsonl = std.path.join(dir.path(), "bulk_export.jsonl")
+        run_cli_export(
+            bdev.store_api.QueryScope { run_id: .Some("run_bulk_exp") },
+            .Offline { data_dir: dir.path() },
+            .JsonLines,
+            .None,
+            .Some(out_jsonl.clone()),
+            true,
+        )?
+        let text = std.sys.Fs.read_text(out_jsonl)?
+        let line_count: u64 = 0u64
+        for i in 0..text.len() {
+            if text.byte(i) == '\n' {
+                line_count = line_count + 1u64
+            }
+        }
+        assert line_count == 1_200u64
+    }
+}
+
+test "read-only SQLite busy contention uses progressive backoff and maps exhaustion to HTTP 503 with Retry-After" {
+    let policy = bdev.redact.RedactionPolicy.default()
+
+    // Progressive backoff increases monotonically and stays bounded across all retries.
+    let total_ms: i64 = 0i64
+    let prev: i64 = 0i64
+    for attempt in 0..(MAX_RO_READ_ATTEMPTS - 1u64) {
+        let d = ro_busy_backoff_ms(attempt)
+        assert d >= prev && d > 0i64
+        prev = d
+        total_ms = total_ms + d
+        let dec = classify_ro_attempt_error("run view query", .Sqlite(.Busy), attempt, policy)
+        assert dec == .Retry { delay_ms: d }
+    }
+    assert total_ms >= 350i64 && total_ms <= 450i64
+
+    // Exhausted Busy returns StoreReadError.Busy -> HTTP 503 + Retry-After: 1 (never 500).
+    let exhausted = classify_ro_attempt_error(
+        "run view query",
+        .Sqlite(.Busy),
+        MAX_RO_READ_ATTEMPTS - 1u64,
+        policy,
+    )
+    match exhausted {
+        .Fail(read_err) => {
+            assert read_err is .Busy { .. }
+            let resp = map_store_read_error(read_err)
+            assert resp.status == 503u16
+            assert resp.headers.contains("Retry-After: 1")
+            match resp.body {
+                .Text(js) => assert js.contains("\"code\":\"store_busy\""),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Invalid cursor/query fails immediately with 400 (no retry).
+    let inv = classify_ro_attempt_error(
+        "events query",
+        .InvalidCursor { message: "bad cursor" },
+        0u64,
+        policy,
+    )
+    match inv {
+        .Fail(read_err) => {
+            let resp = map_store_read_error(read_err)
+            assert resp.status == 400u16
+        },
+        _ => assert false,
+    }
+
+    // Genuine corruption fails immediately with 500 (no busy masquerade).
+    let corr = classify_ro_attempt_error("status query", .Sqlite(.Corrupt), 0u64, policy)
+    match corr {
+        .Fail(read_err) => {
+            let resp = map_store_read_error(read_err)
+            assert resp.status == 500u16
+        },
+        _ => assert false,
+    }
+}
