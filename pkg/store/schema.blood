@@ -1,6 +1,7 @@
 namespace bdev.store
 
 pub const STORE_SCHEMA_VERSION: str = "1"
+pub const STORE_INDEX_LAYOUT_VERSION: str = "2"
 
 /// Binds a UTF-8 `str` as a `bsqlite.OwnedVal.Text`.
 priv fn sql_text(s: str) -> bsqlite.OwnedVal {
@@ -453,9 +454,29 @@ CREATE INDEX IF NOT EXISTS idx_producer_windows_updated
             let now_ord = sql_u64_ord(now_unix_ns)
             let zero_ord = sql_u64_ord(0u64)
             let one_ord = sql_u64_ord(1u64)
+
+            // Detect fresh vs existing database BEFORE inserting default metadata rows:
+            // - Fresh DB: `ddl` already created the pruned partial-index layout, so just stamp
+            //   `index_layout_version = "2"` with zero extra catalog inspection or index DDL.
+            // - Already-migrated DB: O(1) `store_meta` lookup returns immediately.
+            // - Pre-migration Phase 2 DB: drop obsolete indexes and recreate changed full indexes
+            //   with their canonical partial-index predicates atomically in this transaction.
+            let existing_schema_rs = tx.query_params(
+                "SELECT value FROM store_meta WHERE key = ?",
+                [sql_text("schema_version")],
+            )?
+            let is_existing_db = !existing_schema_rs.is_empty()
+            if is_existing_db {
+                migrate_pruned_indexes_in_tx(mut tx, now_unix_ns)?
+            }
+
             let _ = tx.exec_params(
                 "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
                 [sql_text("schema_version"), sql_text(STORE_SCHEMA_VERSION), now_ord.clone()],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+                [sql_text("index_layout_version"), sql_text(STORE_INDEX_LAYOUT_VERSION), now_ord.clone()],
             )?
             let _ = tx.exec_params(
                 "INSERT OR IGNORE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
@@ -507,6 +528,100 @@ CREATE INDEX IF NOT EXISTS idx_producer_windows_updated
     } catch {
         e => fail Error.Sqlite(e)
     }
+}
+
+priv struct PartialIndexSpec {
+    pub name: str,
+    pub required_where_lc: str,
+    pub create_sql: str,
+}
+
+/// Idempotently migrates an existing pre-Phase-3 SQLite database to the pruned
+/// partial-index layout: drops the 3 obsolete indexes, checks `sqlite_master`
+/// and recreates any partial index whose persisted DDL lacks its `WHERE`
+/// predicate, and records `index_layout_version = "2"` in `store_meta`.
+priv fn migrate_pruned_indexes_in_tx(
+    mut tx: bsqlite.Database,
+    now_unix_ns: u64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ver_rs = tx.query_params(
+        "SELECT value FROM store_meta WHERE key = ?",
+        [sql_text("index_layout_version")],
+    )?
+    if !ver_rs.is_empty() {
+        if ver_rs.cell(0u64, 0u64) is .Some(.Text(raw)) {
+            if (try std.text.from_utf8_slice(raw.view_of())) == .Ok(STORE_INDEX_LAYOUT_VERSION) {
+                return
+            }
+        }
+    }
+
+    let _ = tx.exec("DROP INDEX IF EXISTS idx_records_run_time_seq;")?
+    let _ = tx.exec("DROP INDEX IF EXISTS idx_records_trace_span;")?
+    let _ = tx.exec("DROP INDEX IF EXISTS idx_records_process_run_id;")?
+
+    let specs: Vec<PartialIndexSpec> = [
+        PartialIndexSpec {
+            name: "idx_records_fork_id",
+            required_where_lc: "where fork_id is not null",
+            create_sql: "CREATE INDEX IF NOT EXISTS idx_records_fork_id ON telemetry_records (fork_id) WHERE fork_id IS NOT NULL;",
+        },
+        PartialIndexSpec {
+            name: "idx_records_tx_id",
+            required_where_lc: "where tx_id is not null",
+            create_sql: "CREATE INDEX IF NOT EXISTS idx_records_tx_id ON telemetry_records (tx_id, record_kind, ingest_seq) WHERE tx_id IS NOT NULL;",
+        },
+        PartialIndexSpec {
+            name: "idx_records_job_id",
+            required_where_lc: "where job_id is not null",
+            create_sql: "CREATE INDEX IF NOT EXISTS idx_records_job_id ON telemetry_records (job_id, record_kind, ingest_seq) WHERE job_id IS NOT NULL;",
+        },
+        PartialIndexSpec {
+            name: "idx_records_request_id",
+            required_where_lc: "where request_id is not null",
+            create_sql: "CREATE INDEX IF NOT EXISTS idx_records_request_id ON telemetry_records (request_id, record_kind, ingest_seq) WHERE request_id IS NOT NULL;",
+        },
+        PartialIndexSpec {
+            name: "idx_records_db_change_run",
+            required_where_lc: "where record_kind = 'contract_event' and event_kind = 'db.change'",
+            create_sql: "CREATE INDEX IF NOT EXISTS idx_records_db_change_run ON telemetry_records (record_kind, event_kind, run_id, ingest_seq) WHERE record_kind = 'contract_event' AND event_kind = 'db.change';",
+        },
+        PartialIndexSpec {
+            name: "idx_records_evsrc_run",
+            required_where_lc: "where record_kind = 'contract_event' and evidence_source in ('tx_journal', 'sqlite_changeset')",
+            create_sql: "CREATE INDEX IF NOT EXISTS idx_records_evsrc_run ON telemetry_records (record_kind, evidence_source, run_id, ingest_seq) WHERE record_kind = 'contract_event' AND evidence_source IN ('tx_journal', 'sqlite_changeset');",
+        },
+    ]
+
+    for spec in specs {
+        let m_rs = tx.query_params(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            [sql_text(spec.name)],
+        )?
+        let matches = false
+        if !m_rs.is_empty() {
+            if m_rs.cell(0u64, 0u64) is .Some(.Text(raw)) {
+                if (try std.text.from_utf8_slice(raw.view_of())) is .Ok(sql_s) {
+                    let norm_sql = bdev.redact.to_ascii_lower(sql_s)
+                    if norm_sql.contains(spec.required_where_lc) {
+                        matches = true
+                    }
+                }
+            }
+        }
+        if !matches {
+            let _ = tx.exec("DROP INDEX IF EXISTS ${spec.name};")?
+            let _ = tx.exec(spec.create_sql)?
+        }
+    }
+
+    let _ = tx.exec(
+        "CREATE INDEX IF NOT EXISTS idx_evicted_units_run_exp ON evicted_units_meta (run_id, expires_at_unix_ns);",
+    )?
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO store_meta (key, value, updated_unix_ns) VALUES (?, ?, ?)",
+        [sql_text("index_layout_version"), sql_text(STORE_INDEX_LAYOUT_VERSION), sql_u64_ord(now_unix_ns)],
+    )?
 }
 
 /// Queries SQLite's `PRAGMA page_size`, `PRAGMA page_count`, and `PRAGMA freelist_count`.

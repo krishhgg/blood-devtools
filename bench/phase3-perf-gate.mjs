@@ -214,9 +214,12 @@ function httpReq(urlStr, { method = "GET", headers = {}, body = null, agent = un
   });
 }
 
-async function waitForFile(filePath, timeoutMs = 60_000) {
+async function waitForFile(filePath, timeoutMs = 60_000, cancelRef = null) {
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
+    if (cancelRef && cancelRef.cancelled) {
+      return "";
+    }
     if (fs.existsSync(filePath)) {
       const content = fs.readFileSync(filePath, "utf8").trim();
       if (content.length > 0) {
@@ -270,10 +273,11 @@ async function startCollector(binPath, dataDir, readyFile, extraArgs = []) {
     });
   });
 
+  const cancelReadyWait = { cancelled: false };
   let readyText;
   try {
     readyText = await Promise.race([
-      waitForFile(readyFile, 120_000),
+      waitForFile(readyFile, 120_000, cancelReadyWait),
       exitPromise.then(({ code, signal }) => {
         throw new Error(
           `bdev-devtools exited before ready (code=${code}, signal=${signal})\nstdout: ${stdout}\nstderr: ${stderr}`,
@@ -288,6 +292,8 @@ async function startCollector(binPath, dataDir, readyFile, extraArgs = []) {
     }
     await exitPromise;
     throw err;
+  } finally {
+    cancelReadyWait.cancelled = true;
   }
 
   const readyMs = performance.now() - tSpawn;
@@ -332,13 +338,28 @@ async function stopCollectorGraceful(collector) {
   } catch {
     collector.child.kill("SIGTERM");
   }
-  const ex = await Promise.race([
-    collector.exitPromise,
-    sleep(30_000).then(() => {
-      collector.child.kill("SIGKILL");
-      return collector.exitPromise;
-    }),
-  ]);
+  let killTimer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    killTimer = setTimeout(() => {
+      try {
+        collector.child.kill("SIGKILL");
+      } catch {
+        // Ignore already exited child.
+      }
+      resolve(collector.exitPromise);
+    }, 30_000);
+    if (typeof killTimer.unref === "function") {
+      killTimer.unref();
+    }
+  });
+  let ex;
+  try {
+    ex = await Promise.race([collector.exitPromise, timeoutPromise]);
+  } finally {
+    if (killTimer !== null) {
+      clearTimeout(killTimer);
+    }
+  }
   assert.equal(ex.code, 0, `expected graceful shutdown exit 0, got code=${ex.code} signal=${ex.signal}`);
 }
 
