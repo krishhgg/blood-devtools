@@ -544,10 +544,17 @@ priv struct ScopeCoverageNote {
     pub is_truncate: bool,
 }
 
+priv struct TableDmlExpectation {
+    pub table: str,
+    pub affected_rows: u64,
+}
+
 priv struct SavepointFrame {
     pub name: Option<str>,
     pub mutations: Vec<TaggedMutation>,
     pub coverage_notes: Vec<ScopeCoverageNote>,
+    pub dml_expectations: Vec<TableDmlExpectation>,
+    pub unresolved_table_dml_rows: u64,
 }
 
 priv fn new_frame(name: Option<str>) -> SavepointFrame {
@@ -555,7 +562,57 @@ priv fn new_frame(name: Option<str>) -> SavepointFrame {
         name: name.clone(),
         mutations: [],
         coverage_notes: [],
+        dml_expectations: [],
+        unresolved_table_dml_rows: 0u64,
     }
+}
+
+priv fn add_table_dml_expectation(
+    mut list: Vec<TableDmlExpectation>,
+    table: str,
+    rows: u64,
+) {
+    if rows == 0u64 {
+        return
+    }
+    let clean = table.trim()
+    if clean.is_empty() {
+        return
+    }
+    for i in 0..list.len() {
+        if list[i].table == clean {
+            list[i] = TableDmlExpectation {
+                table: list[i].table.clone(),
+                affected_rows: bdev.linkage.saturating_add_u64(list[i].affected_rows, rows),
+            }
+            return
+        }
+    }
+    list.push(TableDmlExpectation {
+        table: clean.clone(),
+        affected_rows: rows,
+    })
+}
+
+priv fn lookup_table_count(list: Vec<TableDmlExpectation>, table: str) -> u64 {
+    for item in list {
+        if item.table == table {
+            return item.affected_rows
+        }
+    }
+    0u64
+}
+
+priv fn table_has_non_complete_coverage(
+    list: Vec<bdev.contract.DbTableCoverage>,
+    table: str,
+) -> bool {
+    for item in list {
+        if item.table == table {
+            return !(item.completeness is .Complete)
+        }
+    }
+    false
 }
 
 /// Normalizes a PostgreSQL savepoint identifier while preserving case-sensitive
@@ -919,8 +976,6 @@ pub fn fold_pg_transaction(
 
     let counted_statements: u64 = 0u64
     let observed_dml_statements: u64 = 0u64
-    let observed_dml_rows: u64 = 0u64
-    let session_tables: Vec<str> = []
 
     for step in input.steps {
         match step {
@@ -936,9 +991,10 @@ pub fn fold_pg_transaction(
                 counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
                 if find_innermost_savepoint(frames, norm) is .Some(target_idx) {
                     // PostgreSQL ROLLBACK TO SAVEPOINT destroys every savepoint
-                    // created AFTER the target savepoint and discards all mutations
-                    // and transactional coverage notes inside the target frame and
-                    // deeper frames, while keeping the target savepoint itself alive.
+                    // created AFTER the target savepoint and discards all mutations,
+                    // transactional coverage notes, and per-table DML expectations
+                    // inside the target frame and deeper frames, while keeping the
+                    // target savepoint itself alive.
                     while frames.len() > target_idx + 1u64 {
                         match try frames.pop() {
                             .Ok(_) => (),
@@ -947,6 +1003,8 @@ pub fn fold_pg_transaction(
                     }
                     frames[target_idx].mutations = []
                     frames[target_idx].coverage_notes = []
+                    frames[target_idx].dml_expectations = []
+                    frames[target_idx].unresolved_table_dml_rows = 0u64
                     sp_ordinal = push_savepoint_event(
                         mut savepoints,
                         sp_ordinal,
@@ -962,10 +1020,13 @@ pub fn fold_pg_transaction(
                 if find_innermost_savepoint(frames, norm) is .Some(target_idx) {
                     // PostgreSQL RELEASE SAVEPOINT destroys the target savepoint and
                     // all nested savepoints created after it, merging their surviving
-                    // mutations and coverage notes into the parent scope (`target_idx - 1`).
+                    // mutations, coverage notes, and per-table DML expectations into
+                    // the parent scope (`target_idx - 1`).
                     let parent_idx = target_idx - 1u64
                     let merged_muts: Vec<TaggedMutation> = []
                     let merged_cov: Vec<ScopeCoverageNote> = []
+                    let merged_dml: Vec<TableDmlExpectation> = []
+                    let merged_unresolved: u64 = 0u64
                     for i in target_idx..frames.len() {
                         for tm in frames[i].mutations {
                             merged_muts.push(tm.clone())
@@ -973,6 +1034,13 @@ pub fn fold_pg_transaction(
                         for cn in frames[i].coverage_notes {
                             merged_cov.push(cn.clone())
                         }
+                        for de in frames[i].dml_expectations {
+                            add_table_dml_expectation(mut merged_dml, de.table, de.affected_rows)
+                        }
+                        merged_unresolved = bdev.linkage.saturating_add_u64(
+                            merged_unresolved,
+                            frames[i].unresolved_table_dml_rows,
+                        )
                     }
                     while frames.len() > target_idx {
                         match try frames.pop() {
@@ -986,6 +1054,13 @@ pub fn fold_pg_transaction(
                     for cn in merged_cov {
                         frames[parent_idx].coverage_notes.push(cn.clone())
                     }
+                    for de in merged_dml {
+                        add_table_dml_expectation(mut frames[parent_idx].dml_expectations, de.table, de.affected_rows)
+                    }
+                    frames[parent_idx].unresolved_table_dml_rows = bdev.linkage.saturating_add_u64(
+                        frames[parent_idx].unresolved_table_dml_rows,
+                        merged_unresolved,
+                    )
                     let new_depth = frames.len() - 1u64
                     sp_ordinal = push_savepoint_event(
                         mut savepoints,
@@ -1003,7 +1078,6 @@ pub fn fold_pg_transaction(
                     mutation: m.clone(),
                     savepoint_name: active_sp,
                 })
-                let _ = push_unique_str(mut session_tables, m.table, bdev.contract.MAX_DB_TABLE_COVERAGE)
             },
             .TruncateTable { table, cascade_tables } => {
                 let top = frames.len() - 1u64
@@ -1015,7 +1089,6 @@ pub fn fold_pg_transaction(
                     reason: .Some("TRUNCATE bypasses row-level audit triggers"),
                     is_truncate: true,
                 })
-                let _ = push_unique_str(mut session_tables, table, bdev.contract.MAX_DB_TABLE_COVERAGE)
                 for ct in cascade_tables {
                     frames[top].coverage_notes.push(ScopeCoverageNote {
                         table: ct.clone(),
@@ -1024,7 +1097,6 @@ pub fn fold_pg_transaction(
                         reason: .Some("TRUNCATE CASCADE bypasses row-level audit triggers"),
                         is_truncate: true,
                     })
-                    let _ = push_unique_str(mut session_tables, ct, bdev.contract.MAX_DB_TABLE_COVERAGE)
                 }
             },
             .DdlStatement { table, summary } => {
@@ -1038,13 +1110,9 @@ pub fn fold_pg_transaction(
                     reason: .Some("DDL statement altered schema: $summary"),
                     is_truncate: false,
                 })
-                if table is .Some(t) {
-                    let _ = push_unique_str(mut session_tables, t, bdev.contract.MAX_DB_TABLE_COVERAGE)
-                }
             },
             .UntrackedTableWrite { table, mode } => {
                 let top = frames.len() - 1u64
-                let _ = push_unique_str(mut session_tables, table, bdev.contract.MAX_DB_TABLE_COVERAGE)
                 match mode {
                     .TrackedTxJournal => {
                         frames[top].coverage_notes.push(ScopeCoverageNote {
@@ -1084,16 +1152,34 @@ pub fn fold_pg_transaction(
                 }
             },
             .StatementExecuted { table, command_tag, affected_rows } => {
+                let top = frames.len() - 1u64
                 counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
                 let parsed_tag = PgCommandTag.from_str(command_tag)
                 if parsed_tag.is_dml() {
                     observed_dml_statements = bdev.linkage.saturating_add_u64(observed_dml_statements, 1u64)
                     if affected_rows is .Some(ar) {
-                        observed_dml_rows = bdev.linkage.saturating_add_u64(observed_dml_rows, ar)
+                        if ar > 0u64 {
+                            match table {
+                                .Some(t) => {
+                                    let trimmed = t.trim()
+                                    if trimmed.is_empty() {
+                                        frames[top].unresolved_table_dml_rows = bdev.linkage.saturating_add_u64(
+                                            frames[top].unresolved_table_dml_rows,
+                                            ar,
+                                        )
+                                    } else {
+                                        add_table_dml_expectation(mut frames[top].dml_expectations, trimmed, ar)
+                                    }
+                                },
+                                .None => {
+                                    frames[top].unresolved_table_dml_rows = bdev.linkage.saturating_add_u64(
+                                        frames[top].unresolved_table_dml_rows,
+                                        ar,
+                                    )
+                                },
+                            }
+                        }
                     }
-                }
-                if table is .Some(t) {
-                    let _ = push_unique_str(mut session_tables, t, bdev.contract.MAX_DB_TABLE_COVERAGE)
                 }
             },
         }
@@ -1102,13 +1188,32 @@ pub fn fold_pg_transaction(
     // Flatten all surviving frames (in PostgreSQL, unreleased savepoints survive on COMMIT).
     let surviving_tagged: Vec<TaggedMutation> = []
     let surviving_notes: Vec<ScopeCoverageNote> = []
+    let surviving_dml_expectations: Vec<TableDmlExpectation> = []
+    let surviving_unresolved_dml_rows: u64 = 0u64
+    let surviving_total_dml_rows: u64 = 0u64
+    let session_tables: Vec<str> = []
     for frame in frames {
         for tm in frame.mutations {
             surviving_tagged.push(tm.clone())
+            let _ = push_unique_str(mut session_tables, tm.mutation.table, bdev.contract.MAX_DB_TABLE_COVERAGE)
         }
         for cn in frame.coverage_notes {
             surviving_notes.push(cn.clone())
+            let _ = push_unique_str(mut session_tables, cn.table, bdev.contract.MAX_DB_TABLE_COVERAGE)
         }
+        for de in frame.dml_expectations {
+            add_table_dml_expectation(mut surviving_dml_expectations, de.table, de.affected_rows)
+            surviving_total_dml_rows = bdev.linkage.saturating_add_u64(surviving_total_dml_rows, de.affected_rows)
+            let _ = push_unique_str(mut session_tables, de.table, bdev.contract.MAX_DB_TABLE_COVERAGE)
+        }
+        surviving_unresolved_dml_rows = bdev.linkage.saturating_add_u64(
+            surviving_unresolved_dml_rows,
+            frame.unresolved_table_dml_rows,
+        )
+        surviving_total_dml_rows = bdev.linkage.saturating_add_u64(
+            surviving_total_dml_rows,
+            frame.unresolved_table_dml_rows,
+        )
     }
 
     // Determine transaction durability, outcome, and completeness from observation.
@@ -1351,16 +1456,62 @@ pub fn fold_pg_transaction(
         }
     }
 
-    // Check for journal-vs-session disagreement on confirmed commits when DML rows
-    // were reported on tracked tables yet zero journal entries were captured and
-    // no untracked/unsupported/truncate coverage note explains the gap.
-    if commit_succeeded && !journal_missing && observed_dml_rows > 0u64 && committed_mutations.len() == 0u64 && !has_coverage_gaps {
-        journal_disagreement = true
-        has_coverage_gaps = true
-        disagreement_summary = append_disagreement(
-            disagreement_summary,
-            "session reported ${u64_to_decimal_str(observed_dml_rows)} affected DML rows, but tx_journal returned 0 entries",
-        )
+    // Reconcile surviving per-table DML expectations against pre-fold committed
+    // journal mutations per table (discarding savepoint-rolled-back DML while
+    // catching mixed-table silent trigger loss and unresolved DML gaps).
+    if commit_succeeded && !journal_missing {
+        let journal_counts: Vec<TableDmlExpectation> = []
+        for cm in committed_mutations {
+            add_table_dml_expectation(mut journal_counts, cm.table, 1u64)
+        }
+
+        let consumed_journal: u64 = 0u64
+        for exp in surviving_dml_expectations {
+            if exp.affected_rows == 0u64 {
+                continue
+            }
+            if table_has_non_complete_coverage(table_coverage, exp.table) {
+                continue
+            }
+            let actual = lookup_table_count(journal_counts, exp.table)
+            let matched = if actual < exp.affected_rows { actual } else { exp.affected_rows }
+            consumed_journal = bdev.linkage.saturating_add_u64(consumed_journal, matched)
+            if actual == 0u64 || actual < exp.affected_rows {
+                journal_disagreement = true
+                has_coverage_gaps = true
+                let msg = "missing_journal: session reported ${u64_to_decimal_str(exp.affected_rows)} affected DML rows for ${exp.table}, but tx_journal returned ${u64_to_decimal_str(actual)} entries"
+                truncated_table_coverage = upsert_table_coverage(
+                    mut table_coverage,
+                    truncated_table_coverage,
+                    exp.table,
+                    .TxJournal,
+                    .Partial,
+                    .Some(msg.clone()),
+                    input.policy,
+                )
+                disagreement_summary = append_disagreement(disagreement_summary, msg)
+            }
+        }
+
+        if surviving_unresolved_dml_rows > 0u64 {
+            let total_j = committed_mutations.len()
+            let surplus_j = if total_j > consumed_journal { total_j - consumed_journal } else { 0u64 }
+            if surplus_j < surviving_unresolved_dml_rows {
+                journal_disagreement = true
+                has_coverage_gaps = true
+                let msg = "missing_journal: session reported ${u64_to_decimal_str(surviving_unresolved_dml_rows)} affected DML rows with unresolved target table, but tx_journal returned ${u64_to_decimal_str(surplus_j)} unmatched entries"
+                truncated_table_coverage = upsert_table_coverage(
+                    mut table_coverage,
+                    truncated_table_coverage,
+                    "_unresolved_dml",
+                    .TxJournal,
+                    .Partial,
+                    .Some(msg.clone()),
+                    input.policy,
+                )
+                disagreement_summary = append_disagreement(disagreement_summary, msg)
+            }
+        }
     }
 
     if has_coverage_gaps && (completeness is .Complete) {
@@ -1410,7 +1561,7 @@ pub fn fold_pg_transaction(
         affected_row_count: if commit_succeeded && !journal_missing {
             .Some(committed_mutations.len())
         } else if observed_dml_statements > 0u64 && (journal_missing || !commit_succeeded) {
-            .Some(if commit_succeeded { observed_dml_rows } else { 0u64 })
+            .Some(if commit_succeeded { surviving_total_dml_rows } else { 0u64 })
         } else {
             .Some(0u64)
         },
@@ -1678,6 +1829,10 @@ pub struct PgRowInvariantInput {
     pub check_kind: bdev.contract.CheckKind,
     pub table: str,
     pub primary_key_digest: str,
+    pub after_table: Option<str> = .None,
+    pub after_primary_key_digest: Option<str> = .None,
+    pub before_columns: Option<Vec<str>> = .None,
+    pub after_columns: Option<Vec<str>> = .None,
     pub before_observed: bool,
     pub after_observed: bool,
     pub before_digest: Option<str> = .None,
@@ -1685,9 +1840,24 @@ pub struct PgRowInvariantInput {
     pub reason: Option<str> = .None,
 }
 
+priv fn sorted_unique_str_vec(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw {
+        let trimmed = item.trim()
+        if !trimmed.is_empty() && !vec_contains_str(out, trimmed) {
+            out.push(trimmed.clone())
+        }
+    }
+    out.sort_by { (a: str, b: str) -> Ordering =>
+        std.text.cmp(a, b)
+    }
+    out
+}
+
 /// Evaluates a before/after PostgreSQL row invariant (`row_unchanged`,
 /// `row_changed`, or `generic`) without ever claiming `Passed` when either side
-/// was unobserved or when digests contradict the invariant.
+/// was unobserved, when target identities/projections differ, or when digests
+/// contradict the invariant.
 pub fn evaluate_pg_row_invariant(
     input: PgRowInvariantInput,
     policy: bdev.redact.RedactionPolicy,
@@ -1706,7 +1876,39 @@ pub fn evaluate_pg_row_invariant(
         .None => .None,
     }
 
+    let identity_mismatch_reason: Option<str> = .None
+    if input.after_table is .Some(at) {
+        if at != input.table {
+            identity_mismatch_reason = .Some("target identity mismatch: table differs between before and after observations")
+        }
+    }
+    if identity_mismatch_reason.is_none() {
+        if input.after_primary_key_digest is .Some(apk) {
+            if apk != input.primary_key_digest {
+                identity_mismatch_reason = .Some("target identity mismatch: primary_key_digest differs between before and after observations")
+            }
+        }
+    }
+    if identity_mismatch_reason.is_none() {
+        match (input.before_columns, input.after_columns) {
+            (.Some(bc), .Some(ac)) => {
+                if sorted_unique_str_vec(bc) != sorted_unique_str_vec(ac) {
+                    identity_mismatch_reason = .Some("target identity mismatch: column projection differs between before and after observations")
+                }
+            },
+            (.Some(_), .None) => {
+                identity_mismatch_reason = .Some("target identity mismatch: missing after column projection")
+            },
+            (.None, .Some(_)) => {
+                identity_mismatch_reason = .Some("target identity mismatch: missing before column projection")
+            },
+            (.None, .None) => (),
+        }
+    }
+
     let outcome: bdev.contract.CheckOutcome = if !input.before_observed || !input.after_observed {
+        .Inconclusive
+    } else if identity_mismatch_reason.is_some() {
         .Inconclusive
     } else {
         match input.check_kind {
@@ -1728,21 +1930,24 @@ pub fn evaluate_pg_row_invariant(
         }
     }
 
-    let clean_reason: Option<str> = match input.reason {
-        .Some(r) => .Some(scrub_pg_error_message(r, .None, policy)),
-        .None => match outcome {
-            .Inconclusive => .Some("before and after observations are both required"),
-            .Passed => match input.check_kind {
-                .RowUnchanged => .Some("before and after row digests match"),
-                .RowChanged => .Some("before and after row digests differ"),
-                .Generic => .None,
+    let clean_reason: Option<str> = match identity_mismatch_reason {
+        .Some(mm) => .Some(mm),
+        .None => match input.reason {
+            .Some(r) => .Some(scrub_pg_error_message(r, .None, policy)),
+            .None => match outcome {
+                .Inconclusive => .Some("before and after observations are both required"),
+                .Passed => match input.check_kind {
+                    .RowUnchanged => .Some("before and after row digests match"),
+                    .RowChanged => .Some("before and after row digests differ"),
+                    .Generic => .None,
+                },
+                .Failed => match input.check_kind {
+                    .RowUnchanged => .Some("row changed between before and after observations"),
+                    .RowChanged => .Some("row remained unchanged between before and after observations"),
+                    .Generic => .None,
+                },
+                _ => .None,
             },
-            .Failed => match input.check_kind {
-                .RowUnchanged => .Some("row changed between before and after observations"),
-                .RowChanged => .Some("row remained unchanged between before and after observations"),
-                .Generic => .None,
-            },
-            _ => .None,
         },
     }
 

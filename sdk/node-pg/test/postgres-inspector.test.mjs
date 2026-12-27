@@ -9,6 +9,7 @@ import {
 } from "../../node/test/helpers.mjs";
 import {
   capturePgRowSnapshot,
+  classifySqlStatement,
   computePgPkDigest,
   createPostgresInspector,
   recordPgRowInvariant,
@@ -1245,6 +1246,723 @@ test("Review regressions: serialized concurrent autocommit, autocommit hook roll
     await extA.end();
     await extB.end();
     await admin.end();
+    await pool.end();
+    await collector.close();
+    await ephemeral.drop();
+  }
+});
+
+test("Boundary fix 1 (P0): COMMIT AND CHAIN and ROLLBACK AND CHAIN preserve native pg durability and 1-connection pool isolation", async () => {
+  // 1. SQL classifier assertions across variants, inline comments, AND NO CHAIN, and ROLLBACK TO SAVEPOINT.
+  assert.deepEqual(
+    {
+      a: classifySqlStatement("COMMIT AND CHAIN"),
+      b: classifySqlStatement("/* lead */ commit /* mid */ work /* mid */ and /* mid */ chain -- tail"),
+      c: classifySqlStatement("END TRANSACTION AND CHAIN;"),
+      d: classifySqlStatement("COMMIT AND NO CHAIN"),
+      e: classifySqlStatement("END WORK AND NO CHAIN"),
+      f: classifySqlStatement("ROLLBACK AND CHAIN"),
+      g: classifySqlStatement("/* lead */ abort /* mid */ transaction and /* mid */ chain;"),
+      h: classifySqlStatement("ROLLBACK AND NO CHAIN"),
+      i: classifySqlStatement("ROLLBACK TO SAVEPOINT chain"),
+      j: classifySqlStatement("ROLLBACK WORK TO chain"),
+    },
+    {
+      a: { ...classifySqlStatement("COMMIT AND CHAIN"), txAction: "commit", txChain: true },
+      b: {
+        ...classifySqlStatement("/* lead */ commit /* mid */ work /* mid */ and /* mid */ chain -- tail"),
+        txAction: "commit",
+        txChain: true,
+      },
+      c: { ...classifySqlStatement("END TRANSACTION AND CHAIN;"), txAction: "commit", txChain: true },
+      d: { ...classifySqlStatement("COMMIT AND NO CHAIN"), txAction: "commit", txChain: false },
+      e: { ...classifySqlStatement("END WORK AND NO CHAIN"), txAction: "commit", txChain: false },
+      f: { ...classifySqlStatement("ROLLBACK AND CHAIN"), txAction: "rollback", txChain: true },
+      g: {
+        ...classifySqlStatement("/* lead */ abort /* mid */ transaction and /* mid */ chain;"),
+        txAction: "rollback",
+        txChain: true,
+      },
+      h: { ...classifySqlStatement("ROLLBACK AND NO CHAIN"), txAction: "rollback", txChain: false },
+      i: {
+        ...classifySqlStatement("ROLLBACK TO SAVEPOINT chain"),
+        txAction: "rollback_to",
+        txChain: false,
+      },
+      j: { ...classifySqlStatement("ROLLBACK WORK TO chain"), txAction: "rollback_to", txChain: false },
+    },
+  );
+
+  const ephemeral = await createEphemeralTestDatabase();
+  const nativeClient = new pg.Client(ephemeral.dbConfig);
+  const pool = new pg.Pool({ ...ephemeral.dbConfig, max: 1 });
+  pool.on("error", () => {});
+  const admin = new pg.Client(ephemeral.dbConfig);
+  const collector = await startMockCollector();
+
+  try {
+    await nativeClient.connect();
+    await admin.connect();
+    await admin.query(`
+      CREATE TABLE native_orders (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+      CREATE TABLE tracked_orders (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_pg_chain",
+      flushIntervalMs: 0,
+      maxBatchEvents: 200,
+      gzip: "never",
+    });
+    const inspector = createPostgresInspector({ client, pool });
+    await inspector.install(admin);
+    await inspector.trackTable({ table: "tracked_orders" }, admin);
+
+    // 2. Native-vs-instrumented parity for COMMIT AND CHAIN (exact repro: 0 rows remaining!).
+    await nativeClient.query("BEGIN");
+    await nativeClient.query("COMMIT AND CHAIN");
+    await nativeClient.query("INSERT INTO native_orders (id, label) VALUES (1, 'must_rb')");
+    await nativeClient.query("ROLLBACK");
+    const nativeRepro1 = (await admin.query("SELECT id FROM native_orders ORDER BY id")).rows.map(
+      (r) => r.id,
+    );
+    assert.deepEqual(nativeRepro1, []);
+
+    await client.withContext(
+      { run_id: "run_chain_commit_rb", trace_id: TRACE_A, span_id: SPAN_A },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          await conn.query("BEGIN");
+          await conn.query("COMMIT AND CHAIN");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (1, 'must_rb')");
+          await conn.query("ROLLBACK");
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+    const wrappedRepro1 = (await admin.query("SELECT id FROM tracked_orders ORDER BY id")).rows.map(
+      (r) => r.id,
+    );
+    assert.deepEqual(wrappedRepro1, nativeRepro1, "COMMIT AND CHAIN + INSERT + ROLLBACK must match native pg (0 rows)");
+
+    // 3. Native-vs-instrumented parity for ROLLBACK AND CHAIN (exact repro: 0 rows remaining!).
+    await nativeClient.query("BEGIN");
+    await nativeClient.query("INSERT INTO native_orders (id, label) VALUES (2, 'rb_1')");
+    await nativeClient.query("ROLLBACK AND CHAIN");
+    await nativeClient.query("INSERT INTO native_orders (id, label) VALUES (3, 'rb_2')");
+    await nativeClient.query("ROLLBACK");
+    const nativeRepro2 = (await admin.query("SELECT id FROM native_orders ORDER BY id")).rows.map(
+      (r) => r.id,
+    );
+    assert.deepEqual(nativeRepro2, []);
+
+    await client.withContext(
+      { run_id: "run_chain_rb_rb", trace_id: TRACE_B, span_id: SPAN_B },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          await conn.query("BEGIN");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (2, 'rb_1')");
+          await conn.query("ROLLBACK AND CHAIN");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (3, 'rb_2')");
+          await conn.query("ROLLBACK");
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+    const wrappedRepro2 = (await admin.query("SELECT id FROM tracked_orders ORDER BY id")).rows.map(
+      (r) => r.id,
+    );
+    assert.deepEqual(wrappedRepro2, nativeRepro2, "ROLLBACK AND CHAIN + INSERT + ROLLBACK must match native pg (0 rows)");
+
+    // 4. Chained write commits cleanly in tx1 & tx2 (END WORK AND CHAIN + ABORT AND CHAIN + COMMIT)
+    //    plus COMMIT AND NO CHAIN control (where subsequent INSERT is autocommit)!
+    await nativeClient.query("BEGIN");
+    await nativeClient.query("INSERT INTO native_orders (id, label) VALUES (10, 'tx1_kept')");
+    await nativeClient.query("/* c */ END WORK AND CHAIN -- keep open");
+    await nativeClient.query("INSERT INTO native_orders (id, label) VALUES (11, 'tx2_aborted')");
+    await nativeClient.query("ABORT TRANSACTION AND CHAIN");
+    await nativeClient.query("INSERT INTO native_orders (id, label) VALUES (12, 'tx3_kept')");
+    await nativeClient.query("COMMIT AND NO CHAIN");
+    await nativeClient.query("INSERT INTO native_orders (id, label) VALUES (13, 'autocommit_kept')");
+    const nativeControl = (await admin.query("SELECT id FROM native_orders ORDER BY id")).rows.map(
+      (r) => r.id,
+    );
+    assert.deepEqual(nativeControl, [10, 12, 13]);
+
+    await client.withContext(
+      { run_id: "run_chain_variants", trace_id: TRACE_C, span_id: SPAN_C },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          await conn.query("BEGIN");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (10, 'tx1_kept')");
+          await conn.query("/* c */ END WORK AND CHAIN -- keep open");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (11, 'tx2_aborted')");
+          await conn.query("ABORT TRANSACTION AND CHAIN");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (12, 'tx3_kept')");
+          await conn.query("COMMIT AND NO CHAIN");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (13, 'autocommit_kept')");
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+    const wrappedControl = (await admin.query("SELECT id FROM tracked_orders ORDER BY id")).rows.map(
+      (r) => r.id,
+    );
+    assert.deepEqual(wrappedControl, nativeControl, "END/ABORT AND CHAIN + COMMIT AND NO CHAIN must match native pg");
+
+    // 5. Aborted tx + COMMIT AND CHAIN still opens a new chained tx in PG 16!
+    await client.withContext(
+      { run_id: "run_chain_after_abort", trace_id: TRACE_D, span_id: SPAN_D },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          await conn.query("BEGIN");
+          await assert.rejects(() => conn.query("SELECT 1/0"));
+          const res = await conn.query("COMMIT AND CHAIN");
+          assert.equal(res.command, "ROLLBACK");
+          assert.ok(conn.currentTxId() !== null, "aborted COMMIT AND CHAIN still opens a chained tx");
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (40, 'rolled_back_after_abort_chain')");
+          await conn.query("ROLLBACK");
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+    const row40 = await admin.query("SELECT id FROM tracked_orders WHERE id = 40");
+    assert.equal(row40.rows.length, 0);
+
+    // 6. 1-connection pool reuse after releasing immediately after COMMIT AND CHAIN and ROLLBACK AND CHAIN:
+    //    Next borrower MUST NEVER observe the previous PostgreSQL transaction ID or leaked GUCs!
+    let xidAfterCommitChain = null;
+    await client.withContext(
+      { run_id: "run_chain_pool_1", trace_id: TRACE_A, span_id: SPAN_A },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          await conn.query("BEGIN");
+          await conn.query("COMMIT AND CHAIN");
+          // Force a real PG xid assignment inside the newly chained open tx before releasing!
+          xidAfterCommitChain = (await conn.query("SELECT pg_current_xact_id()::text AS xid")).rows[0].xid;
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (50, 'must_abort_on_release')");
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+
+    let xidAfterRollbackChain = null;
+    await client.withContext(
+      { run_id: "run_chain_pool_2", trace_id: TRACE_B, span_id: SPAN_B },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          const check = await conn.rawClient.query(
+            `SELECT
+              pg_current_xact_id_if_assigned()::text AS open_xid,
+              NULLIF(current_setting('bdev.tx_id', true), '') AS leaked_tx,
+              NULLIF(current_setting('bdev.run_id', true), '') AS leaked_run,
+              pg_current_xact_id()::text AS fresh_xid`,
+          );
+          assert.equal(check.rows[0].open_xid, null, "1-conn pool after COMMIT AND CHAIN release must be idle");
+          assert.equal(check.rows[0].leaked_tx, null);
+          assert.equal(check.rows[0].leaked_run, null);
+          assert.notEqual(check.rows[0].fresh_xid, xidAfterCommitChain);
+
+          await conn.query("BEGIN");
+          await conn.query("ROLLBACK AND CHAIN");
+          xidAfterRollbackChain = (await conn.query("SELECT pg_current_xact_id()::text AS xid")).rows[0].xid;
+          await conn.query("INSERT INTO tracked_orders (id, label) VALUES (51, 'must_abort_on_release_2')");
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+
+    await client.withContext(
+      { run_id: "run_chain_pool_3", trace_id: TRACE_C, span_id: SPAN_C },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          const check = await conn.rawClient.query(
+            `SELECT
+              pg_current_xact_id_if_assigned()::text AS open_xid,
+              NULLIF(current_setting('bdev.tx_id', true), '') AS leaked_tx,
+              NULLIF(current_setting('bdev.run_id', true), '') AS leaked_run,
+              pg_current_xact_id()::text AS fresh_xid`,
+          );
+          assert.equal(check.rows[0].open_xid, null, "1-conn pool after ROLLBACK AND CHAIN release must be idle");
+          assert.equal(check.rows[0].leaked_tx, null);
+          assert.equal(check.rows[0].leaked_run, null);
+          assert.notEqual(check.rows[0].fresh_xid, xidAfterRollbackChain);
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+
+    const leakedRows = await admin.query("SELECT id FROM tracked_orders WHERE id IN (50, 51)");
+    assert.equal(leakedRows.rows.length, 0, "uncommitted chained inserts must roll back on pool release");
+
+    await client.flush();
+    await client.shutdown();
+
+    const events = validateAllCollectorEvents(collector);
+    const varTxs = events.filter((e) => e.kind === "db.tx" && e.run_id === "run_chain_variants");
+    assert.equal(varTxs.length, 4, "3 chained explicit txs + 1 autocommit after COMMIT AND NO CHAIN");
+    assert.equal(new Set(varTxs.map((t) => t.tx_id)).size, 4, "every chained tx gets a unique tx_id");
+    assert.deepEqual(
+      varTxs.map((t) => `${t.payload.outcome}:${t.payload.autocommit}`),
+      ["committed:false", "rolled_back:false", "committed:false", "committed:true"],
+    );
+    const varChgs = events.filter((e) => e.kind === "db.change" && e.run_id === "run_chain_variants");
+    assert.deepEqual(
+      varChgs.map((c) => c.payload.primary_key_digest),
+      [
+        computePgPkDigest("tracked_orders", ["id"], ["10"]),
+        computePgPkDigest("tracked_orders", ["id"], ["12"]),
+        computePgPkDigest("tracked_orders", ["id"], ["13"]),
+      ],
+    );
+  } finally {
+    await nativeClient.end();
+    await admin.end();
+    await pool.end();
+    await collector.close();
+    await ephemeral.drop();
+  }
+});
+
+test("Boundary fix 2 (P0): pre-journal scrubbing blocks JSON-in-TEXT, malformed/deep JSON, and inline secrets from _bdev_audit.tx_journal", async () => {
+  const ephemeral = await createEphemeralTestDatabase();
+  const pool = new pg.Pool({ ...ephemeral.dbConfig, max: 2 });
+  const collector = await startMockCollector();
+
+  try {
+    await pool.query(`
+      CREATE TABLE user_prefs (
+        id INTEGER PRIMARY KEY,
+        prefs_json TEXT NOT NULL,
+        notes VARCHAR(512) NOT NULL
+      )
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_pg_text_json_scrub",
+      projectId: "proj_pg_text_scrub",
+      flushIntervalMs: 0,
+      maxBatchEvents: 100,
+      gzip: "never",
+      syntheticOptIn: {
+        syntheticOptIn: true,
+        localTestTarget: true,
+        projectId: "proj_pg_text_scrub",
+        allowRowValues: true,
+      },
+    });
+    const inspector = createPostgresInspector({ client, pool });
+    await inspector.install();
+    await inspector.trackTable({
+      table: "user_prefs",
+      approvedColumns: ["prefs_json", "notes"],
+    });
+
+    // Build a 20-level deeply nested JSON payload (> 16 depth cap) carrying a password canary at the leaf.
+    let deepJson = '{"password":"CANARY_PG_DEEP_TEXT_JSON_999"}';
+    for (let i = 0; i < 20; i += 1) {
+      deepJson = `{"lvl_${i}":${deepJson}}`;
+    }
+
+    const testRows = [
+      // 1. Valid JSON object in TEXT with password canary + safe key
+      [1, '{"password":"CANARY_PG_TEXT_JSON_123","theme":"dark"}', "Bearer CANARY_INLINE_BEARER_1"],
+      // 2. Nested JSON object & array JSON in TEXT
+      [
+        2,
+        '{"user":{"prefs":{"api_key":"CANARY_PG_NESTED_KEY_2","items":[{"secret":"CANARY_PG_ARR_SEC_2"}]}},"plan":"pro"}',
+        '[{"token":"CANARY_PG_TOP_ARR_TOK_2"}]',
+      ],
+      // 3. Leading newline + whitespace JSON in TEXT & double-encoded JSON string
+      [
+        3,
+        '\n  \t{"password":"CANARY_PG_NEWLINE_JSON_3"}',
+        JSON.stringify(JSON.stringify({ password: "CANARY_PG_DOUBLE_JSON_3" })),
+      ],
+      // 4. Malformed JSON starting with '{' and '[' -> must fail closed to '[REDACTED]'!
+      [4, '{"password":"CANARY_PG_MALFORMED_OBJ_4"', '[{"token":"CANARY_PG_MALFORMED_ARR_4"'],
+      // 5. Deeply nested JSON (>16 depth) -> must fail closed to '[REDACTED]'!
+      [5, deepJson, 'prefix {"password":"CANARY_PG_EMBEDDED_BAD_5"} trailing'],
+      // 6. Inline scalar credential patterns (Authorization, Cookie, key=val, URL user:pass)
+      [
+        6,
+        "Authorization: Basic CANARY_PG_AUTH_HDR_6",
+        "Cookie: sid=CANARY_PG_COOKIE_6; password=CANARY_PG_KV_PW_6 api_key=CANARY_PG_KV_KEY_6 token=CANARY_PG_KV_TOK_6 secret=CANARY_PG_KV_SEC_6 postgres://admin:CANARY_PG_URL_PW_6@db.example/app",
+      ],
+      // 7. Embedded valid JSON suffix + completely safe non-secret text & JSON
+      [7, 'meta={"theme":"light","password":"CANARY_PG_EMBEDDED_OK_7"}', "order:12345"],
+      [8, '{"theme":"dark","plan":"pro"}', "plain_safe_note"],
+    ];
+
+    await client.withContext(
+      { run_id: "run_text_json_scrub", trace_id: TRACE_A, span_id: SPAN_A },
+      async () => {
+        await inspector.withTransaction(async (conn) => {
+          for (const row of testRows) {
+            await conn.query("INSERT INTO user_prefs (id, prefs_json, notes) VALUES ($1, $2, $3)", row);
+          }
+        });
+      },
+    );
+
+    // Inspect raw PostgreSQL _bdev_audit.tx_journal directly BEFORE cleanup!
+    const rawJournal = await pool.query("SELECT * FROM _bdev_audit.tx_journal ORDER BY seq");
+    assert.equal(rawJournal.rows.length, testRows.length);
+    const rawJournalDump = JSON.stringify(rawJournal.rows);
+    assert.ok(
+      !rawJournalDump.includes("CANARY_"),
+      `Credential canary reached PostgreSQL _bdev_audit.tx_journal: ${rawJournalDump}`,
+    );
+
+    const previewOf = (id, col) => {
+      const pk = computePgPkDigest("user_prefs", ["id"], [String(id)]);
+      const jrow = rawJournal.rows.find((r) => r.pk_digest === pk);
+      assert.ok(jrow, `missing journal row for id=${id}`);
+      return jrow.after_values.find((v) => v.column === col);
+    };
+
+    // Row 1: valid JSON-in-TEXT keeps safe key and scrubs password + Bearer inline scrubbed.
+    const r1Prefs = previewOf(1, "prefs_json");
+    assert.equal(r1Prefs.redacted, true);
+    assert.deepEqual(JSON.parse(r1Prefs.value_preview), {
+      password: "[REDACTED]",
+      theme: "dark",
+    });
+    assert.equal(previewOf(1, "notes").value_preview, "Bearer [REDACTED]");
+
+    // Row 4: malformed JSON starting with '{' and '[' fail closed to '[REDACTED]'.
+    assert.equal(previewOf(4, "prefs_json").value_preview, "[REDACTED]");
+    assert.equal(previewOf(4, "prefs_json").redacted, true);
+    assert.equal(previewOf(4, "notes").value_preview, "[REDACTED]");
+    assert.equal(previewOf(4, "notes").redacted, true);
+
+    // Row 5: deeply nested JSON (>16 depth) and ambiguous embedded JSON fail closed to '[REDACTED]'.
+    assert.equal(previewOf(5, "prefs_json").value_preview, "[REDACTED]");
+    assert.equal(previewOf(5, "prefs_json").redacted, true);
+    assert.equal(previewOf(5, "notes").value_preview, "[REDACTED]");
+
+    // Row 8: safe JSON-in-TEXT and plain text preserved cleanly.
+    assert.deepEqual(JSON.parse(previewOf(8, "prefs_json").value_preview), {
+      theme: "dark",
+      plan: "pro",
+    });
+    assert.equal(previewOf(8, "notes").value_preview, "plain_safe_note");
+    assert.equal(previewOf(8, "notes").redacted, false);
+
+    await client.flush();
+    await client.shutdown();
+
+    const events = validateAllCollectorEvents(collector);
+    const wire = JSON.stringify(events);
+    assert.ok(!wire.includes("CANARY_"), `Canary leaked into telemetry: ${wire}`);
+  } finally {
+    await pool.end();
+    await collector.close();
+    await ephemeral.drop();
+  }
+});
+
+test("Boundary fix 3 (P1): per-table savepoint DML reconciliation catches mixed-table trigger loss and avoids false partial on rolled-back savepoints", async () => {
+  const ephemeral = await createEphemeralTestDatabase();
+  const pool = new pg.Pool({ ...ephemeral.dbConfig, max: 2 });
+  const admin = new pg.Client(ephemeral.dbConfig);
+  const collector = await startMockCollector();
+
+  try {
+    await admin.connect();
+    await admin.query(`
+      CREATE TABLE orders (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+      CREATE TABLE ghost_tbl (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+      INSERT INTO orders (id, v) VALUES (1, 1);
+      INSERT INTO ghost_tbl (id, v) VALUES (1, 10), (2, 20);
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_pg_reconcile",
+      flushIntervalMs: 0,
+      maxBatchEvents: 100,
+      gzip: "never",
+    });
+    const inspector = createPostgresInspector({ client, pool });
+    await inspector.install(admin);
+    await inspector.trackTable({ table: "orders" }, admin);
+    await inspector.trackTable({ table: "ghost_tbl" }, admin);
+    await inspector.refreshTrackedTables(admin);
+
+    // Reproduction B: BEGIN; SAVEPOINT sp; UPDATE orders SET v = 3; ROLLBACK TO sp; COMMIT;
+    // Zero surviving writes -> MUST report complete and journal_vs_session_disagreement: false!
+    await client.withContext(
+      { run_id: "run_repro_b_sp_rb", trace_id: TRACE_A, span_id: SPAN_A },
+      async () => {
+        await inspector.withTransaction(async (conn) => {
+          await conn.query("SAVEPOINT sp");
+          await conn.query("UPDATE orders SET v = 3 WHERE id = 1");
+          await conn.query("ROLLBACK TO sp");
+        });
+      },
+    );
+
+    // Disable ghost_tbl's audit trigger silently in PostgreSQL!
+    await admin.query("ALTER TABLE ghost_tbl DISABLE TRIGGER _bdev_row_audit__bdev_audit");
+
+    // Reproduction A: 1 orders update (captured) + 2 ghost_tbl updates (silently lost!)
+    // MUST report completeness: "partial", journal_vs_session_disagreement: true,
+    // and ghost_tbl in table_coverage as partial / missing_journal!
+    await client.withContext(
+      { run_id: "run_repro_a_mixed_loss", trace_id: TRACE_B, span_id: SPAN_B },
+      async () => {
+        await inspector.withTransaction(async (conn) => {
+          await conn.query("UPDATE orders SET v = 2 WHERE id = 1");
+          await conn.query("UPDATE ghost_tbl SET v = v + 1");
+        });
+      },
+    );
+
+    // Subcase C: ghost_tbl write inside a RELEASED savepoint still gets flagged at COMMIT!
+    await client.withContext(
+      { run_id: "run_repro_c_released_loss", trace_id: TRACE_C, span_id: SPAN_C },
+      async () => {
+        await inspector.withTransaction(async (conn) => {
+          await conn.query("SAVEPOINT sp");
+          await conn.query("UPDATE ghost_tbl SET v = v + 5 WHERE id = 1");
+          await conn.query("RELEASE SAVEPOINT sp");
+        });
+      },
+    );
+
+    // Subcase D: ghost_tbl write inside a ROLLED-BACK savepoint alongside a clean orders update
+    // leaves zero surviving ghost_tbl DML -> complete, journal_vs_session_disagreement: false!
+    await client.withContext(
+      { run_id: "run_repro_d_rb_ghost_ok", trace_id: TRACE_D, span_id: SPAN_D },
+      async () => {
+        await inspector.withTransaction(async (conn) => {
+          await conn.query("UPDATE orders SET v = 5 WHERE id = 1");
+          await conn.query("SAVEPOINT sp");
+          await conn.query("UPDATE ghost_tbl SET v = 999");
+          await conn.query("ROLLBACK TO SAVEPOINT sp");
+        });
+      },
+    );
+
+    await client.flush();
+    await client.shutdown();
+
+    const events = validateAllCollectorEvents(collector);
+
+    // Assert Reproduction B
+    const txB = events.find((e) => e.kind === "db.tx" && e.run_id === "run_repro_b_sp_rb");
+    assert.equal(txB.payload.outcome, "committed");
+    assert.equal(txB.completeness, "complete");
+    assert.equal(txB.payload.journal_vs_session_disagreement, false);
+    assert.equal(txB.payload.affected_row_count, 0);
+    assert.equal(
+      events.filter((e) => e.kind === "db.change" && e.run_id === "run_repro_b_sp_rb").length,
+      0,
+    );
+
+    // Assert Reproduction A
+    const txA = events.find((e) => e.kind === "db.tx" && e.run_id === "run_repro_a_mixed_loss");
+    assert.equal(txA.payload.outcome, "committed");
+    assert.equal(txA.durability, "committed");
+    assert.equal(txA.completeness, "partial");
+    assert.equal(txA.payload.journal_vs_session_disagreement, true);
+    assert.ok(String(txA.payload.disagreement_summary ?? "").includes("ghost_tbl"));
+    const covA = new Map(txA.payload.table_coverage.map((c) => [c.table, c]));
+    assert.equal(covA.get("orders")?.completeness, "complete");
+    assert.equal(covA.get("ghost_tbl")?.completeness, "partial");
+    assert.ok(String(covA.get("ghost_tbl")?.reason ?? "").includes("missing_journal"));
+
+    // Assert Subcase C
+    const txC = events.find((e) => e.kind === "db.tx" && e.run_id === "run_repro_c_released_loss");
+    assert.equal(txC.completeness, "partial");
+    assert.equal(txC.payload.journal_vs_session_disagreement, true);
+    assert.ok(
+      txC.payload.table_coverage.some(
+        (c) =>
+          c.table === "ghost_tbl" &&
+          c.completeness === "partial" &&
+          String(c.reason ?? "").includes("missing_journal"),
+      ),
+    );
+
+    // Assert Subcase D
+    const txD = events.find((e) => e.kind === "db.tx" && e.run_id === "run_repro_d_rb_ghost_ok");
+    assert.equal(txD.completeness, "complete");
+    assert.equal(txD.payload.journal_vs_session_disagreement, false);
+  } finally {
+    await admin.end();
+    await pool.end();
+    await collector.close();
+    await ephemeral.drop();
+  }
+});
+
+test("Boundary fix 4 (P1): row invariant proofs reject mismatched row IDs, tables, schemas, engines, and column projections", async () => {
+  const ephemeral = await createEphemeralTestDatabase();
+  const pool = new pg.Pool({ ...ephemeral.dbConfig, max: 2 });
+  const collector = await startMockCollector();
+
+  try {
+    await pool.query(`
+      CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, amount INTEGER NOT NULL);
+      CREATE TABLE other_orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, amount INTEGER NOT NULL);
+      INSERT INTO orders (id, status, amount) VALUES (1, 'open', 100), (2, 'closed', 200);
+      INSERT INTO other_orders (id, status, amount) VALUES (1, 'open', 100);
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_pg_inv_identity",
+      flushIntervalMs: 0,
+      maxBatchEvents: 100,
+      gzip: "never",
+    });
+
+    const row1 = await capturePgRowSnapshot(pool, {
+      table: "orders",
+      pkColumns: ["id"],
+      pkValues: [1],
+    });
+    const row2 = await capturePgRowSnapshot(pool, {
+      table: "orders",
+      pkColumns: ["id"],
+      pkValues: [2],
+    });
+    const otherTableRow1 = await capturePgRowSnapshot(pool, {
+      table: "other_orders",
+      pkColumns: ["id"],
+      pkValues: [1],
+    });
+    const projA = await capturePgRowSnapshot(pool, {
+      table: "orders",
+      pkColumns: ["id"],
+      pkValues: [1],
+      columns: ["id", "status"],
+    });
+    const projAReordered = await capturePgRowSnapshot(pool, {
+      table: "orders",
+      pkColumns: ["id"],
+      pkValues: [1],
+      columns: ["status", "id"],
+    });
+    const projB = await capturePgRowSnapshot(pool, {
+      table: "orders",
+      pkColumns: ["id"],
+      pkValues: [1],
+      columns: ["id", "amount"],
+    });
+
+    await client.withContext(
+      { run_id: "run_inv_identity", trace_id: TRACE_A, span_id: SPAN_A },
+      () => {
+        // 1. Exact Astra repro: row 1 as before, row 2 as after with row_changed -> inconclusive!
+        recordPgRowInvariant(client, {
+          checkName: "mismatched_pk_row_changed",
+          checkKind: "row_changed",
+          before: row1,
+          after: row2,
+        });
+        recordPgRowInvariant(client, {
+          checkName: "mismatched_pk_row_unchanged",
+          checkKind: "row_unchanged",
+          before: row1,
+          after: row2,
+        });
+
+        // 2. Mismatched tables (orders vs other_orders) -> inconclusive!
+        recordPgRowInvariant(client, {
+          checkName: "mismatched_table",
+          checkKind: "row_unchanged",
+          before: row1,
+          after: otherTableRow1,
+        });
+
+        // 3. Mismatched column projections (id,status vs id,amount AND SELECT * vs id,status) -> inconclusive!
+        recordPgRowInvariant(client, {
+          checkName: "mismatched_projection_cols",
+          checkKind: "row_changed",
+          before: projA,
+          after: projB,
+        });
+        recordPgRowInvariant(client, {
+          checkName: "mismatched_projection_subset",
+          checkKind: "row_changed",
+          before: row1,
+          after: projA,
+        });
+
+        // 4. Tampered engine/schema metadata -> inconclusive!
+        recordPgRowInvariant(client, {
+          checkName: "mismatched_engine_schema",
+          checkKind: "row_unchanged",
+          before: row1,
+          after: { ...row1, engine: "sqlite", schema: "other_schema" },
+        });
+
+        // 5. Reordered identical column projection -> passed!
+        recordPgRowInvariant(client, {
+          checkName: "reordered_projection_ok",
+          checkKind: "row_unchanged",
+          before: projA,
+          after: projAReordered,
+        });
+      },
+    );
+
+    await client.flush();
+    await client.shutdown();
+
+    const events = validateAllCollectorEvents(collector);
+    const byName = new Map(
+      events.filter((e) => e.kind === "check.invariant").map((e) => [e.payload.check_name, e.payload]),
+    );
+
+    for (const name of [
+      "mismatched_pk_row_changed",
+      "mismatched_pk_row_unchanged",
+      "mismatched_table",
+      "mismatched_projection_cols",
+      "mismatched_projection_subset",
+      "mismatched_engine_schema",
+    ]) {
+      const payload = byName.get(name);
+      assert.ok(payload, `missing check.invariant for ${name}`);
+      assert.equal(payload.outcome, "inconclusive", `${name} must return inconclusive, never passed`);
+      assert.ok(
+        String(payload.reason ?? "").includes("target identity mismatch"),
+        `${name} reason must explain mismatch: ${payload.reason}`,
+      );
+    }
+
+    assert.ok(byName.get("mismatched_pk_row_changed").reason.includes("primaryKeyDigest mismatch"));
+    assert.ok(byName.get("mismatched_table").reason.includes("table mismatch"));
+    assert.ok(byName.get("mismatched_projection_cols").reason.includes("column projection mismatch"));
+    assert.ok(byName.get("mismatched_engine_schema").reason.includes("engine mismatch"));
+    assert.ok(byName.get("mismatched_engine_schema").reason.includes("schema mismatch"));
+
+    assert.equal(byName.get("reordered_projection_ok").outcome, "passed");
+  } finally {
     await pool.end();
     await collector.close();
     await ephemeral.drop();

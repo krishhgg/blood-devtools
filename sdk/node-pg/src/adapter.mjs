@@ -46,7 +46,21 @@ function newSavepointFrame(name) {
     coverageNotes: [],
     hasTruncate: false,
     dmlStatements: [],
+    dmlRowsByTable: new Map(),
+    unresolvedTableDmlRows: 0,
   };
+}
+
+function addTableDmlRows(map, table, rows) {
+  if (!table || typeof rows !== "number" || rows <= 0) {
+    return;
+  }
+  map.set(table, (map.get(table) ?? 0) + rows);
+}
+
+function isDmlCommandResult(result) {
+  const cmd = String(result?.command ?? "").trim().toUpperCase();
+  return cmd === "INSERT" || cmd === "UPDATE" || cmd === "DELETE" || cmd === "MERGE" || cmd === "";
 }
 
 function findInnermostSavepointIndex(frames, name) {
@@ -386,7 +400,6 @@ export function createPostgresInspector({
         startUnixNs: nowUnixNs(),
         startMonoNs: nowMonoNs(),
         statementCount: 0,
-        affectedRowCount: 0,
         savepoints: [],
         spOrdinal: 0,
         frames: [newSavepointFrame(null)],
@@ -478,10 +491,48 @@ export function createPostgresInspector({
       }
     }
 
+    function recordDmlExpectationInCurrentFrame(classification, result, affected) {
+      if (!tx || !classification.isDml) {
+        return;
+      }
+      if (typeof affected !== "number" || !Number.isInteger(affected) || affected <= 0) {
+        return;
+      }
+      if (!isDmlCommandResult(result)) {
+        return;
+      }
+      const frame = tx.frames[tx.frames.length - 1];
+      const targets =
+        Array.isArray(classification.tables) && classification.tables.length > 0
+          ? classification.tables.map((t) => t.qualified)
+          : classification.table
+            ? [classification.table]
+            : [];
+
+      if (targets.length === 0 || classification.unresolvedTargets) {
+        frame.unresolvedTableDmlRows += affected;
+        return;
+      }
+      if (targets.length === 1) {
+        addTableDmlRows(frame.dmlRowsByTable, targets[0], affected);
+        return;
+      }
+      // Multi-table modifying CTE: PostgreSQL only reports the outer statement's
+      // rowCount. If every target is tracked, require at least that many unmatched
+      // journal rows across the transaction; untracked targets are already flagged
+      // in `coverageNotes`.
+      if (targets.every((tbl) => trackedTables.has(tbl))) {
+        frame.unresolvedTableDmlRows += affected;
+      }
+    }
+
     function collectSurvivingTxState(state) {
       const touchedTables = new Set();
       const coverageMap = new Map();
       const dmlTargetTables = new Set();
+      const dmlRowsByTable = new Map();
+      let unresolvedTableDmlRows = 0;
+      let totalExpectedDmlRows = 0;
       let hasTruncate = false;
 
       for (const frame of state.frames) {
@@ -497,27 +548,63 @@ export function createPostgresInspector({
         for (const note of frame.coverageNotes) {
           upsertCoverage(coverageMap, note);
         }
+        for (const [tbl, count] of frame.dmlRowsByTable.entries()) {
+          addTableDmlRows(dmlRowsByTable, tbl, count);
+          totalExpectedDmlRows += count;
+        }
+        unresolvedTableDmlRows += frame.unresolvedTableDmlRows;
+        totalExpectedDmlRows += frame.unresolvedTableDmlRows;
       }
-      return { touchedTables, coverageMap, dmlTargetTables, hasTruncate };
+      return {
+        touchedTables,
+        coverageMap,
+        dmlTargetTables,
+        dmlRowsByTable,
+        unresolvedTableDmlRows,
+        totalExpectedDmlRows,
+        hasTruncate,
+      };
     }
 
-    async function readJournalWithHook(txId) {
+    async function readJournalWithHook(txId, { inChainedTx = false } = {}) {
       // Always read via the already checked-out idle `rawClient` right after
       // COMMIT so a max:1 pool can never deadlock waiting for a second checkout.
+      // When reading inside a newly opened chained transaction, guard with an
+      // internal savepoint so a journal-read SQL error never aborts the new tx.
       const defaultRead = () =>
         readTransactionJournal(rawClient, {
           txId,
           auditSchema,
         });
-      if (typeof hooks.onReadJournal === "function") {
-        return hooks.onReadJournal({
-          txId,
-          connectionId,
-          pgClient: rawClient,
-          defaultRead,
-        });
+      const runRead = () => {
+        if (typeof hooks.onReadJournal === "function") {
+          return hooks.onReadJournal({
+            txId,
+            connectionId,
+            pgClient: rawClient,
+            defaultRead,
+          });
+        }
+        return defaultRead();
+      };
+
+      if (!inChainedTx) {
+        return runRead();
       }
-      return defaultRead();
+      await rawClient.query("SAVEPOINT _bdev_internal_jread");
+      try {
+        const res = await runRead();
+        await rawClient.query("RELEASE SAVEPOINT _bdev_internal_jread");
+        return res;
+      } catch (err) {
+        try {
+          await rawClient.query("ROLLBACK TO SAVEPOINT _bdev_internal_jread");
+          await rawClient.query("RELEASE SAVEPOINT _bdev_internal_jread");
+        } catch {
+          broken = true;
+        }
+        throw err;
+      }
     }
 
     function finalizeTxWithoutCommit(
@@ -556,11 +643,18 @@ export function createPostgresInspector({
       return { txEvent, changeEvents: [] };
     }
 
-    async function finalizeConfirmedCommit(state) {
+    async function finalizeConfirmedCommit(state, { inChainedTx = false } = {}) {
       const endUnixNs = nowUnixNs();
       const durNs = nowMonoNs() - state.startMonoNs;
-      const { touchedTables, coverageMap, dmlTargetTables, hasTruncate: stmtHasTruncate } =
-        collectSurvivingTxState(state);
+      const {
+        touchedTables,
+        coverageMap,
+        dmlTargetTables,
+        dmlRowsByTable,
+        unresolvedTableDmlRows,
+        totalExpectedDmlRows,
+        hasTruncate: stmtHasTruncate,
+      } = collectSurvivingTxState(state);
 
       let journalRows = [];
       let journalTruncates = [];
@@ -568,7 +662,7 @@ export function createPostgresInspector({
       let journalErrMsg = null;
 
       try {
-        const fetched = await readJournalWithHook(state.txId);
+        const fetched = await readJournalWithHook(state.txId, { inChainedTx });
         journalRows = fetched?.rows ?? [];
         journalTruncates = fetched?.truncates ?? [];
       } catch (err) {
@@ -625,7 +719,7 @@ export function createPostgresInspector({
           table_coverage: tableCoverage,
           truncated_table_coverage: coverageMap.size > 64,
           statement_count: state.statementCount,
-          affected_row_count: state.affectedRowCount,
+          affected_row_count: totalExpectedDmlRows,
           has_truncate: hasTruncate,
           journal_vs_session_disagreement: true,
           disagreement_summary: `committed transaction missing journal evidence: ${journalErrMsg}`,
@@ -633,8 +727,10 @@ export function createPostgresInspector({
         return { txEvent, changeEvents: [] };
       }
 
+      const journalCountByTable = new Map();
       for (const row of journalRows) {
         const tbl = qualifyTableName(row.table_schema, row.table_name);
+        journalCountByTable.set(tbl, (journalCountByTable.get(tbl) ?? 0) + 1);
         upsertCoverage(coverageMap, {
           table: tbl,
           capture_mode: "tx_journal",
@@ -650,13 +746,56 @@ export function createPostgresInspector({
         }
       }
 
+      // Per-table surviving DML reconciliation against pre-fold journal rows:
+      // detects mixed-table silent trigger loss (e.g. disabled trigger on one
+      // tracked table while another tracked table recorded rows) while never
+      // false-positive flagging savepoint-rolled-back DML or FK cascades.
       let journalDisagreement = false;
-      let disagreementSummary = undefined;
-      if (state.affectedRowCount > 0 && journalRows.length === 0 && !hasCoverageGaps) {
-        journalDisagreement = true;
-        hasCoverageGaps = true;
-        disagreementSummary = `session reported ${state.affectedRowCount} affected DML rows, but tx_journal returned 0 entries`;
+      const disagreementParts = [];
+      let consumedJournalRows = 0;
+
+      for (const [tbl, expectedRows] of dmlRowsByTable.entries()) {
+        if (expectedRows <= 0) {
+          continue;
+        }
+        const existingCov = coverageMap.get(tbl);
+        if (existingCov && existingCov.completeness === "unsupported") {
+          continue;
+        }
+        const actualRows = journalCountByTable.get(tbl) ?? 0;
+        consumedJournalRows += Math.min(actualRows, expectedRows);
+        if (actualRows === 0 || actualRows < expectedRows) {
+          journalDisagreement = true;
+          hasCoverageGaps = true;
+          const msg = `missing_journal: session reported ${expectedRows} affected DML rows for ${tbl}, but tx_journal returned ${actualRows} entries`;
+          upsertCoverage(coverageMap, {
+            table: tbl,
+            capture_mode: "tx_journal",
+            completeness: "partial",
+            reason: msg,
+          });
+          disagreementParts.push(msg);
+        }
       }
+
+      if (unresolvedTableDmlRows > 0) {
+        const surplusJournalRows = Math.max(0, journalRows.length - consumedJournalRows);
+        if (surplusJournalRows < unresolvedTableDmlRows) {
+          journalDisagreement = true;
+          hasCoverageGaps = true;
+          const msg = `missing_journal: session reported ${unresolvedTableDmlRows} affected DML rows with unresolved target table, but tx_journal returned ${surplusJournalRows} unmatched entries`;
+          upsertCoverage(coverageMap, {
+            table: "_unresolved_dml",
+            capture_mode: "tx_journal",
+            completeness: "partial",
+            reason: msg,
+          });
+          disagreementParts.push(msg);
+        }
+      }
+
+      const disagreementSummary =
+        disagreementParts.length > 0 ? disagreementParts.join("; ").slice(0, 512) : undefined;
 
       const tableCoverage = Array.from(coverageMap.values()).slice(0, 64);
       const completeness = hasCoverageGaps
@@ -762,8 +901,8 @@ export function createPostgresInspector({
         }
 
         const affected = parseAffectedRowCount(result, classification) ?? 0;
-        state.affectedRowCount = affected;
         recordStatementCoverageInCurrentFrame(classification);
+        recordDmlExpectationInCurrentFrame(classification, result, affected);
 
         if (typeof hooks.onBeforeCommit === "function") {
           await hooks.onBeforeCommit({
@@ -915,12 +1054,14 @@ export function createPostgresInspector({
         return res;
       }
 
-      // Case 2: COMMIT inside active transaction
+      // Case 2: COMMIT / END (including COMMIT AND CHAIN / END AND CHAIN) inside active tx
       if (classification.txAction === "commit" && tx !== null) {
         const state = tx;
+        const chained = Boolean(classification.txChain);
         state.statementCount += 1;
         const startUnix = nowUnixNs();
         const startMono = nowMonoNs();
+        let commitQuerySent = false;
 
         try {
           if (typeof hooks.onBeforeCommit === "function") {
@@ -930,6 +1071,7 @@ export function createPostgresInspector({
               pgClient: rawClient,
             });
           }
+          commitQuerySent = true;
           const res =
             values !== undefined
               ? await rawClient.query(queryTextOrConfig, values)
@@ -952,7 +1094,11 @@ export function createPostgresInspector({
             durability: confirmed ? "committed" : "rolled_back",
           });
 
-          tx = null;
+          // In PostgreSQL 16, when COMMIT/END AND CHAIN resolves without error
+          // (whether tag COMMIT or tag ROLLBACK on an aborted tx), PostgreSQL has
+          // ALREADY started a fresh chained transaction on `rawClient`.
+          const nextTx = chained ? createTxState({ autocommit: false }) : null;
+          tx = nextTx;
           if (!confirmed) {
             // PostgreSQL returned command tag ROLLBACK on COMMIT (e.g. aborted tx)!
             finalizeTxWithoutCommit(state, {
@@ -960,10 +1106,29 @@ export function createPostgresInspector({
               durability: "rolled_back",
             });
           } else {
-            await finalizeConfirmedCommit(state);
+            await finalizeConfirmedCommit(state, { inChainedTx: chained });
+          }
+
+          if (chained && nextTx !== null) {
+            try {
+              await setTransactionLocalGucs(rawClient, {
+                txId: nextTx.txId,
+                connectionId,
+                ctx: client.getContext() ?? nextTx.ctxAtStart,
+              });
+            } catch (gucErr) {
+              broken = true;
+              throw gucErr;
+            }
           }
           return res;
         } catch (err) {
+          // If the chained GUC initialization failed AFTER COMMIT AND CHAIN already
+          // succeeded and finalized `state`, preserve `tx` so release() rolls back
+          // or discards the newly opened chained transaction cleanly.
+          if (tx !== null && tx !== state) {
+            throw err;
+          }
           const endUnix = nowUnixNs();
           const durNs = nowMonoNs() - startMono;
           const cleanErr = sanitizePgError(err);
@@ -971,6 +1136,12 @@ export function createPostgresInspector({
           const deferred = isDeferredConstraintSqlState(err?.code);
           if (ambiguous) {
             broken = true;
+          } else if (!commitQuerySent) {
+            try {
+              await rawClient.query("ROLLBACK");
+            } catch {
+              broken = true;
+            }
           }
 
           client.recordDbQuery({
@@ -989,6 +1160,8 @@ export function createPostgresInspector({
             error_message_redacted: cleanErr.messageRedacted,
           });
 
+          // When COMMIT/END AND CHAIN throws (e.g. deferred constraint failure),
+          // PostgreSQL rolls back and does NOT open a chained transaction.
           tx = null;
           finalizeTxWithoutCommit(state, {
             outcome: ambiguous ? "ambiguous_commit" : deferred ? "rolled_back" : "aborted",
@@ -1001,9 +1174,10 @@ export function createPostgresInspector({
         }
       }
 
-      // Case 3: ROLLBACK (full transaction)
+      // Case 3: ROLLBACK / ABORT (including ROLLBACK AND CHAIN / ABORT AND CHAIN)
       if (classification.txAction === "rollback" && tx !== null) {
         const state = tx;
+        const chained = Boolean(classification.txChain);
         state.statementCount += 1;
         const startUnix = nowUnixNs();
         const startMono = nowMonoNs();
@@ -1026,13 +1200,33 @@ export function createPostgresInspector({
             duration_ns: nowMonoNs() - startMono,
             durability: "rolled_back",
           });
-          tx = null;
+
+          // When ROLLBACK/ABORT AND CHAIN succeeds, PostgreSQL has ALREADY opened a
+          // fresh chained transaction on `rawClient` without a second BEGIN.
+          const nextTx = chained ? createTxState({ autocommit: false }) : null;
+          tx = nextTx;
           finalizeTxWithoutCommit(state, {
             outcome: "rolled_back",
             durability: "rolled_back",
           });
+
+          if (chained && nextTx !== null) {
+            try {
+              await setTransactionLocalGucs(rawClient, {
+                txId: nextTx.txId,
+                connectionId,
+                ctx: client.getContext() ?? nextTx.ctxAtStart,
+              });
+            } catch (gucErr) {
+              broken = true;
+              throw gucErr;
+            }
+          }
           return res;
         } catch (err) {
+          if (tx !== null && tx !== state) {
+            throw err;
+          }
           broken = true;
           tx = null;
           finalizeTxWithoutCommit(state, {
@@ -1107,6 +1301,10 @@ export function createPostgresInspector({
               for (const t of f.touchedTables) parent.touchedTables.add(t);
               for (const d of f.dmlStatements) parent.dmlStatements.push(d);
               for (const n of f.coverageNotes) parent.coverageNotes.push(n);
+              for (const [tbl, rows] of f.dmlRowsByTable.entries()) {
+                addTableDmlRows(parent.dmlRowsByTable, tbl, rows);
+              }
+              parent.unresolvedTableDmlRows += f.unresolvedTableDmlRows;
             }
             tx.frames.splice(idx);
             pushSavepointRecord(spName, "release", tx.frames.length - 1);
@@ -1147,10 +1345,8 @@ export function createPostgresInspector({
               : await rawClient.query(queryTextOrConfig);
           const endUnix = nowUnixNs();
           const affected = parseAffectedRowCount(res, classification);
-          if (affected !== null && classification.isDml) {
-            tx.affectedRowCount += affected;
-          }
           recordStatementCoverageInCurrentFrame(classification);
+          recordDmlExpectationInCurrentFrame(classification, res, affected);
           client.recordDbQuery({
             engine: "postgres",
             operation: classification.operation,

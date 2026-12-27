@@ -292,16 +292,108 @@ function extractAllModifyingTargets(sql) {
   return targets;
 }
 
+function stripSqlCommentsOnly(sql) {
+  const s = String(sql ?? "");
+  const n = s.length;
+  let out = "";
+  let i = 0;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "-" && s[i + 1] === "-") {
+      i += 2;
+      while (i < n && s[i] !== "\n" && s[i] !== "\r") i += 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (s[i] === "/" && s[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (s[i] === "*" && s[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      out += ch;
+      i += 1;
+      while (i < n) {
+        out += s[i];
+        if (s[i] === "'") {
+          if (s[i + 1] === "'") {
+            out += s[i + 1];
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      i += 1;
+      while (i < n) {
+        out += s[i];
+        if (s[i] === '"') {
+          if (s[i + 1] === '"') {
+            out += s[i + 1];
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(s.slice(i));
+      if (m) {
+        const tag = m[0];
+        const end = s.indexOf(tag, i + tag.length);
+        const stop = end === -1 ? n : end + tag.length;
+        out += s.slice(i, stop);
+        i = stop;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function normalizeSqlIdentSegment(seg) {
+  const t = String(seg ?? "").trim();
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+    return t.slice(1, -1).replace(/""/g, '"');
+  }
+  return t.toLowerCase();
+}
+
 function normalizeTableToken(raw) {
   if (typeof raw !== "string") {
     return null;
   }
-  const cleaned = raw.trim().replace(/^"+|"+$/g, "").replace(/;$/, "");
-  if (!cleaned) {
+  const trimmed = raw.trim().replace(/;$/, "").trim();
+  if (!trimmed) {
     return null;
   }
-  // Handle schema.table -> normalize public.foo to foo, keep custom_schema.foo
-  const parts = cleaned.split(".").map((p) => p.trim().replace(/^"+|"+$/g, ""));
+  const partRe = /"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*/g;
+  const rawParts = trimmed.match(partRe) ?? [];
+  const parts = rawParts.map(normalizeSqlIdentSegment).filter((p) => p.length > 0);
   if (parts.length === 2 && parts[0] && parts[1]) {
     return {
       schema: parts[0],
@@ -343,16 +435,18 @@ function parseTruncateTargets(stripped) {
  */
 export function classifySqlStatement(rawSql) {
   const stripped = stripLeadingSqlComments(rawSql).trim();
+  const noComments = stripSqlCommentsOnly(rawSql).trim();
   const fingerprint = redactSqlLiteral(rawSql, { engine: "postgres" }).text;
   const lower = stripped.toLowerCase();
 
   if (
-    /^begin\b/i.test(stripped) ||
-    /^start\s+transaction\b/i.test(stripped)
+    /^begin\b/i.test(noComments) ||
+    /^start\s+transaction\b/i.test(noComments)
   ) {
     return {
       operation: "tx_control",
       txAction: "begin",
+      txChain: false,
       isDml: false,
       isTruncate: false,
       isDdl: false,
@@ -365,10 +459,16 @@ export function classifySqlStatement(rawSql) {
     };
   }
 
-  if (/^(?:commit|end)(?:\s+(?:work|transaction))?(?:\s+and\s+(?:no\s+)?chain)?\s*;?$/i.test(stripped)) {
+  const commitMatch =
+    /^(?:commit|end)(?:\s+(?:work|transaction))?(?:\s+and\s+(?:(no)\s+)?(chain))?\s*;?$/i.exec(
+      noComments,
+    );
+  if (commitMatch) {
+    const txChain = Boolean(commitMatch[2] && !commitMatch[1]);
     return {
       operation: "tx_control",
       txAction: "commit",
+      txChain,
       isDml: false,
       isTruncate: false,
       isDdl: false,
@@ -383,13 +483,14 @@ export function classifySqlStatement(rawSql) {
 
   const rbToMatch =
     /^rollback(?:\s+(?:work|transaction))?\s+to(?:\s+savepoint)?\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(
-      stripped,
+      noComments,
     );
   if (rbToMatch) {
     const spName = normalizePgSavepointIdentifier(rbToMatch[1]);
     return {
       operation: "tx_control",
       txAction: "rollback_to",
+      txChain: false,
       isDml: false,
       isTruncate: false,
       isDdl: false,
@@ -402,10 +503,16 @@ export function classifySqlStatement(rawSql) {
     };
   }
 
-  if (/^(?:rollback|abort)(?:\s+(?:work|transaction))?(?:\s+and\s+(?:no\s+)?chain)?\s*;?$/i.test(stripped)) {
+  const rollbackMatch =
+    /^(?:rollback|abort)(?:\s+(?:work|transaction))?(?:\s+and\s+(?:(no)\s+)?(chain))?\s*;?$/i.exec(
+      noComments,
+    );
+  if (rollbackMatch) {
+    const txChain = Boolean(rollbackMatch[2] && !rollbackMatch[1]);
     return {
       operation: "tx_control",
       txAction: "rollback",
+      txChain,
       isDml: false,
       isTruncate: false,
       isDdl: false,
@@ -418,12 +525,13 @@ export function classifySqlStatement(rawSql) {
     };
   }
 
-  const spMatch = /^savepoint\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(stripped);
+  const spMatch = /^savepoint\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(noComments);
   if (spMatch) {
     const spName = normalizePgSavepointIdentifier(spMatch[1]);
     return {
       operation: "tx_control",
       txAction: "savepoint",
+      txChain: false,
       isDml: false,
       isTruncate: false,
       isDdl: false,
@@ -437,12 +545,13 @@ export function classifySqlStatement(rawSql) {
   }
 
   const relMatch =
-    /^release(?:\s+savepoint)?\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(stripped);
+    /^release(?:\s+savepoint)?\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(noComments);
   if (relMatch) {
     const spName = normalizePgSavepointIdentifier(relMatch[1]);
     return {
       operation: "tx_control",
       txAction: "release",
+      txChain: false,
       isDml: false,
       isTruncate: false,
       isDdl: false,
@@ -461,6 +570,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: "ddl",
       txAction: null,
+      txChain: false,
       isDml: false,
       isTruncate: true,
       isDdl: true,
@@ -481,6 +591,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: "insert",
       txAction: null,
+      txChain: false,
       isDml: true,
       isTruncate: false,
       isDdl: false,
@@ -501,6 +612,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: "update",
       txAction: null,
+      txChain: false,
       isDml: true,
       isTruncate: false,
       isDdl: false,
@@ -521,6 +633,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: "delete",
       txAction: null,
+      txChain: false,
       isDml: true,
       isTruncate: false,
       isDdl: false,
@@ -542,6 +655,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: "ddl",
       txAction: null,
+      txChain: false,
       isDml: false,
       isTruncate: false,
       isDdl: true,
@@ -563,6 +677,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: "ddl",
       txAction: null,
+      txChain: false,
       isDml: false,
       isTruncate: false,
       isDdl: true,
@@ -587,6 +702,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: hasModifyingCte ? "update" : "select",
       txAction: null,
+      txChain: false,
       isDml: hasModifyingCte,
       isTruncate: false,
       isDdl: false,
@@ -604,6 +720,7 @@ export function classifySqlStatement(rawSql) {
     return {
       operation: "select",
       txAction: null,
+      txChain: false,
       isDml: false,
       isTruncate: false,
       isDdl: false,
@@ -619,6 +736,7 @@ export function classifySqlStatement(rawSql) {
   return {
     operation: "other",
     txAction: null,
+    txChain: false,
     isDml: false,
     isTruncate: false,
     isDdl: false,

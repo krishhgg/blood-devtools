@@ -143,6 +143,44 @@ BEGIN
 END;
 $bdev_fn$;
 
+CREATE OR REPLACE FUNCTION ${qSchema}.jsonb_exceeds_depth(
+  val JSONB,
+  max_depth INT DEFAULT 16,
+  cur_depth INT DEFAULT 0
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+IMMUTABLE
+AS $bdev_fn$
+DECLARE
+  jtype TEXT;
+  v JSONB;
+  elem JSONB;
+BEGIN
+  IF val IS NULL THEN
+    RETURN FALSE;
+  END IF;
+  IF cur_depth > max_depth THEN
+    RETURN TRUE;
+  END IF;
+  jtype := jsonb_typeof(val);
+  IF jtype = 'object' THEN
+    FOR v IN SELECT value FROM jsonb_each(val) LOOP
+      IF ${qSchema}.jsonb_exceeds_depth(v, max_depth, cur_depth + 1) THEN
+        RETURN TRUE;
+      END IF;
+    END LOOP;
+  ELSIF jtype = 'array' THEN
+    FOR elem IN SELECT value FROM jsonb_array_elements(val) LOOP
+      IF ${qSchema}.jsonb_exceeds_depth(elem, max_depth, cur_depth + 1) THEN
+        RETURN TRUE;
+      END IF;
+    END LOOP;
+  END IF;
+  RETURN FALSE;
+END;
+$bdev_fn$;
+
 CREATE OR REPLACE FUNCTION ${qSchema}.scrub_scalar_text(raw TEXT)
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -158,14 +196,114 @@ BEGIN
   out_text := regexp_replace(out_text, '-----BEGIN [^-]*PRIVATE KEY-----[\\s\\S]*?(-----END [^-]*PRIVATE KEY-----|$)', '[REDACTED_PRIVATE_KEY]', 'gi');
   out_text := regexp_replace(out_text, '://[^/@\\s]+@', '://[REDACTED]@', 'g');
   out_text := regexp_replace(out_text, '\\yeyJ[A-Za-z0-9_-]{3,}\\.[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{4,}\\y', '[REDACTED]', 'g');
+  out_text := regexp_replace(out_text, '\\y(authorization|proxy-authorization|cookie|set-cookie)[ \\t]*:[ \\t]*[^\\r\\n]+', '\\1: [REDACTED]', 'gi');
   out_text := regexp_replace(out_text, '\\y(Bearer|Basic|Digest|ApiKey|Api-Key)[ \\t]+[^\\s"'',;)}\\]<>]+', '\\1 [REDACTED]', 'gi');
   out_text := regexp_replace(out_text, '\\y(github_pat_|sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|sq0csp-|sq0atp-|glpat-|xox[baprs]-|pypi-|gh[pousr]_|npm_|AIza|AKIA|ASIA|sk-|hf_|SG\\.)[A-Za-z0-9._~+/=-]{8,}', '[REDACTED]', 'g');
-  out_text := regexp_replace(out_text, '\\y([A-Za-z0-9_-]*(secret|token|password|passwd|pwd|credential|api_key|apikey|passphrase|cookie|authorization)[A-Za-z0-9_-]*)[ \\t]*([=:])[ \\t]*("[^"]*"|''[^'']*''|[^\\s,;)}\\]<>]+)', '\\1\\3[REDACTED]', 'gi');
+  out_text := regexp_replace(out_text, '(["'']?[A-Za-z0-9_-]*(secret|token|password|passwd|pwd|credential|api_key|apikey|passphrase|cookie|authorization|private_key|session)[A-Za-z0-9_-]*["'']?)[ \\t]*([=:])[ \\t]*("[^"]*"|''[^'']*''|[^\\s,;)}\\]<>]+)', '\\1\\3[REDACTED]', 'gi');
   out_text := regexp_replace(out_text, '(^|[\\r\\n\\s;,|(])DETAIL:[^\\r\\n]*', '\\1DETAIL: [REDACTED]', 'gi');
   IF char_length(out_text) > 512 THEN
     out_text := left(out_text, 512);
   END IF;
   RETURN out_text;
+END;
+$bdev_fn$;
+
+CREATE OR REPLACE FUNCTION ${qSchema}.scrub_text_value(raw TEXT, depth INT DEFAULT 0)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+AS $bdev_fn$
+DECLARE
+  trimmed TEXT;
+  first_ch TEXT;
+  last_ch TEXT;
+  parsed_j JSONB;
+  unwrapped TEXT;
+  scrubbed_j JSONB;
+  out_text TEXT;
+  obj_start INT;
+  arr_start INT;
+  start_pos INT;
+  candidate TEXT;
+BEGIN
+  IF raw IS NULL THEN
+    RETURN NULL;
+  END IF;
+  IF depth > 16 THEN
+    RETURN '[REDACTED]';
+  END IF;
+  trimmed := btrim(raw, E' \\t\\r\\n\\f\\x0b\\uFEFF');
+  IF trimmed = '' THEN
+    RETURN left(raw, 512);
+  END IF;
+  first_ch := left(trimmed, 1);
+  last_ch := right(trimmed, 1);
+
+  -- 1. JSON object/array serialized inside a TEXT/VARCHAR/CHAR column: parse as
+  --    JSONB and run through the recursive JSONB credential scrubber. Fail closed
+  --    to '[REDACTED]' on malformed JSON, excessive nesting (>16), or ambiguity.
+  IF first_ch IN ('{', '[') THEN
+    BEGIN
+      parsed_j := trimmed::jsonb;
+    EXCEPTION WHEN OTHERS THEN
+      RETURN '[REDACTED]';
+    END;
+    IF ${qSchema}.jsonb_exceeds_depth(parsed_j, 16 - depth, 0) THEN
+      RETURN '[REDACTED]';
+    END IF;
+    scrubbed_j := ${qSchema}.scrub_jsonb_credentials(parsed_j, depth);
+    out_text := scrubbed_j::text;
+    IF char_length(out_text) > 512 THEN
+      out_text := left(out_text, 512);
+    END IF;
+    RETURN out_text;
+  END IF;
+
+  -- 2. Double-encoded JSON string literal wrapping a JSON object or array.
+  IF first_ch = '"' AND last_ch = '"' AND char_length(trimmed) >= 4 THEN
+    BEGIN
+      parsed_j := trimmed::jsonb;
+      IF jsonb_typeof(parsed_j) = 'string' THEN
+        unwrapped := btrim(parsed_j #>> '{}', E' \\t\\r\\n\\f\\x0b\\uFEFF');
+        IF left(unwrapped, 1) IN ('{', '[') THEN
+          RETURN ${qSchema}.scrub_text_value(unwrapped, depth + 1);
+        END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      NULL;
+    END;
+  END IF;
+
+  -- 3. Embedded JSON object/array structure inside free-form text: parse and scrub
+  --    structurally if valid suffix within depth cap; otherwise fail closed.
+  IF (position('{' IN trimmed) > 0 AND position(':' IN trimmed) > 0)
+     OR (position('[' IN trimmed) > 0 AND position('{' IN trimmed) > 0) THEN
+    obj_start := position('{' IN trimmed);
+    arr_start := position('[' IN trimmed);
+    IF obj_start > 0 AND (arr_start = 0 OR obj_start < arr_start) THEN
+      start_pos := obj_start;
+    ELSE
+      start_pos := arr_start;
+    END IF;
+    candidate := btrim(substring(trimmed FROM start_pos), E' \\t\\r\\n\\f\\x0b\\uFEFF');
+    BEGIN
+      parsed_j := candidate::jsonb;
+    EXCEPTION WHEN OTHERS THEN
+      RETURN '[REDACTED]';
+    END;
+    IF ${qSchema}.jsonb_exceeds_depth(parsed_j, 16 - depth, 0) THEN
+      RETURN '[REDACTED]';
+    END IF;
+    scrubbed_j := ${qSchema}.scrub_jsonb_credentials(parsed_j, depth);
+    out_text := ${qSchema}.scrub_scalar_text(left(trimmed, start_pos - 1)) || scrubbed_j::text;
+    IF char_length(out_text) > 512 THEN
+      out_text := left(out_text, 512);
+    END IF;
+    RETURN out_text;
+  END IF;
+
+  -- 4. Plain scalar text: run inline credential-pattern scrubbing.
+  RETURN ${qSchema}.scrub_scalar_text(raw);
 END;
 $bdev_fn$;
 
@@ -205,7 +343,7 @@ BEGIN
     END LOOP;
     RETURN res;
   ELSIF jtype = 'string' THEN
-    RETURN to_jsonb(${qSchema}.scrub_scalar_text(val #>> '{}'));
+    RETURN to_jsonb(${qSchema}.scrub_text_value(val #>> '{}', depth + 1));
   ELSE
     RETURN val;
   END IF;
@@ -260,13 +398,18 @@ BEGIN
       clean_txt := raw_txt;
     ELSIF jtype IN ('object', 'array') THEN
       vtype := 'json';
-      scrubbed_j := ${qSchema}.scrub_jsonb_credentials(raw_val, 0);
-      clean_txt := left(scrubbed_j::text, 512);
-      was_redacted := (scrubbed_j IS DISTINCT FROM raw_val);
+      IF ${qSchema}.jsonb_exceeds_depth(raw_val, 16, 0) THEN
+        clean_txt := '[REDACTED]';
+        was_redacted := TRUE;
+      ELSE
+        scrubbed_j := ${qSchema}.scrub_jsonb_credentials(raw_val, 0);
+        clean_txt := left(scrubbed_j::text, 512);
+        was_redacted := (scrubbed_j IS DISTINCT FROM raw_val);
+      END IF;
     ELSE
       vtype := 'text';
       raw_txt := raw_val #>> '{}';
-      clean_txt := ${qSchema}.scrub_scalar_text(raw_txt);
+      clean_txt := ${qSchema}.scrub_text_value(raw_txt, 0);
       was_redacted := (clean_txt IS DISTINCT FROM raw_txt);
     END IF;
     out_arr := out_arr || jsonb_build_array(
