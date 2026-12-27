@@ -91,6 +91,7 @@ priv fn redact_json_payload_impl(
         explicit_project_id,
         use_explicit,
     )
+    let root_scope_denied = use_explicit && resolved_project_id.is_none()
 
     let state = JsonWalkState {
         policy: eff,
@@ -115,6 +116,7 @@ priv fn redact_json_payload_impl(
             .None,
             .None,
             resolved_project_id,
+            root_scope_denied,
             false,
             false,
             false,
@@ -175,6 +177,7 @@ priv fn sanitize_json_value(
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
     active_project_id: Option<str>,
+    scope_denied: bool,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
@@ -217,6 +220,7 @@ priv fn sanitize_json_value(
                 container_ctx,
                 emitted_ctx,
                 active_project_id,
+                scope_denied,
                 is_direct_redis_cmd_obj,
                 ancestor_cred_ns,
                 force_redis_cred,
@@ -248,6 +252,7 @@ priv fn sanitize_json_value(
                 container_ctx,
                 emitted_ctx,
                 active_project_id,
+                scope_denied,
                 is_direct_redis_cmd_obj,
                 ancestor_cred_ns,
                 force_redis_cred,
@@ -322,18 +327,58 @@ priv struct ObjectMetaPeek {
     pub force_sql_cred: bool,
     pub has_tabular_rows_sibling: bool,
     pub has_columns_array: bool,
+    pub columns_key_preserved: bool,
     pub has_any_cred_col: bool,
     pub col_list_invalid: bool,
     pub cred_col_mask: Vec<bool>,
 }
 
+priv fn is_tabular_rows_key_alnum(a: str) -> bool {
+    a == "rows" || a == "values" || a == "data" || a == "records" || a == "tuples"
+}
+
+/// Checks whether a raw JSON scalar string or array element classified as
+/// `.RedisValue` carries a Redis credential verb (`AUTH`, `ACL`, `HELLO`,
+/// `CONFIG`, `MIGRATE`, `RESTORE`) or credential key token (`session:*`, etc.).
+priv fn raw_redis_value_is_credential_bearing(
+    raw_slice: [u8],
+    vk: std.json.Kind,
+) -> bool fails { std.json.Bad } {
+    if vk is .Str {
+        let c = std.json.Cursor.new(raw_slice)
+        return is_redis_credential_text(c.as_str()?)
+    }
+    if vk is .Array {
+        let c = std.json.Cursor.new(raw_slice)
+        let idx: u64 = 0u64
+        while true {
+            let .Some(el) = c.next_elem()? else { break }
+            if el.kind()? is .Str {
+                let s = el.as_str()?
+                if (idx == 0u64 && is_redis_credential_command(s))
+                    || is_redis_credential_key_or_pattern(s)
+                {
+                    return true
+                }
+            } else {
+                el.skip_value()?
+            }
+            idx = idx + 1u64
+        }
+    }
+    false
+}
+
 /// Single-pass top-level peek over a raw JSON object slice consolidating:
 /// - name/value header/credential classification,
-/// - sibling `"kind"` / `"event_kind"` domain discriminator & conflict checks,
+/// - sibling `"kind"` / `"event_kind"` domain discriminator & exact-value
+///   conflict checks (detecting same-domain conflicts like `http.request` vs
+///   `http.response` too),
 /// - per-object `"project_id"` scoping,
-/// - credential-bearing Redis command/key detection (nested & flat),
+/// - credential-bearing Redis command/key detection (nested, flat, command
+///   arrays, and inline command argument keys like `GET session:123`),
 /// - credential-touching SQL statement detection, and
-/// - tabular `columns` + `rows` credential-column masking.
+/// - tabular `columns` + `rows`/`values`/`data` credential-column masking.
 priv fn peek_object_metadata(
     raw_slice: [u8],
     max_field_bytes: u64,
@@ -358,6 +403,7 @@ priv fn peek_object_metadata(
             force_sql_cred: already_force_sql_cred,
             has_tabular_rows_sibling: false,
             has_columns_array: false,
+            columns_key_preserved: false,
             has_any_cred_col: false,
             col_list_invalid: false,
             cred_col_mask: move mask,
@@ -367,6 +413,7 @@ priv fn peek_object_metadata(
     let has_unsafe_header_name = false
     let has_sensitive_name = false
     let seen_kind = false
+    let sibling_kind_norm: str = ""
     let sibling_kind_ctx: ContainerContext = .None
     let sibling_kind_preserved = false
     let discriminator_conflict = false
@@ -377,6 +424,7 @@ priv fn peek_object_metadata(
     let force_sql_cred = already_force_sql_cred
     let has_rows = false
     let has_cols = false
+    let cols_key_preserved = false
     let has_any_cred_col = false
     let col_list_invalid = false
     let deferred_payload_check = false
@@ -411,9 +459,11 @@ priv fn peek_object_metadata(
             if vk is .Str {
                 let kind_val = f.value.as_str()?
                 consumed = true
+                let norm_val = to_ascii_lower(kind_val.trim())
                 let kctx = container_context_for_event_kind(kind_val)
                 if !seen_kind {
                     seen_kind = true
+                    sibling_kind_norm = norm_val
                     sibling_kind_ctx = kctx
                     if !(kctx is .None) {
                         let capped_val = truncate_utf8_bytes(kind_val, max_field_bytes).text
@@ -421,7 +471,11 @@ priv fn peek_object_metadata(
                             && (container_context_for_event_kind(capped_val) == kctx)
                     }
                 } else {
-                    if (kctx is .None) || (sibling_kind_ctx is .None) || (kctx != sibling_kind_ctx) {
+                    if norm_val != sibling_kind_norm
+                        || (kctx is .None)
+                        || (sibling_kind_ctx is .None)
+                        || (kctx != sibling_kind_ctx)
+                    {
                         discriminator_conflict = true
                         sibling_kind_preserved = false
                     } else {
@@ -465,8 +519,25 @@ priv fn peek_object_metadata(
             if vk is .Str {
                 let cmd_s = f.value.as_str()?
                 consumed = true
-                if is_redis_credential_command(cmd_s) {
+                if is_redis_credential_text(cmd_s) {
                     force_redis_cred = true
+                }
+            } else if vk is .Array {
+                consumed = true
+                let idx: u64 = 0u64
+                while true {
+                    let .Some(el) = f.value.next_elem()? else { break }
+                    if el.kind()? is .Str {
+                        let s = el.as_str()?
+                        if (idx == 0u64 && is_redis_credential_command(s))
+                            || is_redis_credential_key_or_pattern(s)
+                        {
+                            force_redis_cred = true
+                        }
+                    } else {
+                        el.skip_value()?
+                    }
+                    idx = idx + 1u64
                 }
             }
         } else if !force_redis_cred
@@ -500,7 +571,13 @@ priv fn peek_object_metadata(
                 || ak == "redisargv"
                 || (in_redis && (ak == "argv" || ak == "args" || ak == "arguments")))
         {
-            if vk is .Array {
+            if vk is .Str {
+                let s = f.value.as_str()?
+                consumed = true
+                if is_redis_credential_text(s) {
+                    force_redis_cred = true
+                }
+            } else if vk is .Array {
                 consumed = true
                 let idx: u64 = 0u64
                 while true {
@@ -524,7 +601,7 @@ priv fn peek_object_metadata(
                     if vk is .Str {
                         let ps = f.value.as_str()?
                         consumed = true
-                        if is_redis_credential_command(ps) || is_redis_credential_key_or_pattern(ps) {
+                        if is_redis_credential_text(ps) {
                             force_redis_cred = true
                         }
                     } else if vk is .Array {
@@ -551,7 +628,6 @@ priv fn peek_object_metadata(
                         }
                     }
                 } else if !seen_kind {
-                    // `"payload"` appeared before `"kind"`; recheck only if `"kind"` turns out to be `.Redis`.
                     deferred_payload_check = true
                 }
             }
@@ -567,29 +643,58 @@ priv fn peek_object_metadata(
                     force_sql_cred = true
                 }
             }
-        } else if (in_redis || in_sql) && (ak == "request" || ak == "req") && (vk is .Object) {
-            let sub_raw = f.value.raw()?
-            if in_redis && !force_redis_cred {
-                if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
-                    force_redis_cred = true
+        } else if (in_redis || in_sql) && (ak == "request" || ak == "req") {
+            if vk is .Object {
+                let sub_raw = f.value.raw()?
+                if in_redis && !force_redis_cred {
+                    if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
+                        force_redis_cred = true
+                    }
                 }
-            }
-            if in_sql && !force_sql_cred {
-                if peek_object_sql_touches_credentials(sub_raw, 1u64)? {
-                    force_sql_cred = true
+                if in_sql && !force_sql_cred {
+                    if peek_object_sql_touches_credentials(sub_raw, 1u64)? {
+                        force_sql_cred = true
+                    }
+                }
+            } else if in_redis && !force_redis_cred {
+                if vk is .Str {
+                    let s = f.value.as_str()?
+                    consumed = true
+                    if is_redis_credential_text(s) {
+                        force_redis_cred = true
+                    }
+                } else if vk is .Array {
+                    consumed = true
+                    let idx: u64 = 0u64
+                    while true {
+                        let .Some(el) = f.value.next_elem()? else { break }
+                        if el.kind()? is .Str {
+                            let s = el.as_str()?
+                            if (idx == 0u64 && is_redis_credential_command(s))
+                                || is_redis_credential_key_or_pattern(s)
+                            {
+                                force_redis_cred = true
+                            }
+                        } else {
+                            el.skip_value()?
+                        }
+                        idx = idx + 1u64
+                    }
                 }
             }
         }
 
-        if ak == "rows" || ak == "values" || ak == "data" || ak == "records" || ak == "tuples" {
+        if is_tabular_rows_key_alnum(ak) {
             has_rows = true
         } else if ak == "columns" || ak == "columnnames" || ak == "colnames" || ak == "fields" {
             if vk is .Array && !consumed {
                 if has_cols {
                     col_list_invalid = true
                     has_any_cred_col = true
+                    cols_key_preserved = false
                 } else {
                     has_cols = true
+                    cols_key_preserved = is_pure_schema_key_ident(raw_key) && raw_key.len() <= max_field_bytes
                     consumed = true
                     while true {
                         let .Some(el) = f.value.next_elem()? else { break }
@@ -636,6 +741,7 @@ priv fn peek_object_metadata(
         force_sql_cred,
         has_tabular_rows_sibling: has_rows,
         has_columns_array: has_cols,
+        columns_key_preserved: cols_key_preserved,
         has_any_cred_col,
         col_list_invalid,
         cred_col_mask: move mask,
@@ -713,8 +819,24 @@ priv fn peek_object_redis_credential_bearing(
             || (in_redis && (ak == "command" || ak == "cmd" || ak == "op" || ak == "operation"))
         {
             if vk is .Str {
-                if is_redis_credential_command(f.value.as_str()?) {
+                if is_redis_credential_text(f.value.as_str()?) {
                     return true
+                }
+            } else if vk is .Array {
+                let idx: u64 = 0u64
+                while true {
+                    let .Some(el) = f.value.next_elem()? else { break }
+                    if el.kind()? is .Str {
+                        let s = el.as_str()?
+                        if (idx == 0u64 && is_redis_credential_command(s))
+                            || is_redis_credential_key_or_pattern(s)
+                        {
+                            return true
+                        }
+                    } else {
+                        el.skip_value()?
+                    }
+                    idx = idx + 1u64
                 }
             } else {
                 f.value.skip_value()?
@@ -747,7 +869,11 @@ priv fn peek_object_redis_credential_bearing(
             || ak == "redisargv"
             || (in_redis && (ak == "argv" || ak == "args" || ak == "arguments"))
         {
-            if vk is .Array {
+            if vk is .Str {
+                if is_redis_credential_text(f.value.as_str()?) {
+                    return true
+                }
+            } else if vk is .Array {
                 let idx: u64 = 0u64
                 while true {
                     let .Some(el) = f.value.next_elem()? else { break }
@@ -766,12 +892,20 @@ priv fn peek_object_redis_credential_bearing(
             } else {
                 f.value.skip_value()?
             }
-        } else if in_redis && (ak == "request" || ak == "req") && (vk is .Object) {
-            let sub_raw = f.value.raw()?
-            if peek_object_redis_credential_bearing(sub_raw, nest_depth + 1u64, .Redis)? {
-                return true
+        } else if in_redis && (ak == "request" || ak == "req") {
+            if vk is .Object {
+                let sub_raw = f.value.raw()?
+                if peek_object_redis_credential_bearing(sub_raw, nest_depth + 1u64, .Redis)? {
+                    return true
+                }
+                f.value.skip_value()?
+            } else if vk is .Str {
+                if is_redis_credential_text(f.value.as_str()?) {
+                    return true
+                }
+            } else {
+                f.value.skip_value()?
             }
-            f.value.skip_value()?
         } else {
             f.value.skip_value()?
         }
@@ -830,6 +964,7 @@ priv fn sanitize_tabular_rows_array(
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
     active_project_id: Option<str>,
+    scope_denied: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
     force_sql_cred: bool,
@@ -875,6 +1010,7 @@ priv fn sanitize_tabular_rows_array(
                             container_ctx,
                             emitted_ctx,
                             active_project_id,
+                            scope_denied,
                             false,
                             ancestor_cred_ns,
                             force_redis_cred,
@@ -895,6 +1031,7 @@ priv fn sanitize_tabular_rows_array(
                 container_ctx,
                 emitted_ctx,
                 active_project_id,
+                scope_denied,
                 false,
                 ancestor_cred_ns,
                 force_redis_cred,
@@ -916,6 +1053,7 @@ priv fn sanitize_tabular_rows_array(
                     container_ctx,
                     emitted_ctx,
                     active_project_id,
+                    scope_denied,
                     false,
                     ancestor_cred_ns,
                     force_redis_cred,
@@ -971,6 +1109,7 @@ priv fn sanitize_json_array(
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
     active_project_id: Option<str>,
+    scope_denied: bool,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
@@ -1040,6 +1179,7 @@ priv fn sanitize_json_array(
             container_ctx,
             emitted_ctx,
             active_project_id,
+            scope_denied,
             is_direct_redis_cmd_obj,
             ancestor_cred_ns,
             force_redis_cred,
@@ -1411,7 +1551,7 @@ priv fn sanitize_json_headers_array(
                 state.report.record_redacted(elem_path)
                 out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
             } else {
-                let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, depth + 1u64, true, .None, .None, .None, false, false, false, false)?
+                let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, depth + 1u64, true, .None, .None, .None, true, false, false, false, false)?
                 out.push_str(obj)
             }
         } else if ek is .Str {
@@ -1479,6 +1619,7 @@ priv fn sanitize_json_object(
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
     active_project_id: Option<str>,
+    scope_denied: bool,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
@@ -1493,6 +1634,7 @@ priv fn sanitize_json_object(
         container_ctx,
         emitted_ctx,
         active_project_id,
+        scope_denied,
         is_direct_redis_cmd_obj,
         ancestor_cred_ns,
         force_redis_cred,
@@ -1523,6 +1665,7 @@ priv fn sanitize_json_object_impl(
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
     active_project_id: Option<str>,
+    scope_denied: bool,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
@@ -1531,11 +1674,13 @@ priv fn sanitize_json_object_impl(
     // Non-recursing top-level peeks BEFORE walking any child field values so:
     // - denied name/value objects skip value subtrees completely,
     // - sibling `kind`/`event_kind` discriminators propagate domain context
-    //   and fail closed on conflicts,
-    // - per-object `project_id` overrides scope strictly for this subtree,
+    //   and fail closed on same-domain or cross-domain conflicts,
+    // - per-object `project_id` scoping is strictly monotonic downward
+    //   (`scope_denied = true` can never be undone by nested objects),
     // - credential-bearing Redis/SQL contexts promote child payloads to
     //   `.Credential`, and
-    // - tabular `columns` + `rows` redact credential columns under opt-in.
+    // - tabular `columns` + `rows`/`values`/`data` classify as `.RowValues`
+    //   at any depth and redact credential columns under opt-in.
     let raw_obj = c.raw()?
     let nv_peek = peek_object_metadata(
         raw_obj,
@@ -1544,19 +1689,33 @@ priv fn sanitize_json_object_impl(
         force_redis_cred,
         force_sql_cred,
     )?
-    let cur_project_id: Option<str> = if nv_peek.seen_project_id {
+    let cur_scope_denied = scope_denied
+    let cur_project_id: Option<str> = if cur_scope_denied {
+        .None
+    } else if nv_peek.seen_project_id {
         if nv_peek.project_id_bad {
+            cur_scope_denied = true
             .None
         } else if nv_peek.project_id_valid is .Some(inner_pid) {
-            if state.use_explicit_project_id {
+            let mismatch = if state.use_explicit_project_id {
                 match state.explicit_project_id {
-                    .Some(exp_pid) => if inner_pid == exp_pid { .Some(inner_pid.clone()) } else { .None },
-                    .None => .None,
+                    .Some(exp_pid) => inner_pid != exp_pid,
+                    .None => true,
                 }
+            } else {
+                match state.policy.project_id {
+                    .Some(pol_pid) => inner_pid != pol_pid,
+                    .None => false,
+                }
+            }
+            if mismatch {
+                cur_scope_denied = true
+                .None
             } else {
                 .Some(inner_pid.clone())
             }
         } else {
+            cur_scope_denied = true
             .None
         }
     } else {
@@ -1742,8 +1901,10 @@ priv fn sanitize_json_object_impl(
             continue
         }
 
-        // Rule 3a: URL / DSN string fields apply URL sanitizer (always strips userinfo).
-        if is_url_field_key_alnum(alnum_key) {
+        // Rule 3a: URL / DSN string fields apply URL sanitizer ONLY at root
+        // (`.None`) or inside `.Http` (so `job.url`, `ai.url`, `db_change.url`
+        // fail closed into their enclosing domain's default-deny payload category).
+        if is_url_field_key_alnum(alnum_key) && (container_ctx is .None | .Http) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_u = val_cursor.as_str()?
@@ -1760,9 +1921,10 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 3b: Route fields (`route`, `route_template`, `target_route`) align
-        // with typed `HttpRequestPayload.route` and `ReplayExecutionPayload.target_route`.
-        if is_route_field_key_alnum(alnum_key) {
+        // Rule 3b: Route fields (`route`, `route_template`, `target_route`)
+        // apply ONLY at root (`.None`) or inside `.Http` (never inside `.DbRow`,
+        // `.Job`, `.Ai`, `.Sql`, `.Redis`).
+        if is_route_field_key_alnum(alnum_key) && (container_ctx is .None | .Http) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_r = val_cursor.as_str()?
@@ -1779,8 +1941,10 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 3c: Host fields (`target_host`) strip any bare userinfo@ prefix first.
-        if is_host_field_key_alnum(alnum_key) {
+        // Rule 3c: Host fields (`target_host`, `host`, etc.) apply ONLY at root
+        // (`.None`) or inside `.Http` (so `ai.host`, `job.host`, `db_change.host`
+        // fail closed into their enclosing domain's default-deny category).
+        if is_host_field_key_alnum(alnum_key) && (container_ctx is .None | .Http) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_h = val_cursor.as_str()?
@@ -1801,9 +1965,9 @@ priv fn sanitize_json_object_impl(
         }
 
         // Rule 3d: Redis key pattern fields (`key_pattern`, `redis_key`, or
-        // `"key"` inside a direct Redis command object) normalize raw session/
-        // token/numeric/UUID segments and cap cleanly without slicing `<...>`.
-        if is_redis_key_field_alnum(alnum_key) || is_redis_ctx_key {
+        // `"key"` inside a direct Redis command object) apply ONLY at root
+        // (`.None`) or inside `.Redis`.
+        if (is_redis_key_field_alnum(alnum_key) && (container_ctx is .None | .Redis)) || is_redis_ctx_key {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_k = val_cursor.as_str()?
@@ -1832,8 +1996,9 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 3e: `redacted_header_names` arrays normalize entries safely.
-        if alnum_key == "redactedheadernames" {
+        // Rule 3e: `redacted_header_names` arrays normalize entries safely
+        // at root (`.None`) or inside `.Http`.
+        if alnum_key == "redactedheadernames" && (container_ctx is .None | .Http) {
             let vk = val_cursor.kind()?
             if vk is .Array {
                 if next_depth >= state.max_depth {
@@ -1850,9 +2015,8 @@ priv fn sanitize_json_object_impl(
         }
 
         // Rule 3f: Fixed-format 71-byte SHA-256 digest fields (`before_digest`,
-        // `after_digest`) are preserved intact without `max_field_bytes` truncation
-        // when valid, and fail closed to `[REDACTED]` when invalid.
-        if is_sha256_digest_key_alnum(alnum_key) {
+        // `after_digest`) apply at root (`.None`, e.g. `check.invariant`) or `.DbRow`.
+        if is_sha256_digest_key_alnum(alnum_key) && (container_ctx is .None | .DbRow) {
             let vk = val_cursor.kind()?
             if vk is .Null {
                 val_cursor.as_null()?
@@ -1875,9 +2039,8 @@ priv fn sanitize_json_object_impl(
             continue
         }
 
-        // Rule 3g: Preserve canonical `primary_key_digest` when it is a valid
-        // 71-byte SHA-256 digest so small `max_field_bytes` caps never truncate it.
-        if alnum_key == "primarykeydigest" {
+        // Rule 3g: Preserve canonical `primary_key_digest` at root or `.DbRow`.
+        if alnum_key == "primarykeydigest" && (container_ctx is .None | .DbRow) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_pk = val_cursor.as_str()?
@@ -1902,18 +2065,19 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 3h: Redis command strings (`redis_command`/`redis_cmd` anywhere,
-        // or `command`/`cmd`/`op`/`operation` inside `.Redis`) scrub inline
-        // command arguments (`"AUTH R7XZQ"` -> `"AUTH [REDACTED]"`,
-        // `"SET k R7XZQ"` -> `"SET [REDACTED]"`) idempotently.
-        if alnum_key == "rediscommand"
-            || alnum_key == "rediscmd"
+        // Rule 3h: Redis command strings (`redis_command`/`redis_cmd` at root
+        // or `.Redis`, or `command`/`cmd`/`op`/`operation` inside `.Redis`)
+        // scrub inline arguments ONLY when scalar `.Str`. Non-string arrays or
+        // objects (e.g. `{"redis":{"command":["SET","k","R7XZQ"]}}`) fall
+        // through to Rule 4a as `.RedisValue` (or `.Credential`).
+        let is_redis_cmd_key = ((container_ctx is .None | .Redis)
+                && (alnum_key == "rediscommand" || alnum_key == "rediscmd"))
             || ((container_ctx is .Redis)
                 && (alnum_key == "command"
                     || alnum_key == "cmd"
                     || alnum_key == "op"
                     || alnum_key == "operation"))
-        {
+        if is_redis_cmd_key {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_cmd = val_cursor.as_str()?
@@ -1935,8 +2099,8 @@ priv fn sanitize_json_object_impl(
 
         // Rule 3i: Tabular column-header string arrays (`columns`/`column_names`/
         // `colnames`/`fields`) paired with a sibling `rows`/`values`/`data`
-        // array stay preserved as schema metadata while credential cells in the
-        // sibling rows array are redacted column-by-column below.
+        // array stay preserved as schema metadata while sibling rows classify
+        // strictly as `.RowValues` and redact credential columns below.
         if (alnum_key == "columns"
             || alnum_key == "columnnames"
             || alnum_key == "colnames"
@@ -1961,11 +2125,9 @@ priv fn sanitize_json_object_impl(
         }
 
         // Rule 3j: SQL fingerprint fields (`statement_fingerprint`, `sql_fingerprint`)
-        // ALWAYS redact SQL literals unconditionally, and SQL text string fields
-        // (`sql`, `query`, `statement`, `raw_sql`) redact SQL literals when at
-        // root (`.None`) or inside `.Sql` (so `{"sql":"SELECT ..."}` redacts
-        // literals cleanly while `{"sql":{...}}` recurses as a `.Sql` wrapper
-        // and `{"sql":[...]}` fails closed into `.SqlParams`).
+        // and SQL text strings (`sql`, `query`, `statement`, `raw_sql`) apply
+        // ONLY at root (`.None`) or inside `.Sql` (never inside `.DbRow`/`.Job`/
+        // `.Ai`/`.Redis`/`.Http`).
         if is_sql_fingerprint_key_alnum(alnum_key) && (container_ctx is .None | .Sql) {
             let vk = val_cursor.kind()?
             if vk is .Str {
@@ -2075,30 +2237,32 @@ priv fn sanitize_json_object_impl(
         let child_force_redis_cred = cur_force_redis_cred && (child_ctx is .Redis)
         let child_force_sql_cred = cur_force_sql_cred && (child_ctx is .Sql | .DbRow)
 
-        // Rule 4a: Fail-closed policy-restricted payload categories.
-        //
-        // Hard invariants:
-        // - Conflicting discriminators (`kind` + `event_kind` disagree) fail
-        //   closed unconditionally on `"payload"` as `.Credential`.
-        // - Under sibling `kind` or a domain container wrapper (`http`,
-        //   `request`, `response`, `responses`, `http_request`, `redis`, `sql`,
-        //   `db`, `ai`, `job`, etc.), ONLY `.Object` values recurse; arrays and
-        //   scalars classify directly into `default_payload_category_for_context`.
-        // - Inside recognized domain containers, ONLY explicit safe structural
-        //   metadata keys are exempt; every unknown leaf fails closed.
-        // - Credential-bearing Redis or SQL contexts promote `.RedisValue` /
-        //   `.SqlParams` / `.RowValues` to `.Credential`.
-        // - Already-emitted canonical omission/placeholder markers pass through
-        //   atomically unchanged across passes even under tight `max_field_bytes`.
+        // Rule 4a: Unified fail-closed payload category decision incorporating
+        // `(enclosing_ctx, value_shape, credential_status, explicit_category,
+        // tabular_columns, domain_allowlist, monotonic scope_denied)`.
         let is_payload_conflict = (alnum_key == "payload") && nv_peek.discriminator_conflict
+        let is_tabular_rows = nv_peek.has_columns_array && is_tabular_rows_key_alnum(alnum_key)
+        let vk_peek = val_cursor.kind()?
+        let is_redis_non_str_cmd = is_redis_cmd_key && !(vk_peek is .Str)
+        let is_redis_db_key = (container_ctx is .Redis) && (alnum_key == "db" || alnum_key == "dbindex")
+        let is_redis_db_safe_num = is_redis_db_key && (vk_peek is .Number)
+        let is_redis_db_non_num = is_redis_db_key && !(vk_peek is .Number)
         let is_wrapper_key = !use_sibling_kind
             && !is_payload_conflict
+            && !is_tabular_rows
+            && !is_redis_non_str_cmd
+            && !is_redis_db_key
             && is_container_wrapper_key_alnum(alnum_key, container_ctx)
-        let vk_peek = val_cursor.kind()?
         let is_wrapper_obj = is_wrapper_key && (vk_peek is .Object)
         let is_wrapper_leaf = is_wrapper_key && !(vk_peek is .Object)
         let base_cat_opt: Option<PayloadCategory> = if is_payload_conflict {
             .Some(.Credential)
+        } else if is_tabular_rows {
+            .Some(.RowValues)
+        } else if is_redis_non_str_cmd || is_redis_db_non_num {
+            .Some(.RedisValue)
+        } else if is_redis_db_safe_num {
+            .None
         } else if use_sibling_kind {
             if vk_peek is .Object {
                 .None
@@ -2112,19 +2276,21 @@ priv fn sanitize_json_object_impl(
         } else {
             classify_policy_category_in_context(alnum_key, container_ctx)
         }
-        let promoted_to_cred = match base_cat_opt {
-            .Some(.RedisValue) => cur_force_redis_cred || (is_direct_redis_cmd_obj && nv_peek.has_sensitive_name),
-            .Some(.SqlParams) => cur_force_sql_cred,
-            .Some(.RowValues) => cur_force_sql_cred,
-            _ => false,
-        }
-        let cat_opt: Option<PayloadCategory> = if promoted_to_cred {
-            .Some(.Credential)
-        } else {
-            base_cat_opt
-        }
-        if cat_opt is .Some(cat) {
+        if base_cat_opt is .Some(base_cat) {
             let raw_slice = val_cursor.raw()?
+            let promoted_to_cred = match base_cat {
+                .RedisValue => cur_force_redis_cred
+                    || (is_direct_redis_cmd_obj && nv_peek.has_sensitive_name)
+                    || raw_redis_value_is_credential_bearing(raw_slice, vk_peek)?,
+                .SqlParams => cur_force_sql_cred,
+                .RowValues => cur_force_sql_cred,
+                _ => false,
+            }
+            let cat: PayloadCategory = if promoted_to_cred {
+                .Credential
+            } else {
+                base_cat
+            }
             // Preserve valid canonical omission/placeholder markers atomically
             // across passes without losing category/byte_len under tight caps,
             // while still rejecting spoofed mismatched categories on unambiguous
@@ -2146,6 +2312,18 @@ priv fn sanitize_json_object_impl(
             let raw_val_len = raw_slice.len
             let post_cap_preserved = if promoted_to_cred || is_payload_conflict {
                 false
+            } else if is_tabular_rows {
+                is_tabular_rows_key_alnum(emitted_alnum) && nv_peek.columns_key_preserved
+            } else if is_redis_non_str_cmd {
+                ((emitted_ctx is .None | .Redis)
+                    && (emitted_alnum == "rediscommand" || emitted_alnum == "rediscmd"))
+                    || ((emitted_ctx is .Redis)
+                        && (emitted_alnum == "command"
+                            || emitted_alnum == "cmd"
+                            || emitted_alnum == "op"
+                            || emitted_alnum == "operation"))
+            } else if is_redis_db_non_num {
+                (emitted_ctx is .Redis) && (emitted_alnum == "db" || emitted_alnum == "dbindex")
             } else if use_sibling_kind {
                 nv_peek.sibling_kind_preserved && emitted_alnum == "payload"
             } else if is_wrapper_leaf {
@@ -2192,6 +2370,7 @@ priv fn sanitize_json_object_impl(
                     child_ctx,
                     child_emitted_ctx,
                     cur_project_id,
+                    cur_scope_denied,
                     child_ancestor_cred_ns,
                     child_force_redis_cred,
                     child_force_sql_cred,
@@ -2222,6 +2401,7 @@ priv fn sanitize_json_object_impl(
                     child_ctx,
                     child_emitted_ctx,
                     cur_project_id,
+                    cur_scope_denied,
                     false,
                     child_ancestor_cred_ns,
                     child_force_redis_cred,
@@ -2271,8 +2451,8 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 6: Recurse on all other values, propagating container context
-        // and per-object `cur_project_id`.
+        // Rule 6: Recurse on all other values, propagating container context,
+        // per-object `cur_project_id`, and monotonic `cur_scope_denied`.
         let child_json = sanitize_json_value(
             mut val_cursor,
             mut state,
@@ -2281,6 +2461,7 @@ priv fn sanitize_json_object_impl(
             child_ctx,
             child_emitted_ctx,
             cur_project_id,
+            cur_scope_denied,
             child_is_direct_redis,
             child_ancestor_cred_ns,
             child_force_redis_cred,
