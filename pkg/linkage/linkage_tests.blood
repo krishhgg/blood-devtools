@@ -5660,3 +5660,949 @@ test "30. P2 composed tx1 -> CausedBy -> tx2 chain preserves all 4 attributed ev
         }
     }
 }
+
+test "31. P1 outer reset-and-recompute eliminates stale downstream attribution from rejected replays and conflicting upstream txs in both orders" {
+    let t_orig = "16161616161616161616161616161616"
+    let t_down = "26262626262626262626262626262626"
+    let t_b0 = "36363636363636363636363636363636"
+    let t_b1 = "46464646464646464646464646464646"
+    let t_b2 = "56565656565656565656565656565656"
+    let t_c1 = "66666666666666666666666666666666"
+    let t_c2 = "76767676767676767676767676767676"
+    let t_c3 = "86868686868686868686868686868686"
+
+    // Part A: All events forkless; replay is rejected ONLY AFTER original journal inherits trace_id via tx1.
+    // Downstream query + journal MUST have zero stale run/project, and .All == .ForklessOnly.
+    let orig_q = make_db_query_event(
+        "evt_f31_orig_q",
+        "prod_f31",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(t_orig.clone()), span_id: .Some("7100000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f31"),
+            run_id: .Some("run_f31_orig"),
+            request_id: .Some("req_f31_orig"),
+            connection_id: .Some("conn_f31_1"),
+            tx_id: .Some("tx_f31_1"),
+        },
+        "orders",
+    )
+    let orig_j = make_db_change_event(
+        "evt_f31_orig_j",
+        "prod_f31_wal",
+        1,
+        105,
+        .TxJournal,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_f31_1"),
+            tx_id: .Some("tx_f31_1"),
+        },
+        "orders",
+    )
+    let late_bad_replay = make_replay_event(
+        "evt_f31_bad_rep",
+        "prod_f31_rep",
+        1,
+        150,
+        bdev.contract.TraceContext { trace_id: .Some(t_orig), span_id: .Some("7100000000000002") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f31"),
+            run_id: .Some("run_f31_rep"),
+            request_id: .Some("req_f31_rep"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_f31"),
+            replay_of_event_id: .Some("evt_f31_orig_j"),
+        },
+        [],
+    )
+    let down_q = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f31_bad_rep") }],
+        ..make_db_query_event(
+            "evt_f31_down_q",
+            "prod_f31_db2",
+            1,
+            160,
+            bdev.contract.TraceContext { trace_id: .Some(t_down), span_id: .Some("7100000000000003") },
+            bdev.contract.CorrelationIds {
+                request_id: .Some("req_f31_down"),
+                connection_id: .Some("conn_f31_2"),
+                tx_id: .Some("tx_f31_2"),
+            },
+            "audit",
+        )
+    }
+    let down_j = make_db_change_event(
+        "evt_f31_down_j",
+        "prod_f31_wal2",
+        1,
+        165,
+        .TxJournal,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_f31_2"),
+            tx_id: .Some("tx_f31_2"),
+        },
+        "audit",
+    )
+
+    let orders_a: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [orig_q.clone(), orig_j.clone(), late_bad_replay.clone(), down_q.clone(), down_j.clone()],
+        [down_j, down_q, late_bad_replay, orig_j, orig_q],
+    ]
+    let ref_a: Option<RunView> = .None
+    for seq in orders_a {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let r_rep = expect_some(resolve_event(s, "evt_f31_bad_rep"))?
+        let r_dq = expect_some(resolve_event(s, "evt_f31_down_q"))?
+        let r_dj = expect_some(resolve_event(s, "evt_f31_down_j"))?
+        let tx2 = expect_some(query_transaction(s, "conn_f31_2", "tx_f31_2"))?
+
+        assert r_rep.attribution == .Conflicting
+        assert r_rep.effective_run_id.is_none()
+        let rl = expect_some(r_rep.replay_lineage)?
+        assert !rl.isolated
+
+        assert r_dq.effective_run_id.is_none()
+        assert r_dq.effective_project_id.is_none()
+        assert r_dj.effective_run_id.is_none()
+        assert r_dj.effective_project_id.is_none()
+        assert tx2.attributed_run_id.is_none()
+
+        let view_all = query_run(s, "run_f31_rep", .All)
+        let view_fl = query_run(s, "run_f31_rep", .ForklessOnly)
+        assert view_all.attributed_events.len() == 0
+        assert view_fl.attributed_events.len() == 0
+        assert view_all.transactions.len() == 0
+        assert view_fl.transactions.len() == 0
+        assert sorted_resolved_ids(view_all.conflicting_events) == ["evt_f31_bad_rep"]
+        assert RunView.semantic_eq(RunView { fork_filter: .ForklessOnly, ..view_all.clone() }, view_fl)
+
+        if ref_a is .Some(base_v) {
+            assert RunView.semantic_eq(base_v, view_all)
+        } else {
+            ref_a = .Some(view_all)
+        }
+    }
+
+    // Part B1: Conflicting upstream tx (discovered after propagated run/project conflict from tx0)
+    // MUST NOT leave stale run or project attribution on downstream query/journal.
+    let tx0_q = make_db_query_event(
+        "evt_f31_tx0_q",
+        "prod_f31_b",
+        1,
+        200,
+        bdev.contract.TraceContext { trace_id: .Some(t_b0), span_id: .Some("7200000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f31_other"),
+            run_id: .Some("run_f31_other"),
+            request_id: .Some("req_f31_b0"),
+            connection_id: .Some("conn_f31_b0"),
+            tx_id: .Some("tx_f31_b0"),
+        },
+        "orders",
+    )
+    let tx0_j = make_db_change_event(
+        "evt_f31_tx0_j",
+        "prod_f31_bw",
+        1,
+        205,
+        .TxJournal,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_f31_b0"),
+            tx_id: .Some("tx_f31_b0"),
+        },
+        "orders",
+    )
+    let tx1_a = make_db_query_event(
+        "evt_f31_tx1_a",
+        "prod_f31_b",
+        2,
+        210,
+        bdev.contract.TraceContext { trace_id: .Some(t_b1), span_id: .Some("7200000000000002") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f31_bad"),
+            run_id: .Some("run_f31_bad"),
+            request_id: .Some("req_f31_b1"),
+            connection_id: .Some("conn_f31_b1"),
+            tx_id: .Some("tx_f31_b1"),
+        },
+        "orders",
+    )
+    let tx1_b = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f31_tx0_j") }],
+        ..make_db_change_event(
+            "evt_f31_tx1_b",
+            "prod_f31_bw",
+            2,
+            215,
+            .TxJournal,
+            bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {
+                connection_id: .Some("conn_f31_b1"),
+                tx_id: .Some("tx_f31_b1"),
+            },
+            "orders",
+        )
+    }
+    let tx2_q = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f31_tx1_a") }],
+        ..make_db_query_event(
+            "evt_f31_tx2_q",
+            "prod_f31_b",
+            3,
+            220,
+            bdev.contract.TraceContext { trace_id: .Some(t_b2), span_id: .Some("7200000000000003") },
+            bdev.contract.CorrelationIds {
+                request_id: .Some("req_f31_b2"),
+                connection_id: .Some("conn_f31_b2"),
+                tx_id: .Some("tx_f31_b2"),
+            },
+            "audit",
+        )
+    }
+    let tx2_j = make_db_change_event(
+        "evt_f31_tx2_j",
+        "prod_f31_bw",
+        3,
+        225,
+        .TxJournal,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_f31_b2"),
+            tx_id: .Some("tx_f31_b2"),
+        },
+        "audit",
+    )
+
+    let orders_b1: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [tx0_q.clone(), tx0_j.clone(), tx1_a.clone(), tx1_b.clone(), tx2_q.clone(), tx2_j.clone()],
+        [tx2_j, tx2_q, tx1_b, tx1_a, tx0_j, tx0_q],
+    ]
+    for seq in orders_b1 {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let r_t1a = expect_some(resolve_event(s, "evt_f31_tx1_a"))?
+        let r_t2q = expect_some(resolve_event(s, "evt_f31_tx2_q"))?
+        let r_t2j = expect_some(resolve_event(s, "evt_f31_tx2_j"))?
+        assert r_t1a.attribution == .Conflicting
+        assert r_t2q.effective_run_id.is_none()
+        assert r_t2q.effective_project_id.is_none()
+        assert r_t2j.effective_run_id.is_none()
+        assert r_t2j.effective_project_id.is_none()
+
+        let view_all = query_run(s, "run_f31_bad", .All)
+        let view_fl = query_run(s, "run_f31_bad", .ForklessOnly)
+        assert view_all.attributed_events.len() == 0
+        assert view_fl.attributed_events.len() == 0
+        assert RunView.semantic_eq(RunView { fork_filter: .ForklessOnly, ..view_all }, view_fl)
+    }
+
+    // Part B2: Direct RequestId-conflicting upstream tx never supplies stale run/project downstream
+    // AND never injects a spurious RunId conflict onto a downstream query carrying its own run.
+    let txc_q1 = make_db_query_event(
+        "evt_f31_c1",
+        "prod_f31_c",
+        1,
+        300,
+        bdev.contract.TraceContext { trace_id: .Some(t_c1.clone()), span_id: .Some("7300000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f31_c"),
+            run_id: .Some("run_f31_c"),
+            request_id: .Some("req_f31_c1"),
+            connection_id: .Some("conn_f31_c"),
+            tx_id: .Some("tx_f31_c"),
+        },
+        "orders",
+    )
+    let txc_q2 = make_db_query_event(
+        "evt_f31_c2",
+        "prod_f31_c",
+        2,
+        305,
+        bdev.contract.TraceContext { trace_id: .Some(t_c1), span_id: .Some("7300000000000002") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f31_c"),
+            run_id: .Some("run_f31_c"),
+            request_id: .Some("req_f31_c2"),
+            connection_id: .Some("conn_f31_c"),
+            tx_id: .Some("tx_f31_c"),
+        },
+        "orders",
+    )
+    let down_none = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f31_c1") }],
+        ..make_db_query_event(
+            "evt_f31_d_none",
+            "prod_f31_c",
+            3,
+            310,
+            bdev.contract.TraceContext { trace_id: .Some(t_c2), span_id: .Some("7300000000000003") },
+            bdev.contract.CorrelationIds {
+                request_id: .Some("req_f31_d_none"),
+                connection_id: .Some("conn_f31_d1"),
+                tx_id: .Some("tx_f31_d1"),
+            },
+            "audit",
+        )
+    }
+    let down_none_j = make_db_change_event(
+        "evt_f31_d_none_j",
+        "prod_f31_cw",
+        1,
+        315,
+        .TxJournal,
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_f31_d1"),
+            tx_id: .Some("tx_f31_d1"),
+        },
+        "audit",
+    )
+    let down_own = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f31_c1") }],
+        ..make_db_query_event(
+            "evt_f31_d_own",
+            "prod_f31_c",
+            4,
+            320,
+            bdev.contract.TraceContext { trace_id: .Some(t_c3), span_id: .Some("7300000000000004") },
+            bdev.contract.CorrelationIds {
+                run_id: .Some("run_f31_own"),
+                request_id: .Some("req_f31_d_own"),
+                connection_id: .Some("conn_f31_d2"),
+                tx_id: .Some("tx_f31_d2"),
+            },
+            "audit",
+        )
+    }
+
+    let orders_b2: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [txc_q1.clone(), txc_q2.clone(), down_none.clone(), down_none_j.clone(), down_own.clone()],
+        [down_own, down_none_j, down_none, txc_q2, txc_q1],
+    ]
+    for seq in orders_b2 {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let r_dn = expect_some(resolve_event(s, "evt_f31_d_none"))?
+        let r_dnj = expect_some(resolve_event(s, "evt_f31_d_none_j"))?
+        let r_own = expect_some(resolve_event(s, "evt_f31_d_own"))?
+        assert r_dn.effective_run_id.is_none()
+        assert r_dn.effective_project_id.is_none()
+        assert r_dnj.effective_run_id.is_none()
+        assert r_dnj.effective_project_id.is_none()
+        assert r_own.attribution == .Direct
+        assert r_own.effective_run_id == .Some("run_f31_own")
+        assert query_run(s, "run_f31_c", .All).attributed_events.len() == 0
+    }
+}
+
+test "32. P1 journal linked only to a rejected replay has writer_known false and blocks concurrent snapshot promotion in both orders" {
+    let t_orig = "96969696969696969696969696969696"
+    let same_digest = "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+
+    let orig = make_http_event(
+        "evt_f32_orig",
+        "prod_f32",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(t_orig.clone()), span_id: .Some("7400000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f32"),
+            fork_id: .Some("fork-32"),
+            run_id: .Some("run_f32_orig"),
+            request_id: .Some("req_f32_orig"),
+        },
+        .Post,
+        "/orig",
+        .None,
+    )
+    let bad_replay = make_replay_event(
+        "evt_f32_bad_rep",
+        "prod_f32_rep",
+        1,
+        150,
+        bdev.contract.TraceContext { trace_id: .Some(t_orig), span_id: .Some("7400000000000002") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f32"),
+            fork_id: .Some("fork-32"),
+            run_id: .Some("run_f32_rep"),
+            request_id: .Some("req_f32_rep"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_f32"),
+            replay_of_run_id: .Some("run_f32_orig"),
+        },
+        [],
+    )
+    let journal = bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f32_bad_rep") }],
+        ..make_db_change_event(
+            "evt_f32_journal",
+            "prod_f32_wal",
+            1,
+            160,
+            .TxJournal,
+            bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {
+                project_id: .Some("proj_f32"),
+                fork_id: .Some("fork-32"),
+                process_run_id: .Some("proc_f32"),
+                connection_id: .Some("conn_f32"),
+                tx_id: .Some("tx_f32"),
+            },
+            "orders",
+        )
+    }
+    let chk = make_check_invariant_event(
+        "evt_f32_chk",
+        "prod_f32_chk",
+        1,
+        170,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f32"),
+            fork_id: .Some("fork-32"),
+            verification_id: .Some("verif_f32"),
+            run_id: .Some("run_f32_snap"),
+            process_run_id: .Some("proc_f32"),
+        },
+        .RowUnchanged,
+        "orders:f32",
+        .Passed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(same_digest),
+    )
+    let snap = make_snapshot_diff_event(
+        "evt_f32_snap",
+        "prod_f32_snap",
+        1,
+        175,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f32"),
+            fork_id: .Some("fork-32"),
+            verification_id: .Some("verif_f32"),
+            run_id: .Some("run_f32_snap"),
+        },
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f32_chk") }],
+        "orders",
+    )
+
+    let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [orig.clone(), bad_replay.clone(), journal.clone(), chk.clone(), snap.clone()],
+        [snap, chk, journal, bad_replay, orig],
+    ]
+    let ref_view: Option<RunView> = .None
+    for seq in orders {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let r_rep = expect_some(resolve_event(s, "evt_f32_bad_rep"))?
+        let r_j = expect_some(resolve_event(s, "evt_f32_journal"))?
+        let r_snap = expect_some(resolve_event(s, "evt_f32_snap"))?
+        let tx = expect_some(query_transaction(s, "conn_f32", "tx_f32"))?
+
+        assert r_rep.attribution == .Conflicting
+        assert r_j.attribution == .ObservedDuringRun
+        assert !r_j.writer_known
+        assert r_j.effective_run_id.is_none()
+        assert !tx.writer_known
+        assert tx.anchor_event_id.is_none()
+
+        assert r_snap.attribution == .ObservedDuringRun
+        assert !r_snap.writer_known
+
+        let view = query_run_scoped(s, "run_f32_snap", .OnlyFork("fork-32"), .OnlyProject("proj_f32"))
+        assert sorted_resolved_ids(view.attributed_events) == ["evt_f32_chk"]
+        assert sorted_resolved_ids(view.observed_during_run) == ["evt_f32_journal", "evt_f32_snap"]
+        assert view.transactions.len() == 1
+        assert !view.transactions[0].writer_known
+
+        if ref_view is .Some(base_v) {
+            assert RunView.semantic_eq(base_v, view)
+        } else {
+            ref_view = .Some(view)
+        }
+    }
+}
+
+test "33. P1 replay lineage never restores rejected ancestor run attribution in both orders" {
+    let t_orig = "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6"
+    let t_rep2 = "b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6"
+    let t_rep3 = "c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6"
+
+    let orig = make_http_event(
+        "evt_f33_orig",
+        "prod_f33",
+        1,
+        100,
+        bdev.contract.TraceContext { trace_id: .Some(t_orig.clone()), span_id: .Some("7500000000000001") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f33"),
+            run_id: .Some("run_f33_orig"),
+            request_id: .Some("req_f33_orig"),
+        },
+        .Post,
+        "/orig",
+        .None,
+    )
+    // Rejected replay (reuses original trace_id).
+    let bad_rep1 = make_replay_event(
+        "evt_f33_bad_rep1",
+        "prod_f33_rep",
+        1,
+        150,
+        bdev.contract.TraceContext { trace_id: .Some(t_orig.clone()), span_id: .Some("7500000000000002") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f33"),
+            run_id: .Some("run_f33_bad_rep1"),
+            request_id: .Some("req_f33_bad_rep1"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_f33_1"),
+            replay_of_run_id: .Some("run_f33_orig"),
+        },
+        [],
+    )
+    // Child span of the rejected replay: has no direct run_id, so finalized effective_run_id is None.
+    let child_of_bad_rep = make_http_event(
+        "evt_f33_child",
+        "prod_f33_child",
+        1,
+        160,
+        bdev.contract.TraceContext {
+            trace_id: .Some(t_orig),
+            span_id: .Some("7500000000000003"),
+            parent_span_id: .Some("7500000000000002"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f33"),
+            run_id: .None,
+            request_id: .Some("req_f33_child"),
+        },
+        .Post,
+        "/child",
+        .None,
+    )
+    // Subsequent isolated replay referencing the child: MUST NOT restore run_f33_bad_rep1!
+    let rep2 = make_replay_event(
+        "evt_f33_rep2",
+        "prod_f33_rep2",
+        1,
+        200,
+        bdev.contract.TraceContext { trace_id: .Some(t_rep2), span_id: .Some("7500000000000004") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f33"),
+            run_id: .Some("run_f33_rep2"),
+            request_id: .Some("req_f33_rep2"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_f33_2"),
+            replay_of_event_id: .Some("evt_f33_child"),
+        },
+        [],
+    )
+    // Subsequent replay referencing the rejected replay directly: MUST NOT restore its rejected run/trace/request!
+    let rep3 = make_replay_event(
+        "evt_f33_rep3",
+        "prod_f33_rep3",
+        1,
+        210,
+        bdev.contract.TraceContext { trace_id: .Some(t_rep3), span_id: .Some("7500000000000005") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f33"),
+            run_id: .Some("run_f33_rep3"),
+            request_id: .Some("req_f33_rep3"),
+        },
+        bdev.contract.ReplayLink {
+            replay_id: .Some("rpl_f33_3"),
+            replay_of_event_id: .Some("evt_f33_bad_rep1"),
+        },
+        [],
+    )
+
+    let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [orig.clone(), bad_rep1.clone(), child_of_bad_rep.clone(), rep2.clone(), rep3.clone()],
+        [rep3, rep2, child_of_bad_rep, bad_rep1, orig],
+    ]
+    let ref_r2: Option<ResolvedAttribution> = .None
+    for seq in orders {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let r_bad = expect_some(resolve_event(s, "evt_f33_bad_rep1"))?
+        let r_child = expect_some(resolve_event(s, "evt_f33_child"))?
+        let r_rep2 = expect_some(resolve_event(s, "evt_f33_rep2"))?
+        let r_rep3 = expect_some(resolve_event(s, "evt_f33_rep3"))?
+
+        assert r_bad.attribution == .Conflicting
+        assert r_bad.effective_run_id.is_none()
+        assert r_child.effective_run_id.is_none()
+
+        assert r_rep2.attribution == .Direct
+        assert r_rep2.effective_run_id == .Some("run_f33_rep2")
+        let rl2 = expect_some(r_rep2.replay_lineage)?
+        assert rl2.isolated
+        assert rl2.replay_of_event_id == .Some("evt_f33_child")
+        assert rl2.replay_of_run_id.is_none()
+
+        let rl3 = expect_some(r_rep3.replay_lineage)?
+        assert rl3.isolated
+        assert rl3.replay_of_event_id == .Some("evt_f33_bad_rep1")
+        assert rl3.replay_of_run_id.is_none()
+        assert rl3.replay_of_trace_id.is_none()
+        assert rl3.replay_of_request_id.is_none()
+
+        let view_bad_rep_run = query_run(s, "run_f33_bad_rep1", .All)
+        assert view_bad_rep_run.attributed_events.len() == 0
+        assert view_bad_rep_run.replays.len() == 0
+
+        let view_orig_run = query_run(s, "run_f33_orig", .All)
+        assert view_orig_run.replays.len() == 0
+
+        if ref_r2 is .Some(base_r) {
+            assert ResolvedAttribution.semantic_eq(base_r, r_rep2)
+        } else {
+            ref_r2 = .Some(r_rep2)
+        }
+    }
+}
+
+test "34. P2 solo-check snapshot promotion rejects ambiguous, mismatched verification_id, and non-passing checks in both orders" {
+    let same_digest = "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    let diff_digest = "sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a"
+
+    // Part A1: Snapshot linked to two passing checks with differing verification_ids (vr_1 vs vr_2) -> NOT Linked.
+    let chk_a1 = make_check_invariant_event(
+        "evt_f34_chk_a1",
+        "prod_f34_a",
+        1,
+        100,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34a"),
+            verification_id: .Some("vr_34_1"),
+            run_id: .Some("run_f34_a"),
+        },
+        .RowUnchanged,
+        "orders:a1",
+        .Passed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(same_digest.clone()),
+    )
+    let chk_a2 = make_check_invariant_event(
+        "evt_f34_chk_a2",
+        "prod_f34_a",
+        2,
+        105,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34a"),
+            verification_id: .Some("vr_34_2"),
+            run_id: .Some("run_f34_a"),
+        },
+        .RowUnchanged,
+        "orders:a2",
+        .Passed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(same_digest.clone()),
+    )
+    let snap_a = make_snapshot_diff_event(
+        "evt_f34_snap_a",
+        "prod_f34_a",
+        3,
+        110,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34a"),
+            run_id: .Some("run_f34_a"),
+        },
+        [
+            bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_a1") },
+            bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_a2") },
+        ],
+        "orders",
+    )
+
+    let orders_a: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [chk_a1.clone(), chk_a2.clone(), snap_a.clone()],
+        [snap_a, chk_a2, chk_a1.clone()],
+    ]
+    for seq in orders_a {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let rs = expect_some(resolve_event(s, "evt_f34_snap_a"))?
+        assert rs.attribution == .ObservedDuringRun
+        assert !rs.writer_known
+        let view = query_run_scoped(s, "run_f34_a", .OnlyFork("fork-34a"), .OnlyProject("proj_f34"))
+        assert !sorted_resolved_ids(view.attributed_events).contains("evt_f34_snap_a")
+        assert sorted_resolved_ids(view.observed_during_run).contains("evt_f34_snap_a")
+    }
+
+    // Part A2: Snapshot linked to two passing checks where one has Some("vr_34_1") and the other has None -> NOT Linked.
+    let chk_a_none = make_check_invariant_event(
+        "evt_f34_chk_a_none",
+        "prod_f34_a2",
+        1,
+        120,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34a"),
+            verification_id: .None,
+            run_id: .Some("run_f34_a"),
+        },
+        .RowUnchanged,
+        "orders:a_none",
+        .Passed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(same_digest.clone()),
+    )
+    let snap_a2 = make_snapshot_diff_event(
+        "evt_f34_snap_a2",
+        "prod_f34_a2",
+        2,
+        125,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34a"),
+            run_id: .Some("run_f34_a"),
+        },
+        [
+            bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_a1") },
+            bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_a_none") },
+        ],
+        "orders",
+    )
+    let orders_a2: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [chk_a1.clone(), chk_a_none.clone(), snap_a2.clone()],
+        [snap_a2, chk_a_none, chk_a1],
+    ]
+    for seq in orders_a2 {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let rs = expect_some(resolve_event(s, "evt_f34_snap_a2"))?
+        assert rs.attribution == .ObservedDuringRun
+        assert !rs.writer_known
+    }
+
+    // Part B: Snapshot carrying verification_id = Some("vr_34_snap") linked to a single check with
+    // mismatched verification_id OR missing verification_id -> NOT Linked.
+    let chk_b_diff = make_check_invariant_event(
+        "evt_f34_chk_b_diff",
+        "prod_f34_b",
+        1,
+        200,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34b"),
+            verification_id: .Some("vr_34_other"),
+            run_id: .Some("run_f34_b"),
+        },
+        .RowUnchanged,
+        "orders:b1",
+        .Passed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(same_digest.clone()),
+    )
+    let snap_b_diff = make_snapshot_diff_event(
+        "evt_f34_snap_b_diff",
+        "prod_f34_b",
+        2,
+        205,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34b"),
+            verification_id: .Some("vr_34_snap"),
+            run_id: .Some("run_f34_b"),
+        },
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_b_diff") }],
+        "orders",
+    )
+    let orders_b1: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [chk_b_diff.clone(), snap_b_diff.clone()],
+        [snap_b_diff, chk_b_diff],
+    ]
+    for seq in orders_b1 {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let rs = expect_some(resolve_event(s, "evt_f34_snap_b_diff"))?
+        assert rs.attribution == .ObservedDuringRun
+        assert !rs.writer_known
+    }
+
+    let chk_b_none = make_check_invariant_event(
+        "evt_f34_chk_b_none",
+        "prod_f34_b2",
+        1,
+        210,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34b2"),
+            verification_id: .None,
+            run_id: .Some("run_f34_b2"),
+        },
+        .RowUnchanged,
+        "orders:b2",
+        .Passed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(same_digest.clone()),
+    )
+    let snap_b_none = make_snapshot_diff_event(
+        "evt_f34_snap_b_none",
+        "prod_f34_b2",
+        2,
+        215,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34b2"),
+            verification_id: .Some("vr_34_snap"),
+            run_id: .Some("run_f34_b2"),
+        },
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_b_none") }],
+        "orders",
+    )
+    let orders_b2: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [chk_b_none.clone(), snap_b_none.clone()],
+        [snap_b_none, chk_b_none],
+    ]
+    for seq in orders_b2 {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let rs = expect_some(resolve_event(s, "evt_f34_snap_b_none"))?
+        assert rs.attribution == .ObservedDuringRun
+        assert !rs.writer_known
+    }
+
+    // Part C: Non-passing check (Failed outcome or digest-contradictory check) -> NOT Linked.
+    let chk_c_fail = make_check_invariant_event(
+        "evt_f34_chk_c_fail",
+        "prod_f34_c",
+        1,
+        300,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34c"),
+            verification_id: .Some("vr_34_c"),
+            run_id: .Some("run_f34_c"),
+        },
+        .RowUnchanged,
+        "orders:c1",
+        .Failed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(diff_digest),
+    )
+    let snap_c = make_snapshot_diff_event(
+        "evt_f34_snap_c",
+        "prod_f34_c",
+        2,
+        305,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34c"),
+            verification_id: .Some("vr_34_c"),
+            run_id: .Some("run_f34_c"),
+        },
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_c_fail") }],
+        "orders",
+    )
+    let orders_c: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [chk_c_fail.clone(), snap_c.clone()],
+        [snap_c, chk_c_fail],
+    ]
+    for seq in orders_c {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let rs = expect_some(resolve_event(s, "evt_f34_snap_c"))?
+        assert rs.attribution == .ObservedDuringRun
+        assert !rs.writer_known
+    }
+
+    // Part D: Positive control — matching verification_id on passing check promotes snapshot to Linked.
+    let chk_ok = make_check_invariant_event(
+        "evt_f34_chk_ok",
+        "prod_f34_d",
+        1,
+        400,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34d"),
+            verification_id: .Some("vr_34_ok"),
+            run_id: .Some("run_f34_d"),
+        },
+        .RowUnchanged,
+        "orders:d1",
+        .Passed,
+        true,
+        true,
+        .Some(same_digest.clone()),
+        .Some(same_digest),
+    )
+    let snap_ok = make_snapshot_diff_event(
+        "evt_f34_snap_ok",
+        "prod_f34_d",
+        2,
+        405,
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_f34"),
+            fork_id: .Some("fork-34d"),
+            verification_id: .Some("vr_34_ok"),
+            run_id: .Some("run_f34_d"),
+        },
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("evt_f34_chk_ok") }],
+        "orders",
+    )
+    let orders_d: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [chk_ok.clone(), snap_ok.clone()],
+        [snap_ok, chk_ok],
+    ]
+    let ref_ok: Option<ResolvedAttribution> = .None
+    for seq in orders_d {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let rs = expect_some(resolve_event(s, "evt_f34_snap_ok"))?
+        assert rs.attribution == .Linked
+        assert !rs.writer_known
+        if ref_ok is .Some(base_r) {
+            assert ResolvedAttribution.semantic_eq(base_r, rs)
+        } else {
+            ref_ok = .Some(rs)
+        }
+    }
+}
