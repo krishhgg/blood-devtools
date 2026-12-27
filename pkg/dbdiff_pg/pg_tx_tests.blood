@@ -1,0 +1,622 @@
+namespace bdev.dbdiff_pg
+
+priv fn sample_trace() -> bdev.contract.TraceContext {
+    bdev.contract.TraceContext {
+        trace_id: .Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+        span_id: .Some("00f067aa0ba902b7"),
+        trace_flags: .Some("01"),
+    }
+}
+
+priv fn sample_ids() -> bdev.contract.CorrelationIds {
+    bdev.contract.CorrelationIds {
+        project_id: .Some("proj_pg_local"),
+        run_id: .Some("run_pg_01"),
+        request_id: .Some("req_pg_01"),
+    }
+}
+
+priv fn make_mutation(
+    seq: u64,
+    table: str,
+    op: bdev.contract.DbChangeOp,
+    pk_val: str,
+    cols: Vec<str>,
+) -> PgJournalMutation {
+    let pk = compute_pg_pk_digest(table, ["id"], [.Some(pk_val.clone())])
+    PgJournalMutation {
+        journal_seq: seq,
+        table: table.clone(),
+        operation: op,
+        primary_key_columns: ["id"],
+        primary_key_digest: pk,
+        changed_columns: cols.clone(),
+        time_unix_ns: 1_735_200_000_000_000_100u64 + seq,
+        guc_tx_id: .Some("tx_pg_01"),
+        guc_run_id: .Some("run_pg_01"),
+    }
+}
+
+test "nested and repeated same-name savepoints discard rolled-back mutations and preserve outer writes" {
+    let m_outer = make_mutation(1u64, "orders", .Insert, "10", ["id", "status"])
+    let m_s1_outer = make_mutation(2u64, "orders", .Update, "10", ["status"])
+    let m_s1_inner_rolled_back = make_mutation(3u64, "orders", .Update, "10", ["notes"])
+    let m_s1_inner_after_rb = make_mutation(4u64, "order_items", .Insert, "100", ["id", "order_id"])
+
+    let res = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [
+            .Mutation(m_outer.clone()),
+            .Savepoint { name: "s1" },
+            .Mutation(m_s1_outer.clone()),
+            .Savepoint { name: "s1" },
+            .Mutation(m_s1_inner_rolled_back),
+            .RollbackToSavepoint { name: "s1" },
+            .Mutation(m_s1_inner_after_rb.clone()),
+            .ReleaseSavepoint { name: "s1" },
+            .ReleaseSavepoint { name: "s1" },
+        ],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+
+    assert res.outcome == .Committed
+    assert res.durability == .Committed
+    assert res.completeness == .Complete
+    assert res.savepoints.len() == 5u64
+    assert res.savepoints[0].action == .Savepoint && res.savepoints[0].depth == 1u64
+    assert res.savepoints[1].action == .Savepoint && res.savepoints[1].depth == 2u64
+    assert res.savepoints[2].action == .RollbackTo && res.savepoints[2].depth == 2u64
+    assert res.savepoints[3].action == .Release && res.savepoints[3].depth == 1u64
+    assert res.savepoints[4].action == .Release && res.savepoints[4].depth == 0u64
+
+    // Rolled-back inner mutation `notes` MUST NOT appear; outer + surviving inner writes MUST survive.
+    assert res.change_events.len() == 3u64
+    assert res.row_change_views.len() == 3u64
+    assert res.row_change_views[0].table == "orders" && res.row_change_views[0].operation == .Insert
+    assert res.row_change_views[1].table == "orders" && res.row_change_views[1].operation == .Update
+    assert res.row_change_views[1].changed_columns == ["status"]
+    assert res.row_change_views[2].table == "order_items" && res.row_change_views[2].operation == .Insert
+    assert res.tx_summary_view.outcome == .Committed
+    assert res.tx_summary_view.affected_row_count == .Some(3u64)
+
+    // Net row folding collapses orders Insert + Update into one Insert on orders plus one Insert on order_items.
+    assert res.net_changes.len() == 2u64
+    assert res.net_changes[0].table == "orders" && res.net_changes[0].operation == .Insert
+    assert res.net_changes[1].table == "order_items" && res.net_changes[1].operation == .Insert
+}
+
+test "deferred constraint failure and COMMIT returning ROLLBACK tag emit zero committed changes" {
+    let m1 = make_mutation(1u64, "accounts", .Insert, "1", ["id", "email"])
+
+    // Case 1: PostgreSQL COMMIT returned command tag ROLLBACK (aborted tx, no thrown error).
+    let aborted_commit = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_002_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [.Mutation(m1.clone())],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "ROLLBACK",
+            journal_fetched: true,
+        },
+    })?
+
+    assert !is_pg_commit_confirmed("ROLLBACK")
+    assert is_pg_commit_confirmed("COMMIT")
+    assert aborted_commit.outcome == .RolledBack
+    assert aborted_commit.durability == .RolledBack
+    assert aborted_commit.change_events.len() == 0u64
+    assert aborted_commit.net_changes.len() == 0u64
+    assert aborted_commit.tx_summary_view.durability == .RolledBack
+
+    // Case 2: Explicit DEFERRABLE INITIALLY DEFERRED failure at COMMIT.
+    let deferred = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_003_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [.Mutation(m1)],
+        observation: .DeferredConstraintFailure {
+            sqlstate: .Some("23505"),
+            message: .Some("duplicate key value violates unique constraint"),
+        },
+    })?
+
+    assert deferred.outcome == .RolledBack
+    assert deferred.durability == .RolledBack
+    assert deferred.deferred_constraint_failed
+    assert deferred.tx_summary_view.deferred_constraint_failed
+    assert deferred.change_events.len() == 0u64
+}
+
+test "ambiguous commit reports durability unknown and confirmed commit with journal failure reports partial" {
+    let m1 = make_mutation(1u64, "ledger", .Insert, "77", ["id", "amount"])
+
+    // Case 1: Ambiguous commit (disconnect/timeout mid-COMMIT).
+    let amb = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_004_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [.Mutation(m1.clone())],
+        observation: .AmbiguousCommit {
+            reason: .Some("connection reset mid-COMMIT DETAIL: Key (secret)=(CANARY_AMB_SECRET)"),
+        },
+    })?
+
+    assert amb.outcome == .AmbiguousCommit
+    assert amb.durability == .Unknown
+    assert amb.completeness == .Partial
+    assert amb.change_events.len() == 0u64
+    assert amb.has_coverage_gaps
+    if amb.disagreement_summary is .Some(ds) {
+        assert !ds.contains("CANARY_AMB_SECRET")
+    }
+
+    // Case 2: Confirmed COMMIT + journal read failure -> durability committed AND completeness partial.
+    let missing = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_004_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [
+            .StatementExecuted {
+                table: .Some("ledger"),
+                command_tag: "INSERT 0 1",
+                affected_rows: .Some(1u64),
+            },
+        ],
+        expected_tracked_tables: ["ledger"],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: false,
+            journal_error: .Some("permission denied for table tx_journal DETAIL: Key (token)=(CANARY_JERR)"),
+        },
+    })?
+
+    assert missing.outcome == .CommittedJournalMissing
+    assert missing.durability == .Committed
+    assert missing.completeness == .Partial
+    assert missing.journal_vs_session_disagreement
+    assert missing.has_coverage_gaps
+    assert missing.change_events.len() == 0u64
+    assert missing.table_coverage.len() == 1u64
+    assert missing.table_coverage[0].table == "ledger"
+    assert missing.table_coverage[0].completeness == .Partial
+    if missing.disagreement_summary is .Some(ds) {
+        assert !ds.contains("CANARY_JERR")
+    }
+}
+
+test "autocommit DML, TRUNCATE, DDL, and untracked tables surface explicit coverage gaps" {
+    // Autocommit single-statement write.
+    let auto_res = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_001_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [.Mutation(make_mutation(1u64, "events", .Insert, "9", ["id", "kind"]))],
+        observation: .AutocommitComplete {
+            succeeded: true,
+            journal_fetched: true,
+        },
+    })?
+    assert auto_res.tx_summary_view.autocommit
+    assert auto_res.durability == .Committed
+    assert auto_res.change_events.len() == 1u64
+
+    // TRUNCATE, DDL, and untracked table in one transaction.
+    let gaps = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [
+            .TruncateTable {
+                table: "sessions",
+                cascade_tables: ["session_tokens"],
+            },
+            .UntrackedTableWrite {
+                table: "temp_scratch",
+                mode: .Unsupported { reason: .Some("unlogged table without PK") },
+            },
+            .DdlStatement {
+                table: .Some("orders"),
+                summary: "ALTER TABLE orders ADD COLUMN tag TEXT",
+            },
+        ],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+
+    assert gaps.outcome == .Committed
+    assert gaps.durability == .Committed
+    assert gaps.completeness == .Partial
+    assert gaps.has_truncate
+    assert gaps.has_coverage_gaps
+    assert gaps.table_coverage.len() == 4u64
+    assert gaps.table_coverage[0].table == "sessions" && gaps.table_coverage[0].completeness == .Partial
+    assert gaps.table_coverage[1].table == "session_tokens" && gaps.table_coverage[1].completeness == .Partial
+    assert gaps.table_coverage[2].table == "temp_scratch" && gaps.table_coverage[2].completeness == .Unsupported
+    assert gaps.table_coverage[3].table == "orders" && gaps.table_coverage[3].completeness == .Partial
+}
+
+test "primary key updates preserve old and new key continuity and FK cascade is marked" {
+    let pk1 = compute_pg_pk_digest("items", ["id"], [.Some("100")])
+    let pk2 = compute_pg_pk_digest("items", ["id"], [.Some("200")])
+    let child_pk = compute_pg_pk_digest("item_notes", ["id"], [.Some("500")])
+    assert pk1 != pk2
+
+    let pk_update = PgJournalMutation {
+        journal_seq: 1u64,
+        table: "items",
+        operation: .Update,
+        primary_key_columns: ["id"],
+        primary_key_digest: pk2.clone(),
+        old_primary_key_digest: .Some(pk1.clone()),
+        primary_key_changed: true,
+        changed_columns: ["id", "label"],
+        time_unix_ns: 1_735_200_000_000_000_100u64,
+        guc_tx_id: .Some("tx_pg_01"),
+        guc_run_id: .Some("run_pg_01"),
+    }
+    let follow_up = PgJournalMutation {
+        journal_seq: 2u64,
+        table: "items",
+        operation: .Update,
+        primary_key_columns: ["id"],
+        primary_key_digest: pk2.clone(),
+        changed_columns: ["status"],
+        time_unix_ns: 1_735_200_000_000_000_200u64,
+        guc_tx_id: .Some("tx_pg_01"),
+        guc_run_id: .Some("run_pg_01"),
+    }
+    let cascade_del = PgJournalMutation {
+        journal_seq: 3u64,
+        table: "item_notes",
+        operation: .Delete,
+        primary_key_columns: ["id"],
+        primary_key_digest: child_pk,
+        via_cascade_or_trigger: true,
+        changed_columns: ["id", "item_id"],
+        time_unix_ns: 1_735_200_000_000_000_300u64,
+        guc_tx_id: .Some("tx_pg_01"),
+        guc_run_id: .Some("run_pg_01"),
+    }
+
+    let res = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [
+            .Mutation(pk_update),
+            .Mutation(follow_up),
+            .Mutation(cascade_del),
+        ],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+
+    assert res.row_change_views.len() == 3u64
+    assert res.row_change_views[0].primary_key_changed
+    assert res.row_change_views[0].old_primary_key_digest == .Some(pk1.clone())
+    assert res.row_change_views[0].primary_key_digest == pk2
+    assert res.row_change_views[2].via_cascade_or_trigger
+    assert res.row_change_views[2].operation == .Delete
+
+    // Net row folding links pk1 -> pk2 across both updates into one continuous row record.
+    assert res.net_changes.len() == 2u64
+    assert res.net_changes[0].table == "items"
+    assert res.net_changes[0].initial_primary_key_digest == pk1
+    assert res.net_changes[0].final_primary_key_digest == pk2
+    assert res.net_changes[0].primary_key_changed
+    assert res.net_changes[0].mutation_count == 2u64
+    assert res.net_changes[0].changed_columns == ["id", "label", "status"]
+    assert res.net_changes[1].table == "item_notes" && res.net_changes[1].via_cascade_or_trigger
+}
+
+test "approved column filtering excludes credential columns even under synthetic opt-in" {
+    let synth_pol = bdev.redact.RedactionPolicy.for_local_test_target(
+        "proj_pg_local",
+        bdev.redact.SyntheticOptIn.all_for_local_test_target(),
+    )
+    let raw_vals: Vec<bdev.contract.DbColumnValue> = [
+        bdev.contract.DbColumnValue {
+            column: "status",
+            value_preview: .Some("paid"),
+            value_type: .Text,
+            redacted: false,
+        },
+        bdev.contract.DbColumnValue {
+            column: "password_hash",
+            value_preview: .Some("CANARY_PW_HASH"),
+            value_type: .Text,
+            redacted: false,
+        },
+        bdev.contract.DbColumnValue {
+            column: "api_key",
+            value_preview: .Some("CANARY_API_KEY"),
+            value_type: .Text,
+            redacted: false,
+        },
+        bdev.contract.DbColumnValue {
+            column: "unapproved_email",
+            value_preview: .Some("CANARY_EMAIL"),
+            value_type: .Text,
+            redacted: false,
+        },
+    ]
+
+    // Default-deny omits every value.
+    let deny = filter_approved_pg_column_values(raw_vals, ["status", "password_hash", "api_key"], false, bdev.redact.RedactionPolicy.default())
+    assert deny.values_omitted
+    assert deny.values.len() == 0u64
+
+    // Synthetic opt-in keeps ONLY approved non-credential column `status`.
+    let allowed = filter_approved_pg_column_values(raw_vals, ["status", "password_hash", "api_key"], true, synth_pol)
+    assert !allowed.values_omitted
+    assert allowed.approved_columns == ["status"]
+    assert allowed.values.len() == 1u64
+    assert allowed.values[0].column == "status"
+    assert allowed.values[0].value_preview == .Some("paid")
+    assert allowed.excluded_credential_count >= 2u64
+    assert allowed.dropped_unapproved_count == 1u64
+
+    // PG DETAIL is always stripped by scrub_pg_error_message.
+    let scrubbed = scrub_pg_error_message(
+        "duplicate key violates unique constraint\nDETAIL: Key (email)=(CANARY_DETAIL_ROW) already exists.",
+        .Some("Key (token)=(CANARY_DETAIL_ARG) already exists."),
+        synth_pol,
+    )
+    assert !scrubbed.contains("CANARY_DETAIL_ROW")
+    assert !scrubbed.contains("CANARY_DETAIL_ARG")
+}
+
+test "row invariant proofs and concurrent external writer isolation enforce observed_during_run" {
+    let pk = compute_pg_pk_digest("accounts", ["id"], [.Some("42")])
+    let before_d = compute_pg_row_digest("accounts", pk, [
+        PgRowColumnSnapshot { column: "balance", value_type: .Int, value: .Some("500") },
+        PgRowColumnSnapshot { column: "status", value_type: .Text, value: .Some("active") },
+    ])
+    let same_d = compute_pg_row_digest("accounts", pk, [
+        PgRowColumnSnapshot { column: "status", value_type: .Text, value: .Some("active") },
+        PgRowColumnSnapshot { column: "balance", value_type: .Int, value: .Some("500") },
+    ])
+    let changed_d = compute_pg_row_digest("accounts", pk, [
+        PgRowColumnSnapshot { column: "balance", value_type: .Int, value: .Some("450") },
+        PgRowColumnSnapshot { column: "status", value_type: .Text, value: .Some("active") },
+    ])
+    assert before_d == same_d
+    assert before_d != changed_d
+
+    let unchanged_ev = build_pg_row_invariant_event(
+        "evt_pg_chk_unchanged",
+        "prod_pg_01",
+        1u64,
+        1_735_200_000_000_000_500u64,
+        sample_trace(),
+        sample_ids(),
+        PgRowInvariantInput {
+            check_name: "account_42_untouched",
+            check_kind: .RowUnchanged,
+            table: "accounts",
+            primary_key_digest: pk.clone(),
+            before_observed: true,
+            after_observed: true,
+            before_digest: .Some(before_d.clone()),
+            after_digest: .Some(same_d),
+        },
+        bdev.redact.RedactionPolicy.default(),
+    )?
+    let stored_chk = bdev.contract.StoredEvent {
+        ingest_seq: 1u64,
+        event: unchanged_ev,
+        derived: bdev.contract.DerivedAttribution {
+            attribution: .Direct,
+            link_state: .Root,
+            attribution_conflicts: [],
+        },
+    }
+    let .Some(ba_view) = bdev.store_api.DbBeforeAfterCheckView.from_stored_event(stored_chk) else {
+        std.test.fail_msg("expected DbBeforeAfterCheckView")
+        return
+    }
+    assert ba_view.unchanged_verified
+    assert ba_view.outcome == .Some(.Passed)
+
+    // Unobserved after-state MUST be Inconclusive, never Passed.
+    let partial_chk = evaluate_pg_row_invariant(
+        PgRowInvariantInput {
+            check_name: "missing_after",
+            check_kind: .RowUnchanged,
+            table: "accounts",
+            primary_key_digest: pk.clone(),
+            before_observed: true,
+            after_observed: false,
+            before_digest: .Some(before_d.clone()),
+            after_digest: .None,
+        },
+        bdev.redact.RedactionPolicy.default(),
+    )
+    assert partial_chk.outcome == .Inconclusive
+
+    // Changed row with RowUnchanged fails; with RowChanged passes.
+    let failed_unchanged = evaluate_pg_row_invariant(
+        PgRowInvariantInput {
+            check_name: "must_not_change",
+            check_kind: .RowUnchanged,
+            table: "accounts",
+            primary_key_digest: pk.clone(),
+            before_observed: true,
+            after_observed: true,
+            before_digest: .Some(before_d.clone()),
+            after_digest: .Some(changed_d.clone()),
+        },
+        bdev.redact.RedactionPolicy.default(),
+    )
+    assert failed_unchanged.outcome == .Failed
+
+    let passed_changed = evaluate_pg_row_invariant(
+        PgRowInvariantInput {
+            check_name: "expected_balance_debit",
+            check_kind: .RowChanged,
+            table: "accounts",
+            primary_key_digest: pk.clone(),
+            before_observed: true,
+            after_observed: true,
+            before_digest: .Some(before_d),
+            after_digest: .Some(changed_d),
+        },
+        bdev.redact.RedactionPolicy.default(),
+    )
+    assert passed_changed.outcome == .Passed
+
+    // Concurrent external writer with unset bdev.run_id MUST be marked observed_during_run.
+    assert classify_pg_journal_attribution(.None, .None, .Some("run_pg_01"), .Some("tx_pg_01"), true)
+        == .ObservedDuringActiveRun
+    assert classify_pg_journal_attribution(.Some("run_other"), .None, .Some("run_pg_01"), .Some("tx_pg_01"), true)
+        == .BelongsToOtherRun("run_other")
+
+    let ext_mut = PgJournalMutation {
+        journal_seq: 99u64,
+        table: "audit_external",
+        operation: .Insert,
+        primary_key_columns: ["id"],
+        primary_key_digest: pk,
+        changed_columns: ["id", "note"],
+        time_unix_ns: 1_735_200_000_000_000_250u64,
+        guc_tx_id: .None,
+        guc_run_id: .None,
+        backend_pid: .Some(4242u64),
+        pg_xid: .Some("9001"),
+    }
+    let fold_with_ext = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [.Mutation(make_mutation(1u64, "orders", .Insert, "1", ["id"]))],
+        concurrent_external_mutations: [ext_mut],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+
+    assert fold_with_ext.change_events.len() == 1u64
+    assert fold_with_ext.observed_during_run_events.len() == 1u64
+    let ext_stored = fold_with_ext.observed_during_run_events[0]
+    assert ext_stored.derived.attribution == .ObservedDuringRun
+    assert ext_stored.event.ids.run_id.is_none()
+    assert ext_stored.event.trace.trace_id.is_none()
+    assert ext_stored.event.ids.tx_id == .Some("pgxid_9001")
+    assert ext_stored.event.ids.connection_id == .Some("pgpid_4242")
+}
+
+test "cross-layer PK digest parity, repeated savepoint rollback after inner release, and GUC mismatch conflict" {
+    // Matches PostgreSQL 16: SELECT 'sha256:' || encode(sha256(convert_to('bdev.pg.pk.v1|6:orders|2:id=V2:10', 'UTF8')), 'hex');
+    let pg_pk = compute_pg_pk_digest("orders", ["id"], [.Some("10")])
+    assert pg_pk == "sha256:a85780a40dd264f7f74dde49caa41fe0745074f36e27bca3c369a912372dccd5"
+
+    // Repeated same-name savepoint: release inner s1 merges into outer s1, then rollback to outer s1 discards both
+    // (including a transactional TRUNCATE inside the rolled-back savepoint)!
+    let m0 = make_mutation(1u64, "orders", .Insert, "10", ["id"])
+    let m_outer_sp = make_mutation(2u64, "orders", .Update, "10", ["status"])
+    let m_inner_sp = make_mutation(3u64, "orders", .Update, "10", ["total"])
+    let res = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [
+            .Mutation(m0),
+            .Savepoint { name: "s1" },
+            .Mutation(m_outer_sp),
+            .Savepoint { name: "s1" },
+            .TruncateTable { table: "orders" },
+            .Mutation(m_inner_sp),
+            .ReleaseSavepoint { name: "s1" },
+            .RollbackToSavepoint { name: "s1" },
+            .ReleaseSavepoint { name: "s1" },
+        ],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+    assert res.change_events.len() == 1u64
+    assert res.row_change_views[0].operation == .Insert
+    assert !res.has_truncate
+    assert res.completeness == .Complete
+
+    // Insert then delete of same row collapses to collapsed_no_op=true in net folding.
+    let ins_m = make_mutation(10u64, "scratch_rows", .Insert, "5", ["id"])
+    let del_m = make_mutation(11u64, "scratch_rows", .Delete, "5", ["id"])
+    let net = fold_pg_net_row_changes([ins_m, del_m])
+    assert net.len() == 1u64
+    assert net[0].collapsed_no_op
+
+    // GUC tx_id mismatch flags journal_vs_session_disagreement and refuses false attribution.
+    let bad_guc_mut = PgJournalMutation {
+        guc_tx_id: .Some("tx_pg_STALE_OTHER"),
+        ..make_mutation(20u64, "orders", .Update, "10", ["status"])
+    }
+    let guc_res = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [.Mutation(bad_guc_mut)],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+    assert guc_res.journal_vs_session_disagreement
+    assert guc_res.completeness == .Partial
+    assert guc_res.change_events.len() == 0u64
+}
