@@ -71,4 +71,16 @@ export {
 
 export { instrumentedFetch, wrapHttpHandler } from "./http.mjs";
 
+export {
+  captureSqliteSnapshot,
+  createSqliteInspector,
+  diffSqliteSnapshots,
+  inspectSqliteSchema,
+} from "./sqlite.mjs";
+
+export {
+  computePrimaryKeyDigest,
+  decodeSqliteChangeset,
+} from "./sqlite_changeset.mjs";
+
 export { createDevToolsClient } from "./client.mjs";
