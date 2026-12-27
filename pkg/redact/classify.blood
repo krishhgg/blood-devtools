@@ -56,6 +56,21 @@ pub fn starts_with_ascii_icase(s: str, prefix: str) -> bool {
     true
 }
 
+pub fn ends_with_ascii_icase(s: str, suffix: str) -> bool {
+    let sn = suffix.len()
+    let len = s.len()
+    if sn > len {
+        return false
+    }
+    let off = len - sn
+    for i in 0..sn {
+        if ascii_to_lower_byte(s.byte(off + i)) != ascii_to_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn matches_ascii_icase_at(s: str, at: u64, needle: str) -> bool {
     let nn = needle.len()
     let sn = s.len()
@@ -120,6 +135,37 @@ pub fn truncate_utf8_bytes(s: str, max_bytes: u64) -> TruncatedText {
     TruncatedText {
         text: out.into_str_lossy(),
         truncated: true,
+        original_byte_len: orig,
+    }
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values without splitting
+/// a UTF-8 code point.
+pub fn truncate_utf8_chars(s: str, max_chars: u64) -> TruncatedText {
+    let orig = s.len()
+    let n = orig
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        // UTF-8 leading byte (anything other than continuation byte 10xxxxxx).
+        if (b & 0xc0u8) != 0x80u8 {
+            if chars == max_chars {
+                let out = std.bytes.Bytes.with_capacity(i)
+                out.push_str_range(s, 0, i)
+                return TruncatedText {
+                    text: out.into_str_lossy(),
+                    truncated: true,
+                    original_byte_len: orig,
+                }
+            }
+            chars = chars + 1u64
+        }
+        i = i + 1u64
+    }
+    TruncatedText {
+        text: s.clone(),
+        truncated: false,
         original_byte_len: orig,
     }
 }
@@ -502,6 +548,9 @@ priv fn match_pem_private_key_end(s: str, at: u64) -> Option<u64> {
 }
 
 priv fn match_auth_scheme_len(s: str, at: u64) -> u64 {
+    if matches_ascii_icase_at(s, at, "aws4-hmac-sha256") {
+        return 16u64
+    }
     if matches_ascii_icase_at(s, at, "bearer") {
         return 6u64
     }
@@ -620,7 +669,91 @@ priv fn is_cookie_like_key(key: str) -> bool {
 }
 
 priv fn is_auth_header_like_key(key: str) -> bool {
-    eq_ascii_icase(key, "authorization") || eq_ascii_icase(key, "proxy-authorization")
+    eq_ascii_icase(key, "authorization")
+        || eq_ascii_icase(key, "proxy-authorization")
+        || eq_ascii_icase(key, "www-authenticate")
+        || eq_ascii_icase(key, "proxy-authenticate")
+}
+
+/// Scans the full value of an `Authorization` / `Proxy-Authorization` header
+/// regardless of scheme name (including custom schemes, `Token`, multi-param
+/// `AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`, and
+/// quoted `Digest`/`OAuth` parameters).
+priv fn scan_auth_header_value_end(input: str, val_start: u64, stop_at_amp: bool) -> u64 {
+    let n = input.len()
+    let p = val_start
+    let paren_depth: u64 = 0
+    while p < n {
+        if matches_exact_at(input, p, REDACTED_MARKER) {
+            p = p + REDACTED_MARKER.len()
+            continue
+        }
+        let b = input.byte(p)
+        if b == '\n' || b == '\r' || b == '}' || b == ']' || b == '<' || b == '>' {
+            break
+        }
+        if stop_at_amp && b == '&' {
+            break
+        }
+        if b == '(' {
+            paren_depth = paren_depth + 1u64
+            p = p + 1u64
+            continue
+        }
+        if b == ')' {
+            if paren_depth == 0u64 {
+                break
+            }
+            paren_depth = paren_depth - 1u64
+            p = p + 1u64
+            continue
+        }
+        if b == '"' || b == '\'' {
+            // Quoted auth parameter value such as `username="alice"`, `response="abc"`,
+            // or `CustomScheme "secret"`: consume through its matching closing quote so
+            // trailing auth parameters cannot survive.
+            let is_param_quote = p > val_start
+                && (input.byte(p - 1u64) == '=' || is_horiz_ws(input.byte(p - 1u64)))
+            if !is_param_quote {
+                break
+            }
+            let q = b
+            p = p + 1u64
+            while p < n && input.byte(p) != q && input.byte(p) != '\n' && input.byte(p) != '\r' {
+                if input.byte(p) == '\\' && p + 1u64 < n {
+                    p = p + 2u64
+                } else {
+                    p = p + 1u64
+                }
+            }
+            if p < n && input.byte(p) == q {
+                p = p + 1u64
+            }
+            continue
+        }
+        p = p + 1u64
+    }
+    p
+}
+
+priv fn is_already_redacted_auth_span(input: str, val_start: u64, val_end: u64) -> bool {
+    let len = val_end - val_start
+    if len == REDACTED_MARKER.len() && matches_exact_at(input, val_start, REDACTED_MARKER) {
+        return true
+    }
+    // Accept `<scheme> [REDACTED]` ONLY when nothing trails after `[REDACTED]`.
+    let p = val_start
+    while p < val_end && is_token_char(input.byte(p)) {
+        p = p + 1u64
+    }
+    if p == val_start || p >= val_end || !is_horiz_ws(input.byte(p)) {
+        return false
+    }
+    while p < val_end && is_horiz_ws(input.byte(p)) {
+        p = p + 1u64
+    }
+    let rem = val_end - p
+    rem == REDACTED_MARKER.len() && matches_exact_at(input, p, REDACTED_MARKER)
 }
 
 /// Scrubs inline credential patterns inside arbitrary text (headers, JSON
@@ -711,9 +844,14 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
                             i = end_mark
                             continue
                         }
-                        let val_end = ws_end
-                        while val_end < n && !is_auth_value_stop(input.byte(val_end)) {
-                            val_end = val_end + 1u64
+                        let val_end = if scheme_len == 16u64 {
+                            scan_auth_header_value_end(input, ws_end, false)
+                        } else {
+                            let scan_v = ws_end
+                            while scan_v < n && !is_auth_value_stop(input.byte(scan_v)) {
+                                scan_v = scan_v + 1u64
+                            }
+                            scan_v
                         }
                         out.push_str_range(input, i, scheme_len)
                         out.push_byte(' ')
@@ -811,14 +949,6 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
                                         continue
                                     }
 
-                                    // Already redacted marker: preserve idempotently without mangling `]`.
-                                    if matches_exact_at(input, val_start, REDACTED_MARKER) {
-                                        let end_mark = val_start + REDACTED_MARKER.len()
-                                        out.push_str_range(input, i, end_mark - i)
-                                        i = end_mark
-                                        continue
-                                    }
-
                                     // PEM private key block directly following `key: -----BEGIN ...`.
                                     if first_v == '-' {
                                         let pem_end = match_pem_private_key_end(input, val_start)
@@ -832,14 +962,27 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
                                     }
 
                                     // Cookie header value runs until line/quote/brace end.
+                                    // Checked before generic `[REDACTED]` shortcut so trailing
+                                    // cookies after `[REDACTED]` cannot be smuggled.
                                     if is_cookie_like_key(key_str) && sep_b == ':' {
                                         let val_end = val_start
                                         while val_end < n {
+                                            if matches_exact_at(input, val_end, REDACTED_MARKER) {
+                                                val_end = val_end + REDACTED_MARKER.len()
+                                                continue
+                                            }
                                             let cb = input.byte(val_end)
                                             if cb == '\n' || cb == '\r' || cb == '"' || cb == '\'' || cb == '}' || cb == ']' {
                                                 break
                                             }
                                             val_end = val_end + 1u64
+                                        }
+                                        let already_cookie = (val_end - val_start == REDACTED_MARKER.len())
+                                            && matches_exact_at(input, val_start, REDACTED_MARKER)
+                                        if already_cookie {
+                                            out.push_str_range(input, i, val_end - i)
+                                            i = val_end
+                                            continue
                                         }
                                         out.push_str_range(input, i, val_start - i)
                                         out.push_str(REDACTED_MARKER)
@@ -848,28 +991,47 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
                                         continue
                                     }
 
+                                    // Authorization / Proxy-Authorization header values are redacted
+                                    // unconditionally regardless of scheme name (including custom schemes,
+                                    // `Token`, multi-param `AWS4-HMAC-SHA256`, `Digest`, `NTLM`, `OAuth`, etc.).
+                                    // Checked before generic `[REDACTED]` shortcut so trailing tokens
+                                    // after `[REDACTED]` cannot be smuggled.
+                                    if is_auth_header_like_key(key_str) {
+                                        let val_end = scan_auth_header_value_end(input, val_start, sep_b == '=')
+                                        if val_end > val_start {
+                                            if is_already_redacted_auth_span(input, val_start, val_end) {
+                                                out.push_str_range(input, i, val_end - i)
+                                                i = val_end
+                                                continue
+                                            }
+                                            out.push_str_range(input, i, val_start - i)
+                                            out.push_str(REDACTED_MARKER)
+                                            redacted = true
+                                            i = val_end
+                                            continue
+                                        }
+                                    }
+
+                                    // Already redacted marker: preserve idempotently without mangling `]`.
+                                    if matches_exact_at(input, val_start, REDACTED_MARKER) {
+                                        let end_mark = val_start + REDACTED_MARKER.len()
+                                        out.push_str_range(input, i, end_mark - i)
+                                        i = end_mark
+                                        continue
+                                    }
+
                                     // Unquoted token value.
                                     if !is_kv_value_stop(first_v) {
                                         let val_end = val_start
-                                        // Consume optional scheme + value for Authorization: Bearer <tok>
-                                        if is_auth_header_like_key(key_str) {
-                                            let slen = match_auth_scheme_len(input, val_start)
-                                            if slen > 0u64 && val_start + slen < n && is_horiz_ws(input.byte(val_start + slen)) {
-                                                let after_s = val_start + slen
-                                                while after_s < n && is_horiz_ws(input.byte(after_s)) {
-                                                    after_s = after_s + 1u64
-                                                }
-                                                if matches_exact_at(input, after_s, REDACTED_MARKER) {
-                                                    let end_mark = after_s + REDACTED_MARKER.len()
-                                                    out.push_str_range(input, i, end_mark - i)
-                                                    i = end_mark
-                                                    continue
-                                                }
-                                                val_end = after_s
-                                            }
-                                        }
                                         while val_end < n && !is_kv_value_stop(input.byte(val_end)) {
                                             val_end = val_end + 1u64
+                                        }
+                                        // Preserve an already-normalized bare SQL placeholder `?`
+                                        // (e.g. `password = ?`) without corrupting SQL syntax.
+                                        if val_end == val_start + 1u64 && first_v == '?' {
+                                            out.push_str_range(input, i, val_end - i)
+                                            i = val_end
+                                            continue
                                         }
                                         out.push_str_range(input, i, val_start - i)
                                         out.push_str(REDACTED_MARKER)
@@ -908,7 +1070,7 @@ pub fn scrub_local_paths(input: str) -> ScrubResult {
         let b = input.byte(i)
         let boundary_ok = i == 0 || !is_ascii_alnum(input.byte(i - 1u64))
 
-        if boundary_ok && b == '/' {
+        if b == '/' {
             let prefix_len: u64 = 0
             if matches_exact_at(input, i, "/private/Users/") {
                 prefix_len = 15u64
@@ -989,4 +1151,432 @@ pub fn scrub_local_paths(input: str) -> ScrubResult {
         text: out.into_str_lossy(),
         redacted,
     }
+}
+
+/// Scrubs private filesystem paths and inline secrets from a `RedactionReport`
+/// field path so private host paths or tokens never leak into report metadata.
+pub fn scrub_report_path(path: str) -> str {
+    let p = scrub_local_paths(path)
+    let s = scrub_inline_secrets(p.text)
+    s.text
+}
+
+/// Scrubs private non-loopback network hostnames and IP addresses on export
+/// and diagnostic boundaries while preserving local loopback (`127.0.0.1`,
+/// `::1`, `localhost`, `*.bdev.localhost`, `*.localhost`) and public hosts.
+///
+/// Redacted ranges and suffixes:
+/// - IPv4 RFC 1918: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+/// - IPv4 CGNAT / Tailscale: `100.64.0.0/10`
+/// - IPv4 link-local: `169.254.0.0/16`
+/// - IPv6 ULA `fc00::/7`, link-local `fe80::/10`, and private IPv4-mapped `::ffff:<private>`
+/// - Private DNS suffixes: `.internal`, `.local`, `.lan`, `.corp`, `.home.arpa`, `.ts.net`
+pub fn scrub_private_hosts(input: str) -> ScrubResult {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let redacted = false
+    let i: u64 = 0
+
+    while i < n {
+        let b = input.byte(i)
+
+        // 1. Bracketed IPv6 literal `[...]`.
+        if b == '[' {
+            let close_opt = find_ipv6_bracket_close(input, i + 1u64, n)
+            if close_opt is .Some(close_pos) {
+                if is_private_ipv6_range(input, i + 1u64, close_pos) {
+                    out.push_str(PRIVATE_HOST_PLACEHOLDER)
+                    redacted = true
+                    i = close_pos + 1u64
+                    continue
+                }
+            }
+        }
+
+        let ip_boundary_ok = is_ip_start_boundary(input, i)
+        let dns_boundary_ok = is_host_start_boundary(input, i)
+
+        if ip_boundary_ok {
+            // 2. Unbracketed IPv6 private / link-local / IPv4-mapped private literal.
+            if is_ascii_hex_digit(b) || (b == ':' && i + 1u64 < n && input.byte(i + 1u64) == ':') {
+                let v6_end = match_private_unbracketed_ipv6(input, i)
+                if v6_end is .Some(end_pos) {
+                    out.push_str(PRIVATE_HOST_PLACEHOLDER)
+                    redacted = true
+                    i = end_pos
+                    continue
+                }
+            }
+
+            // 3. Private IPv4 literal (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`).
+            if is_ascii_digit(b) {
+                let v4_end = match_private_ipv4_at(input, i)
+                if v4_end is .Some(end_pos) {
+                    out.push_str(PRIVATE_HOST_PLACEHOLDER)
+                    redacted = true
+                    i = end_pos
+                    continue
+                }
+            }
+        }
+
+        if dns_boundary_ok {
+            // 4. Private DNS suffix hostname (`*.internal`, `*.local`, `*.lan`,
+            //    `*.corp`, `*.home.arpa`, `*.ts.net`), preserving `localhost` and `*.localhost`.
+            if is_ascii_alnum(b) {
+                let dns_end = match_private_dns_host_at(input, i)
+                if dns_end is .Some(end_pos) {
+                    out.push_str(PRIVATE_HOST_PLACEHOLDER)
+                    redacted = true
+                    i = end_pos
+                    continue
+                }
+            }
+        }
+
+        out.push_byte(b)
+        i = i + 1u64
+    }
+
+    ScrubResult {
+        text: out.into_str_lossy(),
+        redacted,
+    }
+}
+
+priv fn is_ascii_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_host_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+}
+
+priv fn is_ip_start_boundary(s: str, i: u64) -> bool {
+    if i == 0u64 {
+        return true
+    }
+    let prev = s.byte(i - 1u64)
+    if prev == '.' {
+        return i < 2u64 || !is_ascii_digit(s.byte(i - 2u64))
+    }
+    !is_host_token_char(prev)
+}
+
+priv fn is_host_start_boundary(s: str, i: u64) -> bool {
+    if i == 0u64 {
+        return true
+    }
+    let prev = s.byte(i - 1u64)
+    if is_host_token_char(prev) {
+        return false
+    }
+    // Single `/` indicates a filesystem or URL path segment (e.g. `/etc/foo.local`);
+    // allow `//` and `://` (URL authority).
+    if prev == '/' {
+        return i >= 2u64 && s.byte(i - 2u64) == '/'
+    }
+    true
+}
+
+priv fn is_private_ipv4_octets(a: u64, b: u64) -> bool {
+    if a == 127u64 {
+        return false
+    }
+    if a == 10u64 {
+        return true
+    }
+    if a == 172u64 && b >= 16u64 && b <= 31u64 {
+        return true
+    }
+    if a == 192u64 && b == 168u64 {
+        return true
+    }
+    if a == 100u64 && b >= 64u64 && b <= 127u64 {
+        return true
+    }
+    if a == 169u64 && b == 254u64 {
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv struct ParsedIpv4 {
+    pub valid: bool,
+    pub end_pos: u64,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+priv fn parse_ipv4_at(s: str, start: u64, limit: u64) -> ParsedIpv4 {
+    let p = start
+    let octets: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let idx: u64 = 0
+    while idx < 4u64 {
+        let digits: u64 = 0
+        let val: u64 = 0
+        while p < limit && is_ascii_digit(s.byte(p)) {
+            if digits >= 3u64 {
+                return ParsedIpv4 { valid: false, end_pos: start, a: 0, b: 0, c: 0, d: 0 }
+            }
+            val = val * 10u64 + (s.byte(p) - '0').to_u64()
+            digits = digits + 1u64
+            p = p + 1u64
+        }
+        if digits == 0u64 || val > 255u64 {
+            return ParsedIpv4 { valid: false, end_pos: start, a: 0, b: 0, c: 0, d: 0 }
+        }
+        octets[idx] = val
+        if idx < 3u64 {
+            if p >= limit || s.byte(p) != '.' {
+                return ParsedIpv4 { valid: false, end_pos: start, a: 0, b: 0, c: 0, d: 0 }
+            }
+            p = p + 1u64
+        }
+        idx = idx + 1u64
+    }
+    ParsedIpv4 {
+        valid: true,
+        end_pos: p,
+        a: octets[0],
+        b: octets[1],
+        c: octets[2],
+        d: octets[3],
+    }
+}
+
+priv fn match_private_ipv4_at(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let parsed = parse_ipv4_at(s, start, n)
+    if !parsed.valid {
+        return .None
+    }
+    if parsed.end_pos < n && is_host_token_char(s.byte(parsed.end_pos)) {
+        return .None
+    }
+    if is_private_ipv4_octets(parsed.a, parsed.b) {
+        .Some(parsed.end_pos)
+    } else {
+        .None
+    }
+}
+
+priv fn find_ipv6_bracket_close(s: str, start: u64, limit: u64) -> Option<u64> {
+    let p = start
+    while p < limit && (p - start) <= 64u64 {
+        let b = s.byte(p)
+        if b == ']' {
+            return if p > start { .Some(p) } else { .None }
+        }
+        let ok = is_ascii_hex_digit(b)
+            || b == ':'
+            || b == '.'
+            || b == '%'
+            || is_ascii_alnum(b)
+            || b == '-'
+            || b == '_'
+        if !ok {
+            return .None
+        }
+        p = p + 1u64
+    }
+    .None
+}
+
+priv fn is_private_ipv6_range(s: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    // Strip optional `%zone` suffix for address classification.
+    let addr_end = start
+    while addr_end < end && s.byte(addr_end) != '%' {
+        addr_end = addr_end + 1u64
+    }
+    if addr_end <= start {
+        return false
+    }
+    // Require at least two colons and only IPv6 address characters in the address body.
+    let colons: u64 = 0
+    for j in start..addr_end {
+        let b = s.byte(j)
+        if b == ':' {
+            colons = colons + 1u64
+        } else if !is_ascii_hex_digit(b) && b != '.' {
+            return false
+        }
+    }
+    if colons < 2u64 {
+        return false
+    }
+
+    // Check IPv4-mapped IPv6 `::ffff:<ipv4>` or `0:0:0:0:0:ffff:<ipv4>`.
+    if addr_end - start >= 14u64 && matches_ascii_icase_at(s, start, "::ffff:") {
+        let v4 = parse_ipv4_at(s, start + 7u64, addr_end)
+        if v4.valid && v4.end_pos == addr_end {
+            return is_private_ipv4_octets(v4.a, v4.b)
+        }
+    }
+    if addr_end - start >= 22u64 && matches_ascii_icase_at(s, start, "0:0:0:0:0:ffff:") {
+        let v4 = parse_ipv4_at(s, start + 15u64, addr_end)
+        if v4.valid && v4.end_pos == addr_end {
+            return is_private_ipv4_octets(v4.a, v4.b)
+        }
+    }
+    // Check leading 16-bit group for ULA `fc00::/7` (`fc00`..`fdff`) or
+    // link-local `fe80::/10` (`fe80`..`febf`).
+    let first_colon = start
+    while first_colon < addr_end && s.byte(first_colon) != ':' {
+        first_colon = first_colon + 1u64
+    }
+    if first_colon - start != 4u64 {
+        return false
+    }
+    let b0 = ascii_to_lower_byte(s.byte(start))
+    let b1 = ascii_to_lower_byte(s.byte(start + 1u64))
+    let b2 = ascii_to_lower_byte(s.byte(start + 2u64))
+    let b3 = ascii_to_lower_byte(s.byte(start + 3u64))
+    if !is_ascii_hex_digit(b0) || !is_ascii_hex_digit(b1) || !is_ascii_hex_digit(b2) || !is_ascii_hex_digit(b3) {
+        return false
+    }
+    // fc00::/7 -> fcXX or fdXX
+    if b0 == 'f' && (b1 == 'c' || b1 == 'd') {
+        return true
+    }
+    // fe80::/10 -> fe8X, fe9X, feaX, febX
+    if b0 == 'f' && b1 == 'e' && (b2 == '8' || b2 == '9' || b2 == 'a' || b2 == 'b') {
+        return true
+    }
+    false
+}
+
+priv fn match_private_unbracketed_ipv6(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    // Avoid matching mid-token after `:`, e.g. `sha256:fd00...` or another IPv6 group.
+    if start > 0u64 {
+        let prev = s.byte(start - 1u64)
+        if prev == ':' && (start < 2u64 || s.byte(start - 2u64) != ':') {
+            // Allow `host:fd00::1` only if preceded by whitespace/delimiter, not hex/alnum.
+            if start >= 2u64 && is_ascii_alnum(s.byte(start - 2u64)) {
+                return .None
+            }
+        }
+    }
+    let p = start
+    let colons: u64 = 0
+    let group_len: u64 = 0
+    let saw_zone = false
+    while p < n && (p - start) <= 64u64 {
+        let b = s.byte(p)
+        if saw_zone {
+            if is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' {
+                p = p + 1u64
+                continue
+            }
+            break
+        }
+        if b == '%' {
+            saw_zone = true
+            p = p + 1u64
+            continue
+        }
+        if b == ':' {
+            colons = colons + 1u64
+            group_len = 0u64
+            p = p + 1u64
+            continue
+        }
+        if is_ascii_hex_digit(b) {
+            group_len = group_len + 1u64
+            if group_len > 4u64 {
+                return .None
+            }
+            p = p + 1u64
+            continue
+        }
+        if b == '.' && colons >= 2u64 {
+            // Allow embedded IPv4 tail in `::ffff:10.0.0.1`.
+            group_len = 0u64
+            p = p + 1u64
+            continue
+        }
+        break
+    }
+    if colons < 2u64 || p <= start {
+        return .None
+    }
+    if p < n && is_host_token_char(s.byte(p)) {
+        return .None
+    }
+    if is_private_ipv6_range(s, start, p) {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+priv fn match_private_dns_host_at(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let p = start
+    let saw_dot = false
+    let label_len: u64 = 0
+    while p < n && (p - start) <= 255u64 {
+        let b = s.byte(p)
+        if b == '.' {
+            if label_len == 0u64 {
+                break
+            }
+            saw_dot = true
+            label_len = 0u64
+            p = p + 1u64
+            continue
+        }
+        if is_ascii_alnum(b) || b == '-' || b == '_' {
+            label_len = label_len + 1u64
+            p = p + 1u64
+            continue
+        }
+        break
+    }
+    if !saw_dot || p <= start {
+        return .None
+    }
+    // Strip optional trailing DNS root dot for suffix inspection.
+    let check_end = if p > start && s.byte(p - 1u64) == '.' {
+        p - 1u64
+    } else {
+        p
+    }
+    if check_end <= start {
+        return .None
+    }
+    let hbuf = std.bytes.Bytes.with_capacity(check_end - start)
+    hbuf.push_str_range(s, start, check_end - start)
+    let host = hbuf.into_str_lossy()
+    if is_loopback_hostname(host) {
+        return .None
+    }
+    if is_private_dns_hostname(host) {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+pub fn is_loopback_hostname(host: str) -> bool {
+    eq_ascii_icase(host, "localhost") || ends_with_ascii_icase(host, ".localhost")
+}
+
+pub fn is_private_dns_hostname(host: str) -> bool {
+    if is_loopback_hostname(host) {
+        return false
+    }
+    ends_with_ascii_icase(host, ".internal")
+        || ends_with_ascii_icase(host, ".local")
+        || ends_with_ascii_icase(host, ".lan")
+        || ends_with_ascii_icase(host, ".corp")
+        || ends_with_ascii_icase(host, ".home.arpa")
+        || ends_with_ascii_icase(host, ".ts.net")
 }

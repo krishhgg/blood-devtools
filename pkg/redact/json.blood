@@ -15,6 +15,7 @@ priv struct JsonWalkState {
     pub event_project_id: Option<str>,
     pub max_depth: u64,
     pub depth_exceeded: bool,
+    pub preserved_root_placeholder: bool,
     pub report: RedactionReport,
 }
 
@@ -96,6 +97,7 @@ priv fn redact_json_payload_impl(
         event_project_id: resolved_project_id,
         max_depth,
         depth_exceeded: false,
+        preserved_root_placeholder: false,
         report,
     }
 
@@ -131,8 +133,12 @@ priv fn redact_json_payload_impl(
         }
     }
 
-    // Enforce overall payload byte cap if output still exceeds max_body_bytes.
-    let final_json = if state.policy.max_body_bytes > 0u64 && walked.len() > state.policy.max_body_bytes {
+    // Enforce overall payload byte cap if output still exceeds max_body_bytes,
+    // except when the root value is already a recognized omission/placeholder marker.
+    let final_json = if !state.preserved_root_placeholder
+        && state.policy.max_body_bytes > 0u64
+        && walked.len() > state.policy.max_body_bytes
+    {
         state.report.record_truncated("$$root")
         format_truncated_payload_placeholder(raw_len, state.policy.max_body_bytes)
     } else {
@@ -185,6 +191,15 @@ priv fn sanitize_json_value(
             sanitize_json_array(mut c, mut state, path, depth + 1u64)?
         },
         .Object => {
+            let raw_slice = c.raw()?
+            let preserved_opt = try_preserve_any_placeholder_marker(raw_slice, mut state, path)
+            if preserved_opt is .Some(preserved) {
+                c.skip_value()?
+                if depth == 0u64 {
+                    state.preserved_root_placeholder = true
+                }
+                return preserved
+            }
             if depth >= state.max_depth {
                 c.skip_value()?
                 state.depth_exceeded = true
@@ -232,10 +247,43 @@ priv fn sanitize_json_object(
     while true {
         let .Some(f) = c.next_field()? else { break }
         let raw_key = f.key_str()?
-        let key_capped = truncate_utf8_bytes(raw_key, state.policy.max_field_bytes)
-        let emitted_key = key_capped.text
+        let preserve_canonical = is_canonical_preserved_json_key(raw_key)
+        let key_was_scrubbed = false
+        let key_was_truncated = false
+        let emitted_key: str = if preserve_canonical {
+            raw_key.clone()
+        } else {
+            // Scrub private paths, inline secrets, and (on export/diagnostic)
+            // private network hosts from non-canonical JSON keys BEFORE capping,
+            // while still performing all policy classification on `raw_key` below.
+            let k_path = scrub_local_paths(raw_key)
+            let k_cur = k_path.text
+            if k_path.redacted {
+                key_was_scrubbed = true
+            }
+            let k_sec = scrub_inline_secrets(k_cur)
+            k_cur = k_sec.text
+            if k_sec.redacted {
+                key_was_scrubbed = true
+            }
+            if state.boundary is .PreExport | .PreDiagnosticLogging {
+                let k_host = scrub_private_hosts(k_cur)
+                k_cur = k_host.text
+                if k_host.redacted {
+                    key_was_scrubbed = true
+                }
+            }
+            let key_capped = truncate_utf8_bytes(k_cur, state.policy.max_field_bytes)
+            if key_capped.truncated {
+                key_was_truncated = true
+            }
+            key_capped.text
+        }
         let field_path = join_field_path(path, emitted_key)
-        if key_capped.truncated {
+        if key_was_scrubbed {
+            state.report.record_redacted(field_path)
+        }
+        if key_was_truncated {
             state.report.record_truncated(field_path)
         }
 
@@ -484,16 +532,34 @@ priv fn sanitize_json_object(
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_sql = val_cursor.as_str()?
-                let cleaned_sql = if !state.policy.allows_category_for_project(.SqlParams, state.event_project_id) {
+                let final_sql = if !state.policy.allows_category_for_project(.SqlParams, state.event_project_id) {
                     let red_sql = redact_sql_literal(raw_sql)
                     if red_sql.report.has_redactions() {
                         state.report.record_redacted(field_path)
                     }
-                    red_sql.text
+                    sanitize_plain_json_string(red_sql.text, mut state, field_path, state.policy.max_field_bytes)
                 } else {
-                    raw_sql
+                    // Synthetic SQL opt-in NEVER permits credential literals or PG DETAIL.
+                    let cred_sql = redact_sql_credential_literals(raw_sql)
+                    if cred_sql.report.has_redactions() {
+                        state.report.record_redacted(field_path)
+                    }
+                    let pg_d = strip_postgres_detail_only(cred_sql.text)
+                    let cur_sql = pg_d.text
+                    if pg_d.stripped_detail {
+                        state.report.record_redacted(field_path)
+                    }
+                    let inline_s = scrub_inline_secrets(cur_sql)
+                    cur_sql = inline_s.text
+                    if inline_s.redacted {
+                        state.report.record_redacted(field_path)
+                    }
+                    let capped_sql = truncate_utf8_bytes(cur_sql, state.policy.max_field_bytes)
+                    if capped_sql.truncated {
+                        state.report.record_truncated(field_path)
+                    }
+                    capped_sql.text
                 }
-                let final_sql = sanitize_plain_json_string(cleaned_sql, mut state, field_path, state.policy.max_field_bytes)
                 let encoded = encode_json_string(final_sql)
                 entries.insert(move emitted_key, move encoded)
                 continue
@@ -518,11 +584,42 @@ priv fn sanitize_json_headers_object(
     while true {
         let .Some(f) = c.next_field()? else { break }
         let raw_name = f.key_str()?
-        let lower_name = to_ascii_lower(raw_name.trim())
-        let name_capped = truncate_utf8_bytes(lower_name, state.policy.max_field_bytes)
-        let emitted_name = name_capped.text
+        let trimmed_name = raw_name.trim()
+        let lower_name = to_ascii_lower(trimmed_name)
+        let preserve_hdr = is_safe_header(lower_name) || is_exact_sensitive_key(lower_name)
+        let hdr_was_scrubbed = false
+        let hdr_was_truncated = false
+        let emitted_name: str = if preserve_hdr {
+            lower_name.clone()
+        } else {
+            let n1 = scrub_local_paths(trimmed_name)
+            let cur_n = n1.text
+            if n1.redacted {
+                hdr_was_scrubbed = true
+            }
+            let n2 = scrub_inline_secrets(cur_n)
+            cur_n = n2.text
+            if n2.redacted {
+                hdr_was_scrubbed = true
+            }
+            if state.boundary is .PreExport | .PreDiagnosticLogging {
+                let n3 = scrub_private_hosts(cur_n)
+                cur_n = n3.text
+                if n3.redacted {
+                    hdr_was_scrubbed = true
+                }
+            }
+            let name_capped = truncate_utf8_bytes(to_ascii_lower(cur_n), state.policy.max_field_bytes)
+            if name_capped.truncated {
+                hdr_was_truncated = true
+            }
+            name_capped.text
+        }
         let field_path = join_field_path(path, emitted_name)
-        if name_capped.truncated {
+        if hdr_was_scrubbed {
+            state.report.record_redacted(field_path)
+        }
+        if hdr_was_truncated {
             state.report.record_truncated(field_path)
         }
         let val_cursor = f.value
@@ -560,6 +657,11 @@ priv fn sanitize_plain_json_string(
 ) -> str {
     let fld = if path.is_empty() { "$$root" } else { path }
 
+    // Preserve exact reserved redaction markers intact across passes even under tiny caps.
+    if raw == REDACTED_MARKER || raw == REDACTED_PRIVATE_KEY || raw == REDACTED_MALFORMED_URL {
+        return raw.clone()
+    }
+
     // Always strip Postgres DETAIL clauses if embedded in any string value.
     let pg = strip_postgres_detail_and_statement(raw)
     let current = pg.text
@@ -577,6 +679,11 @@ priv fn sanitize_plain_json_string(
         let path_scrubbed = scrub_local_paths(current)
         current = path_scrubbed.text
         if path_scrubbed.redacted {
+            state.report.record_redacted(fld)
+        }
+        let host_scrubbed = scrub_private_hosts(current)
+        current = host_scrubbed.text
+        if host_scrubbed.redacted {
             state.report.record_redacted(fld)
         }
     }
@@ -699,6 +806,261 @@ priv fn parse_valid_omitted_marker_byte_len(
     } else {
         .None
     }
+}
+
+/// Recognizes any valid redaction omission or placeholder marker emitted by
+/// `bdev.redact` and re-emits it canonically without applying `max_field_bytes`
+/// key/value truncation, while preserving omission/truncation reporting.
+///
+/// Rejects any object with extra keys, duplicate keys, false flags, invalid
+/// numbers, or unrecognized enum strings so untrusted callers cannot spoof markers.
+priv fn try_preserve_any_placeholder_marker(
+    raw_slice: [u8],
+    mut state: JsonWalkState,
+    path: str,
+) -> Option<str> {
+    let fld = if path.is_empty() { "$$root" } else { path }
+    let parsed: Option<PreservedMarker> = try {
+        parse_valid_any_placeholder_marker(raw_slice)?
+    } catch {
+        b => {
+            let _ = b.at
+            .None
+        }
+    }
+    match parsed {
+        .Some(pm) => {
+            if pm.is_truncation {
+                state.report.record_truncated(fld)
+            } else {
+                state.report.record_omitted(fld)
+            }
+            .Some(pm.json)
+        },
+        .None => .None,
+    }
+}
+
+priv struct PreservedMarker {
+    pub json: str,
+    pub is_truncation: bool,
+}
+
+priv fn payload_category_from_str(s: str) -> Option<PayloadCategory> {
+    if s == "credential" { return .Some(.Credential) }
+    if s == "http_body" { return .Some(.HttpBody) }
+    if s == "sql_params" { return .Some(.SqlParams) }
+    if s == "row_values" { return .Some(.RowValues) }
+    if s == "redis_value" { return .Some(.RedisValue) }
+    if s == "ai_content" { return .Some(.AiContent) }
+    if s == "pg_detail" { return .Some(.PgDetail) }
+    .None
+}
+
+priv fn is_known_contract_error_code_str(s: str) -> bool {
+    s == "malformed_json"
+        || s == "trailing_tokens"
+        || s == "duplicate_key"
+        || s == "invalid_type"
+        || s == "missing_required_field"
+        || s == "unknown_field"
+        || s == "forbidden_producer_field"
+        || s == "invalid_contract_id"
+        || s == "invalid_schema_version"
+        || s == "invalid_trace_id"
+        || s == "invalid_span_id"
+        || s == "invalid_opaque_id"
+        || s == "invalid_decimal_u64"
+        || s == "invalid_sha256_digest"
+        || s == "invalid_enum_value"
+        || s == "invalid_string_constraint"
+        || s == "invalid_int_range"
+        || s == "invalid_array_size"
+        || s == "empty_event_link"
+        || s == "durability_on_non_db_event"
+        || s == "u64_overflow"
+        || s == "end_before_start"
+        || s == "duration_mismatch"
+        || s == "self_parent_span"
+        || s == "replay_reuses_trace_id"
+        || s == "replay_reuses_run_id"
+        || s == "replay_reuses_request_id"
+        || s == "replay_reuses_event_id"
+        || s == "tx_journal_missing_tx_id"
+        || s == "tx_evidence_missing_connection_id"
+        || s == "carrier_conflict_resolved_field_set"
+        || s == "contradictory_row_invariant"
+        || s == "incomplete_row_invariant"
+        || s == "batch_producer_mismatch"
+}
+
+priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedMarker> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw_slice)
+    if !(c.kind()? is .Object) {
+        return .None
+    }
+
+    let seen_omitted = false
+    let seen_byte_len = false
+    let byte_len: u64 = 0
+    let cat_opt: Option<PayloadCategory> = .None
+    let seen_category = false
+
+    let seen_malformed = false
+    let seen_depth_exc = false
+    let seen_max_depth = false
+    let max_depth: u64 = 0
+    let seen_truncated = false
+    let seen_max_bytes = false
+    let max_bytes: u64 = 0
+    let seen_orig_len = false
+    let orig_len: u64 = 0
+    let seen_invalid_ev = false
+    let seen_err_code = false
+    let err_code: str = ""
+    let field_count: u64 = 0
+
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        field_count = field_count + 1u64
+        if field_count > 4u64 {
+            return .None
+        }
+        let key = f.key_str()?
+        if key == "omitted_by_policy" {
+            if seen_omitted || !(f.value.kind()? is .Bool) || !f.value.as_bool()? {
+                return .None
+            }
+            seen_omitted = true
+        } else if key == "byte_len" {
+            if seen_byte_len || !(f.value.kind()? is .Number) {
+                return .None
+            }
+            byte_len = f.value.as_u64()?
+            seen_byte_len = true
+        } else if key == "category" {
+            if seen_category || !(f.value.kind()? is .Str) {
+                return .None
+            }
+            let cs = f.value.as_str()?
+            let .Some(parsed_cat) = payload_category_from_str(cs) else {
+                return .None
+            }
+            cat_opt = .Some(parsed_cat)
+            seen_category = true
+        } else if key == "redacted_malformed_json" {
+            if seen_malformed || !(f.value.kind()? is .Bool) || !f.value.as_bool()? {
+                return .None
+            }
+            seen_malformed = true
+        } else if key == "redacted_depth_exceeded" {
+            if seen_depth_exc || !(f.value.kind()? is .Bool) || !f.value.as_bool()? {
+                return .None
+            }
+            seen_depth_exc = true
+        } else if key == "max_depth" {
+            if seen_max_depth || !(f.value.kind()? is .Number) {
+                return .None
+            }
+            max_depth = f.value.as_u64()?
+            seen_max_depth = true
+        } else if key == "truncated" {
+            if seen_truncated || !(f.value.kind()? is .Bool) || !f.value.as_bool()? {
+                return .None
+            }
+            seen_truncated = true
+        } else if key == "max_bytes" {
+            if seen_max_bytes || !(f.value.kind()? is .Number) {
+                return .None
+            }
+            max_bytes = f.value.as_u64()?
+            seen_max_bytes = true
+        } else if key == "original_byte_len" {
+            if seen_orig_len || !(f.value.kind()? is .Number) {
+                return .None
+            }
+            orig_len = f.value.as_u64()?
+            seen_orig_len = true
+        } else if key == "redacted_invalid_contract_event" {
+            if seen_invalid_ev || !(f.value.kind()? is .Bool) || !f.value.as_bool()? {
+                return .None
+            }
+            seen_invalid_ev = true
+        } else if key == "error_code" {
+            if seen_err_code || !(f.value.kind()? is .Str) {
+                return .None
+            }
+            let ec = f.value.as_str()?
+            if !is_known_contract_error_code_str(ec) {
+                return .None
+            }
+            err_code = ec
+            seen_err_code = true
+        } else {
+            return .None
+        }
+    }
+
+    // 1. Category omission marker: {omitted_by_policy:true, byte_len:N[, category:"..."]}
+    if seen_omitted && seen_byte_len {
+        let expected_fields = if seen_category { 3u64 } else { 2u64 }
+        if field_count == expected_fields {
+            if cat_opt is .Some(cat) {
+                return .Some(PreservedMarker {
+                    json: format_omitted_category_marker(byte_len, cat),
+                    is_truncation: false,
+                })
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("omitted_by_policy", true)
+            w.field_u64("byte_len", byte_len)
+            w.end_object()
+            return .Some(PreservedMarker { json: w.finish(), is_truncation: false })
+        }
+    }
+
+    // 2. Malformed JSON placeholder: {redacted_malformed_json:true, original_byte_len:N}
+    if seen_malformed && seen_orig_len && field_count == 2u64 {
+        return .Some(PreservedMarker {
+            json: format_malformed_json_placeholder(orig_len),
+            is_truncation: false,
+        })
+    }
+
+    // 3. Depth exceeded placeholder: {redacted_depth_exceeded:true, max_depth:M[, original_byte_len:N]}
+    if seen_depth_exc && seen_max_depth {
+        let expected_fields = if seen_orig_len { 3u64 } else { 2u64 }
+        if field_count == expected_fields {
+            let orig_opt: Option<u64> = if seen_orig_len { .Some(orig_len) } else { .None }
+            return .Some(PreservedMarker {
+                json: format_depth_exceeded_placeholder(max_depth, orig_opt),
+                is_truncation: false,
+            })
+        }
+    }
+
+    // 4. Truncated payload placeholder: {truncated:true, original_byte_len:N, max_bytes:M}
+    if seen_truncated && seen_orig_len && seen_max_bytes && field_count == 3u64 {
+        return .Some(PreservedMarker {
+            json: format_truncated_payload_placeholder(orig_len, max_bytes),
+            is_truncation: true,
+        })
+    }
+
+    // 5. Invalid contract event placeholder:
+    //    {redacted_invalid_contract_event:true, error_code:"...", original_byte_len:N}
+    if seen_invalid_ev && seen_err_code && seen_orig_len && field_count == 3u64 {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("redacted_invalid_contract_event", true)
+        w.field_str("error_code", err_code)
+        w.field_u64("original_byte_len", orig_len)
+        w.end_object()
+        return .Some(PreservedMarker { json: w.finish(), is_truncation: false })
+    }
+
+    .None
 }
 
 priv fn format_omitted_category_marker(byte_len: u64, cat: PayloadCategory) -> str {
@@ -870,7 +1232,11 @@ priv fn sanitize_redacted_header_names_array(
         let ek = elem.kind()?
         if ek is .Str {
             let raw_h = elem.as_str()?
-            let cleaned = sanitize_plain_json_string(raw_h, mut state, elem_path, state.policy.max_field_bytes)
+            let p_scrub = scrub_local_paths(raw_h)
+            if p_scrub.redacted {
+                state.report.record_redacted(elem_path)
+            }
+            let cleaned = sanitize_plain_json_string(p_scrub.text, mut state, elem_path, state.policy.max_field_bytes)
             let norm = normalize_contract_header_name(to_ascii_lower(cleaned.trim()))
             out.push_str(encode_json_string(norm))
         } else {
@@ -956,6 +1322,87 @@ priv fn is_route_field_key(key: str) -> bool {
 
 priv fn is_host_field_key(key: str) -> bool {
     eq_ascii_icase(key, "target_host")
+        || eq_ascii_icase(key, "host")
+        || eq_ascii_icase(key, "hostname")
+        || eq_ascii_icase(key, "remote_host")
+        || eq_ascii_icase(key, "upstream_host")
+        || eq_ascii_icase(key, "server_host")
+}
+
+priv fn is_exact_sensitive_key(key: str) -> bool {
+    eq_ascii_icase(key, "authorization")
+        || eq_ascii_icase(key, "proxy-authorization")
+        || eq_ascii_icase(key, "cookie")
+        || eq_ascii_icase(key, "set-cookie")
+        || eq_ascii_icase(key, "x-api-key")
+        || eq_ascii_icase(key, "x-auth-token")
+        || eq_ascii_icase(key, "x-csrf-token")
+        || eq_ascii_icase(key, "x-xsrf-token")
+        || eq_ascii_icase(key, "x-session-token")
+        || eq_ascii_icase(key, "www-authenticate")
+        || eq_ascii_icase(key, "proxy-authenticate")
+        || eq_ascii_icase(key, "password")
+        || eq_ascii_icase(key, "passwd")
+        || eq_ascii_icase(key, "passphrase")
+        || eq_ascii_icase(key, "secret")
+        || eq_ascii_icase(key, "token")
+        || eq_ascii_icase(key, "api_key")
+        || eq_ascii_icase(key, "apikey")
+        || eq_ascii_icase(key, "access_token")
+        || eq_ascii_icase(key, "refresh_token")
+        || eq_ascii_icase(key, "private_key")
+        || eq_ascii_icase(key, "session_id")
+        || eq_ascii_icase(key, "session_token")
+        || eq_ascii_icase(key, "client_secret")
+        || eq_ascii_icase(key, "auth_token")
+}
+
+priv fn is_contract_omission_flag_key(key: str) -> bool {
+    eq_ascii_icase(key, "body_omitted")
+        || eq_ascii_icase(key, "synthetic_payload_allowed")
+        || eq_ascii_icase(key, "params_omitted")
+        || eq_ascii_icase(key, "values_omitted")
+        || eq_ascii_icase(key, "value_omitted")
+        || eq_ascii_icase(key, "prompt_omitted")
+        || eq_ascii_icase(key, "output_omitted")
+}
+
+priv fn is_reserved_marker_key(key: str) -> bool {
+    eq_ascii_icase(key, "omitted_by_policy")
+        || eq_ascii_icase(key, "byte_len")
+        || eq_ascii_icase(key, "category")
+        || eq_ascii_icase(key, "redacted")
+        || eq_ascii_icase(key, "reason")
+        || eq_ascii_icase(key, "redacted_malformed_json")
+        || eq_ascii_icase(key, "redacted_depth_exceeded")
+        || eq_ascii_icase(key, "redacted_invalid_contract_event")
+        || eq_ascii_icase(key, "original_byte_len")
+        || eq_ascii_icase(key, "max_depth")
+        || eq_ascii_icase(key, "truncated")
+        || eq_ascii_icase(key, "max_bytes")
+        || eq_ascii_icase(key, "error_code")
+}
+
+/// Canonical fixed-length classified/restricted/contract/marker JSON keys that
+/// MUST NOT be truncated by `max_field_bytes` so subsequent stricter passes
+/// (`PreDiagnosticLogging` / `PreExport`) always recognize captured synthetic
+/// payloads, omission markers, contract flags, and sensitive/URL/SQL fields.
+priv fn is_canonical_preserved_json_key(key: str) -> bool {
+    classify_policy_category(key).is_some()
+        || is_exact_sensitive_key(key)
+        || is_headers_object_key(key)
+        || is_url_field_key(key)
+        || is_route_field_key(key)
+        || is_host_field_key(key)
+        || is_redis_key_field(key)
+        || is_sha256_digest_key(key)
+        || is_sql_fingerprint_key(key)
+        || is_sql_text_key(key)
+        || is_error_text_key(key)
+        || is_contract_omission_flag_key(key)
+        || is_safe_contract_meta_key(key)
+        || is_reserved_marker_key(key)
+        || eq_ascii_icase(key, "project_id")
 }
 
 priv fn is_redis_key_field(key: str) -> bool {
