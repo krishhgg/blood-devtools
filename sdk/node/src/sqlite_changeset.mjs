@@ -254,21 +254,40 @@ export function sqliteValueFromJs(jsVal) {
   };
 }
 
+function float64FromBigUint64Bits(bits) {
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  view.setBigUint64(0, bits, false);
+  return view.getFloat64(0, false);
+}
+
 /**
- * Converts a `[typeof(col), textOrHexOrNull]` tuple captured by a `TEMP` trigger
- * into the exact same normalized SQLite value representation as binary changesets.
+ * Converts a typed tuple captured by a `TEMP` trigger (including lossless
+ * IEEE-754 `real_bits` and pre-hashed `blob_digest` tuples) into the exact
+ * same normalized SQLite value representation as binary changesets.
  */
 export function sqliteValueFromTriggerTuple(tuple) {
   if (!Array.isArray(tuple) || tuple.length < 2) {
     return { type: "null", value: null };
   }
-  const [kind, raw] = tuple;
+  const [kind, raw, extra] = tuple;
   switch (kind) {
     case "null":
       return { type: "null", value: null };
     case "integer": {
       const bi = BigInt(raw);
       return { type: "integer", value: bi, text: bi.toString() };
+    }
+    case "real_bits": {
+      const hex = String(raw).padStart(16, "0");
+      const bits = BigInt(`0x${hex}`);
+      const num = float64FromBigUint64Bits(bits);
+      return {
+        type: "float",
+        value: num,
+        bits,
+        bitsHex: hex,
+      };
     }
     case "real": {
       const num = Number(raw);
@@ -286,6 +305,13 @@ export function sqliteValueFromTriggerTuple(tuple) {
         type: "text",
         value: text,
         byteLength: Buffer.byteLength(text, "utf8"),
+      };
+    }
+    case "blob_digest": {
+      return {
+        type: "blob",
+        digest: String(raw),
+        byteLength: Number(extra ?? 0),
       };
     }
     case "blob": {

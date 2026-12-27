@@ -1143,6 +1143,418 @@ test("noncausal snapshot_diff fallback computes added/updated/deleted deltas and
 });
 
 // =============================================================================
+// PR #20 Code Review Regression Tests (P1 + P2)
+// =============================================================================
+
+test("PR #20 P1 regression: credential primary keys never enter temp._bdev_sqlite_tx_journal in temp_trigger or dual mode", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec("PRAGMA recursive_triggers = ON");
+    db.exec(`
+      CREATE TABLE sessions (
+        api_key TEXT PRIMARY KEY NOT NULL,
+        user_id TEXT NOT NULL,
+        password TEXT
+      );
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_cred_pk_journal",
+      projectId: "proj_cred_pk",
+      flushIntervalMs: 0,
+      gzip: "never",
+      syntheticOptIn: {
+        syntheticOptIn: true,
+        localTestTarget: true,
+        projectId: "proj_cred_pk",
+        allowRowValues: true,
+      },
+    });
+
+    const dualInsp = createSqliteInspector(db, {
+      client,
+      mode: "dual",
+      approvedColumns: { sessions: ["api_key", "user_id", "password"] },
+    });
+
+    const pkCanary1 = "CANARY_API_KEY_PK_INSERT_9001";
+    const pkCanary2 = "CANARY_API_KEY_PK_UPDATE_9002";
+    const pwCanary = "CANARY_SESSION_PW_9003";
+    let observedJournalJson = "";
+
+    const txRes = await dualInsp.transaction((tx) => {
+      tx.prepare("INSERT INTO sessions VALUES (?, ?, ?)").run(pkCanary1, "usr_1", pwCanary);
+      tx.prepare("UPDATE sessions SET user_id = ? WHERE api_key = ?").run("usr_2", pkCanary1);
+      tx.prepare("UPDATE sessions SET api_key = ? WHERE api_key = ?").run(pkCanary2, pkCanary1);
+
+      // Directly inspect temp._bdev_sqlite_tx_journal mid-transaction BEFORE cleanup!
+      const rows = tx.db.prepare("SELECT * FROM temp._bdev_sqlite_tx_journal").all();
+      assert.ok(rows.length >= 3, `expected >= 3 journal rows mid-tx, got ${rows.length}`);
+      observedJournalJson = JSON.stringify(rows);
+      for (const r of rows) {
+        if (r.new_pk_digest !== null) {
+          assert.match(r.new_pk_digest, /^sha256:[0-9a-f]{64}$/);
+        }
+        if (r.old_pk_digest !== null) {
+          assert.match(r.old_pk_digest, /^sha256:[0-9a-f]{64}$/);
+        }
+      }
+    });
+
+    assert.ok(
+      !observedJournalJson.includes(pkCanary1),
+      `plaintext credential PK leaked into temp journal: ${observedJournalJson}`,
+    );
+    assert.ok(
+      !observedJournalJson.includes(pkCanary2),
+      `plaintext updated credential PK leaked into temp journal: ${observedJournalJson}`,
+    );
+    assert.ok(
+      !observedJournalJson.includes(pwCanary),
+      `plaintext password column leaked into temp journal: ${observedJournalJson}`,
+    );
+    assert.equal(txRes.journalVsSessionDisagreement, false);
+    assert.equal(
+      txRes.sessionChanges[0].primary_key_digest,
+      computePrimaryKeyDigest("sessions", [sqliteValueFromJs(pkCanary2)]),
+    );
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    const wire = JSON.stringify(collector.batches);
+    assert.ok(!wire.includes("CANARY_"), `credential PK canary leaked on wire: ${wire}`);
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+test("PR #20 P1 regression: exceeding decoder limits (e.g. 1,025 tables) fails open after COMMIT without throwing and emits committed_journal_missing + partial", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    // Reproduce exact >1,024-table scenario (default decoder maxTables = 1024).
+    db.exec("BEGIN");
+    for (let i = 0; i < 1025; i += 1) {
+      db.exec(`CREATE TABLE t_${i} (id INTEGER PRIMARY KEY, v TEXT)`);
+    }
+    db.exec("COMMIT");
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_failopen_decode",
+      flushIntervalMs: 0,
+      gzip: "never",
+    });
+
+    const insp = createSqliteInspector(db, { client, mode: "sqlite_changeset" });
+
+    const txRes = await insp.transaction((tx) => {
+      for (let i = 0; i < 1025; i += 1) {
+        tx.db.exec(`INSERT INTO t_${i} VALUES (1, 'committed_ok')`);
+      }
+      return { insertedTables: 1025 };
+    });
+
+    // Must NOT throw after COMMIT! Must return the committed application result cleanly.
+    assert.deepEqual(txRes.result, { insertedTables: 1025 });
+    assert.equal(txRes.outcome, "committed_journal_missing");
+    assert.equal(txRes.durability, "committed");
+    assert.equal(txRes.completeness, "partial");
+    assert.equal(txRes.captureError?.code, "TOO_MANY_TABLES");
+    assert.equal(txRes.sessionChanges.length, 0);
+
+    // Verify writes are genuinely durable on SQLite.
+    assert.equal(db.prepare("SELECT v FROM t_0 WHERE id = 1").get().v, "committed_ok");
+    assert.equal(db.prepare("SELECT v FROM t_1024 WHERE id = 1").get().v, "committed_ok");
+
+    // Also test explicit custom decoderOptions.maxChanges limit fails open.
+    const limRes = await insp.transaction(
+      (tx) => {
+        tx.prepare("INSERT INTO t_0 VALUES (?, ?)").run(2n, "a");
+        tx.prepare("INSERT INTO t_0 VALUES (?, ?)").run(3n, "b");
+        tx.prepare("INSERT INTO t_0 VALUES (?, ?)").run(4n, "c");
+        return "durable_three";
+      },
+      { decoderOptions: { maxChanges: 2 } },
+    );
+    assert.equal(limRes.result, "durable_three");
+    assert.equal(limRes.outcome, "committed_journal_missing");
+    assert.equal(limRes.durability, "committed");
+    assert.equal(limRes.completeness, "partial");
+    assert.equal(limRes.captureError?.code, "TOO_MANY_CHANGES");
+    assert.equal(db.prepare("SELECT count(*) AS c FROM t_0").get().c, 4);
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    const txEvents = collector.allEvents().filter((e) => e.kind === "db.tx");
+    assert.equal(txEvents.length, 2);
+    for (const ev of txEvents) {
+      assertValidEnvelope(ev);
+      assert.equal(ev.durability, "committed");
+      assert.equal(ev.completeness, "partial");
+      assert.equal(ev.payload.outcome, "committed_journal_missing");
+    }
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+test("PR #20 P2 regression: in-transaction DDL marks TEMP trigger coverage incomplete (partial/unsupported) even with recursive_triggers=1", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec("PRAGMA recursive_triggers = ON");
+    db.exec("CREATE TABLE existing (id INTEGER PRIMARY KEY, a TEXT)");
+    db.exec("INSERT INTO existing VALUES (1, 'a0')");
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_intx_ddl",
+      flushIntervalMs: 0,
+      gzip: "never",
+    });
+
+    const trigInsp = createSqliteInspector(db, { client, mode: "temp_trigger" });
+
+    // 1. CREATE TABLE fresh + INSERT inside same transaction -> triggers were NOT installed for fresh!
+    const createTx = await trigInsp.transaction((tx) => {
+      tx.exec("CREATE TABLE fresh (id INTEGER PRIMARY KEY, v TEXT)");
+      tx.prepare("INSERT INTO fresh VALUES (?, ?)").run(1n, "x");
+    });
+    assert.equal(createTx.recursiveTriggersEnabled, true);
+    assert.equal(createTx.schemaDrift, true);
+    assert.equal(createTx.triggerChanges.length, 0);
+    assert.equal(createTx.completeness, "partial");
+    const freshCov = createTx.tableCoverage.find((c) => c.table === "fresh");
+    assert.equal(freshCov.capture_mode, "unsupported");
+    assert.equal(freshCov.completeness, "unsupported");
+    assert.match(freshCov.reason, /created during transaction/);
+
+    // 2. Next transaction reinstalls triggers for fresh and captures writes cleanly as complete.
+    const nextTx = await trigInsp.transaction((tx) => {
+      tx.prepare("INSERT INTO fresh VALUES (?, ?)").run(2n, "captured_now");
+    });
+    assert.equal(nextTx.triggerChanges.length, 1);
+    assert.equal(nextTx.triggerChanges[0].table, "fresh");
+    assert.equal(nextTx.completeness, "complete");
+
+    // 3. ALTER TABLE existing ADD COLUMN inside tx marks existing partial for that tx.
+    const alterTx = await trigInsp.transaction((tx) => {
+      tx.exec("ALTER TABLE existing ADD COLUMN extra TEXT");
+      tx.prepare("UPDATE existing SET extra = ? WHERE id = 1").run("new_col");
+    });
+    assert.equal(alterTx.schemaDrift, true);
+    assert.equal(alterTx.completeness, "partial");
+    const existingCov = alterTx.tableCoverage.find((c) => c.table === "existing");
+    assert.equal(existingCov.completeness, "partial");
+    assert.match(existingCov.reason, /altered during transaction/);
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+test("PR #20 P2 regression: TEMP trigger preserves full IEEE-754 REAL precision (1.2345678901234567) with zero false dual-mode disagreement", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec("PRAGMA recursive_triggers = ON");
+    db.exec("CREATE TABLE real_metrics (k REAL PRIMARY KEY NOT NULL, val REAL)");
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_real_prec",
+      projectId: "proj_real_prec",
+      flushIntervalMs: 0,
+      gzip: "never",
+      syntheticOptIn: {
+        syntheticOptIn: true,
+        localTestTarget: true,
+        projectId: "proj_real_prec",
+        allowRowValues: true,
+      },
+    });
+
+    const dualInsp = createSqliteInspector(db, {
+      client,
+      mode: "dual",
+      approvedColumns: { real_metrics: ["k", "val"] },
+    });
+
+    const preciseKey = 1.2345678901234567;
+    const preciseVal0 = 0.30000000000000004;
+    const preciseVal1 = 9.876543210987654;
+
+    const insTx = await dualInsp.transaction((tx) => {
+      tx.prepare("INSERT INTO real_metrics VALUES (?, ?)").run(preciseKey, preciseVal0);
+    });
+    assert.equal(insTx.journalVsSessionDisagreement, false);
+    assert.equal(insTx.sessionChanges.length, 1);
+    assert.equal(insTx.triggerChanges.length, 1);
+    assert.equal(
+      insTx.sessionChanges[0].primary_key_digest,
+      insTx.triggerChanges[0].primary_key_digest,
+    );
+    assert.equal(
+      insTx.triggerChanges[0].after_values.find((c) => c.column === "val")?.value_preview,
+      String(preciseVal0),
+    );
+
+    const updTx = await dualInsp.transaction((tx) => {
+      tx.prepare("UPDATE real_metrics SET val = ? WHERE k = ?").run(preciseVal1, preciseKey);
+    });
+    assert.equal(updTx.journalVsSessionDisagreement, false, "dual REAL update must have zero false disagreements");
+    assert.equal(
+      updTx.sessionChanges[0].primary_key_digest,
+      updTx.triggerChanges[0].primary_key_digest,
+    );
+    assert.equal(
+      updTx.triggerChanges[0].before_values.find((c) => c.column === "val")?.value_preview,
+      String(preciseVal0),
+    );
+    assert.equal(
+      updTx.triggerChanges[0].after_values.find((c) => c.column === "val")?.value_preview,
+      String(preciseVal1),
+    );
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+test("PR #20 P2 regression: unshadowed hidden rowid alias resolution handles user-defined rowid/_rowid_/oid columns cleanly", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    // Case A: user defines `rowid` -> must resolve hidden `_rowid_` so duplicate user rowid values don't collide!
+    db.exec("CREATE TABLE t_shadow_rowid (rowid TEXT, v TEXT)");
+    db.exec("INSERT INTO t_shadow_rowid (rowid, v) VALUES ('same', 'a'), ('same', 'b')");
+
+    // Case B: user defines `rowid` and `_rowid_` -> must resolve hidden `oid`!
+    db.exec("CREATE TABLE t_shadow_two (rowid TEXT, _rowid_ TEXT, v TEXT)");
+    db.exec("INSERT INTO t_shadow_two (rowid, _rowid_, v) VALUES ('same', 'dup', 'x'), ('same', 'dup', 'y')");
+
+    // Case C: user shadows ALL THREE (`rowid`, `_rowid_`, `oid`) -> must mark unsupported/incomplete!
+    db.exec("CREATE TABLE t_shadow_all (rowid TEXT, _rowid_ TEXT, oid TEXT, v TEXT)");
+    db.exec("INSERT INTO t_shadow_all (rowid, _rowid_, oid, v) VALUES ('s', 's', 's', '1'), ('s', 's', 's', '2')");
+
+    const schemaSnap = inspectSqliteSchema(db, { mode: "snapshot_diff" });
+    assert.equal(schemaSnap.tables.get("t_shadow_rowid").hiddenRowidAlias, "_rowid_");
+    assert.equal(schemaSnap.tables.get("t_shadow_two").hiddenRowidAlias, "oid");
+    assert.equal(schemaSnap.tables.get("t_shadow_all").hiddenRowidAlias, null);
+    assert.equal(
+      schemaSnap.tableCoverage.find((c) => c.table === "t_shadow_all").completeness,
+      "unsupported",
+    );
+
+    const before = captureSqliteSnapshot(db, { refId: "cp_sh_b" });
+    assert.equal(before.tables.get("t_shadow_rowid").rowCount, 2);
+    assert.deepEqual(before.tables.get("t_shadow_rowid").pkColumns, ["_rowid_"]);
+    assert.equal(before.tables.get("t_shadow_two").rowCount, 2);
+    assert.deepEqual(before.tables.get("t_shadow_two").pkColumns, ["oid"]);
+    assert.equal(before.tables.get("t_shadow_all").unsupported, true);
+    assert.equal(before.tables.get("t_shadow_all").complete, false);
+
+    // Update the first row via hidden alias; user `rowid` stays 'same' on both rows!
+    db.exec("UPDATE t_shadow_rowid SET v = 'a_updated' WHERE _rowid_ = 1");
+    db.exec("UPDATE t_shadow_two SET v = 'x_updated' WHERE oid = 1");
+
+    const after = captureSqliteSnapshot(db, { refId: "cp_sh_a" });
+    const diffs = diffSqliteSnapshots(before, after);
+
+    const d1 = diffs.find((d) => d.table === "t_shadow_rowid");
+    assert.equal(d1.rows_updated, 1);
+    assert.equal(d1.rows_unchanged, 1);
+    assert.equal(d1.payload.unchanged_verified, false);
+
+    const d2 = diffs.find((d) => d.table === "t_shadow_two");
+    assert.equal(d2.rows_updated, 1);
+    assert.equal(d2.rows_unchanged, 1);
+    assert.equal(d2.payload.unchanged_verified, false);
+
+    const dAll = diffs.find((d) => d.table === "t_shadow_all");
+    assert.equal(dAll.payload.unchanged_verified, false);
+    assert.equal(dAll.payload.table_coverage.capture_mode, "unsupported");
+    assert.equal(dAll.payload.table_coverage.completeness, "unsupported");
+  } finally {
+    db.close();
+  }
+});
+
+test("PR #20 P2 regression: literal sqlite_ prefix filter includes legal app tables like sqliteData while excluding sqlite_sequence", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec("PRAGMA recursive_triggers = ON");
+    db.exec(`
+      CREATE TABLE sqliteData (id INTEGER PRIMARY KEY, v TEXT);
+      CREATE TABLE auto_tbl (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+    `);
+    // Trigger creation of internal sqlite_sequence table via AUTOINCREMENT insert.
+    db.exec("INSERT INTO auto_tbl (v) VALUES ('seed')");
+
+    const schema = inspectSqliteSchema(db, { mode: "temp_trigger" });
+    assert.equal(schema.tables.has("sqliteData"), true, "sqliteData must NOT be excluded");
+    assert.equal(schema.tables.has("sqlite_sequence"), false, "sqlite_sequence MUST be excluded");
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_sqlite_prefix",
+      flushIntervalMs: 0,
+      gzip: "never",
+    });
+
+    const trigInsp = createSqliteInspector(db, { client, mode: "temp_trigger" });
+    const txRes = await trigInsp.transaction((tx) => {
+      tx.prepare("INSERT INTO sqliteData VALUES (?, ?)").run(1n, "legal_table_row");
+    });
+    assert.equal(txRes.triggerChanges.length, 1);
+    assert.equal(txRes.triggerChanges[0].table, "sqliteData");
+    assert.equal(txRes.completeness, "complete");
+
+    const snap = captureSqliteSnapshot(db, { refId: "cp_prefix" });
+    assert.equal(snap.tables.has("sqliteData"), true);
+    assert.equal(snap.tables.get("sqliteData").rowCount, 1);
+    assert.equal(snap.tables.has("sqlite_sequence"), false);
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+// =============================================================================
 // Live compiled bdev-devtools collector round-trip + raw disk canary scan
 // =============================================================================
 
