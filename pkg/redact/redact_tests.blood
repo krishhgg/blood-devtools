@@ -4311,7 +4311,7 @@ test "regression P2 (round 11b): embedded URL query-name scrubbing, component-sc
         let r3 = sanitize_for_export(r2.json, p)
         assert r1.valid_json
         assert !r1.json.contains("RV8ZX")
-        assert r1.json.contains("\"category\":\"redis_value\"")
+        assert r1.json.contains("\"category\":\"credential\"")
         assert r2.json == r1.json
         assert r3.json == r1.json
     }
@@ -4350,4 +4350,248 @@ test "regression P2 (round 11b): embedded URL query-name scrubbing, component-sc
         assert a2.json == a1.json
         assert a3.json == a1.json
     }
+}
+
+test "regression P1 (round 12a): Redis credential opt-in blocking, sibling kind array/scalar/nested/capped payloads, and SQL response/Job request" {
+    let policy = RedactionPolicy.default()
+    let redis_only = RedactionPolicy.for_local_test_target(
+        "p",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_redis_values: true,
+        },
+    )
+    let sql_only = RedactionPolicy.for_local_test_target(
+        "p",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_sql_params: true,
+        },
+    )
+    let http_only = RedactionPolicy.for_local_test_target(
+        "p",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_http_bodies: true,
+        },
+    )
+    let boundaries: Vec<RedactionBoundary> = [
+        .PrePersistence,
+        .PreIndexing,
+        .PreDiagnosticLogging,
+        .PreExport,
+    ]
+
+    // 1. Credential-bearing Redis commands/keys NEVER survive synthetic `allow_redis_values` opt-in.
+    let redis_cred_cases: Vec<str> = [
+        r#"{"project_id":"p","redis":{"command":"AUTH","argv":["RV8ZX"]}}"#,
+        r#"{"project_id":"p","redis":{"command":"AUTH","args":["account","RV8ZX"]}}"#,
+        r#"{"project_id":"p","redis":{"command":"ACL","args":["SETUSER","u","on",">RV8ZX"]}}"#,
+        r#"{"project_id":"p","redis":{"command":"HELLO","argv":["3","AUTH","default","RV8ZX"]}}"#,
+        r#"{"project_id":"p","redis":{"key_pattern":"session:*","value":"RV8ZX"}}"#,
+        r#"{"project_id":"p","redis":{"request":{"key":"session:123"},"response":{"value":"RV8ZX"}}}"#,
+        r#"{"project_id":"p","redis":{"command":"MSET","argv":["safe","1","session:123","RV8ZX"]}}"#,
+    ]
+    for raw in redis_cred_cases {
+        for b in boundaries {
+            let r = redact_json_payload_at(raw, redis_only, b)
+            assert r.valid_json
+            assert_valid_json(r.json)
+            assert !r.json.contains("RV8ZX")
+            assert r.json.contains("\"category\":\"credential\"")
+            let r2 = redact_json_payload_at(r.json, redis_only, b)
+            let r3 = redact_json_payload_at(r2.json, policy, .PreExport)
+            assert r2.json == r.json
+            assert r3.json == r.json
+        }
+    }
+
+    // 2. Array and scalar `payload` under sibling `kind` must never escape default denial.
+    let kind_non_obj_cases: Vec<str> = [
+        r#"{"kind":"redis.command","payload":["RV8ZX"]}"#,
+        r#"{"kind":"db.query","payload":"RV8ZX"}"#,
+        r#"{"kind":"db.query","payload":["RV8ZX"]}"#,
+        r#"{"kind":"db.change","payload":["RV8ZX"]}"#,
+        r#"{"kind":"ai.call","payload":["RV8ZX"]}"#,
+        r#"{"kind":"job.execution","payload":["RV8ZX"]}"#,
+        r#"{"kind":"http.request","payload":["RV8ZX"]}"#,
+    ]
+    for raw in kind_non_obj_cases {
+        for b in boundaries {
+            let r = redact_json_payload_at(raw, policy, b)
+            assert r.valid_json
+            assert_valid_json(r.json)
+            assert !r.json.contains("RV8ZX")
+            assert r.json.contains("\"omitted_by_policy\":true")
+        }
+    }
+
+    // 3. Tight `max_field_bytes` caps that erase sibling `kind` must fail closed at capture.
+    let kind_redis_cap = r#"{"project_id":"p","kind":"redis.command","payload":{"value":"RV8ZX"}}"#
+    for cap in [3u64, 4u64] {
+        let cap_redis = redis_only.with_caps(4096u64, cap)
+        let captured = redact_json_payload_at(kind_redis_cap, cap_redis, .PrePersistence)
+        assert captured.valid_json
+        assert !captured.json.contains("RV8")
+        let exported = sanitize_for_export(captured.json, policy)
+        assert exported.valid_json
+        assert !exported.json.contains("RV8")
+    }
+    let kind_http_cap = r#"{"project_id":"p","kind":"http.request","payload":{"content":"RV8ZX"}}"#
+    let cap_http3 = http_only.with_caps(4096u64, 3u64)
+    let h_cap = redact_json_payload_at(kind_http_cap, cap_http3, .PrePersistence)
+    assert !h_cap.json.contains("RV8")
+    let h_exp = sanitize_for_export(h_cap.json, policy)
+    assert !h_exp.json.contains("RV8")
+
+    // 4. SQL `response` transitions strictly to `.DbRow` (`.RowValues`), and Job `request` omits `content`.
+    let sql_resp_data = r#"{"project_id":"p","sql":{"response":{"data":["RV8ZX"]}}}"#
+    let sql_resp_vals = r#"{"project_id":"p","sql":{"response":{"values":["RV8ZX"]}}}"#
+    let job_req_content = r#"{"project_id":"p","job":{"request":{"content":"RV8ZX"}}}"#
+    for b in boundaries {
+        let r1 = redact_json_payload_at(sql_resp_data, policy, b)
+        assert !r1.json.contains("RV8ZX")
+        assert r1.json.contains("\"category\":\"row_values\"")
+
+        let r2 = redact_json_payload_at(job_req_content, policy, b)
+        assert !r2.json.contains("RV8ZX")
+        assert r2.json.contains("\"category\":\"job_payload\"")
+    }
+    let r_sql_resp = redact_json_payload_at(sql_resp_vals, sql_only, .PrePersistence)
+    assert r_sql_resp.valid_json
+    assert !r_sql_resp.json.contains("RV8ZX")
+    assert r_sql_resp.json.contains("\"category\":\"row_values\"")
+
+    // Scalar/array `response`/`request` leaves inside domains also fail closed.
+    let sql_resp_arr = redact_json_payload_at(r#"{"sql":{"response":["RV8ZX"]}}"#, policy, .PreExport)
+    assert !sql_resp_arr.json.contains("RV8ZX")
+    assert sql_resp_arr.json.contains("\"category\":\"row_values\"")
+    let job_req_arr = redact_json_payload_at(r#"{"job":{"request":["RV8ZX"]}}"#, policy, .PreExport)
+    assert !job_req_arr.json.contains("RV8ZX")
+    assert job_req_arr.json.contains("\"category\":\"job_payload\"")
+
+    // 5. Nested event `kind` inside outer synthetic-allowed container preserves inner domain isolation.
+    let nested_kind_ai = r#"{"project_id":"p","http":{"request":{"body":{"kind":"ai.call","payload":{"input":"RV8ZX"}}}}}"#
+    let nk_res = redact_json_payload_at(nested_kind_ai, http_only, .PrePersistence)
+    assert nk_res.valid_json
+    assert !nk_res.json.contains("RV8ZX")
+    assert nk_res.json.contains("\"category\":\"ai_content\"")
+
+    let nested_kind_job = r#"{"project_id":"p","http":{"request":{"body":{"kind":"job.execution","payload":{"args":["RV8ZX"]}}}}}"#
+    let nkj_res = redact_json_payload_at(nested_kind_job, http_only, .PrePersistence)
+    assert nkj_res.valid_json
+    assert !nkj_res.json.contains("RV8ZX")
+    assert nkj_res.json.contains("\"category\":\"job_payload\"")
+}
+
+test "regression P2 (round 12b): tight-cap job.execution credential marker idempotency" {
+    let policy = RedactionPolicy.default()
+    let cred_caps: Vec<u64> = [6u64, 8u64, 10u64, 12u64, 16u64, 32u64, 65536u64]
+    let cred_vals: Vec<str> = [
+        "Bearer RV8ZX",
+        "Bearer [REDACTED]",
+        "Authorization: CustomScheme RV8ZX",
+        "Cookie: sid=RV8ZX",
+        "password=RV8ZX",
+    ]
+    for cap in cred_caps {
+        let cp = policy.with_caps(65536u64, cap)
+        for v in cred_vals {
+            let job_raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_r12_j\",\"producer_id\":\"prod_j\",\"producer_seq\":\"1\",\"kind\":\"job.execution\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"payload\":{\"queue\":\"$v\",\"job_name\":\"$v\",\"status\":\"started\",\"attempt_number\":1}}"
+            let j1 = sanitize_contract_event_json_at(job_raw, cp, .PreExport)
+            let j2 = sanitize_contract_event_json_at(j1.json, cp, .PreExport)
+            let j3 = sanitize_contract_event_json_at(j2.json, cp, .PreExport)
+            assert j1.valid_contract
+            assert !j1.json.contains("RV8ZX")
+            assert j2.json == j1.json
+            assert j3.json == j1.json
+        }
+    }
+}
+
+test "regression P2 (round 12c): tight-cap ai.call credential marker idempotency" {
+    let policy = RedactionPolicy.default()
+    let cred_caps: Vec<u64> = [6u64, 8u64, 10u64, 12u64, 16u64, 32u64, 65536u64]
+    let cred_vals: Vec<str> = [
+        "Bearer RV8ZX",
+        "Bearer [REDACTED]",
+        "Authorization: CustomScheme RV8ZX",
+        "Cookie: sid=RV8ZX",
+        "password=RV8ZX",
+    ]
+    for cap in cred_caps {
+        let cp = policy.with_caps(65536u64, cap)
+        for v in cred_vals {
+            let ai_raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_r12_a\",\"producer_id\":\"prod_a\",\"producer_seq\":\"2\",\"kind\":\"ai.call\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"payload\":{\"provider\":\"$v\",\"model\":\"$v\",\"price_source\":\"unknown\",\"prompt_omitted\":false,\"output_omitted\":false}}"
+            let a1 = sanitize_contract_event_json_at(ai_raw, cp, .PreExport)
+            let a2 = sanitize_contract_event_json_at(a1.json, cp, .PreExport)
+            let a3 = sanitize_contract_event_json_at(a2.json, cp, .PreExport)
+            assert a1.valid_contract
+            assert !a1.json.contains("RV8ZX")
+            assert a2.json == a1.json
+            assert a3.json == a1.json
+        }
+    }
+}
+
+test "regression P2 (round 12d): tight-cap Redis key normalization idempotency and O(n) 256-closer URL trimming" {
+    let policy = RedactionPolicy.default()
+
+    // 7. Tight caps (`5, 6, 7, 8, 9, 10, 16`) keep Redis key normalization 3-pass idempotent
+    //    across both generic JSON and typed `redis.command` contract events.
+    let redis_key_cases: Vec<str> = [
+        r#"{"redis":{"key":"cart:123","value":"RV8ZX"}}"#,
+        r#"{"redis":{"key":"session:123","value":"RV8ZX"}}"#,
+        r#"{"redis":{"key_pattern":"session:*","value":"RV8ZX"}}"#,
+    ]
+    let rk_caps: Vec<u64> = [5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 16u64]
+    for rk_raw in redis_key_cases {
+        for cap in rk_caps {
+            let cp = policy.with_caps(4096u64, cap)
+            let r1 = sanitize_for_export(rk_raw, cp)
+            let r2 = sanitize_for_export(r1.json, cp)
+            let r3 = sanitize_for_export(r2.json, cp)
+            assert r1.valid_json
+            assert !r1.json.contains("RV8ZX")
+            assert !r1.json.contains("123")
+            assert r2.json == r1.json
+            assert r3.json == r1.json
+        }
+    }
+
+    let typed_redis_raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_r12_rk\",\"producer_id\":\"prod_rk\",\"producer_seq\":\"1\",\"kind\":\"redis.command\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"payload\":{\"command\":\"GET\",\"value_omitted\":true,\"key_pattern\":\"cart:123\"}}"
+    for cap in rk_caps {
+        let cp = policy.with_caps(4096u64, cap)
+        let t1 = sanitize_contract_event_json_at(typed_redis_raw, cp, .PreExport)
+        let t2 = sanitize_contract_event_json_at(t1.json, cp, .PreExport)
+        let t3 = sanitize_contract_event_json_at(t2.json, cp, .PreExport)
+        assert t1.valid_contract
+        assert !t1.json.contains("123")
+        assert t2.json == t1.json
+        assert t3.json == t1.json
+    }
+
+    // 8. O(n) single-pass URL trimming with 256 trailing `)` and `]` executes cleanly and idempotently.
+    let close_256 = repeat_ascii(')', 256u64)
+    let url_256 = "https://example.org/a(?q=RV8ZX$close_256"
+    let u1 = scrub_inline_secrets(url_256)
+    let u2 = scrub_inline_secrets(u1.text)
+    let u3 = scrub_inline_secrets(u2.text)
+    assert u1.text == "https://example.org/a(?[REDACTED]$close_256"
+    assert u2.text == u1.text
+    assert u3.text == u1.text
+    assert !u2.redacted
+
+    let br_256 = repeat_ascii(']', 256u64)
+    let url_br_256 = "https://example.org/a[#f=RV8ZX$br_256"
+    let b1 = scrub_inline_secrets(url_br_256)
+    let b2 = scrub_inline_secrets(b1.text)
+    let b3 = scrub_inline_secrets(b2.text)
+    assert b1.text == "https://example.org/a[#[REDACTED]$br_256"
+    assert b2.text == b1.text
+    assert b3.text == b1.text
+    assert !b2.redacted
 }

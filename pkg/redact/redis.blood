@@ -69,9 +69,13 @@ priv fn build_redis_key_pattern(raw_key: str) -> RedisPatternResult {
             let seg = seg_buf.into_str_lossy()
 
             if redact_following {
-                pattern.push_str("<redacted>")
-                if seg != "<redacted>" {
-                    redacted_count = redacted_count + 1u64
+                if seg == "*" {
+                    pattern.push_str("*")
+                } else {
+                    pattern.push_str("<redacted>")
+                    if seg != "<redacted>" {
+                        redacted_count = redacted_count + 1u64
+                    }
                 }
             } else {
                 let norm = normalize_redis_segment(seg)
@@ -91,14 +95,197 @@ priv fn build_redis_key_pattern(raw_key: str) -> RedisPatternResult {
         i = i + 1u64
     }
 
-    // Clamp key_pattern to 256 bytes (bdev.contract RedisCommandPayload.key_pattern max).
-    let capped = truncate_utf8_bytes(pattern.into_str_lossy(), 256u64)
+    // Clamp key_pattern cleanly to 256 bytes without slicing inside `<...>` placeholders.
+    let capped = cap_redis_key_pattern(pattern.into_str_lossy(), 256u64)
 
     RedisPatternResult {
         pattern: capped.text,
         segment_count: seg_count,
         redacted_segments: redacted_count,
     }
+}
+
+/// Caps a normalized Redis key pattern to `max_bytes` without slicing through
+/// a `<placeholder>` (`<id>`, `<uuid>`, `<ip>`, `<redacted>`). When capping
+/// cuts inside `<...>`, replaces that trailing partial placeholder with `*`
+/// (and strips any trailing `:` if the cap lands immediately on a separator)
+/// so repeated normalization passes remain strictly idempotent.
+pub fn cap_redis_key_pattern(pattern: str, max_bytes: u64) -> TruncatedText {
+    let orig = pattern.len()
+    if orig <= max_bytes {
+        return TruncatedText {
+            text: pattern.clone(),
+            truncated: false,
+            original_byte_len: orig,
+        }
+    }
+    if max_bytes == 0u64 {
+        return TruncatedText {
+            text: "",
+            truncated: true,
+            original_byte_len: orig,
+        }
+    }
+    let raw_cap = truncate_utf8_bytes(pattern, max_bytes).text
+    let rn = raw_cap.len()
+    let last_lt: Option<u64> = .None
+    let last_gt: Option<u64> = .None
+    for k in 0..rn {
+        let b = raw_cap.byte(k)
+        if b == '<' {
+            last_lt = .Some(k)
+        } else if b == '>' {
+            last_gt = .Some(k)
+        }
+    }
+    let unclosed_lt = match last_lt {
+        .Some(lt_pos) => match last_gt {
+            .Some(gt_pos) => lt_pos > gt_pos,
+            .None => true,
+        },
+        .None => false,
+    }
+    if unclosed_lt {
+        if last_lt is .Some(lt_pos) {
+            if lt_pos + 1u64 <= max_bytes {
+                let out = std.bytes.Bytes.with_capacity(lt_pos + 1u64)
+                if lt_pos > 0u64 {
+                    out.push_str_range(raw_cap, 0u64, lt_pos)
+                }
+                out.push_byte('*')
+                return TruncatedText {
+                    text: out.into_str_lossy(),
+                    truncated: true,
+                    original_byte_len: orig,
+                }
+            }
+            let trim_end = lt_pos
+            while trim_end > 0u64 && raw_cap.byte(trim_end - 1u64) == ':' {
+                trim_end = trim_end - 1u64
+            }
+            let out = std.bytes.Bytes.with_capacity(trim_end)
+            if trim_end > 0u64 {
+                out.push_str_range(raw_cap, 0u64, trim_end)
+            }
+            return TruncatedText {
+                text: out.into_str_lossy(),
+                truncated: true,
+                original_byte_len: orig,
+            }
+        }
+    }
+    let trim_end = rn
+    while trim_end > 0u64 && raw_cap.byte(trim_end - 1u64) == ':' {
+        trim_end = trim_end - 1u64
+    }
+    let cand = if trim_end < rn {
+        let out = std.bytes.Bytes.with_capacity(trim_end)
+        if trim_end > 0u64 {
+            out.push_str_range(raw_cap, 0u64, trim_end)
+        }
+        out.into_str_lossy()
+    } else {
+        raw_cap
+    }
+    // Ensure a sliced trailing segment (e.g., 12-hex prefix of a longer label)
+    // remains a fixed point under `normalize_redis_segment`.
+    let cn = cand.len()
+    if cn > 0u64 {
+        let last_seg_start: u64 = 0u64
+        for idx in 0..cn {
+            if cand.byte(idx) == ':' {
+                last_seg_start = idx + 1u64
+            }
+        }
+        let seg_len = cn - last_seg_start
+        if seg_len > 0u64 {
+            let seg_buf = std.bytes.Bytes.with_capacity(seg_len)
+            seg_buf.push_str_range(cand, last_seg_start, seg_len)
+            let last_seg = seg_buf.into_str_lossy()
+            let norm_last = normalize_redis_segment(last_seg)
+            if norm_last.text != last_seg {
+                let repl = if last_seg_start + norm_last.text.len() <= max_bytes {
+                    norm_last.text
+                } else {
+                    "*"
+                }
+                if last_seg_start + repl.len() <= max_bytes {
+                    let out = std.bytes.Bytes.with_capacity(last_seg_start + repl.len())
+                    if last_seg_start > 0u64 {
+                        out.push_str_range(cand, 0u64, last_seg_start)
+                    }
+                    out.push_str(repl)
+                    return TruncatedText {
+                        text: out.into_str_lossy(),
+                        truncated: true,
+                        original_byte_len: orig,
+                    }
+                }
+            }
+        }
+    }
+    TruncatedText {
+        text: cand,
+        truncated: true,
+        original_byte_len: orig,
+    }
+}
+
+/// Returns true iff a Redis command name (or leading token) is credential-bearing
+/// (`AUTH`, `ACL`, `HELLO`, `CONFIG`, `MIGRATE`, `RESTORE`).
+pub fn is_redis_credential_command(cmd: str) -> bool {
+    let trimmed = cmd.trim()
+    let n = trimmed.len()
+    if n == 0u64 {
+        return false
+    }
+    let end: u64 = 0u64
+    while end < n && trimmed.byte(end) != ' ' && trimmed.byte(end) != '\t' {
+        end = end + 1u64
+    }
+    let tok_buf = std.bytes.Bytes.with_capacity(end)
+    tok_buf.push_str_range(trimmed, 0u64, end)
+    let tok = tok_buf.into_str_lossy()
+    eq_ascii_icase(tok, "auth")
+        || eq_ascii_icase(tok, "acl")
+        || eq_ascii_icase(tok, "hello")
+        || eq_ascii_icase(tok, "config")
+        || eq_ascii_icase(tok, "migrate")
+        || eq_ascii_icase(tok, "restore")
+}
+
+/// Returns true iff a Redis key or key pattern (such as `session:*` or
+/// `auth:token:123`) contains any credential-bearing namespace segment.
+pub fn is_redis_credential_key_or_pattern(raw_key: str) -> bool {
+    let n = raw_key.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = raw_key.byte(i)
+            if b == ':' || b == '/' || b == '.' || b == '*' || b == ' ' || b == '\t' || b == '<' || b == '>' {
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        let seg_start = i
+        while i < n {
+            let b = raw_key.byte(i)
+            if b == ':' || b == '/' || b == '.' || b == '*' || b == ' ' || b == '\t' || b == '<' || b == '>' {
+                break
+            }
+            i = i + 1u64
+        }
+        if i > seg_start {
+            let buf = std.bytes.Bytes.with_capacity(i - seg_start)
+            buf.push_str_range(raw_key, seg_start, i - seg_start)
+            let seg = buf.into_str_lossy()
+            if is_sensitive_redis_namespace(seg) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Normalizes a raw Redis key into a safe pattern (such as `session:<redacted>`
@@ -124,7 +311,7 @@ priv struct NormalizedSegment {
 }
 
 priv fn normalize_redis_segment(seg: str) -> NormalizedSegment {
-    if seg == "<id>" || seg == "<uuid>" || seg == "<ip>" || seg == "<redacted>" {
+    if seg == "<id>" || seg == "<uuid>" || seg == "<ip>" || seg == "<redacted>" || seg == "*" {
         return NormalizedSegment { text: seg.clone(), was_redacted: false }
     }
     if is_all_digits(seg) {
@@ -139,7 +326,7 @@ priv fn normalize_redis_segment(seg: str) -> NormalizedSegment {
     if is_email_like_segment(seg) || is_long_hex_segment(seg) {
         return NormalizedSegment { text: "<redacted>", was_redacted: true }
     }
-    if is_safe_redis_namespace_label(seg) {
+    if is_safe_redis_namespace_label(seg) && !scrub_inline_secrets(seg).redacted {
         return NormalizedSegment { text: to_ascii_lower(seg), was_redacted: false }
     }
     NormalizedSegment { text: "<redacted>", was_redacted: true }
@@ -149,8 +336,14 @@ priv fn is_sensitive_redis_namespace(seg: str) -> bool {
     is_sensitive_key(seg)
         || eq_ascii_icase(seg, "sess")
         || eq_ascii_icase(seg, "csrf")
+        || eq_ascii_icase(seg, "xsrf")
         || eq_ascii_icase(seg, "otp")
         || eq_ascii_icase(seg, "totp")
+        || eq_ascii_icase(seg, "hotp")
+        || eq_ascii_icase(seg, "mfa")
+        || eq_ascii_icase(seg, "pin")
+        || eq_ascii_icase(seg, "cred")
+        || eq_ascii_icase(seg, "creds")
         || eq_ascii_icase(seg, "oauth")
         || eq_ascii_icase(seg, "refresh")
         || eq_ascii_icase(seg, "reset")
