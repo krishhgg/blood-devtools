@@ -30,6 +30,7 @@ import {
   sanitizeHttpHeaderEntries,
   sanitizeHttpRedirectHops,
   sanitizeHttpStreamEvents,
+  sanitizeStructuredPreview,
   scrubEmbeddedUrls,
   scrubInlineSecrets,
   scrubLocalPaths,
@@ -569,26 +570,44 @@ function sanitizePayloadForKind(kind, rawPayload, eventProjectId, config) {
         syntheticAllowed &&
         !bodyOmitted &&
         !reqBodyOmitted &&
+        payload.request_is_binary !== true &&
         typeof rawPayload.request_body_preview === "string"
       ) {
-        const bp = redactErrorText(rawPayload.request_body_preview, { maxBytes: 4096 });
-        payload.request_body_preview = bp.text;
-        if (bp.truncated) {
-          payload.request_body_truncated = true;
-          truncated = true;
+        const bp = sanitizeStructuredPreview(rawPayload.request_body_preview, {
+          maxBytes: 4096,
+          contentType: payload.request_content_type,
+        });
+        if (bp.omitted) {
+          reqBodyOmitted = true;
+          payload.request_body_omitted = true;
+        } else {
+          payload.request_body_preview = bp.text;
+          if (bp.truncated) {
+            payload.request_body_truncated = true;
+            truncated = true;
+          }
         }
       }
       if (
         syntheticAllowed &&
         !bodyOmitted &&
         !resBodyOmitted &&
+        payload.response_is_binary !== true &&
         typeof rawPayload.response_body_preview === "string"
       ) {
-        const bp = redactErrorText(rawPayload.response_body_preview, { maxBytes: 4096 });
-        payload.response_body_preview = bp.text;
-        if (bp.truncated) {
-          payload.response_body_truncated = true;
-          truncated = true;
+        const bp = sanitizeStructuredPreview(rawPayload.response_body_preview, {
+          maxBytes: 4096,
+          contentType: payload.response_content_type,
+        });
+        if (bp.omitted) {
+          resBodyOmitted = true;
+          payload.response_body_omitted = true;
+        } else {
+          payload.response_body_preview = bp.text;
+          if (bp.truncated) {
+            payload.response_body_truncated = true;
+            truncated = true;
+          }
         }
       }
 
@@ -1409,9 +1428,19 @@ export function createDevToolsClient(opts = {}, env = process.env) {
       }
     }
 
+    let payloadForSanitize = input.payload;
+    if (input.kind === "db.tx" && input.payload && typeof input.payload === "object") {
+      payloadForSanitize = {
+        ...input.payload,
+        tx_id: input.payload.tx_id ?? input.tx_id ?? ctx?.tx_id,
+        connection_id:
+          input.payload.connection_id ?? input.connection_id ?? ctx?.connection_id,
+      };
+    }
+
     const sanitizedPayloadResult = sanitizePayloadForKind(
       input.kind,
-      input.payload,
+      payloadForSanitize,
       resolvedProjectId,
       config,
     );
@@ -1652,20 +1681,25 @@ export function createDevToolsClient(opts = {}, env = process.env) {
     if (config.mode === "off") {
       return null;
     }
+    const ctx = contextStore.get();
     const spanId = isValidSpanId(input.span_id) ? input.span_id : generateSpanId();
     const parentSpanId =
-      input.parent_span_id !== undefined ? input.parent_span_id : contextStore.get()?.span_id;
+      input.parent_span_id !== undefined ? input.parent_span_id : ctx?.span_id;
+    const txId = input.tx_id ?? ctx?.tx_id;
+    const connectionId = input.connection_id ?? ctx?.connection_id;
 
     return emitEvent({
       ...input,
+      tx_id: txId,
+      connection_id: connectionId,
       span_id: spanId,
       parent_span_id: parentSpanId !== spanId ? parentSpanId : null,
       kind: "db.tx",
       payload: {
         ...input,
         engine: input.engine,
-        tx_id: input.tx_id,
-        connection_id: input.connection_id,
+        tx_id: txId,
+        connection_id: connectionId,
         outcome: input.outcome,
         autocommit: input.autocommit,
         statement_count: input.statement_count,

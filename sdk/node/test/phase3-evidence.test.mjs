@@ -8,6 +8,7 @@ import {
   sanitizeHttpHeaderEntries,
   sanitizeHttpRedirectHops,
   sanitizeHttpStreamEvents,
+  sanitizeStructuredPreview,
 } from "../src/redact.mjs";
 import { assertValidBatch, assertValidEnvelope, startMockCollector } from "./helpers.mjs";
 
@@ -285,6 +286,269 @@ test("Phase 3 SDK emits schema-valid HTTP cancellation (null status), SSE, redir
     assert.equal(dbChange.payload.before_values[1].value_preview, null);
     assert.equal(dbSnap.payload.causal_attribution_allowed, false);
     assert.equal(dbSnap.payload.unchanged_verified, true);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("Phase 3 SDK scrubs structured JSON credentials in body, SSE, and DB previews and fails closed on malformed JSON", async () => {
+  const direct = sanitizeStructuredPreview('{"password":["SYNTH_CANARY_SECRET"],"user":"alice"}', {
+    maxBytes: 4096,
+    forceJson: true,
+  });
+  assert.equal(direct.omitted, false);
+  assert.equal(direct.redacted, true);
+  assert.equal(direct.text.includes("SYNTH_CANARY_SECRET"), false);
+  assert.deepEqual(JSON.parse(direct.text), { password: "[REDACTED]", user: "alice" });
+
+  const malformed = sanitizeStructuredPreview('{"password":["SYNTH_CANARY_SECRET', {
+    maxBytes: 4096,
+  });
+  assert.equal(malformed.omitted, true);
+  assert.equal(malformed.text, null);
+
+  const collector = await startMockCollector();
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_p3_struct_scrub",
+      projectId: "proj_p3_struct",
+      flushIntervalMs: 0,
+      maxBatchEvents: 20,
+      gzip: "never",
+      syntheticOptIn: {
+        syntheticOptIn: true,
+        localTestTarget: true,
+        projectId: "proj_p3_struct",
+        allowHttpBodies: true,
+        allowRowValues: true,
+      },
+    });
+
+    client.withContext(
+      {
+        run_id: "run_p3_struct_01",
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+      },
+      () => {
+        client.recordHttpRequest({
+          method: "POST",
+          route: "/api/v1/auth",
+          status_code: 200,
+          body_omitted: false,
+          request_body_omitted: false,
+          response_body_omitted: false,
+          request_content_type: "application/json",
+          response_content_type: "text/event-stream",
+          request_body_preview: '{"password":["SYNTH_CANARY_SECRET"],"nested":{"tokens":["SYNTH_CANARY_TOK2"]},"ok":"yes"}',
+          response_body_preview: "stream-ok",
+          streaming: true,
+          stream_protocol: "sse",
+          stream_events: [
+            {
+              index: 0,
+              event_type: "delta",
+              bytes: 50,
+              data_preview: 'data: {"credentials":["SYNTH_CANARY_SSE_CRED"],"ok":1}',
+              truncated: false,
+            },
+            {
+              index: 1,
+              event_type: "broken",
+              bytes: 30,
+              data_preview: '{"password":["SYNTH_CANARY_SSE_BROKEN',
+              truncated: true,
+            },
+          ],
+        });
+
+        client.recordHttpRequest({
+          method: "POST",
+          route: "/api/v1/broken-json-resp",
+          status_code: 200,
+          body_omitted: false,
+          request_body_omitted: true,
+          response_body_omitted: false,
+          response_content_type: "application/json",
+          response_body_preview: '{"password":["SYNTH_CANARY_TRUNCATED',
+        });
+
+        client.recordDbChange({
+          engine: "sqlite",
+          table: "prefs",
+          operation: "update",
+          evidence_source: "sqlite_changeset",
+          durability: "committed",
+          tx_id: "tx_struct_01",
+          connection_id: "conn_struct_01",
+          values_omitted: false,
+          approved_columns: ["payload_json", "broken_json"],
+          after_values: [
+            {
+              column: "payload_json",
+              value_preview: '{"password":["SYNTH_CANARY_DB_PW"],"theme":"dark"}',
+              value_type: "json",
+              redacted: false,
+            },
+            {
+              column: "broken_json",
+              value_preview: '{"password":["SYNTH_CANARY_DB_BROKEN',
+              value_type: "json",
+              redacted: false,
+            },
+          ],
+        });
+      },
+    );
+
+    const flushRes = await client.flush();
+    assert.equal(flushRes.ok, true);
+    await client.shutdown();
+
+    const batch = collector.batches[0];
+    assertValidBatch(batch);
+    const wire = JSON.stringify(batch);
+    assert.ok(!wire.includes("SYNTH_CANARY_"), `structured credential leaked: ${wire}`);
+
+    const [httpEv, httpBrokenEv, dbEv] = batch.events;
+    assertValidEnvelope(httpEv);
+    assertValidEnvelope(httpBrokenEv);
+    assertValidEnvelope(dbEv);
+
+    assert.deepEqual(JSON.parse(httpEv.payload.request_body_preview), {
+      password: "[REDACTED]",
+      nested: { tokens: "[REDACTED]" },
+      ok: "yes",
+    });
+    assert.equal(
+      httpEv.payload.stream_events[0].data_preview,
+      'data: {"credentials":"[REDACTED]","ok":1}',
+    );
+    assert.equal(httpEv.payload.stream_events[1].data_preview, undefined);
+
+    assert.equal(httpBrokenEv.payload.response_body_preview, undefined);
+    assert.equal(httpBrokenEv.payload.response_body_omitted, true);
+
+    assert.deepEqual(JSON.parse(dbEv.payload.after_values[0].value_preview), {
+      password: "[REDACTED]",
+      theme: "dark",
+    });
+    assert.equal(dbEv.payload.after_values[0].redacted, true);
+    assert.equal(dbEv.payload.after_values[1].value_preview, null);
+    assert.equal(dbEv.payload.after_values[1].redacted, true);
+  } finally {
+    await collector.close();
+  }
+});
+
+test("Phase 3 SDK recordDbTx and emitEvent(db.tx) inherit active context tx_id and connection_id before generating replacements", async () => {
+  const collector = await startMockCollector();
+  try {
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_p3_tx_ctx",
+      flushIntervalMs: 0,
+      maxBatchEvents: 20,
+      gzip: "never",
+    });
+
+    client.withContext(
+      {
+        run_id: "run_p3_tx_ctx_01",
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        tx_id: "tx_shared_ctx_42",
+        connection_id: "conn_shared_ctx_42",
+      },
+      () => {
+        client.recordDbQuery({
+          engine: "postgres",
+          sql: "UPDATE accounts SET balance = 50 WHERE id = 1",
+          table: "accounts",
+        });
+
+        client.recordDbTx({
+          engine: "postgres",
+          evidence_source: "tx_journal",
+          durability: "committed",
+          outcome: "committed",
+          autocommit: false,
+          statement_count: 1,
+        });
+
+        client.emitEvent({
+          kind: "db.tx",
+          evidence_source: "tx_journal",
+          durability: "committed",
+          payload: {
+            engine: "postgres",
+            outcome: "committed",
+            autocommit: false,
+            statement_count: 1,
+          },
+        });
+
+        // Explicit overrides take precedence over active context.
+        client.recordDbTx({
+          engine: "postgres",
+          tx_id: "tx_explicit_99",
+          connection_id: "conn_explicit_99",
+          evidence_source: "tx_journal",
+          durability: "rolled_back",
+          outcome: "rolled_back",
+          autocommit: false,
+          statement_count: 1,
+        });
+      },
+    );
+
+    // Outside context without explicit IDs: generates valid opaque replacements.
+    client.recordDbTx({
+      engine: "sqlite",
+      evidence_source: "sqlite_changeset",
+      durability: "committed",
+      outcome: "committed",
+      autocommit: true,
+      statement_count: 1,
+    });
+
+    const flushRes = await client.flush();
+    assert.equal(flushRes.ok, true);
+    await client.shutdown();
+
+    const batch = collector.batches[0];
+    assertValidBatch(batch);
+    assert.equal(batch.events.length, 5);
+    for (const ev of batch.events) {
+      assertValidEnvelope(ev);
+    }
+
+    const [qEv, txInherited, txEmitInherited, txOverride, txGenerated] = batch.events;
+    assert.equal(qEv.tx_id, "tx_shared_ctx_42");
+    assert.equal(qEv.connection_id, "conn_shared_ctx_42");
+
+    assert.equal(txInherited.tx_id, "tx_shared_ctx_42");
+    assert.equal(txInherited.connection_id, "conn_shared_ctx_42");
+    assert.equal(txInherited.payload.tx_id, "tx_shared_ctx_42");
+    assert.equal(txInherited.payload.connection_id, "conn_shared_ctx_42");
+
+    assert.equal(txEmitInherited.tx_id, "tx_shared_ctx_42");
+    assert.equal(txEmitInherited.connection_id, "conn_shared_ctx_42");
+    assert.equal(txEmitInherited.payload.tx_id, "tx_shared_ctx_42");
+    assert.equal(txEmitInherited.payload.connection_id, "conn_shared_ctx_42");
+
+    assert.equal(txOverride.tx_id, "tx_explicit_99");
+    assert.equal(txOverride.connection_id, "conn_explicit_99");
+    assert.equal(txOverride.payload.tx_id, "tx_explicit_99");
+    assert.equal(txOverride.payload.connection_id, "conn_explicit_99");
+
+    assert.ok(txGenerated.tx_id.startsWith("tx_"));
+    assert.ok(txGenerated.connection_id.startsWith("conn_"));
+    assert.equal(txGenerated.payload.tx_id, txGenerated.tx_id);
+    assert.equal(txGenerated.payload.connection_id, txGenerated.connection_id);
   } finally {
     await collector.close();
   }

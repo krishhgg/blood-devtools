@@ -618,6 +618,57 @@ priv fn harden_db_table_coverage(
     }
 }
 
+priv fn harden_opt_structured_preview(
+    opt: Option<str>,
+    field: str,
+    max_bytes: u64,
+    force_json: bool,
+    eff: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+    mut report: bdev.redact.RedactionReport,
+) -> (Option<str>, bool) {
+    match opt {
+        .Some(s) => {
+            let res = bdev.redact.redact_structured_preview_at(
+                s,
+                max_bytes,
+                force_json,
+                eff,
+                boundary,
+            )
+            if res.omitted {
+                report.record_omitted(field)
+                return (.None, true)
+            }
+            if res.redacted {
+                report.record_redacted(field)
+            }
+            if res.truncated {
+                report.record_truncated(field)
+            }
+            match res.text {
+                .Some(t) => {
+                    let (after_pg, pg_red) = scrub_pg_diagnostic_values(t)
+                    if pg_red {
+                        report.record_redacted(field)
+                    }
+                    let (after_url, url_red) = scrub_credential_urls_in_text(after_pg)
+                    if url_red {
+                        report.record_redacted(field)
+                    }
+                    let capped = bdev.redact.truncate_utf8_bytes(after_url, max_bytes)
+                    if capped.truncated {
+                        report.record_truncated(field)
+                    }
+                    (.Some(capped.text), false)
+                },
+                .None => (.None, true),
+            }
+        },
+        .None => (.None, false),
+    }
+}
+
 priv fn harden_db_column_values(
     vals: Vec<bdev.contract.DbColumnValue>,
     field: str,
@@ -627,7 +678,7 @@ priv fn harden_db_column_values(
 ) -> Vec<bdev.contract.DbColumnValue> {
     let out: Vec<bdev.contract.DbColumnValue> = []
     for cv in vals {
-        if bdev.redact.is_sensitive_key(cv.column) || bdev.contract.is_credential_column_name(cv.column) {
+        if bdev.redact.is_strict_sensitive_key(cv.column) || bdev.contract.is_credential_column_name(cv.column) {
             report.record_redacted("$field.${cv.column}")
             out.push(bdev.contract.DbColumnValue {
                 column: cv.column.clone(),
@@ -643,18 +694,34 @@ priv fn harden_db_column_values(
                     out.push(cv.clone())
                 } else {
                     let before = report.redacted_fields.len()
-                    let clean = sanitize_plain_str(v, "$field.${cv.column}", eff, boundary, mut report)
-                    let capped = bdev.redact.truncate_utf8_bytes(clean, 512u64)
-                    if capped.truncated {
-                        report.record_truncated("$field.${cv.column}")
+                    let (clean_opt, omitted) = harden_opt_structured_preview(
+                        .Some(v.clone()),
+                        "$field.${cv.column}",
+                        512u64,
+                        cv.value_type is .Json,
+                        eff,
+                        boundary,
+                        mut report,
+                    )
+                    if omitted {
+                        out.push(bdev.contract.DbColumnValue {
+                            column: cv.column.clone(),
+                            value_preview: .None,
+                            value_type: cv.value_type,
+                            redacted: true,
+                        })
+                    } else {
+                        let changed = match clean_opt {
+                            .Some(ct) => report.redacted_fields.len() > before || ct != v,
+                            .None => true,
+                        }
+                        out.push(bdev.contract.DbColumnValue {
+                            column: cv.column.clone(),
+                            value_preview: clean_opt,
+                            value_type: cv.value_type,
+                            redacted: cv.redacted || changed,
+                        })
                     }
-                    let changed = report.redacted_fields.len() > before || capped.text != v
-                    out.push(bdev.contract.DbColumnValue {
-                        column: cv.column.clone(),
-                        value_preview: .Some(capped.text),
-                        value_type: cv.value_type,
-                        redacted: cv.redacted || changed,
-                    })
                 }
             },
             .None => out.push(cv.clone()),
@@ -731,28 +798,41 @@ priv fn harden_contract_event_sanitization(
                 boundary,
                 mut report,
             )
-            let clean_req_prev = harden_opt_capped_plain_str(
+            let req_ct_json = match p.request_content_type {
+                .Some(ct) => bdev.redact.contains_ascii_icase(ct, "json"),
+                .None => false,
+            }
+            let res_ct_json = match p.response_content_type {
+                .Some(ct) => bdev.redact.contains_ascii_icase(ct, "json"),
+                .None => false,
+            }
+            let (clean_req_prev, req_prev_omitted) = harden_opt_structured_preview(
                 p.request_body_preview,
                 "payload.request_body_preview",
                 bdev.contract.MAX_HTTP_BODY_PREVIEW_CHARS,
+                req_ct_json,
                 eff,
                 boundary,
                 mut report,
             )
-            let clean_res_prev = harden_opt_capped_plain_str(
+            let (clean_res_prev, res_prev_omitted) = harden_opt_structured_preview(
                 p.response_body_preview,
                 "payload.response_body_preview",
                 bdev.contract.MAX_HTTP_BODY_PREVIEW_CHARS,
+                res_ct_json,
                 eff,
                 boundary,
                 mut report,
             )
+            let final_req_bo: Option<bool> = if req_prev_omitted { .Some(true) } else { p.request_body_omitted }
+            let final_res_bo: Option<bool> = if res_prev_omitted { .Some(true) } else { p.response_body_omitted }
             let clean_stream_events: Vec<bdev.contract.HttpStreamEvent> = []
             for sev in p.stream_events {
-                let clean_dp = harden_opt_capped_plain_str(
+                let (clean_dp, _) = harden_opt_structured_preview(
                     sev.data_preview,
                     "payload.stream_events.data_preview",
                     bdev.contract.MAX_HTTP_STREAM_PREVIEW_CHARS,
+                    false,
                     eff,
                     boundary,
                     mut report,
@@ -790,6 +870,8 @@ priv fn harden_contract_event_sanitization(
                 error_message_redacted: clean_err_msg,
                 request_headers: move clean_req_hdrs,
                 response_headers: move clean_res_hdrs,
+                request_body_omitted: final_req_bo,
+                response_body_omitted: final_res_bo,
                 request_body_preview: clean_req_prev,
                 response_body_preview: clean_res_prev,
                 stream_events: move clean_stream_events,
