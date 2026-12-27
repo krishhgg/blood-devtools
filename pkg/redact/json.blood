@@ -105,7 +105,7 @@ priv fn redact_json_payload_impl(
     let cursor = std.json.Cursor.new(bytes)
 
     let walked = try {
-        let out_val = sanitize_json_value(mut cursor, mut state, "", 0u64)?
+        let out_val = sanitize_json_value(mut cursor, mut state, "", 0u64, .None, .None)?
         // Reject trailing non-whitespace tokens after root value.
         let check_cursor = std.json.Cursor.new(bytes)
         check_cursor.skip_value()?
@@ -158,6 +158,8 @@ priv fn sanitize_json_value(
     mut state: JsonWalkState,
     path: str,
     depth: u64,
+    container_ctx: ContainerContext,
+    emitted_ctx: ContainerContext,
 ) -> str fails { std.json.Bad } {
     let k = c.kind()?
     match k {
@@ -188,7 +190,7 @@ priv fn sanitize_json_value(
                 state.report.record_redacted(fld)
                 return format_depth_exceeded_placeholder(state.max_depth, .None)
             }
-            sanitize_json_array(mut c, mut state, path, depth + 1u64)?
+            sanitize_json_array(mut c, mut state, path, depth + 1u64, container_ctx, emitted_ctx)?
         },
         .Object => {
             let raw_slice = c.raw()?
@@ -207,7 +209,7 @@ priv fn sanitize_json_value(
                 state.report.record_redacted(fld)
                 return format_depth_exceeded_placeholder(state.max_depth, .None)
             }
-            sanitize_json_object(mut c, mut state, path, depth + 1u64)?
+            sanitize_json_object(mut c, mut state, path, depth + 1u64, container_ctx, emitted_ctx)?
         },
     }
 }
@@ -325,6 +327,8 @@ priv fn sanitize_json_array(
     mut state: JsonWalkState,
     path: str,
     next_depth: u64,
+    container_ctx: ContainerContext,
+    emitted_ctx: ContainerContext,
 ) -> str fails { std.json.Bad } {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
@@ -382,7 +386,7 @@ priv fn sanitize_json_array(
                 continue
             }
         }
-        let elem_json = sanitize_json_value(mut elem, mut state, elem_path, next_depth)?
+        let elem_json = sanitize_json_value(mut elem, mut state, elem_path, next_depth, container_ctx, emitted_ctx)?
         out.push_str(elem_json)
         idx = idx + 1u64
     }
@@ -749,7 +753,7 @@ priv fn sanitize_json_headers_array(
                 state.report.record_redacted(elem_path)
                 out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
             } else {
-                let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, depth + 1u64, true)?
+                let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, depth + 1u64, true, .None, .None)?
                 out.push_str(obj)
             }
         } else if ek is .Str {
@@ -814,8 +818,10 @@ priv fn sanitize_json_object(
     mut state: JsonWalkState,
     path: str,
     next_depth: u64,
+    container_ctx: ContainerContext,
+    emitted_ctx: ContainerContext,
 ) -> str fails { std.json.Bad } {
-    sanitize_json_object_impl(mut c, mut state, path, next_depth, false)?
+    sanitize_json_object_impl(mut c, mut state, path, next_depth, false, container_ctx, emitted_ctx)?
 }
 
 priv fn sanitize_json_object_impl(
@@ -824,6 +830,8 @@ priv fn sanitize_json_object_impl(
     path: str,
     next_depth: u64,
     in_header_context: bool,
+    container_ctx: ContainerContext,
+    emitted_ctx: ContainerContext,
 ) -> str fails { std.json.Bad } {
     // Non-recursing top-level peek BEFORE walking any child field values so
     // denied name/value objects skip value subtrees completely and nested keys
@@ -842,7 +850,7 @@ priv fn sanitize_json_object_impl(
         let raw_key = f.key_str()?
         let flat_key = normalize_field_name_flat(raw_key)
         let alnum_key = strip_alnum_lower(raw_key)
-        let preserve_canonical = is_canonical_preserved_json_key_alnum(raw_key, alnum_key)
+        let preserve_canonical = is_canonical_preserved_json_key_alnum(raw_key, alnum_key, container_ctx)
         let key_was_scrubbed = false
         let key_was_truncated = false
         let emitted_key: str = if preserve_canonical {
@@ -895,14 +903,23 @@ priv fn sanitize_json_object_impl(
             continue
         }
 
-        let key_is_sensitive = is_sensitive_key_checked(raw_key, flat_key, alnum_key)
+        // Inside a `.Redis` container, `"key"` is a Redis key name/pattern
+        // (normalized via `normalize_redis_key_pattern` so credential/session/
+        // token/numeric/UUID segments are scrubbed while safe prefixes survive),
+        // NOT a generic credential field.
+        let is_redis_ctx_key = (container_ctx is .Redis) && alnum_key == "key"
+        let key_is_sensitive = if is_redis_ctx_key {
+            false
+        } else {
+            is_sensitive_key_checked(raw_key, flat_key, alnum_key)
+        }
 
         // Name/label fields inside name/value header or credential entries.
         // When `raw_key` itself is sensitive (such as `"key"`), preserve the
         // label ONLY when in header context or matching an exact safe header /
         // exact canonical sensitive label name; otherwise fail closed to
         // `[REDACTED]` so `{"key":"SECRET"}` can never leak.
-        if key_is_nv_name {
+        if key_is_nv_name && !is_redis_ctx_key {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_label = val_cursor.as_str()?
@@ -1050,9 +1067,10 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 3d: Redis key pattern fields (`key_pattern`, `redis_key`) normalize
-        // raw session/token/numeric/UUID segments identically to typed sanitization.
-        if is_redis_key_field_alnum(alnum_key) {
+        // Rule 3d: Redis key pattern fields (`key_pattern`, `redis_key`, or
+        // `"key"` inside a `.Redis` container) normalize raw session/token/
+        // numeric/UUID segments identically to typed sanitization.
+        if is_redis_key_field_alnum(alnum_key) || is_redis_ctx_key {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_k = val_cursor.as_str()?
@@ -1068,6 +1086,12 @@ priv fn sanitize_json_object_impl(
                 )
                 let encoded = encode_json_string(cleaned)
                 entries.insert(move emitted_key, move encoded)
+                continue
+            }
+            if is_redis_ctx_key {
+                val_cursor.skip_value()?
+                state.report.record_redacted(field_path)
+                entries.insert(move emitted_key, encode_json_string(REDACTED_MARKER))
                 continue
             }
         }
@@ -1129,24 +1153,28 @@ priv fn sanitize_json_object_impl(
             }
         }
 
+        let child_ctx = next_container_context(container_ctx, alnum_key)
+        let emitted_alnum = if preserve_canonical {
+            alnum_key.clone()
+        } else {
+            strip_alnum_lower(emitted_key)
+        }
+        let child_emitted_ctx = next_container_context(emitted_ctx, emitted_alnum)
+
         // Rule 4a: Policy-restricted payload categories (classified on `raw_key`
-        // and gated on project-scoped synthetic opt-in).
+        // + enclosing `container_ctx`, gated on project-scoped synthetic opt-in).
         //
         // Hard multi-pass invariant: if key scrubbing or `max_field_bytes`
-        // capping altered `emitted_key` so subsequent stricter passes would no
-        // longer classify it into the EXACT same `cat` (for example `"request.body"`
-        // truncated to `"request"` at a 7-byte cap), FAIL CLOSED and omit now!
-        let cat_opt = classify_policy_category_alnum(alnum_key)
+        // capping altered `emitted_key` OR an enclosing container key so
+        // subsequent stricter passes would no longer classify `(emitted_key,
+        // emitted_ctx)` into the EXACT same `cat`, FAIL CLOSED and omit now!
+        let cat_opt = classify_policy_category_in_context(alnum_key, container_ctx)
         if cat_opt is .Some(cat) {
             let raw_slice = val_cursor.raw()?
             let raw_val_len = raw_slice.len
-            let post_cap_preserved = if preserve_canonical {
-                true
-            } else {
-                match classify_policy_category(emitted_key) {
-                    .Some(c2) => c2 == cat,
-                    .None => false,
-                }
+            let post_cap_preserved = match classify_policy_category_in_context(emitted_alnum, emitted_ctx) {
+                .Some(c2) => c2 == cat,
+                .None => false,
             }
             if !state.policy.allows_category_for_project(cat, state.event_project_id)
                 || !post_cap_preserved
@@ -1168,7 +1196,14 @@ priv fn sanitize_json_object_impl(
                 let cleaned = sanitize_plain_json_string(s, mut state, field_path, cap)
                 encode_json_string(cleaned)
             } else {
-                let walked = sanitize_json_value(mut val_cursor, mut state, field_path, next_depth)?
+                let walked = sanitize_json_value(
+                    mut val_cursor,
+                    mut state,
+                    field_path,
+                    next_depth,
+                    child_ctx,
+                    child_emitted_ctx,
+                )?
                 if state.policy.max_body_bytes > 0u64 && walked.len() > state.policy.max_body_bytes {
                     state.report.record_truncated(field_path)
                     format_truncated_payload_placeholder(raw_val_len, state.policy.max_body_bytes)
@@ -1285,8 +1320,15 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 6: Recurse on all other values.
-        let child_json = sanitize_json_value(mut val_cursor, mut state, field_path, next_depth)?
+        // Rule 6: Recurse on all other values, propagating container context.
+        let child_json = sanitize_json_value(
+            mut val_cursor,
+            mut state,
+            field_path,
+            next_depth,
+            child_ctx,
+            child_emitted_ctx,
+        )?
         entries.insert(move emitted_key, move child_json)
     }
 
@@ -1583,6 +1625,7 @@ priv fn payload_category_from_str(s: str) -> Option<PayloadCategory> {
     if s == "redis_value" { return .Some(.RedisValue) }
     if s == "ai_content" { return .Some(.AiContent) }
     if s == "pg_detail" { return .Some(.PgDetail) }
+    if s == "job_payload" { return .Some(.JobPayload) }
     .None
 }
 
@@ -2151,11 +2194,16 @@ priv fn is_pure_schema_key_ident(key: str) -> bool {
 /// truncated by `max_field_bytes` so subsequent stricter passes always recognize
 /// captured synthetic payloads, omission markers, contract flags, and
 /// sensitive/URL/SQL/header fields. NEVER uses suffix or substring matching.
-priv fn is_canonical_preserved_json_key_alnum(raw_key: str, alnum: str) -> bool {
+priv fn is_canonical_preserved_json_key_alnum(
+    raw_key: str,
+    alnum: str,
+    container_ctx: ContainerContext,
+) -> bool {
     if !is_pure_schema_key_ident(raw_key) {
         return false
     }
-    classify_policy_category_alnum(alnum).is_some()
+    container_context_for_key_alnum(alnum).is_some()
+        || classify_policy_category_in_context(alnum, container_ctx).is_some()
         || is_exact_sensitive_key_alnum(alnum)
         || is_exact_header_container_key_alnum(alnum)
         || is_url_field_key_alnum(alnum)
