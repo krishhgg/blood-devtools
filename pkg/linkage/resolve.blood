@@ -847,6 +847,49 @@ priv fn has_job_origin_link(ev: bdev.contract.ValidatedEvent) -> bool {
     false
 }
 
+priv struct WriterGroundingResult {
+    pub grounded: Vec<bool>,
+    pub grounded_proj: Vec<Option<str>>,
+    pub grounded_fork: Vec<Option<str>>,
+}
+
+priv fn opt_scope_compatible(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(va), .Some(vb)) => va == vb,
+        _ => true,
+    }
+}
+
+priv fn link_target_scope_allows_grounding(
+    src_ev: bdev.contract.ValidatedEvent,
+    src_proj: Option<str>,
+    src_fork: Option<str>,
+    dst_proj: Option<str>,
+    dst_fork: Option<str>,
+    link_fork: Option<str>,
+) -> bool {
+    if !opt_scope_compatible(src_proj, dst_proj) || !opt_scope_compatible(src_fork, dst_fork) {
+        return false
+    }
+    if !opt_scope_compatible(link_fork, src_fork)
+        || !opt_scope_compatible(link_fork, dst_fork)
+    {
+        return false
+    }
+    // A DB writer missing project_id or fork_id MUST NOT ground against a project-scoped
+    // or fork-scoped causal-link target, preventing unscoped journals from laundering
+    // cross-project or cross-fork evidence to bypass local snapshot isolation.
+    if is_db_writer_event(src_ev) {
+        if dst_proj.is_some() && src_ev.ids.project_id != dst_proj {
+            return false
+        }
+        if dst_fork.is_some() && src_ev.ids.fork_id != dst_fork {
+            return false
+        }
+    }
+    true
+}
+
 priv fn has_direct_writer_anchor(ev: bdev.contract.ValidatedEvent) -> bool {
     if ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff {
         return false
@@ -859,17 +902,18 @@ priv fn has_direct_writer_anchor(ev: bdev.contract.ValidatedEvent) -> bool {
         || ((ev.evidence_source is .InstrumentedSpan | .LocalhostRequest) && ev.ids.run_id.is_some())
 }
 
-/// Computes well-founded writer grounding via a synchronous (Jacobi) inductive least fixed-point
-/// over non-disqualified in-scope events:
+/// Computes well-founded, scope-compatible writer grounding via a synchronous (Jacobi) inductive
+/// least fixed-point over non-disqualified in-scope events:
 /// - Base case: non-snapshot, non-disqualified in-scope events carrying genuine direct writer
 ///   attribution (`has_direct_writer_anchor`).
 /// - Inductive step: events whose resolved parent span, resolved tx anchor, or valid causal link
-///   (`JobOrigin`, `ReplayOf`, `CausedBy`) reaches an existing grounded event `k != i` — or a
-///   concrete external writer/run target (`trace_id`, `request_id`, `run_id`, `job_id`) without
-///   referencing any missing, self, out-of-scope, disqualified, or exclusively ungrounded stored event.
-/// Self-cycles, journal cycles, missing `event_id`s, scope-only links (`fork_id`, `checkpoint_id`,
-/// `verification_id`, `scenario_id`), and unattributed intermediaries behind rejected replays all
-/// remain strictly `false`.
+///   (`JobOrigin`, `ReplayOf`, `CausedBy`) reaches a scope-compatible grounded event `k != i` —
+///   or a concrete external writer/run target (`trace_id`, `request_id`, `run_id`, `job_id`)
+///   without referencing any missing, self, out-of-scope, scope-incompatible, disqualified, or
+///   exclusively ungrounded stored event.
+/// - For `run_id` links, checks ONLY direct/raw stored `ids.run_id` owners (never derived
+///   `effective_run_id`), so external run-only causal chains ground cleanly without self-deadlock
+///   while rejected replays directly carrying that `run_id` still block grounding.
 priv fn compute_writer_grounded(
     state: State,
     use_mask: bool,
@@ -877,22 +921,40 @@ priv fn compute_writer_grounded(
     writer_disqualified: Vec<bool>,
     parent_event_ids_all: Vec<Option<str>>,
     tx_anchor_ids_all: Vec<Option<str>>,
-    eff_runs_all: Vec<Option<str>>,
-) -> Vec<bool> {
+    eff_projects_all: Vec<Option<str>>,
+    eff_forks_all: Vec<Option<str>>,
+) -> WriterGroundingResult {
     let n = state.events.len()
+    let all_idxs: Vec<u64> = []
     let grounded: Vec<bool> = []
+    let grounded_proj: Vec<Option<str>> = []
+    let grounded_fork: Vec<Option<str>> = []
+
     for i in 0..n {
+        all_idxs.push(i)
+        let ev = state.events[i].event
         if (use_mask && !allowed_mask[i]) || writer_disqualified[i] {
             grounded.push(false)
+            grounded_proj.push(.None)
+            grounded_fork.push(.None)
+        } else if has_direct_writer_anchor(ev) {
+            grounded.push(true)
+            grounded_proj.push(opt_or_str(eff_projects_all[i], ev.ids.project_id))
+            grounded_fork.push(opt_or_str(eff_forks_all[i], ev.ids.fork_id))
         } else {
-            grounded.push(has_direct_writer_anchor(state.events[i].event))
+            grounded.push(false)
+            grounded_proj.push(.None)
+            grounded_fork.push(.None)
         }
     }
+    let sorted_all_idxs = sort_indices_by_event_id(state, all_idxs)
 
     let max_iters = saturating_add_u64(n, 1)
     let iter: u64 = 0
     while iter < max_iters {
         let next_grounded = grounded.clone()
+        let next_proj = grounded_proj.clone()
+        let next_fork = grounded_fork.clone()
         let changed = false
 
         for i in 0..n {
@@ -904,13 +966,30 @@ priv fn compute_writer_grounded(
                 continue
             }
 
+            let src_proj = opt_or_str(eff_projects_all[i], ev.ids.project_id)
+            let src_fork = opt_or_str(eff_forks_all[i], ev.ids.fork_id)
+
             let becomes_grounded = false
+            let win_proj: Option<str> = src_proj.clone()
+            let win_fork: Option<str> = src_fork.clone()
 
             // 1. Grounded resolved parent span.
             if parent_event_ids_all[i] is .Some(peid) {
                 if state.event_index.get_cloned_str(peid) is .Some(pidx) {
                     if pidx != i && grounded[pidx] {
-                        becomes_grounded = true
+                        let p_proj = opt_or_str(
+                            opt_or_str(eff_projects_all[pidx], state.events[pidx].event.ids.project_id),
+                            grounded_proj[pidx],
+                        )
+                        let p_fork = opt_or_str(
+                            opt_or_str(eff_forks_all[pidx], state.events[pidx].event.ids.fork_id),
+                            grounded_fork[pidx],
+                        )
+                        if opt_scope_compatible(src_proj, p_proj) && opt_scope_compatible(src_fork, p_fork) {
+                            becomes_grounded = true
+                            win_proj = opt_or_str(src_proj, p_proj)
+                            win_fork = opt_or_str(src_fork, p_fork)
+                        }
                     }
                 }
             }
@@ -920,21 +999,34 @@ priv fn compute_writer_grounded(
                 if tx_anchor_ids_all[i] is .Some(aeid) {
                     if state.event_index.get_cloned_str(aeid) is .Some(aidx) {
                         if aidx != i && grounded[aidx] {
-                            becomes_grounded = true
+                            let a_proj = opt_or_str(
+                                opt_or_str(eff_projects_all[aidx], state.events[aidx].event.ids.project_id),
+                                grounded_proj[aidx],
+                            )
+                            let a_fork = opt_or_str(
+                                opt_or_str(eff_forks_all[aidx], state.events[aidx].event.ids.fork_id),
+                                grounded_fork[aidx],
+                            )
+                            if opt_scope_compatible(src_proj, a_proj) && opt_scope_compatible(src_fork, a_fork) {
+                                becomes_grounded = true
+                                win_proj = opt_or_str(src_proj, a_proj)
+                                win_fork = opt_or_str(src_fork, a_fork)
+                            }
                         }
                     }
                 }
             }
 
-            // 3. Well-founded causal link (`JobOrigin`, `ReplayOf`, `CausedBy`).
+            // 3. Well-founded, scope-compatible causal link (`JobOrigin`, `ReplayOf`, `CausedBy`).
             if !becomes_grounded {
-                for link in ev.links {
+                let sorted_links = sort_and_dedup_links(ev.links)
+                for link in sorted_links {
                     if !(link.kind is .JobOrigin | .ReplayOf | .CausedBy) {
                         continue
                     }
 
-                    // Case 3A: Explicit `event_id` MUST resolve to a distinct existing in-scope
-                    // non-disqualified grounded event (missing/self/cycle/disqualified/ungrounded rejected!).
+                    // Case 3A: Explicit `event_id` MUST resolve to a distinct existing in-scope,
+                    // scope-compatible, non-disqualified grounded event.
                     if link.event_id is .Some(leid) {
                         if state.event_index.get_cloned_str(leid) is .Some(tidx) {
                             if tidx != i
@@ -942,8 +1034,27 @@ priv fn compute_writer_grounded(
                                 && !writer_disqualified[tidx]
                                 && grounded[tidx]
                             {
-                                becomes_grounded = true
-                                break
+                                let t_proj = opt_or_str(
+                                    opt_or_str(eff_projects_all[tidx], state.events[tidx].event.ids.project_id),
+                                    grounded_proj[tidx],
+                                )
+                                let t_fork = opt_or_str(
+                                    opt_or_str(eff_forks_all[tidx], state.events[tidx].event.ids.fork_id),
+                                    grounded_fork[tidx],
+                                )
+                                if link_target_scope_allows_grounding(
+                                    ev,
+                                    src_proj,
+                                    src_fork,
+                                    t_proj,
+                                    t_fork,
+                                    link.fork_id,
+                                ) {
+                                    becomes_grounded = true
+                                    win_proj = opt_or_str(src_proj, t_proj)
+                                    win_fork = opt_or_str(src_fork, t_fork)
+                                    break
+                                }
                             }
                         }
                         continue
@@ -953,16 +1064,36 @@ priv fn compute_writer_grounded(
                     if link.span_id is .Some(lsid) {
                         if link.trace_id is .Some(ltid) {
                             let skey = make_span_key(ltid, lsid)
-                            if state.span_index.get_cloned_str(skey) is .Some(sidxs) {
-                                if sidxs.len() > 0 {
+                            if state.span_index.get_cloned_str(skey) is .Some(raw_sidxs) {
+                                if raw_sidxs.len() > 0 {
+                                    let sidxs = sort_indices_by_event_id(state, raw_sidxs)
                                     for sidx in sidxs {
                                         if sidx != i
                                             && (!use_mask || allowed_mask[sidx])
                                             && !writer_disqualified[sidx]
                                             && grounded[sidx]
                                         {
-                                            becomes_grounded = true
-                                            break
+                                            let s_proj = opt_or_str(
+                                                opt_or_str(eff_projects_all[sidx], state.events[sidx].event.ids.project_id),
+                                                grounded_proj[sidx],
+                                            )
+                                            let s_fork = opt_or_str(
+                                                opt_or_str(eff_forks_all[sidx], state.events[sidx].event.ids.fork_id),
+                                                grounded_fork[sidx],
+                                            )
+                                            if link_target_scope_allows_grounding(
+                                                ev,
+                                                src_proj,
+                                                src_fork,
+                                                s_proj,
+                                                s_fork,
+                                                link.fork_id,
+                                            ) {
+                                                becomes_grounded = true
+                                                win_proj = opt_or_str(src_proj, s_proj)
+                                                win_fork = opt_or_str(src_fork, s_fork)
+                                                break
+                                            }
                                         }
                                     }
                                     if becomes_grounded {
@@ -972,10 +1103,12 @@ priv fn compute_writer_grounded(
                                 }
                             }
                             // Un-ingested external `(trace_id, span_id)`: reject if stored events
-                            // for `ltid` exist and none of them are grounded.
+                            // for `ltid` exist and none of them are scope-compatible grounded writers.
                             let any_stored = false
                             let any_grounded = false
-                            for j in 0..n {
+                            let cand_proj: Option<str> = .None
+                            let cand_fork: Option<str> = .None
+                            for j in sorted_all_idxs {
                                 if state.events[j].event.trace.trace_id == .Some(ltid.clone()) {
                                     any_stored = true
                                     if j != i
@@ -983,12 +1116,35 @@ priv fn compute_writer_grounded(
                                         && !writer_disqualified[j]
                                         && grounded[j]
                                     {
-                                        any_grounded = true
+                                        let d_proj = opt_or_str(
+                                            opt_or_str(eff_projects_all[j], state.events[j].event.ids.project_id),
+                                            grounded_proj[j],
+                                        )
+                                        let d_fork = opt_or_str(
+                                            opt_or_str(eff_forks_all[j], state.events[j].event.ids.fork_id),
+                                            grounded_fork[j],
+                                        )
+                                        if link_target_scope_allows_grounding(
+                                            ev,
+                                            src_proj,
+                                            src_fork,
+                                            d_proj,
+                                            d_fork,
+                                            link.fork_id,
+                                        ) {
+                                            if !any_grounded {
+                                                cand_proj = d_proj
+                                                cand_fork = d_fork
+                                            }
+                                            any_grounded = true
+                                        }
                                     }
                                 }
                             }
                             if !any_stored || any_grounded {
                                 becomes_grounded = true
+                                win_proj = opt_or_str(src_proj, cand_proj)
+                                win_fork = opt_or_str(src_fork, cand_fork)
                                 break
                             }
                             continue
@@ -1006,10 +1162,13 @@ priv fn compute_writer_grounded(
                     }
 
                     let link_ok = true
+                    let link_proj: Option<str> = .None
+                    let link_fork: Option<str> = link.fork_id.clone()
+
                     if link.trace_id is .Some(ltid) {
                         let any_stored = false
                         let any_grounded = false
-                        for j in 0..n {
+                        for j in sorted_all_idxs {
                             if state.events[j].event.trace.trace_id == .Some(ltid.clone()) {
                                 any_stored = true
                                 if j != i
@@ -1017,7 +1176,28 @@ priv fn compute_writer_grounded(
                                     && !writer_disqualified[j]
                                     && grounded[j]
                                 {
-                                    any_grounded = true
+                                    let d_proj = opt_or_str(
+                                        opt_or_str(eff_projects_all[j], state.events[j].event.ids.project_id),
+                                        grounded_proj[j],
+                                    )
+                                    let d_fork = opt_or_str(
+                                        opt_or_str(eff_forks_all[j], state.events[j].event.ids.fork_id),
+                                        grounded_fork[j],
+                                    )
+                                    if link_target_scope_allows_grounding(
+                                        ev,
+                                        src_proj,
+                                        src_fork,
+                                        d_proj,
+                                        d_fork,
+                                        link.fork_id,
+                                    ) {
+                                        if !any_grounded {
+                                            link_proj = opt_or_str(link_proj, d_proj)
+                                            link_fork = opt_or_str(link_fork, d_fork)
+                                        }
+                                        any_grounded = true
+                                    }
                                 }
                             }
                         }
@@ -1029,7 +1209,7 @@ priv fn compute_writer_grounded(
                         if link.request_id is .Some(lrq) {
                             let any_stored = false
                             let any_grounded = false
-                            for j in 0..n {
+                            for j in sorted_all_idxs {
                                 if state.events[j].event.ids.request_id == .Some(lrq.clone()) {
                                     any_stored = true
                                     if j != i
@@ -1037,7 +1217,28 @@ priv fn compute_writer_grounded(
                                         && !writer_disqualified[j]
                                         && grounded[j]
                                     {
-                                        any_grounded = true
+                                        let d_proj = opt_or_str(
+                                            opt_or_str(eff_projects_all[j], state.events[j].event.ids.project_id),
+                                            grounded_proj[j],
+                                        )
+                                        let d_fork = opt_or_str(
+                                            opt_or_str(eff_forks_all[j], state.events[j].event.ids.fork_id),
+                                            grounded_fork[j],
+                                        )
+                                        if link_target_scope_allows_grounding(
+                                            ev,
+                                            src_proj,
+                                            src_fork,
+                                            d_proj,
+                                            d_fork,
+                                            link.fork_id,
+                                        ) {
+                                            if !any_grounded {
+                                                link_proj = opt_or_str(link_proj, d_proj)
+                                                link_fork = opt_or_str(link_fork, d_fork)
+                                            }
+                                            any_grounded = true
+                                        }
                                     }
                                 }
                             }
@@ -1050,7 +1251,7 @@ priv fn compute_writer_grounded(
                         if link.job_id is .Some(ljid) {
                             let any_stored = false
                             let any_grounded = false
-                            for j in 0..n {
+                            for j in sorted_all_idxs {
                                 if state.events[j].event.ids.job_id == .Some(ljid.clone()) {
                                     any_stored = true
                                     if j != i
@@ -1058,7 +1259,28 @@ priv fn compute_writer_grounded(
                                         && !writer_disqualified[j]
                                         && grounded[j]
                                     {
-                                        any_grounded = true
+                                        let d_proj = opt_or_str(
+                                            opt_or_str(eff_projects_all[j], state.events[j].event.ids.project_id),
+                                            grounded_proj[j],
+                                        )
+                                        let d_fork = opt_or_str(
+                                            opt_or_str(eff_forks_all[j], state.events[j].event.ids.fork_id),
+                                            grounded_fork[j],
+                                        )
+                                        if link_target_scope_allows_grounding(
+                                            ev,
+                                            src_proj,
+                                            src_fork,
+                                            d_proj,
+                                            d_fork,
+                                            link.fork_id,
+                                        ) {
+                                            if !any_grounded {
+                                                link_proj = opt_or_str(link_proj, d_proj)
+                                                link_fork = opt_or_str(link_fork, d_fork)
+                                            }
+                                            any_grounded = true
+                                        }
                                     }
                                 }
                             }
@@ -1069,19 +1291,41 @@ priv fn compute_writer_grounded(
                     }
                     if link_ok {
                         if link.run_id is .Some(lrun) {
+                            // Inspect ONLY direct/raw stored `ids.run_id` evidence (never derived
+                            // `effective_run_id`) so external run-only causal chains ground cleanly
+                            // while disqualified direct owners (e.g. rejected replays) still block!
                             let any_stored = false
                             let any_grounded = false
-                            for j in 0..n {
-                                if state.events[j].event.ids.run_id == .Some(lrun.clone())
-                                    || eff_runs_all[j] == .Some(lrun.clone())
-                                {
+                            for j in sorted_all_idxs {
+                                if state.events[j].event.ids.run_id == .Some(lrun.clone()) {
                                     any_stored = true
                                     if j != i
                                         && (!use_mask || allowed_mask[j])
                                         && !writer_disqualified[j]
                                         && grounded[j]
                                     {
-                                        any_grounded = true
+                                        let d_proj = opt_or_str(
+                                            opt_or_str(eff_projects_all[j], state.events[j].event.ids.project_id),
+                                            grounded_proj[j],
+                                        )
+                                        let d_fork = opt_or_str(
+                                            opt_or_str(eff_forks_all[j], state.events[j].event.ids.fork_id),
+                                            grounded_fork[j],
+                                        )
+                                        if link_target_scope_allows_grounding(
+                                            ev,
+                                            src_proj,
+                                            src_fork,
+                                            d_proj,
+                                            d_fork,
+                                            link.fork_id,
+                                        ) {
+                                            if !any_grounded {
+                                                link_proj = opt_or_str(link_proj, d_proj)
+                                                link_fork = opt_or_str(link_fork, d_fork)
+                                            }
+                                            any_grounded = true
+                                        }
                                     }
                                 }
                             }
@@ -1092,6 +1336,8 @@ priv fn compute_writer_grounded(
                     }
                     if link_ok {
                         becomes_grounded = true
+                        win_proj = opt_or_str(src_proj, link_proj)
+                        win_fork = opt_or_str(src_fork, link_fork)
                         break
                     }
                 }
@@ -1099,18 +1345,26 @@ priv fn compute_writer_grounded(
 
             if becomes_grounded {
                 next_grounded[i] = true
+                next_proj[i] = win_proj
+                next_fork[i] = win_fork
                 changed = true
             }
         }
 
         grounded = next_grounded
+        grounded_proj = next_proj
+        grounded_fork = next_fork
         if !changed {
             break
         }
         iter = saturating_add_u64(iter, 1)
     }
 
-    grounded
+    WriterGroundingResult {
+        grounded,
+        grounded_proj,
+        grounded_fork,
+    }
 }
 
 priv fn replay_conflict_stole_run(
@@ -2671,7 +2925,7 @@ priv fn snapshot_has_clean_check_link(
 priv fn is_competing_db_writer_for_snapshot(
     state: State,
     resolved_all: Vec<ResolvedAttribution>,
-    writer_grounded: Vec<bool>,
+    grounding: WriterGroundingResult,
     other_idx: u64,
     target_run_id: Option<str>,
     target_fork_id: Option<str>,
@@ -2685,12 +2939,32 @@ priv fn is_competing_db_writer_for_snapshot(
     if !is_db_writer_event(other_ev) {
         return false
     }
-    // Attributed writers with a well-founded grounded writer are NOT competing unlinked writers.
+    // Attributed writers with a well-founded grounded writer compatible with the snapshot's
+    // project and fork scope are NOT competing unlinked writers.
     if (other_res.attribution is .Direct | .Propagated | .Linked)
         && other_res.writer_known
-        && writer_grounded[other_idx]
+        && grounding.grounded[other_idx]
     {
-        return false
+        let gproj = grounding.grounded_proj[other_idx]
+        let gfork = grounding.grounded_fork[other_idx]
+        let grounding_scope_ok = if has_direct_writer_anchor(other_ev) {
+            true
+        } else {
+            let proj_ok = match (target_project_id, gproj) {
+                (.Some(sp), .Some(gp)) => sp == gp,
+                (.None, .Some(_)) => false,
+                _ => true,
+            }
+            let fork_ok = match (target_fork_id, gfork) {
+                (.Some(sf), .Some(gf)) => sf == gf,
+                (.None, .Some(_)) => false,
+                _ => true,
+            }
+            proj_ok && fork_ok
+        }
+        if grounding_scope_ok {
+            return false
+        }
     }
     // Another non-conflicting snapshot diff that is itself linked to a clean solo check is not
     // an unattributed competing writer; unlinked or conflicting snapshot diffs ARE competing writers.
@@ -2786,7 +3060,7 @@ priv fn is_competing_db_writer_for_snapshot(
 priv fn check_snapshot_diff_solo_isolated_check(
     state: State,
     resolved_all: Vec<ResolvedAttribution>,
-    writer_grounded: Vec<bool>,
+    grounding: WriterGroundingResult,
     event_idx: u64,
     use_mask: bool,
     allowed_mask: Vec<bool>,
@@ -2851,7 +3125,7 @@ priv fn check_snapshot_diff_solo_isolated_check(
         if is_competing_db_writer_for_snapshot(
             state,
             resolved_all,
-            writer_grounded,
+            grounding,
             i,
             snap_res.effective_run_id,
             snap_res.effective_fork_id,
@@ -3525,15 +3799,17 @@ priv fn resolve_store_core(
     for i in 0..n {
         writer_disqualified.push(disqualified[i] || is_conflicting_all[i])
     }
-    let writer_grounded = compute_writer_grounded(
+    let grounding = compute_writer_grounded(
         state,
         use_mask,
         allowed_mask,
         writer_disqualified,
         parent_event_ids_all,
         tx_anchor_ids_all,
-        eff_runs_all,
+        eff_projects_all,
+        eff_forks_all,
     )
+    let writer_grounded = grounding.grounded.clone()
 
     let resolved: Vec<ResolvedAttribution> = []
     for i in 0..n {
@@ -3638,7 +3914,7 @@ priv fn resolve_store_core(
                 && check_snapshot_diff_solo_isolated_check(
                     state,
                     resolved,
-                    writer_grounded,
+                    grounding,
                     i,
                     use_mask,
                     allowed_mask,
