@@ -4066,3 +4066,288 @@ test "regression P2 (round 10b): strict 3-pass idempotency on right-edge URL tri
         assert a3.json == a1.json
     }
 }
+
+test "regression P1 (round 11a): container isolation, Redis credential precedence, DbRow opt-in separation, and sibling kind payloads" {
+    let policy = RedactionPolicy.default()
+    let sql_only = RedactionPolicy.for_local_test_target(
+        "p_review",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_sql_params: true,
+        },
+    )
+    let http_only = RedactionPolicy.for_local_test_target(
+        "p_review",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_http_bodies: true,
+        },
+    )
+    let redis_only = RedactionPolicy.for_local_test_target(
+        "p_review",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_redis_values: true,
+        },
+    )
+    let row_only = RedactionPolicy.for_local_test_target(
+        "p_review",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_row_values: true,
+        },
+    )
+    let boundaries: Vec<RedactionBoundary> = [
+        .PrePersistence,
+        .PreIndexing,
+        .PreDiagnosticLogging,
+        .PreExport,
+    ]
+
+    // 1. Nested request/response wrappers must NOT switch away from enclosing domain.
+    let container_switch_cases: Vec<str> = [
+        r#"{"redis":{"command":"GET","response":{"value":"RV8ZX"}}}"#,
+        r#"{"redis":{"request":{"command":"SET","value":"RV8ZX"}}}"#,
+        r#"{"redis":{"response":[{"values":["RV8ZX"]}]}}"#,
+        r#"{"ai":{"request":{"input":"RV8ZX"}}}"#,
+        r#"{"sql":{"request":{"bind":["RV8ZX"]}}}"#,
+        r#"{"sql":{"response":{"rows":["RV8ZX"]}}}"#,
+    ]
+    for raw in container_switch_cases {
+        for b in boundaries {
+            let r = redact_json_payload_at(raw, policy, b)
+            assert r.valid_json
+            assert_valid_json(r.json)
+            assert !r.json.contains("RV8ZX")
+            let r2 = redact_json_payload_at(r.json, policy, b)
+            assert r2.json == r.json
+        }
+    }
+
+    // Opt-in category isolation across nested request/response wrappers.
+    let job_req_sql = redact_json_payload_at(
+        r#"{"project_id":"p_review","job":{"request":{"args":["RV8ZX"]}}}"#,
+        sql_only,
+        .PrePersistence,
+    )
+    assert job_req_sql.valid_json
+    assert !job_req_sql.json.contains("RV8ZX")
+    assert job_req_sql.json.contains("\"category\":\"job_payload\"")
+
+    let ai_req_http = redact_json_payload_at(
+        r#"{"project_id":"p_review","ai":{"request":{"content":"RV8ZX"}}}"#,
+        http_only,
+        .PrePersistence,
+    )
+    assert ai_req_http.valid_json
+    assert !ai_req_http.json.contains("RV8ZX")
+    assert ai_req_http.json.contains("\"category\":\"ai_content\"")
+
+    let redis_resp_http = redact_json_payload_at(
+        r#"{"project_id":"p_review","redis":{"response":{"data":"RV8ZX"}}}"#,
+        http_only,
+        .PrePersistence,
+    )
+    assert redis_resp_http.valid_json
+    assert !redis_resp_http.json.contains("RV8ZX")
+    assert redis_resp_http.json.contains("\"category\":\"redis_value\"")
+
+    // 2. Credential exclusion MUST always win inside Redis containers and Redis synthetic opt-in.
+    let redis_cred_nested = r#"{"project_id":"p_review","redis":{"config":{"api":{"key":"reviewcanary"}}}}"#
+    for b in boundaries {
+        let r = redact_json_payload_at(redis_cred_nested, policy, b)
+        assert r.valid_json
+        assert !r.json.contains("reviewcanary")
+    }
+    let redis_optin_cred = redact_json_payload_at(
+        r#"{"project_id":"p_review","redis":{"value":{"api":{"key":"reviewcanary"}}}}"#,
+        redis_only,
+        .PrePersistence,
+    )
+    assert redis_optin_cred.valid_json
+    assert !redis_optin_cred.json.contains("reviewcanary")
+
+    // 3. DbRow (`db_change`, `db_snapshot`, `db.snapshot.diff`) strictly isolated from `allow_sql_params`.
+    let db_change_raw = r#"{"project_id":"p_review","db_change":{"values_omitted":false,"values":["RV8ZX"]}}"#
+    let db_snap_raw = r#"{"project_id":"p_review","db_snapshot":{"values_omitted":false,"values":["RV8ZX"]}}"#
+    let db_diff_nested = r#"{"project_id":"p_review","db":{"snapshot":{"diff":{"values":["RV8ZX"]}}}}"#
+    let db_diff_flat = r#"{"project_id":"p_review","db.snapshot.diff.values":["RV8ZX"]}"#
+
+    let dc_sql = redact_json_payload_at(db_change_raw, sql_only, .PrePersistence)
+    assert dc_sql.valid_json
+    assert !dc_sql.json.contains("RV8ZX")
+    assert dc_sql.json.contains("\"values_omitted\":true")
+    assert dc_sql.json.contains("\"category\":\"row_values\"")
+
+    let ds_sql = redact_json_payload_at(db_snap_raw, sql_only, .PrePersistence)
+    assert ds_sql.valid_json
+    assert !ds_sql.json.contains("RV8ZX")
+    assert ds_sql.json.contains("\"values_omitted\":true")
+    assert ds_sql.json.contains("\"category\":\"row_values\"")
+
+    let dc_row = redact_json_payload_at(db_change_raw, row_only, .PrePersistence)
+    assert dc_row.valid_json
+    assert dc_row.json.contains("\"values_omitted\":false")
+    assert dc_row.json.contains("RV8ZX")
+    let dc_row_exp = sanitize_for_export(dc_row.json, row_only)
+    assert !dc_row_exp.json.contains("RV8ZX")
+    assert dc_row_exp.json.contains("\"values_omitted\":true")
+
+    let ds_row = redact_json_payload_at(db_snap_raw, row_only, .PrePersistence)
+    assert ds_row.valid_json
+    assert ds_row.json.contains("\"values_omitted\":false")
+    assert ds_row.json.contains("RV8ZX")
+
+    for raw in [db_diff_nested, db_diff_flat] {
+        for b in boundaries {
+            let r = redact_json_payload_at(raw, policy, b)
+            assert r.valid_json
+            assert !r.json.contains("RV8ZX")
+            assert r.json.contains("\"category\":\"row_values\"")
+        }
+        let r_sql = redact_json_payload_at(raw, sql_only, .PrePersistence)
+        assert !r_sql.json.contains("RV8ZX")
+    }
+
+    // 4. Additional payload representations + sibling `kind` awareness.
+    let extra_payload_cases: Vec<str> = [
+        r#"{"redis":{"command":"GET","reply":"RV8ZX"}}"#,
+        r#"{"redis":{"command":"SET","argv":["item","RV8ZX"]}}"#,
+        r#"{"ai":{"result":"RV8ZX"}}"#,
+        r#"{"job_payload":{"input":"RV8ZX"}}"#,
+        r#"{"kind":"redis.command","payload":{"command":"SET","value":"RV8ZX"}}"#,
+        r#"{"kind":"db.change","payload":{"table":"orders","values":["RV8ZX"]}}"#,
+        r#"{"kind":"ai.call","payload":{"provider":"openai","result":"RV8ZX"}}"#,
+        r#"{"kind":"job.execution","payload":{"queue":"default","args":["RV8ZX"]}}"#,
+    ]
+    for raw in extra_payload_cases {
+        for b in boundaries {
+            let r = redact_json_payload_at(raw, policy, b)
+            assert r.valid_json
+            assert_valid_json(r.json)
+            assert !r.json.contains("RV8ZX")
+            let r2 = redact_json_payload_at(r.json, policy, b)
+            assert r2.json == r.json
+        }
+    }
+}
+
+test "regression P2 (round 11b): embedded URL query-name scrubbing, component-scoped URL idempotency, and Redis/typed marker idempotency" {
+    let policy = RedactionPolicy.default()
+    let redis_only = RedactionPolicy.for_local_test_target(
+        "p_review",
+        SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_redis_values: true,
+        },
+    )
+
+    // 5. Embedded URLs must NOT preserve query names like `?RV8ZX=[REDACTED]` under export.
+    let spoof_q = "https://example.org/a]?RV8ZX=[REDACTED]"
+    let sq1 = scrub_inline_secrets(spoof_q)
+    assert sq1.redacted
+    assert sq1.text == "https://example.org/a]?[REDACTED]"
+    assert !sq1.text.contains("RV8ZX")
+    let sq2 = scrub_inline_secrets(sq1.text)
+    assert !sq2.redacted
+    assert sq2.text == sq1.text
+
+    let spoof_json = sanitize_for_export(r#"{"note":"https://example.org/a]?RV8ZX=[REDACTED]"}"#, policy)
+    assert spoof_json.valid_json
+    assert !spoof_json.json.contains("RV8ZX")
+
+    // Dedicated `redact_url` with `keep_query_param_names = true` still works on non-export boundaries.
+    let keep_q = policy.with_keep_query_param_names(true)
+    let keep_res = redact_url("https://api.local/search?q=RV8ZX&token=RV8ZX2", keep_q)
+    assert keep_res.url == "https://redacted-host.invalid/search?q=[REDACTED]&token=[REDACTED]"
+
+    // 6. Component-scoped right-edge URL trimming: strict 3-pass idempotency on queries AND fragments.
+    let exact_url_pairs: Vec<(str, str)> = [
+        ("https://example.org/a[?q=RV8ZX]]", "https://example.org/a[?[REDACTED]]]"),
+        ("https://example.org/a(?q=RV8ZX))", "https://example.org/a(?[REDACTED]))"),
+        ("https://example.org/a[?q=[RV8ZX]]", "https://example.org/a[?[REDACTED]]"),
+        ("https://example.org/a(?q=(RV8ZX))", "https://example.org/a(?[REDACTED])"),
+        ("https://example.org/a]?q=RV8ZX", "https://example.org/a]?[REDACTED]"),
+        ("https://example.org/a[#f=RV8ZX]]", "https://example.org/a[#[REDACTED]]]"),
+        ("https://example.org/a(#f=RV8ZX))", "https://example.org/a(#[REDACTED]))"),
+        ("https://example.org/a[#f=[RV8ZX]]", "https://example.org/a[#[REDACTED]]"),
+        ("https://example.org/a(#f=(RV8ZX))", "https://example.org/a(#[REDACTED])"),
+        ("https://example.org/a]#f=RV8ZX", "https://example.org/a]#[REDACTED]"),
+        ("https://example.org/a?RV8ZX=[REDACTED]]", "https://example.org/a?[REDACTED]]"),
+        ("fetch 'https://192.0.2.1/O'Brien/items;v=2?q=RV8ZX' now", "fetch 'https://192.0.2.1/O'Brien/items;v=2?[REDACTED]' now"),
+    ]
+    for pair in exact_url_pairs {
+        let raw_u = pair.0
+        let expected = pair.1
+        let a = scrub_inline_secrets(raw_u)
+        let b = scrub_inline_secrets(a.text)
+        let c = scrub_inline_secrets(b.text)
+        assert a.text == expected
+        assert b.text == a.text
+        assert c.text == a.text
+        assert !a.text.contains("RV8ZX")
+        assert !b.redacted
+        assert !c.redacted
+
+        let g1 = sanitize_for_export("{\"note\":\"$raw_u\"}", policy)
+        let g2 = sanitize_for_export(g1.json, policy)
+        let g3 = sanitize_for_export(g2.json, policy)
+        assert g1.valid_json
+        assert !g1.json.contains("RV8ZX")
+        assert g2.json == g1.json
+        assert g3.json == g1.json
+    }
+
+    // 7A. Redis credential-like key + value marker idempotency across 3 passes (default AND Redis opt-in).
+    let redis_sess = r#"{"project_id":"p_review","redis":{"key":"session:RV8ZX","value":"RV8ZX"}}"#
+    for p in [policy.clone(), redis_only] {
+        let r1 = sanitize_for_export(redis_sess, p)
+        let r2 = sanitize_for_export(r1.json, p)
+        let r3 = sanitize_for_export(r2.json, p)
+        assert r1.valid_json
+        assert !r1.json.contains("RV8ZX")
+        assert r1.json.contains("\"category\":\"redis_value\"")
+        assert r2.json == r1.json
+        assert r3.json == r1.json
+    }
+    let redis_sess_cap1 = redact_json_payload_at(redis_sess, policy, .PrePersistence)
+    let redis_sess_cap2 = redact_json_payload_at(redis_sess_cap1.json, policy, .PrePersistence)
+    assert !redis_sess_cap1.json.contains("RV8ZX")
+    assert redis_sess_cap2.json == redis_sess_cap1.json
+
+    // 7B. Typed `job.execution` / `ai.call` metadata strict 3-pass idempotency on credentials & URLs.
+    let meta_samples: Vec<str> = [
+        "Bearer RV8ZX",
+        "Authorization: CustomScheme RV8ZX",
+        "Cookie: sid=RV8ZX",
+        "password=RV8ZX",
+        "https://example.org/a[?q=RV8ZX]]",
+        "https://example.org/a(?q=RV8ZX))",
+        "https://example.org/a]?RV8ZX=[REDACTED]",
+    ]
+    for m in meta_samples {
+        let job_raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_r11_job\",\"producer_id\":\"prod_job\",\"producer_seq\":\"1\",\"kind\":\"job.execution\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"payload\":{\"queue\":\"$m\",\"job_name\":\"$m\",\"status\":\"started\",\"attempt_number\":1}}"
+        let ai_raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_r11_ai\",\"producer_id\":\"prod_ai\",\"producer_seq\":\"2\",\"kind\":\"ai.call\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"payload\":{\"provider\":\"$m\",\"model\":\"$m\",\"price_source\":\"unknown\",\"prompt_omitted\":false,\"output_omitted\":false}}"
+
+        let j1 = sanitize_contract_event_json_at(job_raw, policy, .PreExport)
+        let j2 = sanitize_contract_event_json_at(j1.json, policy, .PreExport)
+        let j3 = sanitize_contract_event_json_at(j2.json, policy, .PreExport)
+        assert j1.valid_contract
+        assert !j1.json.contains("RV8ZX")
+        assert j2.json == j1.json
+        assert j3.json == j1.json
+
+        let a1 = sanitize_contract_event_json_at(ai_raw, policy, .PreExport)
+        let a2 = sanitize_contract_event_json_at(a1.json, policy, .PreExport)
+        let a3 = sanitize_contract_event_json_at(a2.json, policy, .PreExport)
+        assert a1.valid_contract
+        assert !a1.json.contains("RV8ZX")
+        assert a2.json == a1.json
+        assert a3.json == a1.json
+    }
+}
