@@ -108,9 +108,12 @@ priv struct PgStripResult {
     pub redacted_statement: bool,
 }
 
-/// Scans a PostgreSQL `DETAIL:` / `CONTEXT:` clause across all continuation lines
-/// (including indented and blank-line-separated continuations) until a recognized
-/// top-level log/PG/header prefix or connection-string line at column 0.
+/// Scans a PostgreSQL `DETAIL:` / `CONTEXT:` / `WHERE:` clause across all
+/// continuation lines (including column-0 `Key (...)` lines, URLs, and
+/// blank-line-separated continuations). Stops ONLY at an explicit recognized
+/// PostgreSQL log-section label at column 0 (`ERROR:`, `WARNING:`, `NOTICE:`,
+/// `INFO:`, `LOG:`, `FATAL:`, `PANIC:`, `HINT:`, `LINE <n>:`, `DETAIL:`,
+/// `CONTEXT:`, `STATEMENT:`, `QUERY:`, `WHERE:`, `LOCATION:`).
 priv fn scan_pg_detail_clause_end(raw: str, start: u64) -> u64 {
     let n = raw.len()
     let scan = start
@@ -136,9 +139,7 @@ priv fn scan_pg_detail_clause_end(raw: str, start: u64) -> u64 {
             line_end = line_end + 1u64
         }
         let is_unindented = p == line_start
-        if is_unindented
-            && (starts_with_non_sql_log_prefix(raw, p) || line_contains_url_scheme(raw, p, line_end))
-        {
+        if is_unindented && starts_with_pg_log_section_label(raw, p) {
             break
         }
         clause_end = line_end
@@ -147,8 +148,9 @@ priv fn scan_pg_detail_clause_end(raw: str, start: u64) -> u64 {
     clause_end
 }
 
-/// Strips Postgres `DETAIL:` / `CONTEXT:` clauses ONLY without rewriting SQL literals.
-/// Used on synthetic SQL opt-in paths after credential literals have been scrubbed.
+/// Strips Postgres `DETAIL:` / `CONTEXT:` / `WHERE:` clauses ONLY without
+/// rewriting SQL literals. Used on synthetic SQL opt-in paths after credential
+/// literals have been scrubbed.
 priv fn strip_postgres_detail_only(raw: str) -> PgStripResult {
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -171,6 +173,14 @@ priv fn strip_postgres_detail_only(raw: str) -> PgStripResult {
             out.push_str(REDACTED_MARKER)
             stripped_detail = true
             i = scan_pg_detail_clause_end(raw, i + 8u64)
+            continue
+        }
+
+        if at_clause_boundary && matches_ascii_icase_at(raw, i, "where:") {
+            out.push_str("WHERE: ")
+            out.push_str(REDACTED_MARKER)
+            stripped_detail = true
+            i = scan_pg_detail_clause_end(raw, i + 6u64)
             continue
         }
 
@@ -249,10 +259,19 @@ priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
 
         if at_clause_boundary && matches_ascii_icase_at(raw, i, "where:") {
             out.push_str("WHERE: ")
-            let scan = i + 6u64
+            out.push_str(REDACTED_MARKER)
+            stripped_detail = true
+            i = scan_pg_detail_clause_end(raw, i + 6u64)
+            continue
+        }
+
+        let line_label_end = match_pg_line_label_end(raw, i)
+        if at_clause_boundary && line_label_end is .Some(after_colon) {
+            let scan = after_colon
             while scan < n && (raw.byte(scan) == ' ' || raw.byte(scan) == '\t') {
                 scan = scan + 1u64
             }
+            out.push_str_range(raw, i, scan - i)
             let stmt_end = scan_multiline_sql_end(raw, scan)
             let stmt_buf = std.bytes.Bytes.with_capacity(stmt_end - scan)
             stmt_buf.push_str_range(raw, scan, stmt_end - scan)
@@ -340,7 +359,7 @@ priv fn skip_sql_ident_token(s: str, start: u64, limit: u64) -> u64 {
         return p
     }
     let b = s.byte(p)
-    if b == '"' || b == '`' {
+    if b == '"' || b == '`' || b == '\'' {
         let q = b
         p = p + 1u64
         while p < limit {
@@ -353,6 +372,16 @@ priv fn skip_sql_ident_token(s: str, start: u64, limit: u64) -> u64 {
                     break
                 }
             }
+        }
+        return p
+    }
+    if b == '[' {
+        p = p + 1u64
+        while p < limit && s.byte(p) != ']' {
+            p = p + 1u64
+        }
+        if p < limit && s.byte(p) == ']' {
+            p = p + 1u64
         }
         return p
     }
@@ -471,27 +500,56 @@ priv fn looks_like_dml_sql_span(raw: str, start: u64, end: u64) -> bool {
         if raw.byte(p) == '*' || match_sql_kw_at(raw, p, end, "distinct") {
             return span_contains_sql_kw(raw, p, end, "from")
         }
-        return span_contains_sql_kw(raw, p, end, "from")
-            && span_contains_sql_literal_or_clause(raw, p, end)
+        if span_contains_sql_kw(raw, p, end, "from") && span_contains_sql_literal_or_clause(raw, p, end) {
+            return true
+        }
+        return span_contains_sql_kw(raw, p, end, "as") && line_contains_sql_quote_or_dollar(raw, p, end)
     }
     false
 }
 
-priv fn starts_with_non_sql_log_prefix(raw: str, pos: u64) -> bool {
-    matches_ascii_icase_at(raw, pos, "detail:")
-        || matches_ascii_icase_at(raw, pos, "hint:")
-        || matches_ascii_icase_at(raw, pos, "context:")
-        || matches_ascii_icase_at(raw, pos, "location:")
-        || matches_ascii_icase_at(raw, pos, "error:")
+/// Matches a PostgreSQL `LINE <digits>:` prefix and returns the byte offset
+/// right after `:`.
+priv fn match_pg_line_label_end(raw: str, pos: u64) -> Option<u64> {
+    if !matches_ascii_icase_at(raw, pos, "line ") {
+        return .None
+    }
+    let n = raw.len()
+    let p = pos + 5u64
+    let digits: u64 = 0u64
+    while p < n && is_sql_digit(raw.byte(p)) {
+        p = p + 1u64
+        digits = digits + 1u64
+    }
+    if digits > 0u64 && p < n && raw.byte(p) == ':' {
+        .Some(p + 1u64)
+    } else {
+        .None
+    }
+}
+
+/// Strict allowlist of recognized PostgreSQL log-section labels at column 0
+/// that terminate a preceding `DETAIL:` / `CONTEXT:` / `WHERE:` clause block.
+/// Deliberately excludes `Key (`, URLs, arbitrary `word:`, and HTTP headers.
+priv fn starts_with_pg_log_section_label(raw: str, pos: u64) -> bool {
+    matches_ascii_icase_at(raw, pos, "error:")
         || matches_ascii_icase_at(raw, pos, "warning:")
-        || matches_ascii_icase_at(raw, pos, "fatal:")
-        || matches_ascii_icase_at(raw, pos, "panic:")
         || matches_ascii_icase_at(raw, pos, "notice:")
         || matches_ascii_icase_at(raw, pos, "info:")
         || matches_ascii_icase_at(raw, pos, "log:")
+        || matches_ascii_icase_at(raw, pos, "fatal:")
+        || matches_ascii_icase_at(raw, pos, "panic:")
+        || matches_ascii_icase_at(raw, pos, "hint:")
+        || match_pg_line_label_end(raw, pos).is_some()
+        || matches_ascii_icase_at(raw, pos, "detail:")
+        || matches_ascii_icase_at(raw, pos, "context:")
         || matches_ascii_icase_at(raw, pos, "statement:")
         || matches_ascii_icase_at(raw, pos, "query:")
         || matches_ascii_icase_at(raw, pos, "where:")
+}
+
+priv fn starts_with_non_sql_log_prefix(raw: str, pos: u64) -> bool {
+    starts_with_pg_log_section_label(raw, pos)
         || matches_ascii_icase_at(raw, pos, "authorization:")
         || matches_ascii_icase_at(raw, pos, "proxy-authorization:")
         || matches_ascii_icase_at(raw, pos, "cookie:")
@@ -502,14 +560,20 @@ priv fn starts_with_non_sql_log_prefix(raw: str, pos: u64) -> bool {
 priv fn line_contains_url_scheme(raw: str, start: u64, end: u64) -> bool {
     let p = start
     let in_sq = false
+    let in_dq = false
     while p < end {
         let b = raw.byte(p)
-        if b == '\'' {
+        if b == '\'' && !in_dq {
             in_sq = !in_sq
             p = p + 1u64
             continue
         }
-        if !in_sq && b == ':' && p + 2u64 < end && raw.byte(p + 1u64) == '/' && raw.byte(p + 2u64) == '/' {
+        if b == '"' && !in_sq {
+            in_dq = !in_dq
+            p = p + 1u64
+            continue
+        }
+        if !in_sq && !in_dq && b == ':' && p + 2u64 < end && raw.byte(p + 1u64) == '/' && raw.byte(p + 2u64) == '/' {
             return true
         }
         p = p + 1u64
@@ -788,16 +852,39 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
     i
 }
 
-/// Normalizes SQL string, dollar-quoted, hex/bit, and numeric literals into `?`
-/// while preserving SQL identifiers, keywords, and bind placeholders (`$1`, `?`).
+/// Normalizes SQL string, double-quoted SQLite string literal, dollar-quoted,
+/// hex/bit, and numeric literals into `?` while preserving safe SQL identifiers,
+/// keywords, and bind placeholders (`$1`, `?`).
+///
+/// Fail-closed double-quote rule:
+/// - If ANY sensitive credential keyword appears in non-comment SQL tokens
+///   (including inside `'...'`, `"..."`, `` `...` ``, or `[...]`), EVERY `"..."`
+///   and `'...'` token in the statement is redacted to `?`.
+/// - Otherwise, `"..."` is preserved ONLY in strict non-value identifier
+///   positions (`FROM`/`INTO`/`UPDATE`/`JOIN`/`TABLE`/`INDEX`/`VIEW`/`TRIGGER`/
+///   `SCHEMA`/`DATABASE`, or a bare `SELECT "col", ... FROM` projection) when
+///   closed and containing a clean simple identifier. All other `"..."` tokens
+///   (including every SQLite expression/value/comparison/VALUES/SET/AS form)
+///   are redacted to `?`.
 pub fn redact_sql_literal(sql: str) -> RedactedText {
     let n = sql.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let report = RedactionReport.new(n)
+    let force_redact_all_dq = sql_has_credential_token(sql)
+    let has_from_kw = span_contains_sql_kw(sql, 0u64, n, "from")
+    let prev_is_table_kw = false
+    let prev_is_select_kw = false
     let i: u64 = 0
 
     while i < n {
         let b = sql.byte(i)
+
+        // Whitespace does not alter previous significant SQL keyword context.
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
 
         // Single-line SQL comment `-- ...`: scrub inline secrets inside comment.
         if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
@@ -842,24 +929,68 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
             continue
         }
 
-        // Quoted identifier `"col"` or `` `col` ``: preserve identifier as-is.
-        if b == '"' || b == '`' {
-            let q = b
-            out.push_byte(q)
+        // Backtick-quoted identifier `` `col` ``: preserve closed identifier, fail closed if unclosed.
+        if b == '`' {
+            let start = i
             i = i + 1u64
+            let closed = false
             while i < n {
                 let cb = sql.byte(i)
-                out.push_byte(cb)
                 i = i + 1u64
-                if cb == q {
-                    if i < n && sql.byte(i) == q {
-                        out.push_byte(q)
+                if cb == '`' {
+                    if i < n && sql.byte(i) == '`' {
                         i = i + 1u64
                     } else {
+                        closed = true
                         break
                     }
                 }
             }
+            if closed {
+                out.push_str_range(sql, start, i - start)
+            } else {
+                out.push_byte('?')
+                report.record_redacted("sql.string_literal")
+            }
+            prev_is_table_kw = false
+            prev_is_select_kw = false
+            continue
+        }
+
+        // Double-quoted token `"..."`: fail-closed against SQLite DQS string literals.
+        if b == '"' {
+            let start = i
+            i = i + 1u64
+            let closed = false
+            while i < n {
+                let cb = sql.byte(i)
+                i = i + 1u64
+                if cb == '"' {
+                    if i < n && sql.byte(i) == '"' {
+                        i = i + 1u64
+                    } else {
+                        closed = true
+                        break
+                    }
+                }
+            }
+            let can_preserve = false
+            if !force_redact_all_dq && closed {
+                let inner = unquote_doubled_sql_token(sql, start, i, '"')
+                let safe_pos = prev_is_table_kw
+                    || (prev_is_select_kw && has_from_kw && next_sig_is_comma(sql, i))
+                if safe_pos && is_simple_sql_ident(inner) && !scrub_inline_secrets(inner).redacted {
+                    can_preserve = true
+                }
+            }
+            if can_preserve {
+                out.push_str_range(sql, start, i - start)
+            } else {
+                out.push_byte('?')
+                report.record_redacted("sql.double_quoted_literal")
+            }
+            prev_is_table_kw = false
+            prev_is_select_kw = false
             continue
         }
 
@@ -871,6 +1002,8 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
                 out.push_byte('?')
                 report.record_redacted("sql.string_literal")
                 i = end_lit
+                prev_is_table_kw = false
+                prev_is_select_kw = false
                 continue
             }
         }
@@ -885,6 +1018,8 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
             out.push_byte('?')
             report.record_redacted("sql.string_literal")
             i = end_lit
+            prev_is_table_kw = false
+            prev_is_select_kw = false
             continue
         }
 
@@ -895,6 +1030,8 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
                 out.push_byte('?')
                 report.record_redacted("sql.dollar_literal")
                 i = end_pos
+                prev_is_table_kw = false
+                prev_is_select_kw = false
                 continue
             }
             // Positional bind placeholder `$1` stays intact.
@@ -904,6 +1041,8 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
                 out.push_byte(sql.byte(i))
                 i = i + 1u64
             }
+            prev_is_table_kw = false
+            prev_is_select_kw = false
             continue
         }
 
@@ -915,11 +1054,31 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
                 out.push_byte('?')
                 report.record_redacted("sql.numeric_literal")
                 i = end_num
+                prev_is_table_kw = false
+                prev_is_select_kw = false
                 continue
             }
         }
 
+        // Unquoted SQL identifier / keyword: emit and update preceding keyword context.
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            while i < n && is_sql_ident_char(sql.byte(i)) {
+                i = i + 1u64
+            }
+            let wlen = i - start
+            out.push_str_range(sql, start, wlen)
+            let wbuf = std.bytes.Bytes.with_capacity(wlen)
+            wbuf.push_str_range(sql, start, wlen)
+            let word = wbuf.into_str_lossy()
+            prev_is_table_kw = is_sql_table_ident_kw(word)
+            prev_is_select_kw = eq_ascii_icase(word, "select") || eq_ascii_icase(word, "distinct")
+            continue
+        }
+
         out.push_byte(b)
+        prev_is_table_kw = false
+        prev_is_select_kw = false
         i = i + 1u64
     }
 
@@ -1290,11 +1449,95 @@ priv struct SqlTok {
 priv fn line_contains_sql_quote_or_dollar(raw: str, start: u64, end: u64) -> bool {
     for p in start..end {
         let b = raw.byte(p)
-        if b == '\'' {
+        if b == '\'' || b == '"' {
             return true
         }
         if b == '$' && p + 1u64 < end && (raw.byte(p + 1u64) == '$' || is_sql_digit(raw.byte(p + 1u64))) {
             return true
+        }
+    }
+    false
+}
+
+priv fn is_sql_table_ident_kw(word: str) -> bool {
+    eq_ascii_icase(word, "from")
+        || eq_ascii_icase(word, "into")
+        || eq_ascii_icase(word, "update")
+        || eq_ascii_icase(word, "join")
+        || eq_ascii_icase(word, "table")
+        || eq_ascii_icase(word, "index")
+        || eq_ascii_icase(word, "view")
+        || eq_ascii_icase(word, "trigger")
+        || eq_ascii_icase(word, "schema")
+        || eq_ascii_icase(word, "database")
+}
+
+priv fn is_simple_sql_ident(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    for idx in 0..n {
+        let b = s.byte(idx)
+        if !is_sql_ident_char(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn next_sig_is_comma(sql: str, pos: u64) -> bool {
+    let n = sql.len()
+    let p = skip_sql_ws_range(sql, pos, n)
+    p < n && sql.byte(p) == ','
+}
+
+priv fn unquote_doubled_sql_token(sql: str, start: u64, end: u64, q: u8) -> str {
+    if end <= start + 2u64 || sql.byte(start) != q || sql.byte(end - 1u64) != q {
+        return ""
+    }
+    let inner_end = end - 1u64
+    let out = std.bytes.Bytes.with_capacity(inner_end - (start + 1u64))
+    let p = start + 1u64
+    while p < inner_end {
+        let b = sql.byte(p)
+        out.push_byte(b)
+        if b == q && p + 1u64 < inner_end && sql.byte(p + 1u64) == q {
+            p = p + 2u64
+        } else {
+            p = p + 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn unquote_single_sql_literal_token(sql: str, start: u64, end: u64) -> str {
+    if start >= end {
+        return ""
+    }
+    let q_start = if sql.byte(start) == '\'' {
+        start
+    } else if start + 1u64 < end && is_sql_str_prefix(sql.byte(start)) && sql.byte(start + 1u64) == '\'' {
+        start + 1u64
+    } else {
+        return ""
+    }
+    unquote_doubled_sql_token(sql, q_start, end, '\'')
+}
+
+priv fn sql_has_credential_token(sql: str) -> bool {
+    let toks = tokenize_sql_for_credentials(sql)
+    for tok in toks {
+        if tok.kind is .Ident | .QuotedIdent {
+            let ident = tok_ident_name(sql, tok)
+            if is_sql_credential_identifier(ident) {
+                return true
+            }
+        } else if tok.kind is .Literal {
+            let inner = unquote_single_sql_literal_token(sql, tok.start, tok.end)
+            if !inner.is_empty() && is_sql_credential_identifier(inner) {
+                return true
+            }
         }
     }
     false
@@ -1305,12 +1548,14 @@ priv fn line_contains_sql_quote_or_dollar(raw: str, start: u64, end: u64) -> boo
 /// Hard invariant: synthetic opt-in NEVER authorizes credentials.
 /// Tokenizes the SQL statement and checks EVERY identifier (table names, column
 /// names, aliases, CTEs, functions, quoted `"..."` / `` `...` `` / `[...]`
-/// identifiers), literal, and comment. If ANY credential identifier/keyword,
-/// ambiguous/unterminated quote, or inline secret appears ANYWHERE in the
-/// statement (regardless of SQL dialect or form: `REPLACE INTO`, aliased
-/// `INSERT INTO t AS u`, tuple `SET (a, password) = (...)`, `IS` / `IS NOT`,
-/// etc.), fails closed and redacts ALL literals in the entire SQL statement
-/// using `redact_sql_literal`. Non-credential synthetic SQL is preserved.
+/// identifiers, AND SQLite single-quoted `'...'` identifier forms), literal,
+/// and comment. If ANY credential identifier/keyword, ambiguous/unterminated
+/// quote, or inline secret appears ANYWHERE in the statement (regardless of SQL
+/// dialect or form: `REPLACE INTO`, aliased `INSERT INTO t AS u`, tuple
+/// `SET (a, password) = (...)`, `IS` / `IS NOT`, SQLite `'password' = "val"`,
+/// `SELECT "val" AS 'password'`, etc.), fails closed and redacts ALL single-
+/// and double-quoted literals in the entire SQL statement via
+/// `redact_sql_literal`. Non-credential synthetic SQL is preserved.
 pub fn redact_sql_credential_literals(sql: str) -> RedactedText {
     let n = sql.len()
     let toks = tokenize_sql_for_credentials(sql)
@@ -1326,7 +1571,18 @@ pub fn redact_sql_credential_literals(sql: str) -> RedactedText {
             if is_sql_credential_identifier(ident) {
                 return redact_sql_literal(sql)
             }
-        } else if tok.kind is .Literal | .Comment {
+        } else if tok.kind is .Literal {
+            let inner = unquote_single_sql_literal_token(sql, tok.start, tok.end)
+            if !inner.is_empty() && is_sql_credential_identifier(inner) {
+                return redact_sql_literal(sql)
+            }
+            let tlen = tok.end - tok.start
+            let buf = std.bytes.Bytes.with_capacity(tlen)
+            buf.push_str_range(sql, tok.start, tlen)
+            if scrub_inline_secrets(buf.into_str_lossy()).redacted {
+                return redact_sql_literal(sql)
+            }
+        } else if tok.kind is .Comment {
             let tlen = tok.end - tok.start
             let buf = std.bytes.Bytes.with_capacity(tlen)
             buf.push_str_range(sql, tok.start, tlen)
@@ -1447,6 +1703,7 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
             let start = i
             let q = b
             i = i + 1u64
+            let closed = false
             while i < n {
                 let cb = sql.byte(i)
                 i = i + 1u64
@@ -1454,11 +1711,12 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
                     if i < n && sql.byte(i) == q {
                         i = i + 1u64
                     } else {
+                        closed = true
                         break
                     }
                 }
             }
-            toks.push(SqlTok { kind: .QuotedIdent, start, end: i, force_redact: false })
+            toks.push(SqlTok { kind: .QuotedIdent, start, end: i, force_redact: !closed })
             continue
         }
         if b == '[' {
@@ -1467,10 +1725,12 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
             while i < n && sql.byte(i) != ']' {
                 i = i + 1u64
             }
+            let closed = false
             if i < n && sql.byte(i) == ']' {
                 i = i + 1u64
+                closed = true
             }
-            toks.push(SqlTok { kind: .QuotedIdent, start, end: i, force_redact: false })
+            toks.push(SqlTok { kind: .QuotedIdent, start, end: i, force_redact: !closed })
             continue
         }
 
