@@ -50,9 +50,8 @@ function newSavepointFrame(name) {
 }
 
 function findInnermostSavepointIndex(frames, name) {
-  const target = String(name ?? "").toLowerCase();
   for (let i = frames.length - 1; i >= 1; i -= 1) {
-    if (frames[i].name && frames[i].name.toLowerCase() === target) {
+    if (frames[i].name === name) {
       return i;
     }
   }
@@ -116,7 +115,7 @@ export function createPostgresInspector({
 
   const physicalClientMeta = new WeakMap();
   let trackedTables = new Map();
-  let externalWatermark = 0n;
+  let externalCursor = { safeMinSeq: 0n, seenSeqs: new Set() };
 
   function getOrCreateClientMeta(rawClient) {
     let meta = physicalClientMeta.get(rawClient);
@@ -145,7 +144,7 @@ export function createPostgresInspector({
     }
     const res = await installPostgresAuditJournal(queryable, { auditSchema });
     trackedTables = await loadTrackedTableSet(queryable, auditSchema);
-    externalWatermark = await captureJournalWatermark(queryable, auditSchema);
+    externalCursor = await captureJournalWatermark(queryable, auditSchema);
     return res;
   }
 
@@ -258,18 +257,45 @@ export function createPostgresInspector({
    * Flushes unattributed external concurrent writer rows from `tx_journal`
    * strictly OUTSIDE any active request context so the collector marks them
    * `observed_during_run` instead of falsely attributing them to an active run.
+   *
+   * Uses a commit-safe MVCC snapshot cursor (`safeMinSeq` + `seenSeqs`) so
+   * overlapping lower-sequence transactions that commit later are never missed.
    */
-  async function flushObservedExternalWrites(queryable = pool, { afterSeq = null } = {}) {
+  async function flushObservedExternalWrites(
+    queryable = pool,
+    { afterSeq = null, cursor = null } = {},
+  ) {
     if (!queryable) {
       throw new TypeError("flushObservedExternalWrites requires a pg pool or client");
     }
-    const cursor = afterSeq !== null ? BigInt(afterSeq) : externalWatermark;
-    const { rows, nextWatermark } = await readExternalConcurrentJournal(queryable, {
-      afterSeq: cursor,
+    const useInternalCursor = cursor === null && afterSeq === null;
+    const effectiveCursor =
+      cursor !== null
+        ? cursor
+        : afterSeq !== null
+          ? typeof afterSeq === "object" && "safeMinSeq" in afterSeq
+            ? afterSeq
+            : { safeMinSeq: BigInt(afterSeq), seenSeqs: new Set(externalCursor.seenSeqs) }
+          : externalCursor;
+
+    const { rows, nextWatermark, nextCursor } = await readExternalConcurrentJournal(queryable, {
+      cursor: effectiveCursor,
       auditSchema,
     });
-    if (nextWatermark > externalWatermark) {
-      externalWatermark = nextWatermark;
+    if (useInternalCursor) {
+      externalCursor = nextCursor;
+    } else {
+      for (const s of nextCursor.seenSeqs) {
+        externalCursor.seenSeqs.add(s);
+      }
+      if (nextCursor.safeMinSeq > externalCursor.safeMinSeq) {
+        externalCursor.safeMinSeq = nextCursor.safeMinSeq;
+        for (const s of Array.from(externalCursor.seenSeqs)) {
+          if (s <= externalCursor.safeMinSeq) {
+            externalCursor.seenSeqs.delete(s);
+          }
+        }
+      }
     }
 
     const emitted = [];
@@ -325,7 +351,8 @@ export function createPostgresInspector({
     return {
       count: emitted.length,
       events: emitted,
-      watermark: externalWatermark,
+      watermark: nextWatermark,
+      cursor: nextCursor,
     };
   }
 
@@ -341,6 +368,16 @@ export function createPostgresInspector({
     let released = false;
     let broken = false;
     let tx = null;
+    let opChain = Promise.resolve();
+
+    function enqueueOp(fn) {
+      const next = opChain.then(fn, fn);
+      opChain = next.then(
+        () => {},
+        () => {},
+      );
+      return next;
+    }
 
     function createTxState({ autocommit = false } = {}) {
       return {
@@ -409,16 +446,34 @@ export function createPostgresInspector({
         });
         return;
       }
-      if (classification.isDml && classification.table) {
-        frame.touchedTables.add(classification.table);
-        frame.dmlStatements.push(classification.table);
-        if (!trackedTables.has(classification.table)) {
+      if (classification.isDml) {
+        const targets =
+          Array.isArray(classification.tables) && classification.tables.length > 0
+            ? classification.tables.map((t) => t.qualified)
+            : classification.table
+              ? [classification.table]
+              : [];
+
+        if (targets.length === 0 || classification.unresolvedTargets) {
           frame.coverageNotes.push({
-            table: classification.table,
-            capture_mode: "unsupported",
-            completeness: "unsupported",
-            reason: "table is untracked or unsupported for row-level audit triggers",
+            table: "_unresolved_dml",
+            capture_mode: "statement_only",
+            completeness: "partial",
+            reason: "modifying CTE or DML target tables could not be fully resolved",
           });
+        }
+
+        for (const tbl of targets) {
+          frame.touchedTables.add(tbl);
+          frame.dmlStatements.push(tbl);
+          if (!trackedTables.has(tbl)) {
+            frame.coverageNotes.push({
+              table: tbl,
+              capture_mode: "unsupported",
+              completeness: "unsupported",
+              reason: "table is untracked or unsupported for row-level audit triggers",
+            });
+          }
         }
       }
     }
@@ -652,10 +707,13 @@ export function createPostgresInspector({
       const startUnix = nowUnixNs();
       const startMono = nowMonoNs();
       state.statementCount = 1;
+      let begun = false;
+      let finalized = false;
       tx = state;
 
       try {
         await rawClient.query("BEGIN");
+        begun = true;
         await setTransactionLocalGucs(rawClient, {
           txId: state.txId,
           connectionId,
@@ -699,6 +757,7 @@ export function createPostgresInspector({
             outcome: "aborted",
             durability: "rolled_back",
           });
+          finalized = true;
           throw stmtErr;
         }
 
@@ -752,6 +811,7 @@ export function createPostgresInspector({
             completeness: ambiguous ? "partial" : "complete",
             reason: ambiguous ? cleanErr.messageRedacted : null,
           });
+          finalized = true;
           throw commitErr;
         }
 
@@ -784,14 +844,37 @@ export function createPostgresInspector({
         } else {
           await finalizeConfirmedCommit(state);
         }
+        finalized = true;
 
         return result;
+      } catch (err) {
+        if (begun && !finalized) {
+          const cleanErr = sanitizePgError(err);
+          const ambiguous = isAmbiguousCommitError(err);
+          if (ambiguous) {
+            broken = true;
+          } else {
+            try {
+              await rawClient.query("ROLLBACK");
+            } catch {
+              broken = true;
+            }
+          }
+          finalizeTxWithoutCommit(state, {
+            outcome: ambiguous ? "ambiguous_commit" : "aborted",
+            durability: ambiguous ? "unknown" : "rolled_back",
+            completeness: ambiguous ? "partial" : "complete",
+            reason: cleanErr.messageRedacted,
+          });
+          finalized = true;
+        }
+        throw err;
       } finally {
         tx = null;
       }
     }
 
-    async function query(queryTextOrConfig, values) {
+    async function executeQuerySerialized(queryTextOrConfig, values) {
       if (released) {
         throw new Error("Cannot query an already released instrumented PostgreSQL client");
       }
@@ -1173,7 +1256,11 @@ export function createPostgresInspector({
       }
     }
 
-    async function release(releaseErr) {
+    function query(queryTextOrConfig, values) {
+      return enqueueOp(() => executeQuerySerialized(queryTextOrConfig, values));
+    }
+
+    async function releaseSerialized(releaseErr) {
       if (released) {
         return;
       }
@@ -1205,6 +1292,10 @@ export function createPostgresInspector({
         // the physical connection so a broken/dirty socket is NEVER reused!
         rawClient.release(discardErr ? discardErr : undefined);
       }
+    }
+
+    function release(releaseErr) {
+      return enqueueOp(() => releaseSerialized(releaseErr));
     }
 
     return {

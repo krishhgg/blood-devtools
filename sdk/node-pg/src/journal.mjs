@@ -498,11 +498,15 @@ export async function discoverTablePrimaryKey(queryable, { schema = "public", ta
       FROM pg_index i
       JOIN pg_class c ON c.oid = i.indrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+      JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+        ON k.ord <= i.indnkeyatts
+      JOIN pg_attribute a
+        ON a.attrelid = c.oid
+       AND a.attnum = k.attnum
      WHERE n.nspname = $1
        AND c.relname = $2
        AND i.indisprimary
-     ORDER BY array_position(i.indkey, a.attnum)
+     ORDER BY k.ord
     `,
     [schema, table],
   );
@@ -697,55 +701,142 @@ export async function readTransactionJournal(
   };
 }
 
+/**
+ * Captures a commit-safe external journal cursor using PostgreSQL's current
+ * MVCC snapshot so overlapping long-running external transactions that allocate
+ * lower `seq` values and commit later are never silently skipped.
+ */
 export async function captureJournalWatermark(queryable, auditSchema = DEFAULT_AUDIT_SCHEMA) {
   assertSafePgIdentifier(auditSchema, "auditSchema");
   const qAudit = quoteIdent(auditSchema);
   const res = await queryable.query(
-    `SELECT COALESCE(MAX(seq), 0)::text AS max_seq FROM ${qAudit}.tx_journal`,
+    `
+    SELECT
+      COALESCE(MAX(seq), 0)::text AS max_seq,
+      (pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot())) AS no_active_tx,
+      COALESCE(
+        array_agg(seq::text) FILTER (WHERE bdev_tx_id IS NULL AND bdev_run_id IS NULL),
+        ARRAY[]::text[]
+      ) AS visible_ext_seqs
+    FROM ${qAudit}.tx_journal
+    `,
   );
-  return BigInt(res.rows[0]?.max_seq ?? "0");
+  const row = res.rows[0];
+  const maxSeq = BigInt(row?.max_seq ?? "0");
+  const noActiveTx = Boolean(row?.no_active_tx);
+  if (noActiveTx) {
+    return {
+      safeMinSeq: maxSeq,
+      seenSeqs: new Set(),
+    };
+  }
+  const seenSeqs = new Set();
+  for (const s of row?.visible_ext_seqs ?? []) {
+    seenSeqs.add(BigInt(s));
+  }
+  return {
+    safeMinSeq: 0n,
+    seenSeqs,
+  };
 }
 
+function normalizeExternalCursor(cursorOrSeq, extraSeenSeqs) {
+  let safeMinSeq = 0n;
+  const seenSeqs = new Set();
+  if (cursorOrSeq && typeof cursorOrSeq === "object" && "safeMinSeq" in cursorOrSeq) {
+    safeMinSeq = BigInt(cursorOrSeq.safeMinSeq ?? 0n);
+    for (const s of cursorOrSeq.seenSeqs ?? []) {
+      seenSeqs.add(BigInt(s));
+    }
+  } else if (cursorOrSeq !== null && cursorOrSeq !== undefined) {
+    safeMinSeq = BigInt(cursorOrSeq);
+  }
+  if (extraSeenSeqs) {
+    for (const s of extraSeenSeqs) {
+      seenSeqs.add(BigInt(s));
+    }
+  }
+  return { safeMinSeq, seenSeqs };
+}
+
+/**
+ * Commit-safe poll for unattributed external concurrent writer journal rows.
+ * Only advances `safeMinSeq` when `pg_snapshot_xmin = pg_snapshot_xmax` (zero
+ * overlapping write transactions in flight in the query's MVCC snapshot), and
+ * tracks emitted `seq`s in `seenSeqs` while concurrent writers remain open so
+ * lower-sequence late-committing transactions are never missed or duplicated.
+ */
 export async function readExternalConcurrentJournal(
   queryable,
-  { afterSeq = 0n, auditSchema = DEFAULT_AUDIT_SCHEMA } = {},
+  { afterSeq = null, cursor = null, seenSeqs = null, auditSchema = DEFAULT_AUDIT_SCHEMA } = {},
 ) {
   assertSafePgIdentifier(auditSchema, "auditSchema");
   const qAudit = quoteIdent(auditSchema);
-  const afterStr = BigInt(afterSeq).toString();
+  const norm = normalizeExternalCursor(cursor ?? afterSeq ?? 0n, seenSeqs);
+  const seenArray = Array.from(norm.seenSeqs, (s) => s.toString());
+
   const res = await queryable.query(
     `
+    WITH snap AS (
+      SELECT
+        (pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot())) AS no_active_tx,
+        COALESCE((SELECT MAX(seq) FROM ${qAudit}.tx_journal), 0) AS max_visible_seq
+    )
     SELECT
-      seq::text AS seq,
-      pg_xid,
-      backend_pid,
-      table_schema,
-      table_name,
-      op,
-      pk_columns,
-      pk_digest,
-      old_pk_digest,
-      pk_changed,
-      changed_columns,
-      trigger_depth,
-      (EXTRACT(EPOCH FROM recorded_at) * 1000000000)::bigint::text AS recorded_unix_ns
-    FROM ${qAudit}.tx_journal
-    WHERE seq > $1::bigint
-      AND bdev_tx_id IS NULL
-      AND bdev_run_id IS NULL
-    ORDER BY seq ASC
+      snap.no_active_tx,
+      snap.max_visible_seq::text AS max_visible_seq,
+      j.seq::text AS seq,
+      j.pg_xid,
+      j.backend_pid,
+      j.table_schema,
+      j.table_name,
+      j.op,
+      j.pk_columns,
+      j.pk_digest,
+      j.old_pk_digest,
+      j.pk_changed,
+      j.changed_columns,
+      j.trigger_depth,
+      (EXTRACT(EPOCH FROM j.recorded_at) * 1000000000)::bigint::text AS recorded_unix_ns
+    FROM snap
+    LEFT JOIN ${qAudit}.tx_journal j
+      ON j.seq > $1::bigint
+     AND j.bdev_tx_id IS NULL
+     AND j.bdev_run_id IS NULL
+     AND NOT (j.seq = ANY($2::bigint[]))
+    ORDER BY j.seq ASC
     `,
-    [afterStr],
+    [norm.safeMinSeq.toString(), seenArray],
   );
-  let maxSeq = BigInt(afterSeq);
-  for (const row of res.rows) {
-    const s = BigInt(row.seq);
-    if (s > maxSeq) {
-      maxSeq = s;
+
+  const first = res.rows[0];
+  const noActiveTx = Boolean(first?.no_active_tx);
+  const maxVisibleSeq = BigInt(first?.max_visible_seq ?? norm.safeMinSeq.toString());
+  const rows = res.rows.filter((r) => r.seq !== null && r.seq !== undefined);
+
+  const nextSeen = new Set(norm.seenSeqs);
+  let nextSafeMinSeq = norm.safeMinSeq;
+  for (const row of rows) {
+    nextSeen.add(BigInt(row.seq));
+  }
+
+  if (noActiveTx && maxVisibleSeq >= nextSafeMinSeq) {
+    nextSafeMinSeq = maxVisibleSeq;
+    for (const s of Array.from(nextSeen)) {
+      if (s <= nextSafeMinSeq) {
+        nextSeen.delete(s);
+      }
     }
   }
+
+  const nextCursor = {
+    safeMinSeq: nextSafeMinSeq,
+    seenSeqs: nextSeen,
+  };
+
   return {
-    rows: res.rows,
-    nextWatermark: maxSeq,
+    rows,
+    nextWatermark: nextSafeMinSeq,
+    nextCursor,
   };
 }

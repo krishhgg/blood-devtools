@@ -200,6 +200,98 @@ export function stripLeadingSqlComments(sql) {
   return s.slice(i);
 }
 
+function normalizePgSavepointIdentifier(rawToken) {
+  const trimmed = String(rawToken ?? "").trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    // Quoted PostgreSQL identifiers preserve exact case (`"A"` != `"a"`).
+    return trimmed.slice(1, -1).replace(/""/g, '"');
+  }
+  // Unquoted PostgreSQL identifiers fold ASCII uppercase to lowercase.
+  return trimmed.toLowerCase();
+}
+
+function stripSqlCommentsAndLiteralsForTargetScan(sql) {
+  const s = String(sql ?? "");
+  const n = s.length;
+  let out = "";
+  let i = 0;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "-" && s[i + 1] === "-") {
+      i += 2;
+      while (i < n && s[i] !== "\n" && s[i] !== "\r") i += 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (s[i] === "/" && s[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (s[i] === "*" && s[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < n) {
+        if (s[i] === "'") {
+          if (s[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
+      continue;
+    }
+    if (ch === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(s.slice(i));
+      if (m) {
+        const tag = m[0];
+        const end = s.indexOf(tag, i + tag.length);
+        i = end === -1 ? n : end + tag.length;
+        out += " '' ";
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function extractAllModifyingTargets(sql) {
+  const clean = stripSqlCommentsAndLiteralsForTargetScan(sql);
+  const identPat = '(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)';
+  const re = new RegExp(
+    `\\b(?:insert\\s+into\\s+|update\\s+(?:only\\s+)?|delete\\s+from\\s+(?:only\\s+)?)(${identPat}(?:\\.${identPat})?)`,
+    "gi",
+  );
+  const targets = [];
+  const seen = new Set();
+  let m;
+  while ((m = re.exec(clean)) !== null) {
+    const tok = normalizeTableToken(m[1]);
+    if (tok && !seen.has(tok.qualified)) {
+      seen.add(tok.qualified);
+      targets.push(tok);
+    }
+  }
+  return targets;
+}
+
 function normalizeTableToken(raw) {
   if (typeof raw !== "string") {
     return null;
@@ -290,11 +382,11 @@ export function classifySqlStatement(rawSql) {
   }
 
   const rbToMatch =
-    /^rollback(?:\s+(?:work|transaction))?\s+to(?:\s+savepoint)?\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(
+    /^rollback(?:\s+(?:work|transaction))?\s+to(?:\s+savepoint)?\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(
       stripped,
     );
   if (rbToMatch) {
-    const spName = rbToMatch[1].replace(/^"+|"+$/g, "");
+    const spName = normalizePgSavepointIdentifier(rbToMatch[1]);
     return {
       operation: "tx_control",
       txAction: "rollback_to",
@@ -326,9 +418,9 @@ export function classifySqlStatement(rawSql) {
     };
   }
 
-  const spMatch = /^savepoint\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(stripped);
+  const spMatch = /^savepoint\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(stripped);
   if (spMatch) {
-    const spName = spMatch[1].replace(/^"+|"+$/g, "");
+    const spName = normalizePgSavepointIdentifier(spMatch[1]);
     return {
       operation: "tx_control",
       txAction: "savepoint",
@@ -345,9 +437,9 @@ export function classifySqlStatement(rawSql) {
   }
 
   const relMatch =
-    /^release(?:\s+savepoint)?\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(stripped);
+    /^release(?:\s+savepoint)?\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)\s*;?$/i.exec(stripped);
   if (relMatch) {
-    const spName = relMatch[1].replace(/^"+|"+$/g, "");
+    const spName = normalizePgSavepointIdentifier(relMatch[1]);
     return {
       operation: "tx_control",
       txAction: "release",
@@ -484,7 +576,14 @@ export function classifySqlStatement(rawSql) {
   }
 
   if (lower.startsWith("with")) {
-    const hasModifyingCte = /\b(?:insert\s+into|update\s+|delete\s+from)\b/i.test(stripped);
+    const cleanCte = stripSqlCommentsAndLiteralsForTargetScan(stripped);
+    const hasModifyingCte = /\b(?:insert\s+into|update\s+|delete\s+from|merge\s+into)\b/i.test(
+      cleanCte,
+    );
+    const targets = hasModifyingCte ? extractAllModifyingTargets(stripped) : [];
+    const first = targets[0] ?? null;
+    const hasUnresolvedTarget =
+      hasModifyingCte && (targets.length === 0 || /\bmerge\s+into\b/i.test(cleanCte));
     return {
       operation: hasModifyingCte ? "update" : "select",
       txAction: null,
@@ -492,9 +591,10 @@ export function classifySqlStatement(rawSql) {
       isTruncate: false,
       isDdl: false,
       nonTransactional: false,
-      table: null,
-      tableRef: null,
-      tables: [],
+      unresolvedTargets: hasUnresolvedTarget,
+      table: first ? first.qualified : null,
+      tableRef: first,
+      tables: targets,
       savepointName: null,
       fingerprint,
     };

@@ -558,14 +558,38 @@ priv fn new_frame(name: Option<str>) -> SavepointFrame {
     }
 }
 
+/// Normalizes a PostgreSQL savepoint identifier while preserving case-sensitive
+/// identity for double-quoted names (e.g. `"A"` vs `"a"`).
+pub fn normalize_pg_savepoint_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n >= 2u64 && trimmed.byte(0u64) == '"' && trimmed.byte(n - 1u64) == '"' {
+        let out = std.bytes.Bytes.with_capacity(n - 2u64)
+        let i: u64 = 1u64
+        while i + 1u64 < n {
+            let b = trimmed.byte(i)
+            if b == '"' && i + 2u64 < n && trimmed.byte(i + 1u64) == '"' {
+                out.push_byte('"')
+                i = i + 2u64
+                continue
+            }
+            out.push_byte(b)
+            i = i + 1u64
+        }
+        return out.into_str_lossy()
+    }
+    trimmed.clone()
+}
+
 priv fn find_innermost_savepoint(frames: Vec<SavepointFrame>, name: str) -> Option<u64> {
     if frames.len() <= 1u64 {
         return .None
     }
+    let target = normalize_pg_savepoint_name(name)
     let idx = frames.len() - 1u64
     while idx >= 1u64 {
         if frames[idx].name is .Some(sp_name) {
-            if bdev.redact.eq_ascii_icase(sp_name, name) {
+            if sp_name == target {
                 return .Some(idx)
             }
         }
@@ -675,9 +699,11 @@ priv fn append_disagreement(existing: Option<str>, extra: str) -> Option<str> {
 }
 
 /// Folds a sequence of committed `PgJournalMutation` records into net per-row
-/// changes while preserving primary-key update continuity (`old_pk -> new_pk`).
+/// changes while preserving primary-key update continuity (`old_pk -> new_pk`)
+/// and separating live row identities from prior deletions on reused keys.
 pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRowChange> {
     let folded: Vec<PgNetRowChange> = []
+    let live_flags: Vec<bool> = []
 
     for m in mutations {
         let effective_old_pk = match m.old_primary_key_digest {
@@ -690,14 +716,36 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
             m.primary_key_digest.clone()
         }
 
+        // First match ONLY currently live rows at `lookup_pk` so reused keys
+        // follow the live row rather than an earlier deleted row identity.
         let found_idx: Option<u64> = .None
         for i in 0..folded.len() {
-            if !folded[i].collapsed_no_op
+            if live_flags[i]
+                && !folded[i].collapsed_no_op
                 && folded[i].table == m.table
                 && folded[i].final_primary_key_digest == lookup_pk
             {
                 found_idx = .Some(i)
                 break
+            }
+        }
+
+        // For an INSERT onto a previously deleted unmodified key (`DELETE A` then `INSERT A`),
+        // allow coalescing with that same-key deletion when no live row exists at `lookup_pk`.
+        if found_idx.is_none() && (m.operation is .Insert) {
+            let idx_scan = folded.len()
+            while idx_scan > 0u64 {
+                idx_scan = idx_scan - 1u64
+                if !live_flags[idx_scan]
+                    && !folded[idx_scan].collapsed_no_op
+                    && (folded[idx_scan].operation is .Delete)
+                    && folded[idx_scan].table == m.table
+                    && folded[idx_scan].initial_primary_key_digest == lookup_pk
+                    && folded[idx_scan].final_primary_key_digest == lookup_pk
+                {
+                    found_idx = .Some(idx_scan)
+                    break
+                }
             }
         }
 
@@ -722,6 +770,7 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
                     mutation_count: 1u64,
                     collapsed_no_op: false,
                 })
+                live_flags.push(!(m.operation is .Delete))
             },
             .Some(idx) => {
                 let prev = folded[idx]
@@ -751,6 +800,7 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
                             mutation_count: next_count,
                             collapsed_no_op: false,
                         }
+                        live_flags[idx] = true
                     },
                     (.Insert, .Delete) => {
                         folded[idx] = PgNetRowChange {
@@ -765,6 +815,7 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
                             mutation_count: next_count,
                             collapsed_no_op: true,
                         }
+                        live_flags[idx] = false
                     },
                     (.Update, .Update) => {
                         folded[idx] = PgNetRowChange {
@@ -779,6 +830,7 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
                             mutation_count: next_count,
                             collapsed_no_op: false,
                         }
+                        live_flags[idx] = true
                     },
                     (.Update, .Delete) => {
                         folded[idx] = PgNetRowChange {
@@ -793,6 +845,7 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
                             mutation_count: next_count,
                             collapsed_no_op: false,
                         }
+                        live_flags[idx] = false
                     },
                     (.Delete, .Insert) => {
                         folded[idx] = PgNetRowChange {
@@ -807,6 +860,7 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
                             mutation_count: next_count,
                             collapsed_no_op: false,
                         }
+                        live_flags[idx] = true
                     },
                     _ => {
                         folded.push(PgNetRowChange {
@@ -821,6 +875,7 @@ pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRo
                             mutation_count: 1u64,
                             collapsed_no_op: false,
                         })
+                        live_flags.push(!(m.operation is .Delete))
                     },
                 }
             },
@@ -870,14 +925,16 @@ pub fn fold_pg_transaction(
     for step in input.steps {
         match step {
             .Savepoint { name } => {
-                frames.push(new_frame(.Some(name.clone())))
+                let norm = normalize_pg_savepoint_name(name)
+                frames.push(new_frame(.Some(norm.clone())))
                 let depth = frames.len() - 1u64
-                sp_ordinal = push_savepoint_event(mut savepoints, sp_ordinal, name, .Savepoint, depth)
+                sp_ordinal = push_savepoint_event(mut savepoints, sp_ordinal, norm, .Savepoint, depth)
                 counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
             },
             .RollbackToSavepoint { name } => {
+                let norm = normalize_pg_savepoint_name(name)
                 counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
-                if find_innermost_savepoint(frames, name) is .Some(target_idx) {
+                if find_innermost_savepoint(frames, norm) is .Some(target_idx) {
                     // PostgreSQL ROLLBACK TO SAVEPOINT destroys every savepoint
                     // created AFTER the target savepoint and discards all mutations
                     // and transactional coverage notes inside the target frame and
@@ -893,15 +950,16 @@ pub fn fold_pg_transaction(
                     sp_ordinal = push_savepoint_event(
                         mut savepoints,
                         sp_ordinal,
-                        name,
+                        norm,
                         .RollbackTo,
                         target_idx,
                     )
                 }
             },
             .ReleaseSavepoint { name } => {
+                let norm = normalize_pg_savepoint_name(name)
                 counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
-                if find_innermost_savepoint(frames, name) is .Some(target_idx) {
+                if find_innermost_savepoint(frames, norm) is .Some(target_idx) {
                     // PostgreSQL RELEASE SAVEPOINT destroys the target savepoint and
                     // all nested savepoints created after it, merging their surviving
                     // mutations and coverage notes into the parent scope (`target_idx - 1`).
@@ -932,7 +990,7 @@ pub fn fold_pg_transaction(
                     sp_ordinal = push_savepoint_event(
                         mut savepoints,
                         sp_ordinal,
-                        name,
+                        norm,
                         .Release,
                         new_depth,
                     )
@@ -1178,10 +1236,12 @@ pub fn fold_pg_transaction(
 
     let committed_tagged: Vec<TaggedMutation> = []
     let committed_mutations: Vec<PgJournalMutation> = []
+    let extra_external_mutations: Vec<PgJournalMutation> = []
 
     if commit_succeeded && !journal_missing {
         for tm in surviving_tagged {
-            // Verify transaction-local GUC correlation if present on the journal entry.
+            // Verify transaction-local GUC correlation strictly: unattributed
+            // mutations must NEVER be falsely attributed to the active run or tx.
             let attr = classify_pg_journal_attribution(
                 tm.mutation.guc_run_id,
                 tm.mutation.guc_tx_id,
@@ -1197,7 +1257,6 @@ pub fn fold_pg_transaction(
                         "journal GUC tx_id mismatch (expected $expected, observed $observed)",
                     )
                     has_coverage_gaps = true
-                    continue
                 },
                 .BelongsToOtherRun(other_run) => {
                     journal_disagreement = true
@@ -1206,9 +1265,30 @@ pub fn fold_pg_transaction(
                         "journal row carried foreign run_id $other_run; excluded from transaction",
                     )
                     has_coverage_gaps = true
-                    continue
                 },
-                _ => {
+                .ObservedDuringActiveRun => {
+                    // Preserve missing run/trace attribution as observed_during_run;
+                    // never copy the active transaction's trace_id or run_id.
+                    extra_external_mutations.push(tm.mutation.clone())
+                },
+                .Unattributed => {
+                    if tm.mutation.guc_tx_id == .Some(input.tx_id.clone()) {
+                        committed_tagged.push(tm.clone())
+                        committed_mutations.push(tm.mutation.clone())
+                        truncated_table_coverage = upsert_table_coverage(
+                            mut table_coverage,
+                            truncated_table_coverage,
+                            tm.mutation.table,
+                            .TxJournal,
+                            .Complete,
+                            .None,
+                            input.policy,
+                        )
+                    } else {
+                        extra_external_mutations.push(tm.mutation.clone())
+                    }
+                },
+                .MatchesActiveRun => {
                     committed_tagged.push(tm.clone())
                     committed_mutations.push(tm.mutation.clone())
                     truncated_table_coverage = upsert_table_coverage(
@@ -1478,10 +1558,17 @@ pub fn fold_pg_transaction(
         synth_ingest_seq = bdev.linkage.saturating_add_u64(synth_ingest_seq, 1u64)
     }
 
-    // Isolate concurrent external writer mutations observed during the active run:
-    // NEVER attribute them to the active run or transaction!
-    let observed_during_run_events: Vec<bdev.contract.StoredEvent> = []
+    // Isolate concurrent external writer and unattributed journal mutations
+    // observed during the active run: NEVER attribute them to the active run or tx!
+    let all_external_mutations: Vec<PgJournalMutation> = []
     for ext in input.concurrent_external_mutations {
+        all_external_mutations.push(ext.clone())
+    }
+    for ext in extra_external_mutations {
+        all_external_mutations.push(ext.clone())
+    }
+    let observed_during_run_events: Vec<bdev.contract.StoredEvent> = []
+    for ext in all_external_mutations {
         let ext_tx_id = match ext.pg_xid {
             .Some(xid) => sanitize_opaque_or_fallback("pgxid_$xid", "pgxid_ext_${u64_to_decimal_str(ext.journal_seq)}"),
             .None => "pgxid_ext_${u64_to_decimal_str(ext.journal_seq)}",

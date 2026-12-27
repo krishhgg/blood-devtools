@@ -989,3 +989,264 @@ test("Case 7 & Pre-journal default-deny & Row Invariants: concurrent writer isol
     await ephemeral.drop();
   }
 });
+
+test("Review regressions: serialized concurrent autocommit, autocommit hook rollback, commit-safe external polling, modifying CTE gaps, quoted savepoints, microsecond timestamps, and PK INCLUDE", async () => {
+  const ephemeral = await createEphemeralTestDatabase();
+  const pool = new pg.Pool({ ...ephemeral.dbConfig, max: 1 });
+  pool.on("error", () => {});
+  const extA = new pg.Client(ephemeral.dbConfig);
+  const extB = new pg.Client(ephemeral.dbConfig);
+  const admin = new pg.Client(ephemeral.dbConfig);
+  const collector = await startMockCollector();
+
+  try {
+    await extA.connect();
+    await extB.connect();
+    await admin.connect();
+
+    await admin.query(`
+      CREATE TABLE tracked_orders (
+        id INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT '2026-12-27T12:00:00.123001Z',
+        PRIMARY KEY (id) INCLUDE (status)
+      );
+      CREATE TABLE untracked_sink (
+        id INTEGER PRIMARY KEY
+      );
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_pg_regressions",
+      flushIntervalMs: 0,
+      maxBatchEvents: 200,
+      gzip: "never",
+    });
+
+    let failNextBeforeCommit = false;
+    const inspector = createPostgresInspector({
+      client,
+      pool,
+      hooks: {
+        async onBeforeCommit() {
+          if (failNextBeforeCommit) {
+            failNextBeforeCommit = false;
+            throw new Error("simulated pre-commit hook failure");
+          }
+        },
+      },
+    });
+    await inspector.install(admin);
+
+    // 1. PRIMARY KEY (id) INCLUDE (status) MUST discover ONLY ["id"]!
+    const trackRes = await inspector.trackTable({ table: "tracked_orders" }, admin);
+    assert.equal(trackRes.tracked, true);
+    assert.deepEqual(trackRes.pkColumns, ["id"]);
+
+    // 2. Concurrent Promise.all autocommit mutations on one wrapped client MUST
+    //    serialize into independent transactions (failing first must NOT roll back second!).
+    await client.withContext(
+      { run_id: "run_reg_serial", trace_id: TRACE_A, span_id: SPAN_A },
+      async () => {
+        const conn = await inspector.connect();
+        try {
+          const [res1, res2, res3] = await Promise.allSettled([
+            conn.query("INSERT INTO tracked_orders (id, status) VALUES ($1, $2)", [1, "ok_1"]),
+            conn.query("INSERT INTO tracked_orders (id, status) VALUES ($1, $2)", [1, "dup_fail"]),
+            conn.query("INSERT INTO tracked_orders (id, status) VALUES ($1, $2)", [2, "ok_2"]),
+          ]);
+          assert.equal(res1.status, "fulfilled");
+          assert.equal(res2.status, "rejected");
+          assert.equal(res3.status, "fulfilled");
+
+          // Ordinary non-key UPDATE on INCLUDE column `status` MUST have primary_key_changed: false!
+          await conn.query("UPDATE tracked_orders SET status = $1 WHERE id = $2", ["shipped", 1]);
+        } finally {
+          await conn.release();
+        }
+      },
+    );
+
+    // 3. Throwing onBeforeCommit during autocommit MUST roll back before clearing tx
+    //    so max:1 pool checkout stays clean with zero pending uncommitted transaction!
+    failNextBeforeCommit = true;
+    await client.withContext(
+      { run_id: "run_reg_autocommit_rb", trace_id: TRACE_B, span_id: SPAN_B },
+      async () => {
+        await assert.rejects(
+          () => inspector.query("INSERT INTO tracked_orders (id, status) VALUES ($1, $2)", [3, "must_rb"]),
+          /simulated pre-commit hook failure/,
+        );
+      },
+    );
+    const check3 = await admin.query("SELECT id FROM tracked_orders WHERE id = 3");
+    assert.equal(check3.rows.length, 0, "aborted autocommit must roll back row 3");
+
+    // 4. Modifying CTE touching tracked + untracked table MUST downgrade completeness to partial!
+    await client.withContext(
+      { run_id: "run_reg_cte", trace_id: TRACE_C, span_id: SPAN_C },
+      async () => {
+        await inspector.withTransaction(async (conn) => {
+          await conn.query(
+            `WITH ins AS (
+               INSERT INTO tracked_orders (id, status) VALUES (4, 'cte_ok') RETURNING id
+             )
+             INSERT INTO untracked_sink (id) SELECT id FROM ins`,
+          );
+        });
+      },
+    );
+
+    // 5. Quoted case-sensitive savepoints ("A" vs "a") in real PostgreSQL 16!
+    await client.withContext(
+      { run_id: "run_reg_quoted_sp", trace_id: TRACE_D, span_id: SPAN_D },
+      async () => {
+        await inspector.withTransaction(async (conn) => {
+          await conn.query("INSERT INTO tracked_orders (id, status) VALUES ($1, $2)", [5, "kept_depth0"]);
+          await conn.query('SAVEPOINT "A"');
+          await conn.query("INSERT INTO tracked_orders (id, status) VALUES ($1, $2)", [6, "dropped_A"]);
+          await conn.query('SAVEPOINT "a"');
+          await conn.query("INSERT INTO tracked_orders (id, status) VALUES ($1, $2)", [7, "dropped_a"]);
+          await conn.query('ROLLBACK TO SAVEPOINT "A"');
+          await conn.query('RELEASE SAVEPOINT "A"');
+        });
+      },
+    );
+    const spRows = await admin.query("SELECT id FROM tracked_orders WHERE id IN (5, 6, 7) ORDER BY id");
+    assert.deepEqual(
+      spRows.rows.map((r) => r.id),
+      [5],
+    );
+
+    // 6. Microsecond timestamp precision preserved in capturePgRowSnapshot!
+    const tsBefore = await capturePgRowSnapshot(admin, {
+      table: "tracked_orders",
+      pkColumns: ["id"],
+      pkValues: [1],
+    });
+    await admin.query(
+      "UPDATE tracked_orders SET updated_at = '2026-12-27T12:00:00.123999Z' WHERE id = 1",
+    );
+    const tsAfter = await capturePgRowSnapshot(admin, {
+      table: "tracked_orders",
+      pkColumns: ["id"],
+      pkValues: [1],
+    });
+    assert.notEqual(
+      tsBefore.digest,
+      tsAfter.digest,
+      "sub-millisecond timestamp update (.123001Z -> .123999Z) must change row digest",
+    );
+    await client.withContext(
+      { run_id: "run_reg_ts", trace_id: TRACE_A, span_id: SPAN_A },
+      () => {
+        recordPgRowInvariant(client, {
+          checkName: "microsecond_ts_changed",
+          checkKind: "row_changed",
+          before: tsBefore,
+          after: tsAfter,
+        });
+        recordPgRowInvariant(client, {
+          checkName: "microsecond_ts_not_unchanged",
+          checkKind: "row_unchanged",
+          before: tsBefore,
+          after: tsAfter,
+        });
+      },
+    );
+
+    // 7. Commit-safe external journal polling across overlapping external transactions:
+    //    extA allocates LOWER seq and stays open; extB allocates HIGHER seq and commits;
+    //    Poll 1 sees extB; then extA commits; Poll 2 MUST see extA without re-emitting extB!
+    const startCursor = await inspector.captureJournalWatermark(admin);
+    await extA.query("BEGIN");
+    await extA.query("INSERT INTO tracked_orders (id, status) VALUES (901, 'ext_a_slow')");
+    await extB.query("BEGIN");
+    await extB.query("INSERT INTO tracked_orders (id, status) VALUES (902, 'ext_b_fast')");
+    await extB.query("COMMIT");
+
+    const poll1 = await inspector.flushObservedExternalWrites(admin, { cursor: startCursor });
+    assert.equal(poll1.count, 1, "Poll 1 observes committed extB (higher seq)");
+
+    await extA.query("COMMIT");
+    const poll2 = await inspector.flushObservedExternalWrites(admin, { cursor: poll1.cursor });
+    assert.equal(poll2.count, 1, "Poll 2 observes late-committing extA (lower seq)");
+
+    const poll3 = await inspector.flushObservedExternalWrites(admin, { cursor: poll2.cursor });
+    assert.equal(poll3.count, 0, "Poll 3 emits zero duplicates after cursor advances safely");
+
+    await client.flush();
+    await client.shutdown();
+
+    const events = validateAllCollectorEvents(collector);
+
+    // Assert #1 + #2: serialized autocommit + INCLUDE PK not changed on status update.
+    const serialTxs = events.filter((e) => e.kind === "db.tx" && e.run_id === "run_reg_serial");
+    assert.equal(serialTxs.length, 4, "3 inserts + 1 update serialized into 4 distinct autocommit txs");
+    assert.equal(new Set(serialTxs.map((t) => t.tx_id)).size, 4);
+    const statusUpd = events.find(
+      (e) =>
+        e.kind === "db.change" &&
+        e.run_id === "run_reg_serial" &&
+        e.payload.operation === "update",
+    );
+    assert.ok(statusUpd);
+    assert.equal(statusUpd.payload.primary_key_changed, false);
+    assert.deepEqual(statusUpd.payload.primary_key_columns, ["id"]);
+    assert.equal(
+      statusUpd.payload.primary_key_digest,
+      computePgPkDigest("tracked_orders", ["id"], ["1"]),
+    );
+
+    // Assert #4: modifying CTE downgraded completeness to partial & recorded untracked_sink.
+    const cteTx = events.find((e) => e.kind === "db.tx" && e.run_id === "run_reg_cte");
+    assert.equal(cteTx.completeness, "partial");
+    assert.ok(
+      cteTx.payload.table_coverage.some(
+        (tc) => tc.table === "untracked_sink" && tc.completeness === "unsupported",
+      ),
+    );
+
+    // Assert #5: quoted savepoints kept exact case ("A" vs "a") and only row 5 emitted.
+    const spTx = events.find((e) => e.kind === "db.tx" && e.run_id === "run_reg_quoted_sp");
+    assert.deepEqual(
+      spTx.payload.savepoints.map((s) => `${s.name}:${s.action}`),
+      ["A:savepoint", "a:savepoint", "A:rollback_to", "A:release"],
+    );
+    const spChgs = events.filter((e) => e.kind === "db.change" && e.run_id === "run_reg_quoted_sp");
+    assert.equal(spChgs.length, 1);
+    assert.equal(
+      spChgs[0].payload.primary_key_digest,
+      computePgPkDigest("tracked_orders", ["id"], ["5"]),
+    );
+
+    // Assert #6: microsecond timestamp invariant checks.
+    const tsChanged = events.find(
+      (e) => e.kind === "check.invariant" && e.payload.check_name === "microsecond_ts_changed",
+    );
+    const tsNotUnchanged = events.find(
+      (e) => e.kind === "check.invariant" && e.payload.check_name === "microsecond_ts_not_unchanged",
+    );
+    assert.equal(tsChanged.payload.outcome, "passed");
+    assert.equal(tsNotUnchanged.payload.outcome, "failed");
+
+    // Assert #7: BOTH extB (902) AND late-committing extA (901) observed exactly once!
+    const extEvents = events.filter(
+      (e) =>
+        e.kind === "db.change" &&
+        e.run_id === undefined &&
+        (e.payload.primary_key_digest === computePgPkDigest("tracked_orders", ["id"], ["901"]) ||
+          e.payload.primary_key_digest === computePgPkDigest("tracked_orders", ["id"], ["902"])),
+    );
+    assert.equal(extEvents.length, 2, "both overlapping external transactions observed exactly once");
+  } finally {
+    await extA.end();
+    await extB.end();
+    await admin.end();
+    await pool.end();
+    await collector.close();
+    await ephemeral.drop();
+  }
+});

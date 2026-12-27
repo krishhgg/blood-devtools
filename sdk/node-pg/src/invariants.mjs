@@ -6,47 +6,40 @@ import {
   quoteIdent,
 } from "./sql.mjs";
 
-function inferDbValueType(val) {
-  if (val === null || val === undefined) {
+const RAW_TEXT_TYPE_PARSERS = Object.freeze({
+  getTypeParser: () => (val) => val,
+});
+
+function inferDbValueTypeFromPgOid(oid, rawVal) {
+  if (rawVal === null || rawVal === undefined) {
     return "null";
   }
-  if (typeof val === "boolean") {
-    return "bool";
+  switch (oid) {
+    case 16: // bool
+      return "bool";
+    case 20: // int8
+    case 21: // int2
+    case 23: // int4
+      return "int";
+    case 700: // float4
+    case 701: // float8
+    case 1700: // numeric
+      return "float";
+    case 17: // bytea
+      return "blob_digest";
+    case 114: // json
+    case 3802: // jsonb
+      return "json";
+    default:
+      return "text";
   }
-  if (typeof val === "number") {
-    return Number.isInteger(val) ? "int" : "float";
-  }
-  if (typeof val === "bigint") {
-    return "int";
-  }
-  if (Buffer.isBuffer(val)) {
-    return "blob_digest";
-  }
-  if (typeof val === "object") {
-    return "json";
-  }
-  return "text";
-}
-
-function serializeValueForDigest(val) {
-  if (val === null || val === undefined) {
-    return null;
-  }
-  if (Buffer.isBuffer(val)) {
-    return val.toString("hex");
-  }
-  if (val instanceof Date) {
-    return val.toISOString();
-  }
-  if (typeof val === "object") {
-    return JSON.stringify(val);
-  }
-  return String(val);
 }
 
 /**
  * Captures an explicit row-level SHA-256 snapshot digest from real PostgreSQL 16
- * without exposing raw column values in telemetry.
+ * using lossless raw PostgreSQL wire text (preserving microsecond timestamp
+ * precision and full 64-bit integer / numeric precision) without exposing raw
+ * column values in telemetry.
  */
 export async function capturePgRowSnapshot(
   queryable,
@@ -80,10 +73,11 @@ export async function capturePgRowSnapshot(
     return `${qc} = $${idx + 1}`;
   });
 
-  const res = await queryable.query(
-    `SELECT ${selectCols} FROM ${qSchema}.${qTable} WHERE ${whereParts.join(" AND ")}`,
-    pkValues,
-  );
+  const res = await queryable.query({
+    text: `SELECT ${selectCols} FROM ${qSchema}.${qTable} WHERE ${whereParts.join(" AND ")}`,
+    values: pkValues,
+    types: RAW_TEXT_TYPE_PARSERS,
+  });
 
   if (res.rows.length === 0) {
     return {
@@ -97,10 +91,16 @@ export async function capturePgRowSnapshot(
   }
 
   const row = res.rows[0];
+  const oidByCol = new Map();
+  for (const field of res.fields ?? []) {
+    if (field && typeof field.name === "string") {
+      oidByCol.set(field.name, field.dataTypeID);
+    }
+  }
   const colSnapshots = Object.entries(row).map(([col, val]) => ({
     column: col,
-    value_type: inferDbValueType(val),
-    value: serializeValueForDigest(val),
+    value_type: inferDbValueTypeFromPgOid(oidByCol.get(col), val),
+    value: val === null || val === undefined ? null : String(val),
   }));
 
   const digest = computePgRowDigest(qualifiedTable, pkDigest, colSnapshots);

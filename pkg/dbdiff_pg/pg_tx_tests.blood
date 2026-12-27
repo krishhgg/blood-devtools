@@ -620,3 +620,112 @@ test "cross-layer PK digest parity, repeated savepoint rollback after inner rele
     assert guc_res.completeness == .Partial
     assert guc_res.change_events.len() == 0u64
 }
+
+test "unattributed mutations in steps stay observed_during_run, quoted savepoints are case-sensitive, and net folding isolates reused keys" {
+    // 1. Unattributed mutation inside `steps` (missing both guc_run_id and guc_tx_id)
+    //    during an active run MUST NOT be attributed to the active tx/run!
+    let attr_mut = make_mutation(1u64, "orders", .Insert, "1", ["id"])
+    let unattr_mut = PgJournalMutation {
+        journal_seq: 2u64,
+        table: "orders",
+        operation: .Insert,
+        primary_key_columns: ["id"],
+        primary_key_digest: compute_pg_pk_digest("orders", ["id"], [.Some("2")]),
+        changed_columns: ["id"],
+        time_unix_ns: 1_735_200_000_000_000_200u64,
+        guc_tx_id: .None,
+        guc_run_id: .None,
+        backend_pid: .Some(7777u64),
+        pg_xid: .Some("8888"),
+    }
+    let unattr_res = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [.Mutation(attr_mut), .Mutation(unattr_mut)],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+    assert unattr_res.change_events.len() == 1u64
+    assert unattr_res.observed_during_run_events.len() == 1u64
+    let obs = unattr_res.observed_during_run_events[0]
+    assert obs.derived.attribution == .ObservedDuringRun
+    assert obs.event.ids.run_id.is_none()
+    assert obs.event.trace.trace_id.is_none()
+
+    // 2. Quoted case-sensitive savepoints: "A" and "a" are distinct!
+    //    ROLLBACK TO "A" must roll back BOTH mutation X (in "A") and mutation Y (in "a")!
+    let m_base = make_mutation(10u64, "ledger", .Insert, "10", ["id"])
+    let m_x = make_mutation(11u64, "ledger", .Insert, "11", ["id"])
+    let m_y = make_mutation(12u64, "ledger", .Insert, "12", ["id"])
+    let sp_case = fold_pg_transaction(PgTxFoldInput {
+        tx_id: "tx_pg_01",
+        connection_id: "conn_pg_01",
+        producer_id: "prod_pg_01",
+        start_unix_ns: 1_735_200_000_000_000_000u64,
+        end_unix_ns: 1_735_200_000_005_000_000u64,
+        trace: sample_trace(),
+        ids: sample_ids(),
+        steps: [
+            .Mutation(m_base),
+            .Savepoint { name: "\"A\"" },
+            .Mutation(m_x),
+            .Savepoint { name: "\"a\"" },
+            .Mutation(m_y),
+            .RollbackToSavepoint { name: "\"A\"" },
+            .ReleaseSavepoint { name: "\"A\"" },
+        ],
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })?
+    assert sp_case.change_events.len() == 1u64
+    assert sp_case.row_change_views[0].primary_key_digest == compute_pg_pk_digest("ledger", ["id"], [.Some("10")])
+
+    // 3. Reused PK after deletion: DELETE A, UPDATE B -> A, DELETE A leaves two
+    //    distinct deletions (init A -> final A, and init B -> final A) with zero live Updates.
+    let pk_a = compute_pg_pk_digest("items", ["id"], [.Some("A")])
+    let pk_b = compute_pg_pk_digest("items", ["id"], [.Some("B")])
+    let del_a = PgJournalMutation {
+        journal_seq: 1u64,
+        table: "items",
+        operation: .Delete,
+        primary_key_columns: ["id"],
+        primary_key_digest: pk_a.clone(),
+        changed_columns: ["id"],
+    }
+    let move_b_to_a = PgJournalMutation {
+        journal_seq: 2u64,
+        table: "items",
+        operation: .Update,
+        primary_key_columns: ["id"],
+        primary_key_digest: pk_a.clone(),
+        old_primary_key_digest: .Some(pk_b.clone()),
+        primary_key_changed: true,
+        changed_columns: ["id"],
+    }
+    let del_reused_a = PgJournalMutation {
+        journal_seq: 3u64,
+        table: "items",
+        operation: .Delete,
+        primary_key_columns: ["id"],
+        primary_key_digest: pk_a.clone(),
+        changed_columns: ["id"],
+    }
+    let net_reused = fold_pg_net_row_changes([del_a, move_b_to_a, del_reused_a])
+    assert net_reused.len() == 2u64
+    assert net_reused[0].operation == .Delete
+    assert net_reused[0].initial_primary_key_digest == pk_a
+    assert net_reused[0].final_primary_key_digest == pk_a
+    assert net_reused[1].operation == .Delete
+    assert net_reused[1].initial_primary_key_digest == pk_b
+    assert net_reused[1].final_primary_key_digest == pk_a
+    assert net_reused[1].primary_key_changed
+}
