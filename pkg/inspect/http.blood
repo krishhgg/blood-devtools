@@ -1,0 +1,755 @@
+namespace bdev.inspect
+
+/// Filter criteria for listing HTTP exchanges in the Phase 3 HTTP inspector.
+///
+/// Extends `bdev.store_api.HttpListFilter` with explicit read-time attribution,
+/// `request_id`, and `span_id` selectors so concurrent same-route requests in
+/// a shared run can be isolated cleanly.
+@derive(Eq, Show)
+pub struct HttpExchangeFilter {
+    pub list_filter: bdev.store_api.HttpListFilter = bdev.store_api.HttpListFilter {},
+    pub attribution: Option<bdev.contract.Attribution> = .None,
+    pub request_id: Option<str> = .None,
+    pub span_id: Option<str> = .None,
+    pub include_observed_during_run: bool = true,
+    pub include_conflicting: bool = true,
+}
+
+pub fn HttpExchangeFilter.for_run(run_id: str) -> HttpExchangeFilter {
+    let scope = bdev.store_api.QueryScope {
+        run_id: .Some(run_id.clone()),
+    }
+    HttpExchangeFilter {
+        list_filter: bdev.store_api.HttpListFilter { scope },
+    }
+}
+
+pub fn HttpExchangeFilter.with_status_code(
+    f: HttpExchangeFilter,
+    status_code: u64,
+) -> HttpExchangeFilter {
+    let next_lf = bdev.store_api.HttpListFilter {
+        status_min: .Some(status_code),
+        status_max: .Some(status_code),
+        missing_status_only: false,
+        ..f.list_filter.clone()
+    }
+    HttpExchangeFilter {
+        list_filter: next_lf,
+        ..f.clone()
+    }
+}
+
+pub fn HttpExchangeFilter.has_valid_bounds(f: HttpExchangeFilter) -> bool {
+    if !f.list_filter.has_valid_bounds() {
+        return false
+    }
+    if f.list_filter.status_min is .Some(lo) {
+        if lo < 100u64 || lo > 599u64 {
+            return false
+        }
+    }
+    if f.list_filter.status_max is .Some(hi) {
+        if hi < 100u64 || hi > 599u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolved HTTP event paired with its read-time effective correlation IDs
+/// derived by `bdev.linkage`.
+@derive(Eq, Show)
+pub struct HttpInspectorEntry {
+    pub stored: bdev.contract.StoredEvent,
+    pub effective_run_id: Option<str> = .None,
+    pub effective_trace_id: Option<str> = .None,
+    pub effective_request_id: Option<str> = .None,
+    pub effective_project_id: Option<str> = .None,
+    pub effective_fork_id: Option<str> = .None,
+}
+
+pub fn HttpInspectorEntry.from_stored_and_resolved(
+    stored: bdev.contract.StoredEvent,
+    resolved: bdev.linkage.ResolvedAttribution,
+) -> HttpInspectorEntry {
+    HttpInspectorEntry {
+        stored: bdev.contract.StoredEvent {
+            ingest_seq: resolved.ingest_seq,
+            event: stored.event.clone(),
+            derived: resolved.to_derived_attribution(),
+        },
+        effective_run_id: resolved.effective_run_id.clone(),
+        effective_trace_id: resolved.effective_trace_id.clone(),
+        effective_request_id: resolved.effective_request_id.clone(),
+        effective_project_id: resolved.effective_project_id.clone(),
+        effective_fork_id: resolved.effective_fork_id.clone(),
+    }
+}
+
+/// Paginated list result returned by the pure HTTP inspector and shared across
+/// collector HTTP API, live CLI, and offline read-only SQLite CLI queries.
+@derive(Eq, Show)
+pub struct HttpExchangePage {
+    pub run_id: Option<str> = .None,
+    pub run_evicted: bool = false,
+    pub items: Vec<bdev.store_api.HttpSummaryView> = [],
+    pub total_matched: u64 = 0u64,
+    pub next_cursor: Option<str> = .None,
+    pub truncated_by_limit: bool = false,
+    pub truncated_by_slice_limit: bool = false,
+}
+
+priv fn u64_to_ord_20(v: u64) -> str {
+    let raw = std.bytes.Bytes.with_capacity(20u64)
+    raw.push_u64(v)
+    let len = raw.len()
+    if len >= 20u64 {
+        return raw.into_str_lossy()
+    }
+    let pad = 20u64 - len
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_bytes(raw.view_of())
+    out.into_str_lossy()
+}
+
+priv fn parse_u64_digits_exact(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let max_div10: u64 = 1844674407370955161u64
+    let max_mod10: u64 = 5u64
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > max_mod10) {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Encodes a deterministic keyset pagination cursor (`v1:<time_unix_ns>:<ingest_seq>`).
+pub fn encode_http_cursor(time_unix_ns: u64, ingest_seq: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("v1:")
+    out.push_str(u64_to_ord_20(time_unix_ns))
+    out.push_byte(':')
+    out.push_str(u64_to_ord_20(ingest_seq))
+    out.into_str_lossy()
+}
+
+/// Decodes and validates an HTTP inspector keyset pagination cursor.
+pub fn decode_http_cursor(cursor: str) -> Option<(u64, u64)> {
+    if cursor.len() != 44u64 || !cursor.starts_with("v1:") || cursor.byte(23u64) != ':' {
+        return .None
+    }
+    let t_buf = std.bytes.Bytes.with_capacity(20u64)
+    t_buf.push_str_range(cursor, 3u64, 20u64)
+    let s_buf = std.bytes.Bytes.with_capacity(20u64)
+    s_buf.push_str_range(cursor, 24u64, 20u64)
+    let .Some(t) = parse_u64_digits_exact(t_buf.into_str_lossy()) else { return .None }
+    let .Some(seq) = parse_u64_digits_exact(s_buf.into_str_lossy()) else { return .None }
+    .Some((t, seq))
+}
+
+priv fn opt_str_or(primary: Option<str>, fallback: Option<str>) -> Option<str> {
+    match primary {
+        .Some(v) => .Some(v.clone()),
+        .None => fallback.clone(),
+    }
+}
+
+/// Evaluates whether a resolved `HttpInspectorEntry` matches `filter`.
+///
+/// When `run_already_scoped` is `true`, run/project/fork membership was already
+/// established by `bdev.linkage.query_run_scoped` (preserving `propagated`,
+/// `observed_during_run`, and `conflicting` exchanges whose raw `ev.ids.run_id`
+/// may be `None`).
+pub fn matches_http_exchange_filter(
+    entry: HttpInspectorEntry,
+    filter: HttpExchangeFilter,
+    run_already_scoped: bool,
+) -> bool {
+    let ev = entry.stored.event
+    if !(ev.kind is .HttpRequest) {
+        return false
+    }
+
+    let attr = entry.stored.derived.attribution
+    if filter.attribution is .Some(want_attr) {
+        if attr != want_attr {
+            return false
+        }
+    }
+    if !filter.include_observed_during_run && attr == .ObservedDuringRun {
+        return false
+    }
+    if !filter.include_conflicting && attr == .Conflicting {
+        return false
+    }
+
+    if filter.request_id is .Some(want_req) {
+        let matches_raw = ev.ids.request_id == .Some(want_req.clone())
+        let matches_eff = entry.effective_request_id == .Some(want_req.clone())
+        if !matches_raw && !matches_eff {
+            return false
+        }
+    }
+    if filter.span_id is .Some(want_span) {
+        if ev.trace.span_id != .Some(want_span.clone()) {
+            return false
+        }
+    }
+
+    let scope = filter.list_filter.scope
+    if !run_already_scoped {
+        let eff_proj = opt_str_or(entry.effective_project_id, ev.ids.project_id)
+        if !scope.matches_project(eff_proj) {
+            return false
+        }
+        let eff_fork = opt_str_or(entry.effective_fork_id, ev.ids.fork_id)
+        if !scope.matches_fork(eff_fork) {
+            return false
+        }
+        if scope.run_id is .Some(want_run) {
+            let matches_raw = ev.ids.run_id == .Some(want_run.clone())
+            let matches_eff = entry.effective_run_id == .Some(want_run.clone())
+            if !matches_raw && !matches_eff {
+                return false
+            }
+        }
+    }
+
+    if scope.trace_id is .Some(want_trace) {
+        let matches_raw = ev.trace.trace_id == .Some(want_trace.clone())
+        let matches_eff = entry.effective_trace_id == .Some(want_trace.clone())
+        if !matches_raw && !matches_eff {
+            return false
+        }
+    }
+
+    // Reuse `bdev.store_api.HttpListFilter.matches_event` for all payload,
+    // timing, evidence_source, and time-bound predicates while clearing the
+    // correlation scope fields already evaluated with resolved effective IDs.
+    let payload_filter = bdev.store_api.HttpListFilter {
+        scope: bdev.store_api.QueryScope {
+            project_filter: .All,
+            fork_filter: .All,
+            run_id: .None,
+            trace_id: .None,
+            kind_filter: .Some(.HttpRequest),
+            record_kind_filter: scope.record_kind_filter,
+            time_min_ns: scope.time_min_ns,
+            time_max_ns: scope.time_max_ns,
+            evidence_source_filter: scope.evidence_source_filter,
+        },
+        ..filter.list_filter.clone()
+    }
+    payload_filter.matches_event(ev)
+}
+
+priv fn cmp_http_summary_order(
+    a: bdev.store_api.HttpSummaryView,
+    b: bdev.store_api.HttpSummaryView,
+) -> Ordering {
+    if a.time_unix_ns < b.time_unix_ns {
+        return .Less
+    }
+    if a.time_unix_ns > b.time_unix_ns {
+        return .Greater
+    }
+    if a.ingest_seq < b.ingest_seq {
+        return .Less
+    }
+    if a.ingest_seq > b.ingest_seq {
+        return .Greater
+    }
+    std.text.cmp(a.event_id, b.event_id)
+}
+
+/// Metadata describing how input entries were scoped prior to filtering.
+@derive(Eq, Show)
+pub struct HttpListScopeMeta {
+    pub run_id: Option<str> = .None,
+    pub run_evicted: bool = false,
+    pub run_already_scoped: bool = false,
+    pub truncated_by_slice_limit: bool = false,
+}
+
+/// Filters, deduplicates, deterministically orders, and cursor-paginates a list
+/// of resolved HTTP inspector entries into `HttpExchangePage`.
+pub fn filter_and_paginate_http_entries(
+    entries: Vec<HttpInspectorEntry>,
+    filter: HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+    meta: HttpListScopeMeta,
+) -> HttpExchangePage {
+    let matched: Vec<bdev.store_api.HttpSummaryView> = []
+    let seen_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(bdev.linkage.default_sip_key())
+
+    for entry in entries {
+        let eid = entry.stored.event.event_id
+        if seen_ids.contains_str(eid) {
+            continue
+        }
+        if !matches_http_exchange_filter(entry, filter, meta.run_already_scoped) {
+            continue
+        }
+        if bdev.store_api.HttpSummaryView.from_stored_event(entry.stored) is .Some(summary) {
+            seen_ids.insert(eid.clone(), true)
+            matched.push(move summary)
+        }
+    }
+
+    matched.sort_by { (a: bdev.store_api.HttpSummaryView, b: bdev.store_api.HttpSummaryView) -> Ordering =>
+        cmp_http_summary_order(a, b)
+    }
+
+    let total_matched = matched.len()
+    let cursor_pos: Option<(u64, u64)> = match page.cursor {
+        .Some(raw_c) => decode_http_cursor(raw_c),
+        .None => .None,
+    }
+
+    let after_cursor: Vec<bdev.store_api.HttpSummaryView> = []
+    for item in matched {
+        let keep = match cursor_pos {
+            .None => true,
+            .Some((cur_t, cur_seq)) => {
+                item.time_unix_ns > cur_t
+                    || (item.time_unix_ns == cur_t && item.ingest_seq > cur_seq)
+            },
+        }
+        if keep {
+            after_cursor.push(item.clone())
+        }
+    }
+
+    let limit = page.clamped_limit()
+    let has_more = after_cursor.len() > limit
+    let take_n = if has_more { limit } else { after_cursor.len() }
+    let page_items: Vec<bdev.store_api.HttpSummaryView> = []
+    for i in 0..take_n {
+        page_items.push(after_cursor[i].clone())
+    }
+
+    let next_cursor: Option<str> = if has_more && take_n > 0u64 {
+        let last = page_items[take_n - 1u64]
+        .Some(encode_http_cursor(last.time_unix_ns, last.ingest_seq))
+    } else {
+        .None
+    }
+
+    HttpExchangePage {
+        run_id: meta.run_id.clone(),
+        run_evicted: meta.run_evicted,
+        items: page_items,
+        total_matched,
+        next_cursor,
+        truncated_by_limit: has_more || meta.truncated_by_slice_limit,
+        truncated_by_slice_limit: meta.truncated_by_slice_limit,
+    }
+}
+
+priv fn append_http_entries_from_resolved_list(
+    state: bdev.linkage.State,
+    resolved_list: Vec<bdev.linkage.ResolvedAttribution>,
+    mut out: Vec<HttpInspectorEntry>,
+) {
+    for ra in resolved_list {
+        if ra.kind != .HttpRequest {
+            continue
+        }
+        if bdev.linkage.resolve_stored_event(state, ra.event_id) is .Some(stored) {
+            out.push(HttpInspectorEntry.from_stored_and_resolved(stored, ra))
+        }
+    }
+}
+
+/// Lists and filters HTTP exchanges scoped to `run_id` directly from pure
+/// `bdev.linkage.State`, preserving `direct`, `propagated`, `linked`,
+/// `observed_during_run`, and `conflicting` attribution buckets.
+pub fn list_http_exchanges_for_run(
+    state: bdev.linkage.State,
+    run_id: str,
+    filter: HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+) -> HttpExchangePage {
+    let rv = bdev.linkage.query_run_scoped(
+        state,
+        run_id,
+        filter.list_filter.scope.fork_filter,
+        filter.list_filter.scope.project_filter,
+    )
+    let entries: Vec<HttpInspectorEntry> = []
+    append_http_entries_from_resolved_list(state, rv.attributed_events, mut entries)
+    append_http_entries_from_resolved_list(state, rv.observed_during_run, mut entries)
+    append_http_entries_from_resolved_list(state, rv.conflicting_events, mut entries)
+
+    filter_and_paginate_http_entries(
+        entries,
+        filter,
+        page,
+        HttpListScopeMeta {
+            run_id: .Some(run_id.clone()),
+            run_evicted: rv.run_evicted,
+            run_already_scoped: true,
+        },
+    )
+}
+
+/// Lists and filters HTTP exchanges across pure `bdev.linkage.State`.
+/// Delegates to `list_http_exchanges_for_run` whenever `filter.list_filter.scope.run_id` is set.
+pub fn list_http_exchanges(
+    state: bdev.linkage.State,
+    filter: HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+) -> HttpExchangePage {
+    if filter.list_filter.scope.run_id is .Some(rid) {
+        return list_http_exchanges_for_run(state, rid, filter, page)
+    }
+
+    let resolved_all = bdev.linkage.resolve_all_events(state)
+    let entries: Vec<HttpInspectorEntry> = []
+    append_http_entries_from_resolved_list(state, resolved_all, mut entries)
+
+    filter_and_paginate_http_entries(
+        entries,
+        filter,
+        page,
+        HttpListScopeMeta {},
+    )
+}
+
+/// Projects a single `StoredEvent` into its structured `HttpDetailView` without
+/// ever inventing a status code on cancelled or failed exchanges.
+pub fn inspect_http_detail_from_stored(
+    stored: bdev.contract.StoredEvent,
+) -> Option<bdev.store_api.HttpDetailView> {
+    bdev.store_api.HttpDetailView.from_stored_event(stored)
+}
+
+/// Renders the full structured `HttpDetailView` for a single HTTP `event_id`
+/// from pure `bdev.linkage.State`.
+pub fn show_http_exchange(
+    state: bdev.linkage.State,
+    event_id: str,
+) -> Option<bdev.store_api.HttpDetailView> {
+    let .Some(stored) = bdev.linkage.resolve_stored_event(state, event_id) else {
+        return .None
+    }
+    inspect_http_detail_from_stored(stored)
+}
+
+priv fn add_unique_header_name(mut names: Vec<str>, name: str) {
+    for existing in names {
+        if existing == name {
+            return
+        }
+    }
+    if names.len() < bdev.contract.MAX_HTTP_HEADERS {
+        names.push(name.clone())
+    }
+}
+
+priv fn scrub_header_entries_defensive(
+    headers: Vec<bdev.contract.HttpHeaderEntry>,
+    policy: bdev.redact.RedactionPolicy,
+    mut redacted_names: Vec<str>,
+) -> Vec<bdev.contract.HttpHeaderEntry> {
+    let out: Vec<bdev.contract.HttpHeaderEntry> = []
+    for h in headers {
+        let lower = bdev.redact.to_ascii_lower(h.name)
+        if bdev.contract.is_credential_header_name(lower) || !bdev.redact.is_safe_header(lower) {
+            add_unique_header_name(mut redacted_names, lower)
+            out.push(bdev.contract.HttpHeaderEntry {
+                name: lower,
+                value_redacted: .None,
+                redacted: true,
+            })
+        } else {
+            let clean_val: Option<str> = match h.value_redacted {
+                .Some(raw_v) => {
+                    let red = bdev.redact.redact_error_text(raw_v, policy)
+                    if red.report.has_redactions() {
+                        add_unique_header_name(mut redacted_names, lower)
+                    }
+                    .Some(red.text)
+                },
+                .None => .None,
+            }
+            let was_red = h.redacted
+                || match (h.value_redacted, clean_val) {
+                    (.Some(a), .Some(b)) => a != b,
+                    _ => false,
+                }
+            out.push(bdev.contract.HttpHeaderEntry {
+                name: lower,
+                value_redacted: clean_val,
+                redacted: was_red,
+            })
+        }
+    }
+    out
+}
+
+priv fn content_type_is_json(ct: Option<str>) -> bool {
+    let .Some(raw) = ct else { return false }
+    let lower = bdev.redact.to_ascii_lower(raw)
+    lower.contains("json")
+}
+
+/// Defensively scrubs an `HttpDetailView` through `bdev.redact` so credential
+/// headers, URL query/userinfo/token segments, and inline secrets in error or
+/// preview fields can never appear in inspector output.
+pub fn scrub_http_detail_view(
+    view: bdev.store_api.HttpDetailView,
+    policy: bdev.redact.RedactionPolicy,
+) -> bdev.store_api.HttpDetailView {
+    let redacted_names = view.redacted_header_names.clone()
+    let req_headers = scrub_header_entries_defensive(view.request_headers, policy, mut redacted_names)
+    let res_headers = scrub_header_entries_defensive(view.response_headers, policy, mut redacted_names)
+    redacted_names.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+
+    let clean_route = bdev.redact.redact_url(view.summary.route, policy).route
+    let clean_err: Option<str> = match view.error_message_redacted {
+        .Some(msg) => .Some(bdev.redact.redact_error_text(msg, policy).text),
+        .None => .None,
+    }
+
+    let clean_hops: Vec<bdev.contract.HttpRedirectHop> = []
+    for hop in view.redirect_hops {
+        let ru = bdev.redact.redact_url(hop.url_redacted, policy)
+        clean_hops.push(bdev.contract.HttpRedirectHop {
+            url_redacted: ru.url,
+            ..hop.clone()
+        })
+    }
+
+    let eff_summary = bdev.store_api.HttpSummaryView {
+        route: clean_route,
+        ..view.summary.clone()
+    }
+
+    let allow_synth = view.synthetic_payload_allowed
+        && match eff_summary.project_id {
+            .Some(pid) => policy.allows_category_for_project(.HttpBody, .Some(pid.clone())),
+            .None => false,
+        }
+
+    let clean_req_preview: Option<str> = if allow_synth && !view.request_body_omitted && !view.request_is_binary {
+        match view.request_body_preview {
+            .Some(raw_p) => {
+                let sp = bdev.redact.redact_structured_preview_at(
+                    raw_p,
+                    bdev.contract.MAX_HTTP_BODY_PREVIEW_CHARS,
+                    content_type_is_json(view.request_content_type),
+                    policy,
+                    .PrePersistence,
+                )
+                if sp.omitted { .None } else { sp.text }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let clean_res_preview: Option<str> = if allow_synth && !view.response_body_omitted && !view.response_is_binary {
+        match view.response_body_preview {
+            .Some(raw_p) => {
+                let sp = bdev.redact.redact_structured_preview_at(
+                    raw_p,
+                    bdev.contract.MAX_HTTP_BODY_PREVIEW_CHARS,
+                    content_type_is_json(view.response_content_type),
+                    policy,
+                    .PrePersistence,
+                )
+                if sp.omitted { .None } else { sp.text }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let clean_stream_events: Vec<bdev.contract.HttpStreamEvent> = []
+    for sev in view.stream_events {
+        let dp: Option<str> = if allow_synth && !view.response_body_omitted {
+            match sev.data_preview {
+                .Some(raw_dp) => {
+                    let sp = bdev.redact.redact_structured_preview_at(
+                        raw_dp,
+                        bdev.contract.MAX_HTTP_STREAM_PREVIEW_CHARS,
+                        false,
+                        policy,
+                        .PrePersistence,
+                    )
+                    if sp.omitted { .None } else { sp.text }
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        clean_stream_events.push(bdev.contract.HttpStreamEvent {
+            data_preview: dp,
+            ..sev.clone()
+        })
+    }
+
+    bdev.store_api.HttpDetailView {
+        summary: eff_summary,
+        error_message_redacted: clean_err,
+        redacted_header_names: redacted_names,
+        request_headers: req_headers,
+        response_headers: res_headers,
+        synthetic_payload_allowed: allow_synth,
+        request_body_omitted: if clean_req_preview.is_none() && view.request_body_preview.is_some() {
+            true
+        } else {
+            view.request_body_omitted || !allow_synth
+        },
+        response_body_omitted: if clean_res_preview.is_none() && view.response_body_preview.is_some() {
+            true
+        } else {
+            view.response_body_omitted || !allow_synth
+        },
+        request_body_preview: clean_req_preview,
+        response_body_preview: clean_res_preview,
+        stream_events: clean_stream_events,
+        redirect_hops: clean_hops,
+        ..view.clone()
+    }
+}
+
+priv fn fmt_opt_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(v) => v.clone(),
+        .None => "-",
+    }
+}
+
+priv fn fmt_opt_u64(opt: Option<u64>) -> str {
+    match opt {
+        .Some(v) => {
+            let b = std.bytes.Bytes.with_capacity(20u64)
+            b.push_u64(v)
+            b.into_str_lossy()
+        },
+        .None => "null",
+    }
+}
+
+/// Formats one concise human-readable line for `bdev-devtools http list`.
+pub fn format_http_summary_line(v: bdev.store_api.HttpSummaryView) -> str {
+    let status_s = fmt_opt_u64(v.status_code)
+    let dur_s = fmt_opt_u64(v.duration_ns)
+    let req_s = fmt_opt_str(v.request_id)
+    let span_s = fmt_opt_str(v.span_id)
+    "  ${v.event_id} ${v.direction.as_str()} ${v.method.as_str()} ${v.route} status=$status_s outcome=${v.outcome.as_str()} attribution=${v.attribution.as_str()} dur_ns=$dur_s req=$req_s span=$span_s hops=${v.redirect_hop_count} stream=${v.stream_event_count}"
+}
+
+/// Formats a structured multi-line human-readable detail view for `bdev-devtools http show`.
+pub fn format_http_detail_text(v: bdev.store_api.HttpDetailView) -> str {
+    let s = v.summary
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("http: event_id=")
+    out.push_str(s.event_id)
+    out.push_str(" method=")
+    out.push_str(s.method.as_str())
+    out.push_str(" route=")
+    out.push_str(s.route)
+    out.push_str(" host=")
+    out.push_str(fmt_opt_str(s.target_host))
+    out.push_str(" direction=")
+    out.push_str(s.direction.as_str())
+    out.push_str(" status=")
+    out.push_str(fmt_opt_u64(s.status_code))
+    out.push_str(" outcome=")
+    out.push_str(s.outcome.as_str())
+
+    out.push_str("\n  attribution=")
+    out.push_str(s.attribution.as_str())
+    out.push_str(" link_state=")
+    out.push_str(s.link_state.as_str())
+    out.push_str(" run_id=")
+    out.push_str(fmt_opt_str(s.run_id))
+    out.push_str(" trace_id=")
+    out.push_str(fmt_opt_str(s.trace_id))
+    out.push_str(" span_id=")
+    out.push_str(fmt_opt_str(s.span_id))
+    out.push_str(" parent_span_id=")
+    out.push_str(fmt_opt_str(v.parent_span_id))
+    out.push_str(" request_id=")
+    out.push_str(fmt_opt_str(s.request_id))
+
+    out.push_str("\n  timing: time_unix_ns=")
+    out.push_u64(s.time_unix_ns)
+    out.push_str(" duration_ns=")
+    out.push_str(fmt_opt_u64(s.duration_ns))
+    out.push_str(" first_byte_ns=")
+    out.push_str(fmt_opt_u64(s.first_byte_ns))
+    out.push_str(" last_byte_ns=")
+    out.push_str(fmt_opt_u64(s.last_byte_ns))
+    out.push_str(" handler_duration_ns=")
+    out.push_str(fmt_opt_u64(s.handler_duration_ns))
+
+    out.push_str("\n  bodies: omitted=")
+    out.push_str(if s.body_omitted { "true" } else { "false" })
+    out.push_str(" req_omitted=")
+    out.push_str(if v.request_body_omitted { "true" } else { "false" })
+    out.push_str(" req_truncated=")
+    out.push_str(if v.request_body_truncated { "true" } else { "false" })
+    out.push_str(" req_bytes=")
+    out.push_str(fmt_opt_u64(s.request_body_bytes))
+    out.push_str(" req_binary=")
+    out.push_str(if v.request_is_binary { "true" } else { "false" })
+    out.push_str(" res_omitted=")
+    out.push_str(if v.response_body_omitted { "true" } else { "false" })
+    out.push_str(" res_truncated=")
+    out.push_str(if v.response_body_truncated { "true" } else { "false" })
+    out.push_str(" res_bytes=")
+    out.push_str(fmt_opt_u64(s.response_body_bytes))
+    out.push_str(" res_binary=")
+    out.push_str(if v.response_is_binary { "true" } else { "false" })
+
+    out.push_str("\n  headers: request=")
+    out.push_u64(v.request_headers.len())
+    out.push_str(" response=")
+    out.push_u64(v.response_headers.len())
+    out.push_str(" redacted=")
+    out.push_u64(v.redacted_header_names.len())
+
+    out.push_str("\n  redirects=")
+    out.push_u64(v.redirect_hops.len())
+    out.push_str(" streaming=")
+    out.push_str(if s.streaming { "true" } else { "false" })
+    out.push_str(" stream_events=")
+    out.push_u64(v.stream_events.len())
+    out.push_str(" stream_truncated=")
+    out.push_str(if v.stream_truncated { "true" } else { "false" })
+
+    if s.error_code.is_some() || v.error_message_redacted.is_some() {
+        out.push_str("\n  error: code=")
+        out.push_str(fmt_opt_str(s.error_code))
+        out.push_str(" message=")
+        out.push_str(fmt_opt_str(v.error_message_redacted))
+    }
+
+    out.push_str("\n  conflicts=")
+    out.push_u64(v.attribution_conflicts.len())
+    out.push_str(" links=")
+    out.push_u64(v.links.len())
+    out.into_str_lossy()
+}

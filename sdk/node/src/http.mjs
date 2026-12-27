@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { constants as zlibConstants, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import {
   buildOutboundPropagationHeaders,
   extractContextFromHeaders,
@@ -9,10 +10,13 @@ import {
   isValidTraceId,
 } from "./context.mjs";
 import {
-  isSafeHeader,
+  allowsCategoryForProject,
   normalizeContractHeaderName,
+  redactErrorText,
   redactHeaders,
   redactUrl,
+  sanitizeHttpHeaderEntries,
+  sanitizeStructuredPreview,
 } from "./redact.mjs";
 import { nowMonoNs, nowUnixNs } from "./transport.mjs";
 
@@ -30,8 +34,17 @@ const VALID_HTTP_METHODS = new Set([
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_MAX_REDIRECTS = 20;
+const MAX_REDIRECT_HOPS_RECORDED = 16;
 const DEFAULT_MAX_REDIRECT_BODY_BYTES = 256 * 1024;
 const KEEPALIVE_MAX_BODY_BYTES = 64 * 1024;
+const MAX_PREVIEW_BYTES = 4096;
+const MAX_COMPRESSED_CAPTURE_BYTES = 16 * 1024;
+const MAX_DECOMPRESS_BYTES = 64 * 1024;
+const MAX_STREAM_EVENTS = 32;
+const MAX_SSE_LINE_BUFFER_BYTES = 16 * 1024;
+const MAX_SSE_EVENT_DATA_CAPTURE_BYTES = 2048;
+const MAX_BINARY_SNIFF_BYTES = 512;
+
 const SRI_ALG_PRIORITY = { sha256: 1, sha384: 2, sha512: 3 };
 const VALID_REFERRER_POLICIES = new Set([
   "no-referrer",
@@ -52,12 +65,41 @@ const BODY_HEADER_NAMES = [
   "content-location",
 ];
 
+const TEXT_MEDIA_TYPES = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/ecmascript",
+  "application/x-www-form-urlencoded",
+  "application/graphql",
+  "application/ndjson",
+  "application/x-ndjson",
+  "application/ld+json",
+  "application/problem+json",
+]);
+
+const BINARY_MEDIA_TYPES = new Set([
+  "application/octet-stream",
+  "application/pdf",
+  "application/zip",
+  "application/gzip",
+  "application/x-gzip",
+  "application/x-tar",
+  "application/wasm",
+  "application/protobuf",
+  "application/x-protobuf",
+  "application/grpc",
+  "application/msgpack",
+  "application/cbor",
+  "application/vnd.ms-excel",
+]);
+
 function normalizeHttpMethod(method) {
   const upper = typeof method === "string" ? method.trim().toUpperCase() : "GET";
   return VALID_HTTP_METHODS.has(upper) ? upper : "GET";
 }
 
-function clampStatusCode(code, fallback = 200) {
+function clampStatusCode(code, fallback = null) {
   const n = Number(code);
   if (Number.isInteger(n) && n >= 100 && n <= 599) {
     return n;
@@ -65,38 +107,641 @@ function clampStatusCode(code, fallback = 200) {
   return fallback;
 }
 
-function collectSensitiveResponseHeaderNames(res) {
-  const out = [];
-  if (!res) {
-    return out;
+function clampMaxPreviewBytes(raw) {
+  if (Number.isInteger(raw) && raw > 0) {
+    return Math.min(raw, MAX_PREVIEW_BYTES);
   }
+  return MAX_PREVIEW_BYTES;
+}
+
+function normalizeSingleHeaderValue(raw) {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const s = Array.isArray(raw) ? raw.join(", ") : String(raw);
+  const trimmed = s.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseContentTypeHeader(raw) {
+  const s = normalizeSingleHeaderValue(raw);
+  return s !== null ? s.slice(0, 256) : null;
+}
+
+function parseContentEncodingHeader(raw) {
+  const s = normalizeSingleHeaderValue(raw);
+  return s !== null ? s.toLowerCase().slice(0, 64) : null;
+}
+
+function parseContentLength(raw) {
+  const s = normalizeSingleHeaderValue(raw);
+  if (s === null || !/^[0-9]+$/.test(s)) {
+    return null;
+  }
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function baseMediaType(contentType) {
+  if (typeof contentType !== "string" || contentType.length === 0) {
+    return "";
+  }
+  return contentType.toLowerCase().split(";")[0].trim();
+}
+
+function isSseContentType(contentType) {
+  return baseMediaType(contentType) === "text/event-stream";
+}
+
+function isBinaryContentType(contentType) {
+  const media = baseMediaType(contentType);
+  if (media.length === 0) {
+    return null;
+  }
+  if (media.startsWith("text/") || TEXT_MEDIA_TYPES.has(media) || media.endsWith("+json") || media.endsWith("+xml")) {
+    return false;
+  }
+  if (
+    BINARY_MEDIA_TYPES.has(media) ||
+    media.startsWith("image/") ||
+    media.startsWith("audio/") ||
+    media.startsWith("video/") ||
+    media.startsWith("font/")
+  ) {
+    return true;
+  }
+  return null;
+}
+
+function bufferLooksBinary(buf) {
+  if (!buf || buf.byteLength === 0) {
+    return false;
+  }
+  const limit = Math.min(buf.byteLength, MAX_BINARY_SNIFF_BYTES);
+  let nonPrintable = 0;
+  for (let i = 0; i < limit; i += 1) {
+    const b = buf[i];
+    if (b === 0) {
+      return true;
+    }
+    if ((b < 32 && b !== 9 && b !== 10 && b !== 13) || b === 127) {
+      nonPrintable += 1;
+    }
+  }
+  return nonPrintable * 10 > limit;
+}
+
+function isSupportedCompression(contentEncoding) {
+  if (typeof contentEncoding !== "string" || contentEncoding.length === 0) {
+    return false;
+  }
+  const first = contentEncoding.split(",")[0].trim().toLowerCase();
+  return first === "gzip" || first === "x-gzip" || first === "deflate";
+}
+
+function isGzipMagic(buf) {
+  return buf.byteLength >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
+
+function isZlibDeflateMagic(buf) {
+  if (buf.byteLength < 2) {
+    return false;
+  }
+  const cmf = buf[0];
+  const flg = buf[1];
+  return (cmf & 0x0f) === 8 && ((cmf << 8) + flg) % 31 === 0;
+}
+
+/**
+ * Safely decompresses bounded gzip/deflate buffers with a strict `maxOutputLength`
+ * cap against zip bombs. Handles already-decompressed Fetch (Undici) responses
+ * transparently when compressed wire magic bytes are absent.
+ */
+function tryDecompressBounded(buf, contentEncoding, inputTruncated, alreadyDecoded = false) {
+  if (!buf || buf.byteLength === 0 || !isSupportedCompression(contentEncoding)) {
+    return { buffer: buf, truncated: inputTruncated, failed: false };
+  }
+  const alg = contentEncoding.split(",")[0].trim().toLowerCase();
+  const opts = {
+    maxOutputLength: MAX_DECOMPRESS_BYTES,
+    ...(inputTruncated ? { finishFlush: zlibConstants.Z_SYNC_FLUSH } : {}),
+  };
+
+  if (alg === "gzip" || alg === "x-gzip") {
+    if (!isGzipMagic(buf)) {
+      if (alreadyDecoded) {
+        return { buffer: buf, truncated: inputTruncated, failed: false };
+      }
+      return { buffer: null, truncated: true, failed: true };
+    }
+    try {
+      const out = gunzipSync(buf, opts);
+      return { buffer: out, truncated: inputTruncated, failed: false };
+    } catch (err) {
+      if (err?.code === "ERR_BUFFER_TOO_LARGE") {
+        return { buffer: null, truncated: true, failed: true };
+      }
+      try {
+        const out = gunzipSync(buf, {
+          maxOutputLength: MAX_DECOMPRESS_BYTES,
+          finishFlush: zlibConstants.Z_SYNC_FLUSH,
+        });
+        return { buffer: out, truncated: true, failed: false };
+      } catch {
+        return { buffer: null, truncated: true, failed: true };
+      }
+    }
+  }
+
+  if (alg === "deflate") {
+    if (alreadyDecoded && !isZlibDeflateMagic(buf) && !bufferLooksBinary(buf)) {
+      return { buffer: buf, truncated: inputTruncated, failed: false };
+    }
+    try {
+      const out = inflateSync(buf, opts);
+      return { buffer: out, truncated: inputTruncated, failed: false };
+    } catch {
+      try {
+        const out = inflateRawSync(buf, opts);
+        return { buffer: out, truncated: inputTruncated, failed: false };
+      } catch {
+        if (alreadyDecoded) {
+          return { buffer: buf, truncated: inputTruncated, failed: false };
+        }
+        return { buffer: null, truncated: true, failed: true };
+      }
+    }
+  }
+
+  return { buffer: buf, truncated: inputTruncated, failed: false };
+}
+
+function toChunkBuffer(chunk, encoding) {
+  if (chunk === null || chunk === undefined || typeof chunk === "function") {
+    return null;
+  }
+  if (Buffer.isBuffer(chunk)) {
+    return chunk;
+  }
+  if (chunk instanceof Uint8Array) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (ArrayBuffer.isView(chunk)) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (chunk instanceof ArrayBuffer) {
+    return Buffer.from(chunk);
+  }
+  if (typeof chunk === "string") {
+    const enc = typeof encoding === "string" && Buffer.isEncoding(encoding) ? encoding : "utf8";
+    return Buffer.from(chunk, enc);
+  }
+  return null;
+}
+
+/**
+ * Bounded incremental SSE (`text/event-stream`) parser.
+ * Counts all events and total bytes accurately while retaining at most 32 bounded
+ * `stream_events` entries and stripping `data_preview` unless `capturePreview` is true.
+ */
+function createSseParser(capturePreview) {
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const events = [];
+  let eventCount = 0;
+  let bytesCaptured = 0;
+  let streamTruncated = false;
+
+  let pendingLine = "";
+  let lineOverflow = false;
+  let currentEventType = null;
+  let currentDataLines = [];
+  let currentDataCapturedBytes = 0;
+  let currentEventBytes = 0;
+  let currentEventTruncated = false;
+  let hasActiveEventFields = false;
+
+  const flushEvent = (markIncomplete) => {
+    if (!hasActiveEventFields) {
+      return;
+    }
+    const index = eventCount;
+    eventCount += 1;
+    const isTrunc = Boolean(currentEventTruncated || markIncomplete);
+    if (isTrunc) {
+      streamTruncated = true;
+    }
+    if (events.length < MAX_STREAM_EVENTS) {
+      const entry = {
+        index,
+        bytes: currentEventBytes,
+        truncated: isTrunc,
+      };
+      if (currentEventType !== null && currentEventType.length > 0) {
+        entry.event_type = currentEventType;
+      }
+      if (capturePreview && currentDataLines.length > 0) {
+        entry.data_preview = currentDataLines.join("\n");
+      }
+      events.push(entry);
+    } else {
+      streamTruncated = true;
+    }
+
+    currentEventType = null;
+    currentDataLines = [];
+    currentDataCapturedBytes = 0;
+    currentEventBytes = 0;
+    currentEventTruncated = false;
+    hasActiveEventFields = false;
+  };
+
+  const processLine = (rawLine, wasOverflow) => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0 && !wasOverflow) {
+      flushEvent(false);
+      return;
+    }
+    if (line.startsWith(":")) {
+      return;
+    }
+    const colonIdx = line.indexOf(":");
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+
+    if (field === "event") {
+      hasActiveEventFields = true;
+      currentEventType = value.trim().slice(0, 128);
+      if (wasOverflow) {
+        currentEventTruncated = true;
+      }
+      return;
+    }
+
+    if (field === "data") {
+      hasActiveEventFields = true;
+      const valBytes = Buffer.byteLength(value, "utf8");
+      currentEventBytes += valBytes + (currentDataLines.length > 0 ? 1 : 0);
+      if (wasOverflow) {
+        currentEventTruncated = true;
+      }
+      if (capturePreview && events.length < MAX_STREAM_EVENTS) {
+        if (currentDataCapturedBytes + valBytes <= MAX_SSE_EVENT_DATA_CAPTURE_BYTES) {
+          currentDataLines.push(value);
+          currentDataCapturedBytes += valBytes;
+        } else {
+          const remaining = Math.max(0, MAX_SSE_EVENT_DATA_CAPTURE_BYTES - currentDataCapturedBytes);
+          if (remaining > 0) {
+            currentDataLines.push(value.slice(0, remaining));
+            currentDataCapturedBytes += remaining;
+          }
+          currentEventTruncated = true;
+        }
+      } else if (valBytes > 1024) {
+        currentEventTruncated = true;
+      }
+      return;
+    }
+
+    if (field === "id" || field === "retry") {
+      hasActiveEventFields = true;
+    }
+  };
+
+  const feedDecodedText = (text) => {
+    if (!text || text.length === 0) {
+      return;
+    }
+    let start = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      if (text.charCodeAt(i) === 10) {
+        const piece = text.slice(start, i);
+        if (lineOverflow) {
+          processLine(pendingLine, true);
+        } else {
+          processLine(pendingLine + piece, false);
+        }
+        pendingLine = "";
+        lineOverflow = false;
+        start = i + 1;
+      }
+    }
+    if (start < text.length) {
+      const tail = text.slice(start);
+      if (!lineOverflow) {
+        if (
+          Buffer.byteLength(pendingLine, "utf8") + Buffer.byteLength(tail, "utf8") <=
+          MAX_SSE_LINE_BUFFER_BYTES
+        ) {
+          pendingLine += tail;
+        } else {
+          const room = Math.max(
+            0,
+            MAX_SSE_LINE_BUFFER_BYTES - Buffer.byteLength(pendingLine, "utf8"),
+          );
+          if (room > 0) {
+            pendingLine += tail.slice(0, room);
+          }
+          lineOverflow = true;
+          currentEventTruncated = true;
+          streamTruncated = true;
+        }
+      }
+    }
+  };
+
+  return {
+    pushBuffer(buf) {
+      if (!buf || buf.byteLength === 0) {
+        return;
+      }
+      bytesCaptured += buf.byteLength;
+      feedDecodedText(decoder.decode(buf, { stream: true }));
+    },
+    finish(aborted) {
+      const trailing = decoder.decode();
+      if (trailing.length > 0) {
+        feedDecodedText(trailing);
+      }
+      if (pendingLine.length > 0 || lineOverflow) {
+        processLine(pendingLine, lineOverflow || aborted);
+        pendingLine = "";
+        lineOverflow = false;
+      }
+      if (hasActiveEventFields) {
+        flushEvent(aborted);
+      }
+      if (aborted) {
+        streamTruncated = true;
+      }
+      return {
+        streaming: true,
+        stream_protocol: "sse",
+        stream_event_count: eventCount,
+        stream_bytes_captured: bytesCaptured,
+        stream_truncated: streamTruncated,
+        stream_events: events,
+      };
+    },
+  };
+}
+
+function finalizeBodyCapture({
+  chunks,
+  totalBytes,
+  overflow,
+  contentType,
+  contentEncoding,
+  binaryByCt,
+  sniffBinary,
+  syntheticAllowed,
+  maxPreviewBytes,
+  alreadyDecoded = false,
+  incomplete = false,
+}) {
+  const compressed = isSupportedCompression(contentEncoding);
+  const captureCap = compressed ? MAX_COMPRESSED_CAPTURE_BYTES : maxPreviewBytes;
+
+  if (!syntheticAllowed) {
+    const isBinary =
+      binaryByCt !== null ? binaryByCt : compressed ? false : Boolean(sniffBinary);
+    const truncated = Boolean(incomplete || overflow || totalBytes > captureCap);
+    return {
+      omitted: true,
+      truncated,
+      bytes: totalBytes,
+      contentType,
+      contentEncoding,
+      isBinary,
+      preview: undefined,
+    };
+  }
+
+  if (binaryByCt === true) {
+    return {
+      omitted: true,
+      truncated: Boolean(incomplete || overflow || totalBytes > maxPreviewBytes),
+      bytes: totalBytes,
+      contentType,
+      contentEncoding,
+      isBinary: true,
+      preview: undefined,
+    };
+  }
+
+  if (totalBytes === 0 || !chunks || chunks.length === 0) {
+    return {
+      omitted: true,
+      truncated: Boolean(incomplete || overflow || totalBytes > captureCap),
+      bytes: totalBytes,
+      contentType,
+      contentEncoding,
+      isBinary: binaryByCt === true,
+      preview: undefined,
+    };
+  }
+
+  const rawBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+  let decodedBuf = rawBuf;
+  let truncated = Boolean(incomplete || overflow || (!compressed && totalBytes > maxPreviewBytes));
+
+  if (compressed) {
+    const dec = tryDecompressBounded(rawBuf, contentEncoding, Boolean(overflow || incomplete), alreadyDecoded);
+    if (dec.failed || !dec.buffer) {
+      return {
+        omitted: true,
+        truncated: true,
+        bytes: totalBytes,
+        contentType,
+        contentEncoding,
+        isBinary: binaryByCt === true,
+        preview: undefined,
+      };
+    }
+    decodedBuf = dec.buffer;
+    if (dec.truncated || decodedBuf.byteLength > maxPreviewBytes) {
+      truncated = true;
+    }
+  }
+
+  const isBinary = binaryByCt !== null ? binaryByCt : bufferLooksBinary(decodedBuf);
+  if (isBinary) {
+    return {
+      omitted: true,
+      truncated,
+      bytes: totalBytes,
+      contentType,
+      contentEncoding,
+      isBinary: true,
+      preview: undefined,
+    };
+  }
+
+  const rawText = decodedBuf.toString("utf8");
+  const san = sanitizeStructuredPreview(rawText, {
+    maxBytes: maxPreviewBytes,
+    contentType: contentType ?? "",
+  });
+  if (san.omitted) {
+    return {
+      omitted: true,
+      truncated: Boolean(truncated || san.truncated),
+      bytes: totalBytes,
+      contentType,
+      contentEncoding,
+      isBinary: false,
+      preview: undefined,
+    };
+  }
+
+  return {
+    omitted: false,
+    truncated: Boolean(truncated || san.truncated),
+    bytes: totalBytes,
+    contentType,
+    contentEncoding,
+    isBinary: false,
+    preview: san.text,
+  };
+}
+
+function recordWriteHeadHeaders(targetMap, args) {
+  if (!args || args.length < 2) {
+    return;
+  }
+  const rawHeaders = typeof args[1] === "string" ? args[2] : args[1];
+  if (!rawHeaders || typeof rawHeaders !== "object") {
+    return;
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const k = String(rawHeaders[i] ?? "").trim().toLowerCase();
+      if (k.length > 0) {
+        const v = rawHeaders[i + 1];
+        if (targetMap.has(k)) {
+          const prev = targetMap.get(k);
+          targetMap.set(k, Array.isArray(prev) ? [...prev, v] : [prev, v]);
+        } else {
+          targetMap.set(k, v);
+        }
+      }
+    }
+    return;
+  }
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = k.trim().toLowerCase();
+    if (lower.length > 0 && v !== undefined) {
+      targetMap.set(lower, v);
+    }
+  }
+}
+
+function collectResponseHeadersObject(res, writeHeadMap) {
+  const merged = Object.create(null);
   try {
-    const names =
-      typeof res.getHeaderNames === "function"
-        ? res.getHeaderNames()
-        : typeof res.getHeaders === "function"
-          ? Object.keys(res.getHeaders())
-          : [];
-    for (const name of names) {
-      if (!isSafeHeader(name)) {
-        out.push(normalizeContractHeaderName(name));
+    if (res && typeof res.getHeaders === "function") {
+      const hdrs = res.getHeaders();
+      if (hdrs && typeof hdrs === "object") {
+        for (const [k, v] of Object.entries(hdrs)) {
+          if (v !== undefined) {
+            merged[k.toLowerCase()] = v;
+          }
+        }
       }
     }
   } catch {
     // Ignore header inspection errors fail-open.
   }
-  return out;
+  if (writeHeadMap) {
+    for (const [k, v] of writeHeadMap.entries()) {
+      if (v !== undefined) {
+        merged[k] = v;
+      }
+    }
+  }
+  return merged;
 }
 
 function mergeRedactedHeaderNames(reqNames, resNames) {
   const set = new Set();
   for (const name of reqNames) {
-    set.add(name);
+    set.add(normalizeContractHeaderName(name));
   }
   for (const name of resNames) {
-    set.add(name);
+    set.add(normalizeContractHeaderName(name));
   }
   return Array.from(set).sort().slice(0, 64);
+}
+
+function formatScrubbedError(err, fallbackCode, fallbackMessage) {
+  const rawCode =
+    (typeof err?.cause?.code === "string" && err.cause.code) ||
+    (typeof err?.code === "string" && err.code) ||
+    (typeof err?.name === "string" && err.name) ||
+    fallbackCode;
+  const msgParts = [];
+  if (typeof err?.message === "string" && err.message.trim().length > 0) {
+    msgParts.push(err.message.trim());
+  }
+  if (
+    typeof err?.cause?.message === "string" &&
+    err.cause.message.trim().length > 0 &&
+    !msgParts.includes(err.cause.message.trim())
+  ) {
+    msgParts.push(err.cause.message.trim());
+  }
+  const rawMsg = msgParts.length > 0 ? msgParts.join(": ") : fallbackMessage;
+  return {
+    errorCode: String(rawCode).slice(0, 128),
+    errorMessage: redactErrorText(rawMsg, { maxBytes: 512 }).text,
+  };
+}
+
+function classifyFetchError(err, signal) {
+  const reason = signal?.reason;
+  const errCode = err?.cause?.code || err?.code || "";
+  const errName = err?.cause?.name || err?.name || "";
+  const reasonName = reason?.name || "";
+
+  const isTimeout =
+    errName === "TimeoutError" ||
+    reasonName === "TimeoutError" ||
+    errCode === "ETIMEDOUT" ||
+    errCode === "UND_ERR_HEADERS_TIMEOUT" ||
+    errCode === "UND_ERR_BODY_TIMEOUT" ||
+    errCode === "UND_ERR_CONNECT_TIMEOUT";
+
+  if (isTimeout) {
+    const info = formatScrubbedError(err, errCode || "TIMEOUT", "HTTP request timed out");
+    return {
+      outcome: "timeout",
+      errorCode: info.errorCode,
+      errorMessage: info.errorMessage,
+    };
+  }
+
+  const isAbort =
+    Boolean(signal?.aborted) ||
+    errName === "AbortError" ||
+    errCode === "ABORT_ERR";
+
+  if (isAbort) {
+    const info = formatScrubbedError(err, "ABORT_ERR", "HTTP request aborted");
+    return {
+      outcome: "client_aborted",
+      errorCode: info.errorCode,
+      errorMessage: info.errorMessage,
+    };
+  }
+
+  const info = formatScrubbedError(err, "FETCH_ERROR", "HTTP connection failed");
+  return {
+    outcome: "connection_error",
+    errorCode: info.errorCode,
+    errorMessage: info.errorMessage,
+  };
 }
 
 export function wrapHttpHandler(client, handler, options = {}) {
@@ -109,6 +754,8 @@ export function wrapHttpHandler(client, handler, options = {}) {
     return handler;
   }
 
+  const maxPreviewBytes = clampMaxPreviewBytes(options.maxBodyPreviewBytes);
+
   return function bdevWrappedHttpHandler(req, res) {
     const receiver = this;
     let requestCtx;
@@ -117,7 +764,12 @@ export function wrapHttpHandler(client, handler, options = {}) {
     let method;
     let rawRoute;
     let rawHost;
-    let reqRedactedNames;
+    let reqHeaderSan;
+    let syntheticAllowed = false;
+    let recordOnce;
+    let finished = false;
+    let recorded = false;
+    let handlerEndMonoNs = null;
 
     try {
       startUnixNs = nowUnixNs();
@@ -166,6 +818,13 @@ export function wrapHttpHandler(client, handler, options = {}) {
         requestCtx.service_id = client.config.defaultServiceId;
       }
 
+      const eventProjectId = requestCtx.project_id ?? client.config.defaultProjectId ?? null;
+      syntheticAllowed = allowsCategoryForProject(
+        client.config.syntheticOptIn,
+        "http_body",
+        eventProjectId,
+      );
+
       method = normalizeHttpMethod(req?.method);
       const hasCustomRouteResolver = typeof options.routeResolver === "function";
       const resolvedRouteInput = hasCustomRouteResolver
@@ -176,14 +835,202 @@ export function wrapHttpHandler(client, handler, options = {}) {
         allowRouteTemplateParams: hasCustomRouteResolver,
       }).route;
       rawHost = req?.headers?.host;
-      reqRedactedNames = redactHeaders(req?.headers, {
-        maxFieldBytes: client.config.maxFieldBytes,
-      }).redactedHeaderNames;
+      reqHeaderSan = sanitizeHttpHeaderEntries(req?.headers);
 
-      let finished = false;
-      let recorded = false;
+      // Passive inbound request body observation via `req.push` (never switches
+      // IncomingMessage into flowing mode).
+      const reqContentType = parseContentTypeHeader(req?.headers?.["content-type"]);
+      const reqContentEncoding = parseContentEncodingHeader(req?.headers?.["content-encoding"]);
+      const reqCompressed = isSupportedCompression(reqContentEncoding);
+      const reqBinaryByCt = isBinaryContentType(reqContentType);
+      const reqExpectedLen = parseContentLength(req?.headers?.["content-length"]);
+      const reqCaptureCap =
+        syntheticAllowed && reqBinaryByCt !== true
+          ? reqCompressed
+            ? MAX_COMPRESSED_CAPTURE_BYTES
+            : maxPreviewBytes + 1
+          : 0;
 
-      const recordOnce = (aborted) => {
+      const reqChunks = [];
+      let reqCapturedBytes = 0;
+      let reqBodyBytes = 0;
+      let reqOverflow = false;
+      let reqSniffBinary = false;
+      let reqSniffedBytes = 0;
+
+      if (req && typeof req.push === "function") {
+        const origPush = req.push;
+        req.push = function bdevObserveReqPush(chunk, encoding) {
+          try {
+            const buf = toChunkBuffer(chunk, encoding);
+            if (buf && buf.byteLength > 0) {
+              reqBodyBytes += buf.byteLength;
+              if (reqBinaryByCt === null && !reqCompressed && !reqSniffBinary && reqSniffedBytes < MAX_BINARY_SNIFF_BYTES) {
+                const remain = MAX_BINARY_SNIFF_BYTES - reqSniffedBytes;
+                const slice = buf.byteLength > remain ? buf.subarray(0, remain) : buf;
+                if (bufferLooksBinary(slice)) {
+                  reqSniffBinary = true;
+                }
+                reqSniffedBytes += slice.byteLength;
+              }
+              if (reqCaptureCap > 0) {
+                if (reqCapturedBytes < reqCaptureCap) {
+                  const room = reqCaptureCap - reqCapturedBytes;
+                  const take = buf.byteLength > room ? buf.subarray(0, room) : buf;
+                  reqChunks.push(Buffer.from(take));
+                  reqCapturedBytes += take.byteLength;
+                  if (buf.byteLength > room) {
+                    reqOverflow = true;
+                  }
+                } else {
+                  reqOverflow = true;
+                }
+              }
+            }
+          } catch {
+            // Fail-open on request body inspection.
+          }
+          return origPush.apply(this, arguments);
+        };
+      }
+
+      // Passive outbound response observation (`writeHead`, `write`, `end`).
+      const writeHeadHeaders = new Map();
+      const resChunks = [];
+      let resCapturedBytes = 0;
+      let resBodyBytes = 0;
+      let resOverflow = false;
+      let resSniffBinary = false;
+      let resSniffedBytes = 0;
+      let firstByteMonoNs = null;
+      let lastByteMonoNs = null;
+      let resMetaResolved = false;
+      let resContentType = null;
+      let resContentEncoding = null;
+      let resCompressed = false;
+      let resBinaryByCt = null;
+      let resIsSse = false;
+      let sseParser = null;
+      let sseCompressedChunks = null;
+      let sseCompressedCapturedBytes = 0;
+      let sseCompressedOverflow = false;
+
+      const ensureResMeta = () => {
+        if (resMetaResolved) {
+          return;
+        }
+        const merged = collectResponseHeadersObject(res, writeHeadHeaders);
+        resContentType = parseContentTypeHeader(merged["content-type"]);
+        resContentEncoding = parseContentEncodingHeader(merged["content-encoding"]);
+        resCompressed = isSupportedCompression(resContentEncoding);
+        resBinaryByCt = isBinaryContentType(resContentType);
+        resIsSse = isSseContentType(resContentType);
+        if (resIsSse) {
+          if (resCompressed) {
+            sseCompressedChunks = [];
+          } else {
+            sseParser = createSseParser(syntheticAllowed);
+          }
+        }
+        resMetaResolved = true;
+      };
+
+      const observeResChunk = (chunk, encoding) => {
+        try {
+          const buf = toChunkBuffer(chunk, encoding);
+          if (!buf || buf.byteLength === 0) {
+            return;
+          }
+          const now = nowMonoNs();
+          if (firstByteMonoNs === null) {
+            firstByteMonoNs = now;
+          }
+          lastByteMonoNs = now;
+          ensureResMeta();
+
+          resBodyBytes += buf.byteLength;
+
+          if (resIsSse) {
+            if (resCompressed && sseCompressedChunks !== null) {
+              if (sseCompressedCapturedBytes < MAX_COMPRESSED_CAPTURE_BYTES) {
+                const room = MAX_COMPRESSED_CAPTURE_BYTES - sseCompressedCapturedBytes;
+                const take = buf.byteLength > room ? buf.subarray(0, room) : buf;
+                sseCompressedChunks.push(Buffer.from(take));
+                sseCompressedCapturedBytes += take.byteLength;
+                if (buf.byteLength > room) {
+                  sseCompressedOverflow = true;
+                }
+              } else {
+                sseCompressedOverflow = true;
+              }
+            } else if (sseParser) {
+              sseParser.pushBuffer(buf);
+            }
+            return;
+          }
+
+          if (resBinaryByCt === null && !resCompressed && !resSniffBinary && resSniffedBytes < MAX_BINARY_SNIFF_BYTES) {
+            const remain = MAX_BINARY_SNIFF_BYTES - resSniffedBytes;
+            const slice = buf.byteLength > remain ? buf.subarray(0, remain) : buf;
+            if (bufferLooksBinary(slice)) {
+              resSniffBinary = true;
+            }
+            resSniffedBytes += slice.byteLength;
+          }
+
+          const resCaptureCap =
+            syntheticAllowed && resBinaryByCt !== true
+              ? resCompressed
+                ? MAX_COMPRESSED_CAPTURE_BYTES
+                : maxPreviewBytes + 1
+              : 0;
+          if (resCaptureCap > 0) {
+            if (resCapturedBytes < resCaptureCap) {
+              const room = resCaptureCap - resCapturedBytes;
+              const take = buf.byteLength > room ? buf.subarray(0, room) : buf;
+              resChunks.push(Buffer.from(take));
+              resCapturedBytes += take.byteLength;
+              if (buf.byteLength > room) {
+                resOverflow = true;
+              }
+            } else {
+              resOverflow = true;
+            }
+          }
+        } catch {
+          // Fail-open on response body inspection.
+        }
+      };
+
+      if (res && typeof res.writeHead === "function") {
+        const origWriteHead = res.writeHead;
+        res.writeHead = function bdevObserveWriteHead() {
+          try {
+            recordWriteHeadHeaders(writeHeadHeaders, arguments);
+          } catch {
+            // Fail-open.
+          }
+          return origWriteHead.apply(this, arguments);
+        };
+      }
+
+      if (res && typeof res.write === "function") {
+        const origWrite = res.write;
+        res.write = function bdevObserveWrite(chunk, encoding) {
+          observeResChunk(chunk, encoding);
+          return origWrite.apply(this, arguments);
+        };
+      }
+
+      if (res && typeof res.end === "function") {
+        const origEnd = res.end;
+        res.end = function bdevObserveEnd(chunk, encoding) {
+          observeResChunk(chunk, encoding);
+          return origEnd.apply(this, arguments);
+        };
+      }
+
+      recordOnce = ({ aborted = false, handlerError = null } = {}) => {
         if (recorded) {
           return;
         }
@@ -193,31 +1040,197 @@ export function wrapHttpHandler(client, handler, options = {}) {
           const durationNs = endMonoNs >= startMonoNs ? endMonoNs - startMonoNs : 0n;
           const endUnixNs = startUnixNs + durationNs;
 
-          const resRedactedNames = collectSensitiveResponseHeaderNames(res);
-          const redactedHeaderNames = mergeRedactedHeaderNames(reqRedactedNames, resRedactedNames);
-          const statusCode = aborted
-            ? res?.headersSent
-              ? clampStatusCode(res.statusCode, 499)
-              : 499
-            : clampStatusCode(res?.statusCode, 200);
+          const mergedResHeaders = collectResponseHeadersObject(res, writeHeadHeaders);
+          const resHeaderSan = sanitizeHttpHeaderEntries(mergedResHeaders);
+          const redactedHeaderNames = mergeRedactedHeaderNames(
+            reqHeaderSan.redactedHeaderNames,
+            resHeaderSan.redactedHeaderNames,
+          );
 
-          const completeness = aborted ? "partial" : "complete";
+          if (!resMetaResolved) {
+            resContentType = parseContentTypeHeader(mergedResHeaders["content-type"]);
+            resContentEncoding = parseContentEncodingHeader(mergedResHeaders["content-encoding"]);
+            resCompressed = isSupportedCompression(resContentEncoding);
+            resBinaryByCt = isBinaryContentType(resContentType);
+            resIsSse = isSseContentType(resContentType);
+          }
+
+          const effectiveReqBytes =
+            reqBodyBytes > 0 ? reqBodyBytes : reqExpectedLen !== null ? reqExpectedLen : 0;
+          const reqIncomplete =
+            aborted && reqExpectedLen !== null && reqBodyBytes < reqExpectedLen;
+
+          const reqCap = finalizeBodyCapture({
+            chunks: reqChunks,
+            totalBytes: effectiveReqBytes,
+            overflow: reqOverflow,
+            contentType: reqContentType,
+            contentEncoding: reqContentEncoding,
+            binaryByCt: reqBinaryByCt,
+            sniffBinary: reqSniffBinary,
+            syntheticAllowed,
+            maxPreviewBytes,
+            alreadyDecoded: false,
+            incomplete: reqIncomplete,
+          });
+
+          let sseResult = null;
+          if (resIsSse) {
+            if (resCompressed && sseCompressedChunks !== null && sseCompressedChunks.length > 0) {
+              const rawSseBuf = Buffer.concat(sseCompressedChunks);
+              const dec = tryDecompressBounded(
+                rawSseBuf,
+                resContentEncoding,
+                Boolean(sseCompressedOverflow || aborted),
+                false,
+              );
+              const parser = createSseParser(syntheticAllowed);
+              if (!dec.failed && dec.buffer) {
+                parser.pushBuffer(dec.buffer);
+              }
+              sseResult = parser.finish(Boolean(aborted || dec.truncated || dec.failed));
+            } else if (sseParser) {
+              sseResult = sseParser.finish(aborted);
+            } else {
+              sseResult = {
+                streaming: true,
+                stream_protocol: "sse",
+                stream_event_count: 0,
+                stream_bytes_captured: resBodyBytes,
+                stream_truncated: Boolean(aborted),
+                stream_events: [],
+              };
+            }
+          }
+
+          const resCap = resIsSse
+            ? {
+                omitted: !syntheticAllowed,
+                truncated: Boolean(sseResult?.stream_truncated || aborted),
+                bytes: resBodyBytes,
+                contentType: resContentType,
+                contentEncoding: resContentEncoding,
+                isBinary: false,
+                preview: undefined,
+              }
+            : finalizeBodyCapture({
+                chunks: resChunks,
+                totalBytes: resBodyBytes,
+                overflow: resOverflow,
+                contentType: resContentType,
+                contentEncoding: resContentEncoding,
+                binaryByCt: resBinaryByCt,
+                sniffBinary: resSniffBinary,
+                syntheticAllowed,
+                maxPreviewBytes,
+                alreadyDecoded: false,
+                incomplete: aborted,
+              });
+
+          const outcome = aborted
+            ? "client_aborted"
+            : handlerError !== null
+              ? "handler_error"
+              : "completed";
+
+          // Never invent 200 or 499 when a request aborts or errors before headers are sent.
+          const statusCode =
+            aborted || handlerError !== null
+              ? res?.headersSent
+                ? clampStatusCode(res.statusCode, null)
+                : null
+              : clampStatusCode(res?.statusCode, 200);
+
+          const completeness =
+            aborted || handlerError !== null
+              ? "partial"
+              : sseResult?.stream_truncated
+                ? "truncated"
+                : "complete";
+
+          const bodyOmitted = reqCap.omitted && resCap.omitted;
+          const payload = {
+            direction: "inbound",
+            method,
+            route: rawRoute,
+            status_code: statusCode,
+            outcome,
+            body_omitted: bodyOmitted,
+            target_host: rawHost,
+            request_headers: reqHeaderSan.entries,
+            response_headers: resHeaderSan.entries,
+            redacted_header_names: redactedHeaderNames,
+            request_body_omitted: reqCap.omitted,
+            response_body_omitted: resCap.omitted,
+            request_body_truncated: reqCap.truncated,
+            response_body_truncated: resCap.truncated,
+            request_body_bytes: reqCap.bytes,
+            response_body_bytes: resCap.bytes,
+            request_is_binary: reqCap.isBinary,
+            response_is_binary: resCap.isBinary,
+            time_unix_ns: startUnixNs,
+            end_unix_ns: endUnixNs,
+            duration_ns: durationNs,
+            mono_ns: startMonoNs,
+            completeness,
+            evidence_source: options.evidenceSource ?? "instrumented_span",
+          };
+
+          if (reqCap.contentType !== null) {
+            payload.request_content_type = reqCap.contentType;
+          }
+          if (resCap.contentType !== null) {
+            payload.response_content_type = resCap.contentType;
+          }
+          if (reqCap.contentEncoding !== null) {
+            payload.request_content_encoding = reqCap.contentEncoding;
+          }
+          if (resCap.contentEncoding !== null) {
+            payload.response_content_encoding = resCap.contentEncoding;
+          }
+          if (!reqCap.omitted && reqCap.preview !== undefined) {
+            payload.request_body_preview = reqCap.preview;
+          }
+          if (!resCap.omitted && resCap.preview !== undefined) {
+            payload.response_body_preview = resCap.preview;
+          }
+
+          if (sseResult !== null) {
+            payload.streaming = true;
+            payload.stream_protocol = sseResult.stream_protocol;
+            payload.stream_event_count = sseResult.stream_event_count;
+            payload.stream_bytes_captured = sseResult.stream_bytes_captured;
+            payload.stream_truncated = sseResult.stream_truncated;
+            if (sseResult.stream_events.length > 0) {
+              payload.stream_events = sseResult.stream_events;
+            }
+          }
+
+          if (firstByteMonoNs !== null) {
+            const firstNs = firstByteMonoNs >= startMonoNs ? firstByteMonoNs - startMonoNs : 0n;
+            payload.first_byte_ns = firstNs;
+            const lastRef = lastByteMonoNs !== null ? lastByteMonoNs : endMonoNs;
+            const lastNs = lastRef >= startMonoNs ? lastRef - startMonoNs : firstNs;
+            payload.last_byte_ns = lastNs >= firstNs ? lastNs : firstNs;
+          }
+
+          const handlerDurNs =
+            handlerEndMonoNs !== null && handlerEndMonoNs >= startMonoNs
+              ? handlerEndMonoNs - startMonoNs
+              : durationNs;
+          payload.handler_duration_ns = handlerDurNs;
+
+          if (aborted) {
+            payload.error_code = "CLIENT_ABORTED";
+            payload.error_message_redacted = "client closed connection before response completed";
+          } else if (handlerError !== null) {
+            const errInfo = formatScrubbedError(handlerError, "HANDLER_ERROR", "HTTP handler failed");
+            payload.error_code = errInfo.errorCode;
+            payload.error_message_redacted = errInfo.errorMessage;
+          }
 
           client.withContext(requestCtx, () => {
-            client.recordHttpRequest({
-              method,
-              route: rawRoute,
-              status_code: statusCode,
-              body_omitted: true,
-              target_host: rawHost,
-              redacted_header_names: redactedHeaderNames,
-              time_unix_ns: startUnixNs,
-              end_unix_ns: endUnixNs,
-              duration_ns: durationNs,
-              mono_ns: startMonoNs,
-              completeness,
-              evidence_source: options.evidenceSource ?? "instrumented_span",
-            });
+            client.recordHttpRequest(payload);
           });
         } catch {
           // Fail-open: never surface telemetry errors to HTTP request lifecycle.
@@ -227,18 +1240,18 @@ export function wrapHttpHandler(client, handler, options = {}) {
       if (res && typeof res.once === "function") {
         res.once("finish", () => {
           finished = true;
-          recordOnce(false);
+          recordOnce({ aborted: false });
         });
         res.once("close", () => {
           if (!finished) {
-            recordOnce(true);
+            recordOnce({ aborted: true });
           }
         });
       }
       if (req && typeof req.once === "function") {
         req.once("aborted", () => {
           if (!finished) {
-            recordOnce(true);
+            recordOnce({ aborted: true });
           }
         });
       }
@@ -247,7 +1260,35 @@ export function wrapHttpHandler(client, handler, options = {}) {
       return handler.call(receiver, req, res);
     }
 
-    return client.withContext(requestCtx, () => handler.call(receiver, req, res));
+    let result;
+    try {
+      result = client.withContext(requestCtx, () => handler.call(receiver, req, res));
+    } catch (syncErr) {
+      handlerEndMonoNs = nowMonoNs();
+      if (!finished && !recorded && recordOnce) {
+        recordOnce({ aborted: false, handlerError: syncErr });
+      }
+      throw syncErr;
+    }
+
+    if (result && typeof result.then === "function") {
+      return result.then(
+        (val) => {
+          handlerEndMonoNs = nowMonoNs();
+          return val;
+        },
+        (asyncErr) => {
+          handlerEndMonoNs = nowMonoNs();
+          if (!finished && !recorded && recordOnce) {
+            recordOnce({ aborted: false, handlerError: asyncErr });
+          }
+          throw asyncErr;
+        },
+      );
+    }
+
+    handlerEndMonoNs = nowMonoNs();
+    return result;
   };
 }
 
@@ -362,6 +1403,63 @@ async function readBoundedBody(sourceStream, maxBytes) {
   }
 }
 
+function inspectSyncOutboundBody(body, headers, syntheticAllowed, maxPreviewBytes) {
+  const contentType = parseContentTypeHeader(headers?.get?.("content-type"));
+  const contentEncoding = parseContentEncodingHeader(headers?.get?.("content-encoding"));
+  const compressed = isSupportedCompression(contentEncoding);
+  const binaryByCt = isBinaryContentType(contentType);
+  const headerLen = parseContentLength(headers?.get?.("content-length"));
+
+  let buf = null;
+  if (typeof body === "string") {
+    buf = Buffer.from(body, "utf8");
+  } else if (Buffer.isBuffer(body)) {
+    buf = body;
+  } else if (body instanceof Uint8Array || ArrayBuffer.isView(body)) {
+    buf = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  } else if (body instanceof ArrayBuffer) {
+    buf = Buffer.from(body);
+  } else if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+    buf = Buffer.from(body.toString(), "utf8");
+  }
+
+  if (buf === null) {
+    const bytes = headerLen ?? 0;
+    return {
+      omitted: true,
+      truncated: bytes > (compressed ? MAX_COMPRESSED_CAPTURE_BYTES : maxPreviewBytes),
+      bytes,
+      contentType,
+      contentEncoding,
+      isBinary: binaryByCt === true,
+      preview: undefined,
+    };
+  }
+
+  const totalBytes = buf.byteLength;
+  const cap = compressed ? MAX_COMPRESSED_CAPTURE_BYTES : maxPreviewBytes + 1;
+  const overflow = totalBytes > cap;
+  const sniffBinary = binaryByCt === null && !compressed ? bufferLooksBinary(buf) : false;
+  const chunks =
+    syntheticAllowed && binaryByCt !== true
+      ? [Buffer.from(overflow ? buf.subarray(0, cap) : buf)]
+      : [];
+
+  return finalizeBodyCapture({
+    chunks,
+    totalBytes,
+    overflow,
+    contentType,
+    contentEncoding,
+    binaryByCt,
+    sniffBinary,
+    syntheticAllowed,
+    maxPreviewBytes,
+    alreadyDecoded: false,
+    incomplete: false,
+  });
+}
+
 function normalizeSriBase64(b64) {
   const std = b64.replace(/-/g, "+").replace(/_/g, "/");
   const mod = std.length % 4;
@@ -430,6 +1528,7 @@ function verifySriDigest(bodyBuf, parsedSri) {
 function createBoundedReplayStream(sourceStream, maxBytes) {
   const chunks = [];
   let bufferedBytes = 0;
+  let totalReadBytes = 0;
   let overflowed = maxBytes <= 0;
   let finished = false;
   let redirecting = false;
@@ -453,16 +1552,19 @@ function createBoundedReplayStream(sourceStream, maxBytes) {
           return step;
         }
         const value = step.value;
-        if (!overflowed && value && value.byteLength > 0) {
+        if (value && value.byteLength > 0) {
           const chunkLen = value.byteLength;
-          if (bufferedBytes + chunkLen <= maxBytes) {
-            chunks.push(
-              Buffer.from(new Uint8Array(value.buffer, value.byteOffset, chunkLen)),
-            );
-            bufferedBytes += chunkLen;
-          } else {
-            overflowed = true;
-            dropBuffer();
+          totalReadBytes += chunkLen;
+          if (!overflowed) {
+            if (bufferedBytes + chunkLen <= maxBytes) {
+              chunks.push(
+                Buffer.from(new Uint8Array(value.buffer, value.byteOffset, chunkLen)),
+              );
+              bufferedBytes += chunkLen;
+            } else {
+              overflowed = true;
+              dropBuffer();
+            }
           }
         }
         return step;
@@ -507,6 +1609,9 @@ function createBoundedReplayStream(sourceStream, maxBytes) {
 
   return {
     stream,
+    getTotalReadBytes() {
+      return totalReadBytes;
+    },
     async getReplayBuffer() {
       redirecting = true;
       if (activeRead) {
@@ -570,6 +1675,62 @@ function markResponseRedirected(response) {
     // Ignore non-extensible custom response objects fail-open.
   }
   return response;
+}
+
+function applyResponseMetadata(target, meta) {
+  if (!target || typeof target !== "object") {
+    return target;
+  }
+  try {
+    if (typeof meta.url === "string") {
+      Object.defineProperty(target, "url", {
+        value: meta.url,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (typeof meta.type === "string" && meta.type.length > 0) {
+      Object.defineProperty(target, "type", {
+        value: meta.type,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (typeof meta.redirected === "boolean") {
+      Object.defineProperty(target, "redirected", {
+        value: meta.redirected,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (typeof target.clone === "function") {
+      const origClone = target.clone.bind(target);
+      Object.defineProperty(target, "clone", {
+        value: function cloneObservedResponse() {
+          return applyResponseMetadata(origClone(), meta);
+        },
+        configurable: true,
+        writable: true,
+      });
+    }
+  } catch {
+    // Ignore non-extensible custom response objects fail-open.
+  }
+  return target;
+}
+
+function wrapObservedResponse(response, observedStream, redirected) {
+  const wrapped = new Response(observedStream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+  const meta = {
+    url: typeof response.url === "string" ? response.url : "",
+    type: typeof response.type === "string" && response.type.length > 0 ? response.type : "default",
+    redirected: Boolean(redirected || response.redirected),
+  };
+  return applyResponseMetadata(wrapped, meta);
 }
 
 function resolveRedirectMode(input, init) {
@@ -713,6 +1874,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     return fetchImpl(input, init);
   }
 
+  const maxPreviewBytes = clampMaxPreviewBytes(options.maxBodyPreviewBytes);
   const safeInit = init && typeof init === "object" ? init : {};
   const startUnixNs = nowUnixNs();
   const startMonoNs = nowMonoNs();
@@ -723,6 +1885,13 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       ? options.maxRedirects
       : DEFAULT_MAX_REDIRECTS;
   const parentCtx = client.getContext();
+
+  const eventProjectId = parentCtx?.project_id ?? client.config.defaultProjectId ?? null;
+  const syntheticAllowed = allowsCategoryForProject(
+    client.config.syntheticOptIn,
+    "http_body",
+    eventProjectId,
+  );
 
   let childSpanId = generateSpanId();
   if (parentCtx?.span_id && childSpanId === parentCtx.span_id) {
@@ -743,6 +1912,8 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   // redirect hop re-evaluates the forwarding allowlist from scratch.
   const baseHeaders = cloneHeaders(input, safeInit);
   const collectedReqRedacted = new Set();
+  const redirectHops = [];
+  let redirectHopsTruncated = false;
 
   let currentUrl = initialUrl;
   let currentMethod = resolveWireFetchMethod(input, safeInit);
@@ -787,10 +1958,6 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
   // on the terminal response; invalid recognized SRI rejects fail-closed before fetch.
   const verifySriManually = parsedSri !== null && !parsedSri.invalid;
 
-  // Only buffer/replay Request bodies when replayability is explicitly established
-  // (e.g., string/Blob/URLSearchParams/FormData). Custom ReadableStream bodies are
-  // never buffered or replayed across 307/308 redirects, matching native fetch
-  // confidentiality and backpressure semantics.
   let replayCapture = null;
   const requestDefaults = requestInput ? extractRequestDefaults(requestInput) : null;
   const needsRequestBodyRead =
@@ -814,19 +1981,41 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     replayCapture = createBoundedReplayStream(requestInput.body, maxRedirectBodyBytes);
   }
 
-  const emitFetchEvent = (finalUrl, finalMethod, statusCode, resHeaders, aborted) => {
+  let lastHopHeaders = baseHeaders;
+  let lastHopReqBodyCap = inspectSyncOutboundBody(currentBody, baseHeaders, syntheticAllowed, maxPreviewBytes);
+  let emitted = false;
+
+  const emitFetchEvent = ({
+    finalUrl,
+    finalMethod,
+    statusCode,
+    outcome,
+    resHeaders,
+    resCap,
+    sseResult = null,
+    firstByteMonoNs = null,
+    lastByteMonoNs = null,
+    errorCode = null,
+    errorMessage = null,
+    completeness = "complete",
+  }) => {
+    if (emitted) {
+      return;
+    }
+    emitted = true;
     try {
       const endMonoNs = nowMonoNs();
       const durationNs = endMonoNs >= startMonoNs ? endMonoNs - startMonoNs : 0n;
       const endUnixNs = startUnixNs + durationNs;
 
-      const resRedacted = resHeaders
-        ? redactHeaders(resHeaders, { maxFieldBytes: client.config.maxFieldBytes })
-            .redactedHeaderNames
-        : [];
+      const reqHeaderSan = sanitizeHttpHeaderEntries(lastHopHeaders);
+      for (const n of reqHeaderSan.redactedHeaderNames) {
+        collectedReqRedacted.add(n);
+      }
+      const resHeaderSan = resHeaders ? sanitizeHttpHeaderEntries(resHeaders) : { entries: [], redactedHeaderNames: [] };
       const redactedHeaderNames = mergeRedactedHeaderNames(
         Array.from(collectedReqRedacted),
-        resRedacted,
+        resHeaderSan.redactedHeaderNames,
       );
 
       const redUrl = redactUrl(finalUrl, {
@@ -834,22 +2023,104 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         allowRouteTemplateParams: false,
       });
 
-      client.recordHttpRequest({
-        method: finalMethod,
+      const reqCap = lastHopReqBodyCap;
+      const finalResCap = resCap ?? {
+        omitted: true,
+        truncated: false,
+        bytes: 0,
+        contentType: parseContentTypeHeader(resHeaders?.get?.("content-type")),
+        contentEncoding: parseContentEncodingHeader(resHeaders?.get?.("content-encoding")),
+        isBinary: isBinaryContentType(parseContentTypeHeader(resHeaders?.get?.("content-type"))) === true,
+        preview: undefined,
+      };
+
+      const bodyOmitted = reqCap.omitted && finalResCap.omitted;
+      const payload = {
+        direction: "outbound",
+        method: normalizeHttpMethod(finalMethod),
         route: redUrl.route,
         target_host: redUrl.targetHost,
-        status_code: clampStatusCode(statusCode, 599),
-        body_omitted: true,
+        status_code: statusCode,
+        outcome,
+        body_omitted: bodyOmitted,
+        request_headers: reqHeaderSan.entries,
+        response_headers: resHeaderSan.entries,
         redacted_header_names: redactedHeaderNames,
+        request_body_omitted: reqCap.omitted,
+        response_body_omitted: finalResCap.omitted,
+        request_body_truncated: reqCap.truncated,
+        response_body_truncated: finalResCap.truncated,
+        request_body_bytes: reqCap.bytes,
+        response_body_bytes: finalResCap.bytes,
+        request_is_binary: reqCap.isBinary,
+        response_is_binary: finalResCap.isBinary,
         span_id: childSpanId,
         parent_span_id: parentSpanId,
         time_unix_ns: startUnixNs,
         end_unix_ns: endUnixNs,
         duration_ns: durationNs,
         mono_ns: startMonoNs,
-        completeness: aborted ? "partial" : "complete",
+        completeness:
+          completeness === "partial"
+            ? "partial"
+            : redirectHopsTruncated || sseResult?.stream_truncated
+              ? "truncated"
+              : completeness,
         evidence_source: options.evidenceSource ?? "instrumented_span",
-      });
+      };
+
+      if (reqCap.contentType !== null) {
+        payload.request_content_type = reqCap.contentType;
+      }
+      if (finalResCap.contentType !== null) {
+        payload.response_content_type = finalResCap.contentType;
+      }
+      if (reqCap.contentEncoding !== null) {
+        payload.request_content_encoding = reqCap.contentEncoding;
+      }
+      if (finalResCap.contentEncoding !== null) {
+        payload.response_content_encoding = finalResCap.contentEncoding;
+      }
+      if (!reqCap.omitted && reqCap.preview !== undefined) {
+        payload.request_body_preview = reqCap.preview;
+      }
+      if (!finalResCap.omitted && finalResCap.preview !== undefined) {
+        payload.response_body_preview = finalResCap.preview;
+      }
+      if (redirectHops.length > 0) {
+        payload.redirect_hops = redirectHops;
+      }
+      if (sseResult !== null) {
+        payload.streaming = true;
+        payload.stream_protocol = sseResult.stream_protocol;
+        payload.stream_event_count = sseResult.stream_event_count;
+        payload.stream_bytes_captured = sseResult.stream_bytes_captured;
+        payload.stream_truncated = sseResult.stream_truncated;
+        if (sseResult.stream_events.length > 0) {
+          payload.stream_events = sseResult.stream_events;
+        }
+      }
+      if (firstByteMonoNs !== null) {
+        const firstNs = firstByteMonoNs >= startMonoNs ? firstByteMonoNs - startMonoNs : 0n;
+        payload.first_byte_ns = firstNs;
+        const lastRef = lastByteMonoNs !== null ? lastByteMonoNs : endMonoNs;
+        const lastNs = lastRef >= startMonoNs ? lastRef - startMonoNs : firstNs;
+        payload.last_byte_ns = lastNs >= firstNs ? lastNs : firstNs;
+      }
+      if (errorCode !== null) {
+        payload.error_code = errorCode;
+      }
+      if (errorMessage !== null) {
+        payload.error_message_redacted = errorMessage;
+      }
+
+      if (parentCtx) {
+        client.withContext(parentCtx, () => {
+          client.recordHttpRequest(payload);
+        });
+      } else {
+        client.recordHttpRequest(payload);
+      }
     } catch {
       // Fail-open: never disturb outbound fetch result.
     }
@@ -889,6 +2160,8 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     }
 
     let response;
+    let firstByteMonoNs = null;
+
     for (let hop = 0; ; hop += 1) {
       if (hop > 0 && effectiveSignal?.aborted) {
         const reason = effectiveSignal.reason;
@@ -904,6 +2177,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         client.config.allowedForwardHosts,
         childSpanId,
       );
+      lastHopHeaders = hopHeaders;
 
       for (const name of redactHeaders(hopHeaders, { maxFieldBytes: client.config.maxFieldBytes })
         .redactedHeaderNames) {
@@ -933,7 +2207,6 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       }
       if (verifySriManually) {
         // Apply SRI only to the terminal response, never intermediate redirect bodies.
-        // Set empty string explicitly so Request.integrity is overridden when hopInput is a Request.
         hopInit.integrity = "";
       }
       if (effectiveSignal !== undefined) {
@@ -966,7 +2239,28 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         delete hopInit.body;
       }
 
+      lastHopReqBodyCap = inspectSyncOutboundBody(
+        currentBody,
+        hopHeaders,
+        syntheticAllowed,
+        maxPreviewBytes,
+      );
+
+      const hopStartMonoNs = nowMonoNs();
       response = await fetchImpl(hopInput, hopInit);
+      const hopEndMonoNs = nowMonoNs();
+      const hopDurationNs = hopEndMonoNs >= hopStartMonoNs ? hopEndMonoNs - hopStartMonoNs : 0n;
+
+      if (replayCapture && lastHopReqBodyCap.bytes === 0) {
+        const readBytes = replayCapture.getTotalReadBytes();
+        if (readBytes > 0) {
+          lastHopReqBodyCap = {
+            ...lastHopReqBodyCap,
+            bytes: readBytes,
+            truncated: readBytes > maxPreviewBytes,
+          };
+        }
+      }
 
       const status = response?.status ?? 200;
       const location =
@@ -975,10 +2269,12 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
           : null;
 
       if (!REDIRECT_STATUSES.has(status) || !location) {
+        firstByteMonoNs = hopEndMonoNs;
         break;
       }
 
       if (callerRedirectMode === "manual") {
+        firstByteMonoNs = hopEndMonoNs;
         break;
       }
 
@@ -1003,6 +2299,24 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       if (nextUrlObj.protocol !== "http:" && nextUrlObj.protocol !== "https:") {
         response?.body?.cancel?.().catch(() => {});
         throw new TypeError(`fetch failed: unsupported redirect protocol ${nextUrlObj.protocol}`);
+      }
+
+      if (redirectHops.length < MAX_REDIRECT_HOPS_RECORDED) {
+        const hopUrlRed = redactUrl(currentUrl, { maxFieldBytes: 512 });
+        const hopEntry = {
+          hop_index: redirectHops.length,
+          method: normalizeHttpMethod(currentMethod),
+          url_redacted: hopUrlRed.url,
+          status_code: clampStatusCode(status, null),
+          duration_ns: hopDurationNs.toString(),
+          provenance: "fetch_wrapper",
+        };
+        if (hopUrlRed.targetHost !== null) {
+          hopEntry.target_host = hopUrlRed.targetHost;
+        }
+        redirectHops.push(hopEntry);
+      } else {
+        redirectHopsTruncated = true;
       }
 
       // Apply Fetch spec redirect Referrer-Policy update (W3C Referrer Policy §8.1).
@@ -1086,14 +2400,381 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
       }
     }
 
+    const resHeaders = response?.headers ?? null;
+    const resContentType = parseContentTypeHeader(resHeaders?.get?.("content-type"));
+    const resContentEncoding = parseContentEncodingHeader(resHeaders?.get?.("content-encoding"));
+    const resCompressed = isSupportedCompression(resContentEncoding);
+    const resBinaryByCt = isBinaryContentType(resContentType);
+    const resIsSse = isSseContentType(resContentType);
+    const resStatus = clampStatusCode(response?.status, 200);
+    const successOutcome = followedRedirect ? "redirected" : "completed";
+
+    // Passive ReadableStream wrapper for SSE streams or explicit response observation.
+    if (
+      (resIsSse || options.observeResponseBody === true) &&
+      response?.body &&
+      typeof response.body.getReader === "function"
+    ) {
+      const reader = response.body.getReader();
+      const sseParser = resIsSse ? createSseParser(syntheticAllowed) : null;
+      const bodyChunks = [];
+      let capturedBytes = 0;
+      let totalResBytes = 0;
+      let resOverflow = false;
+      let resSniffBinary = false;
+      let resSniffedBytes = 0;
+      let lastByteMonoNs = firstByteMonoNs;
+
+      const finishObservedStream = ({ aborted = false, streamErr = null } = {}) => {
+        const sseResult = sseParser ? sseParser.finish(Boolean(aborted || streamErr !== null)) : null;
+        const resCap = resIsSse
+          ? {
+              omitted: !syntheticAllowed,
+              truncated: Boolean(sseResult?.stream_truncated || aborted || streamErr !== null),
+              bytes: totalResBytes,
+              contentType: resContentType,
+              contentEncoding: resContentEncoding,
+              isBinary: false,
+              preview: undefined,
+            }
+          : finalizeBodyCapture({
+              chunks: bodyChunks,
+              totalBytes: totalResBytes,
+              overflow: resOverflow,
+              contentType: resContentType,
+              contentEncoding: resContentEncoding,
+              binaryByCt: resBinaryByCt,
+              sniffBinary: resSniffBinary,
+              syntheticAllowed,
+              maxPreviewBytes,
+              alreadyDecoded: true,
+              incomplete: Boolean(aborted || streamErr !== null),
+            });
+
+        if (streamErr !== null) {
+          const classified = classifyFetchError(streamErr, effectiveSignal);
+          emitFetchEvent({
+            finalUrl: currentUrl,
+            finalMethod: currentMethod,
+            statusCode: resStatus,
+            outcome: classified.outcome,
+            resHeaders,
+            resCap,
+            sseResult,
+            firstByteMonoNs,
+            lastByteMonoNs,
+            errorCode: classified.errorCode,
+            errorMessage: classified.errorMessage,
+            completeness: "partial",
+          });
+        } else if (aborted) {
+          emitFetchEvent({
+            finalUrl: currentUrl,
+            finalMethod: currentMethod,
+            statusCode: resStatus,
+            outcome: "client_aborted",
+            resHeaders,
+            resCap,
+            sseResult,
+            firstByteMonoNs,
+            lastByteMonoNs,
+            errorCode: "ABORT_ERR",
+            errorMessage: "response stream cancelled before completion",
+            completeness: "partial",
+          });
+        } else {
+          emitFetchEvent({
+            finalUrl: currentUrl,
+            finalMethod: currentMethod,
+            statusCode: resStatus,
+            outcome: successOutcome,
+            resHeaders,
+            resCap,
+            sseResult,
+            firstByteMonoNs,
+            lastByteMonoNs,
+            completeness: sseResult?.stream_truncated ? "truncated" : "complete",
+          });
+        }
+      };
+
+      const passThrough = new ReadableStream({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              finishObservedStream({ aborted: false });
+              controller.close();
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              lastByteMonoNs = nowMonoNs();
+              const buf = Buffer.from(
+                new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+              );
+              totalResBytes += buf.byteLength;
+              if (sseParser) {
+                sseParser.pushBuffer(buf);
+              } else {
+                if (
+                  resBinaryByCt === null &&
+                  !resCompressed &&
+                  !resSniffBinary &&
+                  resSniffedBytes < MAX_BINARY_SNIFF_BYTES
+                ) {
+                  const remain = MAX_BINARY_SNIFF_BYTES - resSniffedBytes;
+                  const slice = buf.byteLength > remain ? buf.subarray(0, remain) : buf;
+                  if (bufferLooksBinary(slice)) {
+                    resSniffBinary = true;
+                  }
+                  resSniffedBytes += slice.byteLength;
+                }
+                const cap =
+                  syntheticAllowed && resBinaryByCt !== true
+                    ? resCompressed
+                      ? MAX_COMPRESSED_CAPTURE_BYTES
+                      : maxPreviewBytes + 1
+                    : 0;
+                if (cap > 0) {
+                  if (capturedBytes < cap) {
+                    const room = cap - capturedBytes;
+                    const take = buf.byteLength > room ? buf.subarray(0, room) : buf;
+                    bodyChunks.push(Buffer.from(take));
+                    capturedBytes += take.byteLength;
+                    if (buf.byteLength > room) {
+                      resOverflow = true;
+                    }
+                  } else {
+                    resOverflow = true;
+                  }
+                }
+              }
+            }
+            controller.enqueue(value);
+          } catch (streamErr) {
+            finishObservedStream({ aborted: false, streamErr });
+            controller.error(streamErr);
+          }
+        },
+        async cancel(reason) {
+          finishObservedStream({ aborted: true });
+          try {
+            await reader.cancel(reason);
+          } catch {
+            // Ignore cancel errors.
+          }
+        },
+      });
+
+      return wrapObservedResponse(response, passThrough, followedRedirect);
+    }
+
+    // Under project-scoped synthetic opt-in, capture a strictly bounded non-SSE
+    // preview asynchronously via `body.tee()` so `instrumentedFetch` resolves
+    // immediately upon response headers even for open chunked streaming responses.
+    const headerContentLen = parseContentLength(resHeaders?.get?.("content-length"));
+    if (
+      syntheticAllowed &&
+      resBinaryByCt !== true &&
+      response?.body &&
+      typeof response.body.tee === "function"
+    ) {
+      const [callerBranch, previewBranch] = response.body.tee();
+      const callerReader = callerBranch.getReader();
+      const previewReader = previewBranch.getReader();
+      const cap = resCompressed ? MAX_COMPRESSED_CAPTURE_BYTES : maxPreviewBytes + 1;
+      let callerCancelled = false;
+      let lastByteMonoNs = firstByteMonoNs;
+
+      const previewDone = (async () => {
+        const chunks = [];
+        let totalBytes = 0;
+        let overflow = false;
+        let streamErr = null;
+        try {
+          while (true) {
+            const { done, value } = await previewReader.read();
+            if (done) {
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              lastByteMonoNs = nowMonoNs();
+              const buf = Buffer.from(
+                new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+              );
+              totalBytes += buf.byteLength;
+              if (totalBytes <= cap) {
+                chunks.push(buf);
+              } else {
+                const room = Math.max(0, cap - (totalBytes - buf.byteLength));
+                if (room > 0) {
+                  chunks.push(Buffer.from(buf.subarray(0, room)));
+                }
+                overflow = true;
+                // Do not await `previewReader.cancel()` on a tee branch; WHATWG
+                // Streams waits for the sibling branch to cancel/close before
+                // settling, which would block while the caller still reads.
+                try {
+                  previewReader.cancel().catch(() => {});
+                } catch {
+                  // Ignore cancel errors.
+                }
+                break;
+              }
+            }
+          }
+        } catch (err) {
+          streamErr = err;
+        } finally {
+          try {
+            previewReader.releaseLock();
+          } catch {
+            // Ignore release errors.
+          }
+        }
+
+        const effectiveBytes =
+          headerContentLen !== null && headerContentLen > totalBytes
+            ? headerContentLen
+            : totalBytes;
+        const sniffBinary =
+          resBinaryByCt === null && !resCompressed && chunks.length > 0
+            ? bufferLooksBinary(chunks[0])
+            : false;
+        const resCap = finalizeBodyCapture({
+          chunks,
+          totalBytes: effectiveBytes,
+          overflow,
+          contentType: resContentType,
+          contentEncoding: resContentEncoding,
+          binaryByCt: resBinaryByCt,
+          sniffBinary,
+          syntheticAllowed,
+          maxPreviewBytes,
+          alreadyDecoded: true,
+          incomplete: Boolean(callerCancelled || streamErr !== null),
+        });
+
+        if (streamErr !== null) {
+          const classified = classifyFetchError(streamErr, effectiveSignal);
+          emitFetchEvent({
+            finalUrl: currentUrl,
+            finalMethod: currentMethod,
+            statusCode: resStatus,
+            outcome: classified.outcome,
+            resHeaders,
+            resCap,
+            firstByteMonoNs,
+            lastByteMonoNs,
+            errorCode: classified.errorCode,
+            errorMessage: classified.errorMessage,
+            completeness: "partial",
+          });
+        } else if (callerCancelled) {
+          emitFetchEvent({
+            finalUrl: currentUrl,
+            finalMethod: currentMethod,
+            statusCode: resStatus,
+            outcome: "client_aborted",
+            resHeaders,
+            resCap,
+            firstByteMonoNs,
+            lastByteMonoNs,
+            errorCode: "ABORT_ERR",
+            errorMessage: "response stream cancelled before completion",
+            completeness: "partial",
+          });
+        } else {
+          emitFetchEvent({
+            finalUrl: currentUrl,
+            finalMethod: currentMethod,
+            statusCode: resStatus,
+            outcome: successOutcome,
+            resHeaders,
+            resCap,
+            firstByteMonoNs,
+            lastByteMonoNs,
+            completeness: "complete",
+          });
+        }
+      })();
+
+      const callerStream = new ReadableStream({
+        async pull(controller) {
+          try {
+            const { done, value } = await callerReader.read();
+            if (done) {
+              await previewDone;
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (streamErr) {
+            await previewDone.catch(() => {});
+            controller.error(streamErr);
+          }
+        },
+        async cancel(reason) {
+          callerCancelled = true;
+          try {
+            previewReader.cancel(reason).catch(() => {});
+          } catch {
+            // Ignore cancel errors.
+          }
+          try {
+            await callerReader.cancel(reason);
+          } catch {
+            // Ignore cancel errors.
+          }
+          await previewDone.catch(() => {});
+        },
+      });
+
+      return wrapObservedResponse(response, callerStream, followedRedirect);
+    }
+
     if (followedRedirect) {
       markResponseRedirected(response);
     }
 
-    emitFetchEvent(currentUrl, currentMethod, response?.status ?? 200, response?.headers, false);
+    const bytes = headerContentLen ?? 0;
+    const cap = resCompressed ? MAX_COMPRESSED_CAPTURE_BYTES : maxPreviewBytes;
+    const resCap = {
+      omitted: true,
+      truncated: bytes > cap,
+      bytes,
+      contentType: resContentType,
+      contentEncoding: resContentEncoding,
+      isBinary: resBinaryByCt === true,
+      preview: undefined,
+    };
+
+    emitFetchEvent({
+      finalUrl: currentUrl,
+      finalMethod: currentMethod,
+      statusCode: resStatus,
+      outcome: successOutcome,
+      resHeaders,
+      resCap,
+      firstByteMonoNs,
+      lastByteMonoNs: nowMonoNs(),
+      completeness: "complete",
+    });
     return response;
   } catch (err) {
-    emitFetchEvent(currentUrl, currentMethod, 599, null, true);
+    const classified = classifyFetchError(err, effectiveSignal);
+    // Never invent 200 or 599 on cancelled, timed-out, or failed outbound requests.
+    emitFetchEvent({
+      finalUrl: currentUrl,
+      finalMethod: currentMethod,
+      statusCode: null,
+      outcome: classified.outcome,
+      resHeaders: null,
+      resCap: null,
+      errorCode: classified.errorCode,
+      errorMessage: classified.errorMessage,
+      completeness: "partial",
+    });
     throw err;
   } finally {
     replayCapture?.release();

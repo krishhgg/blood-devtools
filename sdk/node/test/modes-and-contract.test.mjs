@@ -481,7 +481,8 @@ test("wrapHttpHandler captures both normal completion and client-aborted partial
 
     assert.ok(abortEv);
     assert.equal(abortEv.completeness, "partial");
-    assert.equal(abortEv.payload.status_code, 499);
+    assert.equal(abortEv.payload.outcome, "client_aborted");
+    assert.equal(abortEv.payload.status_code, null);
 
     for (const ev of events) {
       assertValidEnvelope(ev);

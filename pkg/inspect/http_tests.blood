@@ -1,0 +1,770 @@
+namespace bdev.inspect
+
+priv fn make_http_event(
+    event_id: str,
+    producer_seq: u64,
+    time_unix_ns: u64,
+    duration_ns: Option<u64>,
+    trace: bdev.contract.TraceContext,
+    ids: bdev.contract.CorrelationIds,
+    payload: bdev.contract.HttpRequestPayload,
+    links: Vec<bdev.contract.EventLink> = [],
+    carrier_conflicts: Vec<bdev.contract.CarrierConflict> = [],
+) -> bdev.contract.ValidatedEvent {
+    let end_ns: Option<u64> = match duration_ns {
+        .Some(d) => .Some(bdev.linkage.saturating_add_u64(time_unix_ns, d)),
+        .None => .None,
+    }
+    bdev.contract.ValidatedEvent {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: event_id.clone(),
+        producer_id: "prod_http_inspect_test",
+        producer_seq,
+        kind: .HttpRequest,
+        evidence_source: .InstrumentedSpan,
+        completeness: .Complete,
+        durability: .None,
+        time_unix_ns,
+        end_unix_ns: end_ns,
+        duration_ns,
+        mono_ns: .None,
+        trace: trace.clone(),
+        ids: ids.clone(),
+        replay: .None,
+        links: links.clone(),
+        carrier_conflicts: carrier_conflicts.clone(),
+        payload: .HttpRequest(payload.clone()),
+    }
+}
+
+test "http inspector filters by run, trace, method, route, status_code, outcome, direction, and attribution with cursor pagination" {
+    let state = bdev.linkage.State.new()
+    let trace_a = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let trace_b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    // 1. Direct inbound GET 200 on run_1.
+    let ev1 = make_http_event(
+        "evt_http_01",
+        1u64,
+        1_000_000u64,
+        .Some(12_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some(trace_a.clone()),
+            span_id: .Some("1111111111111111"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_1"),
+            process_run_id: .Some("proc_shared_1"),
+            request_id: .Some("req_01"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: "/api/v1/orders",
+            status_code: 200u64,
+            body_omitted: true,
+            target_host: .Some("127.0.0.1:4000"),
+            direction: .Some(.Inbound),
+            outcome: .Some(.Completed),
+            persistence_outcome: .Some(.Committed),
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev1)
+
+    // 2. Propagated outbound POST redirected (307 -> 201) child span with no raw run_id (inherits via trace_a).
+    let ev2 = make_http_event(
+        "evt_http_02",
+        2u64,
+        1_050_000u64,
+        .Some(25_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some(trace_a.clone()),
+            span_id: .Some("2222222222222222"),
+            parent_span_id: .Some("1111111111111111"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            process_run_id: .Some("proc_shared_1"),
+            request_id: .Some("req_02"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Post,
+            route: "/api/v1/payments/charge",
+            status_code: 201u64,
+            body_omitted: true,
+            target_host: .Some("payments.bdev.localhost:4100"),
+            direction: .Some(.Outbound),
+            outcome: .Some(.Redirected),
+            redirect_hops: [
+                bdev.contract.HttpRedirectHop {
+                    hop_index: 0u64,
+                    method: .Post,
+                    url_redacted: "http://127.0.0.1:4100/v0/charge",
+                    target_host: .Some("127.0.0.1:4100"),
+                    status_code: .Some(307u64),
+                    duration_ns: .Some(3_000_000u64),
+                    provenance: "fetch_wrapper",
+                },
+            ],
+            streaming: .Some(true),
+            stream_protocol: .Some(.Sse),
+            stream_event_count: .Some(2u64),
+            stream_bytes_captured: .Some(48u64),
+            stream_events: [
+                bdev.contract.HttpStreamEvent {
+                    index: 0u64,
+                    event_type: .Some("delta"),
+                    bytes: 24u64,
+                    data_preview: .None,
+                    truncated: false,
+                },
+            ],
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev2)
+
+    // 3. Cancelled outbound GET on run_1 with status_code = HTTP_STATUS_NONE (null on wire, NEVER 200!).
+    let ev3 = make_http_event(
+        "evt_http_03_aborted",
+        3u64,
+        1_100_000u64,
+        .Some(5_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some(trace_b.clone()),
+            span_id: .Some("3333333333333333"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_1"),
+            process_run_id: .Some("proc_shared_1"),
+            request_id: .Some("req_03"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: "/api/v1/stream/slow",
+            status_code: bdev.contract.HTTP_STATUS_NONE,
+            body_omitted: true,
+            direction: .Some(.Outbound),
+            outcome: .Some(.ClientAborted),
+            error_code: .Some("ABORT_ERR"),
+            error_message_redacted: .Some("request aborted by caller"),
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev3)
+
+    // 4. Unscoped concurrent HTTP exchange sharing process_run_id (observed_during_run).
+    let ev4 = make_http_event(
+        "evt_http_04_observed",
+        4u64,
+        1_150_000u64,
+        .Some(4_000_000u64),
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            process_run_id: .Some("proc_shared_1"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: "/health/background",
+            status_code: 200u64,
+            body_omitted: true,
+            direction: .Some(.Inbound),
+            outcome: .Some(.Completed),
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev4)
+
+    // 5. Conflicting HTTP exchange claiming run_1 vs run_other.
+    let ev5 = make_http_event(
+        "evt_http_05_conflict",
+        5u64,
+        1_200_000u64,
+        .Some(9_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some(trace_b.clone()),
+            span_id: .Some("5555555555555555"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            process_run_id: .Some("proc_shared_1"),
+            request_id: .Some("req_05"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Delete,
+            route: "/api/v1/orders/42",
+            status_code: 500u64,
+            body_omitted: true,
+            direction: .Some(.Inbound),
+            outcome: .Some(.HandlerError),
+        },
+        [],
+        [
+            bdev.contract.CarrierConflict {
+                field: .RunId,
+                claims: [
+                    bdev.contract.CarrierClaim { carrier: "x-bdev-run-id", value: "run_1" },
+                    bdev.contract.CarrierClaim { carrier: "tracestate", value: "run_other" },
+                ],
+            },
+        ],
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev5)
+
+    // 6. Separate unrelated run_2 event (must NEVER appear in run_1 list!).
+    let ev6 = make_http_event(
+        "evt_http_06_other_run",
+        6u64,
+        1_250_000u64,
+        .Some(3_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            span_id: .Some("6666666666666666"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_2"),
+            request_id: .Some("req_06"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: "/api/v1/orders",
+            status_code: 200u64,
+            body_omitted: true,
+            direction: .Some(.Inbound),
+            outcome: .Some(.Completed),
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev6)
+
+    // Full run_1 listing returns all 5 run_1-scoped/observed/conflicting exchanges and excludes run_2.
+    let all_run1 = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter {},
+        bdev.store_api.PageRequest { limit: 10u64 },
+    )
+    assert all_run1.total_matched == 5u64
+    assert all_run1.items.len() == 5u64
+    assert !all_run1.truncated_by_limit
+    assert all_run1.items[0].event_id == "evt_http_01" && all_run1.items[0].attribution == .Direct
+    assert all_run1.items[1].event_id == "evt_http_02" && all_run1.items[1].attribution == .Propagated
+    assert all_run1.items[2].event_id == "evt_http_03_aborted" && all_run1.items[2].status_code.is_none()
+    assert all_run1.items[3].event_id == "evt_http_04_observed" && all_run1.items[3].attribution == .ObservedDuringRun
+    assert all_run1.items[4].event_id == "evt_http_05_conflict" && all_run1.items[4].attribution == .Conflicting
+
+    // Pagination across 2-item pages produces exact disjoint ordered items.
+    let p1 = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter {},
+        bdev.store_api.PageRequest { limit: 2u64 },
+    )
+    assert p1.items.len() == 2u64 && p1.truncated_by_limit && p1.next_cursor.is_some()
+    let p2 = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter {},
+        bdev.store_api.PageRequest { limit: 2u64, cursor: p1.next_cursor },
+    )
+    assert p2.items.len() == 2u64 && p2.truncated_by_limit && p2.next_cursor.is_some()
+    assert p2.items[0].event_id == "evt_http_03_aborted"
+    assert p2.items[1].event_id == "evt_http_04_observed"
+    let p3 = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter {},
+        bdev.store_api.PageRequest { limit: 2u64, cursor: p2.next_cursor },
+    )
+    assert p3.items.len() == 1u64 && !p3.truncated_by_limit && p3.next_cursor.is_none()
+    assert p3.items[0].event_id == "evt_http_05_conflict"
+
+    // Filter by trace_id (matches both direct + propagated events in trace_a).
+    let by_trace = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter {
+            list_filter: bdev.store_api.HttpListFilter {
+                scope: bdev.store_api.QueryScope { trace_id: .Some(trace_a.clone()) },
+            },
+        },
+        bdev.store_api.PageRequest {},
+    )
+    assert by_trace.items.len() == 2u64
+    assert by_trace.items[0].event_id == "evt_http_01"
+    assert by_trace.items[1].event_id == "evt_http_02"
+
+    // Filter by method=POST + direction=outbound + has_redirects_only + streaming_only.
+    let by_post_stream = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter {
+            list_filter: bdev.store_api.HttpListFilter {
+                method: .Some(.Post),
+                direction: .Some(.Outbound),
+                has_redirects_only: true,
+                streaming_only: true,
+            },
+        },
+        bdev.store_api.PageRequest {},
+    )
+    assert by_post_stream.items.len() == 1u64
+    assert by_post_stream.items[0].event_id == "evt_http_02"
+
+    // Filter by missing_status_only + outcome=client_aborted.
+    let by_aborted = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter {
+            list_filter: bdev.store_api.HttpListFilter {
+                outcome: .Some(.ClientAborted),
+                missing_status_only: true,
+            },
+        },
+        bdev.store_api.PageRequest {},
+    )
+    assert by_aborted.items.len() == 1u64
+    assert by_aborted.items[0].event_id == "evt_http_03_aborted"
+    assert by_aborted.items[0].status_code.is_none()
+
+    // Filter by exact status_code=200 + route prefix="/api/v1/orders".
+    let f_200 = HttpExchangeFilter.with_status_code(
+        HttpExchangeFilter {
+            list_filter: bdev.store_api.HttpListFilter {
+                route_prefix: .Some("/api/v1/orders"),
+            },
+        },
+        200u64,
+    )
+    let by_200 = list_http_exchanges_for_run(state, "run_1", f_200, bdev.store_api.PageRequest {})
+    assert by_200.items.len() == 1u64
+    assert by_200.items[0].event_id == "evt_http_01"
+
+    // Filter by attribution=conflicting.
+    let by_conf = list_http_exchanges_for_run(
+        state,
+        "run_1",
+        HttpExchangeFilter { attribution: .Some(.Conflicting) },
+        bdev.store_api.PageRequest {},
+    )
+    assert by_conf.items.len() == 1u64
+    assert by_conf.items[0].event_id == "evt_http_05_conflict"
+}
+
+test "http inspector detail view preserves nullable status, independent truncation, headers, redirects, stream events, conflicts, and links" {
+    let state = bdev.linkage.State.new()
+
+    let ev_rich = make_http_event(
+        "evt_detail_rich",
+        1u64,
+        2_000_000u64,
+        .Some(40_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+            span_id: .Some("aaaaaaaaaaaaaaaa"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_detail"),
+            run_id: .Some("run_detail"),
+            request_id: .Some("req_detail_1"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Post,
+            route: "/api/v1/chat/stream",
+            status_code: 200u64,
+            body_omitted: true,
+            target_host: .Some("127.0.0.1:4500"),
+            redacted_header_names: ["authorization", "cookie"],
+            direction: .Some(.Outbound),
+            outcome: .Some(.Redirected),
+            request_headers: [
+                bdev.contract.HttpHeaderEntry { name: "content-type", value_redacted: .Some("application/json"), redacted: false },
+                bdev.contract.HttpHeaderEntry { name: "authorization", value_redacted: .None, redacted: true },
+            ],
+            response_headers: [
+                bdev.contract.HttpHeaderEntry { name: "content-type", value_redacted: .Some("text/event-stream"), redacted: false },
+                bdev.contract.HttpHeaderEntry { name: "content-encoding", value_redacted: .Some("gzip"), redacted: false },
+            ],
+            request_body_omitted: .Some(true),
+            response_body_omitted: .Some(true),
+            request_body_truncated: .Some(true),
+            response_body_truncated: .Some(false),
+            request_body_bytes: .Some(16384u64),
+            response_body_bytes: .Some(512u64),
+            request_content_type: .Some("application/json"),
+            response_content_type: .Some("text/event-stream"),
+            request_content_encoding: .Some("identity"),
+            response_content_encoding: .Some("gzip"),
+            request_is_binary: .Some(false),
+            response_is_binary: .Some(false),
+            streaming: .Some(true),
+            stream_protocol: .Some(.Sse),
+            stream_event_count: .Some(40u64),
+            stream_bytes_captured: .Some(512u64),
+            stream_truncated: .Some(true),
+            stream_events: [
+                bdev.contract.HttpStreamEvent { index: 0u64, event_type: .Some("token"), bytes: 16u64, data_preview: .None, truncated: false },
+                bdev.contract.HttpStreamEvent { index: 1u64, event_type: .Some("done"), bytes: 8u64, data_preview: .None, truncated: false },
+            ],
+            redirect_hops: [
+                bdev.contract.HttpRedirectHop {
+                    hop_index: 0u64,
+                    method: .Post,
+                    url_redacted: "http://127.0.0.1:4500/v0/chat",
+                    target_host: .Some("127.0.0.1:4500"),
+                    status_code: .Some(308u64),
+                    duration_ns: .Some(2_000_000u64),
+                    provenance: "fetch_wrapper",
+                },
+            ],
+            first_byte_ns: .Some(8_000_000u64),
+            last_byte_ns: .Some(39_000_000u64),
+            handler_duration_ns: .Some(38_000_000u64),
+            persistence_outcome: .Some(.Committed),
+        },
+        [
+            bdev.contract.EventLink {
+                kind: .CausedBy,
+                event_id: .Some("evt_trigger_01"),
+                label: .Some("user_submit"),
+            },
+        ],
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev_rich)
+
+    // Record late conflict and check conflicts surface in detail view.
+    bdev.linkage.record_carrier_conflict(
+        mut state,
+        "evt_detail_rich",
+        .RunId,
+        [
+            bdev.contract.CarrierClaim { carrier: "header", value: "run_detail" },
+            bdev.contract.CarrierClaim { carrier: "late", value: "run_mismatch" },
+        ],
+    )
+
+    let .Some(detail) = show_http_exchange(state, "evt_detail_rich") else {
+        std.test.fail_msg("expected HttpDetailView")
+        return
+    }
+    assert detail.summary.method == .Post
+    assert detail.summary.route == "/api/v1/chat/stream"
+    assert detail.summary.status_code == .Some(200u64)
+    assert detail.summary.attribution == .Conflicting
+    assert detail.attribution_conflicts.len() == 1u64
+    assert detail.attribution_conflicts[0].field == .RunId
+    assert detail.links.len() == 1u64
+    assert detail.links[0].event_id == .Some("evt_trigger_01")
+    assert detail.request_body_truncated
+    assert !detail.response_body_truncated
+    assert detail.request_headers.len() == 2u64
+    assert detail.request_headers[1].redacted && detail.request_headers[1].value_redacted.is_none()
+    assert detail.redirect_hops.len() == 1u64 && detail.redirect_hops[0].status_code == .Some(308u64)
+    assert detail.stream_truncated && detail.stream_events.len() == 2u64
+    assert detail.summary.stream_event_count == 40u64
+    assert detail.summary.first_byte_ns == .Some(8_000_000u64)
+    assert detail.summary.last_byte_ns == .Some(39_000_000u64)
+
+    // Cancelled/failed exchange preserves status_code == None (never invents 200).
+    let ev_fail = make_http_event(
+        "evt_detail_failed",
+        2u64,
+        2_100_000u64,
+        .Some(3_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+            span_id: .Some("bbbbbbbbbbbbbbbb"),
+        },
+        bdev.contract.CorrelationIds {
+            run_id: .Some("run_detail"),
+            request_id: .Some("req_detail_2"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: "/api/v1/unreachable",
+            status_code: bdev.contract.HTTP_STATUS_NONE,
+            body_omitted: true,
+            direction: .Some(.Outbound),
+            outcome: .Some(.ConnectionError),
+            error_code: .Some("ECONNREFUSED"),
+            error_message_redacted: .Some("connection refused"),
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev_fail)
+
+    let .Some(fail_detail) = show_http_exchange(state, "evt_detail_failed") else {
+        std.test.fail_msg("expected failed HttpDetailView")
+        return
+    }
+    assert fail_detail.summary.status_code.is_none()
+    assert fail_detail.summary.outcome == .ConnectionError
+    assert fail_detail.summary.error_code == .Some("ECONNREFUSED")
+    let rendered = format_http_detail_text(fail_detail)
+    assert rendered.contains("status=null")
+    assert rendered.contains("outcome=connection_error")
+}
+
+test "same-route shared-run concurrent HTTP requests stay isolated by request_id and span_id" {
+    let state = bdev.linkage.State.new()
+    let shared_run = "run_concurrent_shared"
+    let shared_route = "/api/v1/checkout"
+
+    // Request A: starts at t=1000, ends at t=1250, status 200, request truncated only.
+    let req_a = make_http_event(
+        "evt_conc_a",
+        1u64,
+        1_000_000u64,
+        .Some(250_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some("11111111111111111111111111111111"),
+            span_id: .Some("aaaa000000000001"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_shop"),
+            run_id: .Some(shared_run.clone()),
+            request_id: .Some("req_checkout_alpha"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Post,
+            route: shared_route.clone(),
+            status_code: 200u64,
+            body_omitted: true,
+            direction: .Some(.Inbound),
+            outcome: .Some(.Completed),
+            request_headers: [
+                bdev.contract.HttpHeaderEntry { name: "x-request-id", value_redacted: .Some("alpha"), redacted: false },
+            ],
+            request_body_truncated: .Some(true),
+            response_body_truncated: .Some(false),
+            request_body_bytes: .Some(9000u64),
+            response_body_bytes: .Some(64u64),
+        },
+    )
+
+    // Request B: overlaps inside [1000, 1250] at t=1050..1200 on the EXACT same route & run_id,
+    // aborts with null status and response_body_truncated=false.
+    let req_b = make_http_event(
+        "evt_conc_b",
+        2u64,
+        1_050_000u64,
+        .Some(150_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some("22222222222222222222222222222222"),
+            span_id: .Some("bbbb000000000002"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_shop"),
+            run_id: .Some(shared_run.clone()),
+            request_id: .Some("req_checkout_beta"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Post,
+            route: shared_route.clone(),
+            status_code: bdev.contract.HTTP_STATUS_NONE,
+            body_omitted: true,
+            direction: .Some(.Inbound),
+            outcome: .Some(.ClientAborted),
+            error_code: .Some("CLIENT_ABORTED"),
+            request_headers: [
+                bdev.contract.HttpHeaderEntry { name: "x-request-id", value_redacted: .Some("beta"), redacted: false },
+            ],
+            request_body_truncated: .Some(false),
+            response_body_truncated: .Some(false),
+            request_body_bytes: .Some(120u64),
+            response_body_bytes: .Some(0u64),
+        },
+    )
+
+    let _ = bdev.linkage.ingest_event(mut state, req_a)
+    let _ = bdev.linkage.ingest_event(mut state, req_b)
+
+    let both = list_http_exchanges_for_run(
+        state,
+        shared_run,
+        HttpExchangeFilter {
+            list_filter: bdev.store_api.HttpListFilter { route_prefix: .Some(shared_route.clone()) },
+        },
+        bdev.store_api.PageRequest {},
+    )
+    assert both.items.len() == 2u64
+    assert both.items[0].event_id == "evt_conc_a"
+    assert both.items[0].request_id == .Some("req_checkout_alpha")
+    assert both.items[0].span_id == .Some("aaaa000000000001")
+    assert both.items[0].status_code == .Some(200u64)
+
+    assert both.items[1].event_id == "evt_conc_b"
+    assert both.items[1].request_id == .Some("req_checkout_beta")
+    assert both.items[1].span_id == .Some("bbbb000000000002")
+    assert both.items[1].status_code.is_none()
+
+    // Isolate by request_id and span_id independently.
+    let only_a = list_http_exchanges_for_run(
+        state,
+        shared_run,
+        HttpExchangeFilter { request_id: .Some("req_checkout_alpha") },
+        bdev.store_api.PageRequest {},
+    )
+    assert only_a.items.len() == 1u64 && only_a.items[0].event_id == "evt_conc_a"
+
+    let only_b = list_http_exchanges_for_run(
+        state,
+        shared_run,
+        HttpExchangeFilter { span_id: .Some("bbbb000000000002") },
+        bdev.store_api.PageRequest {},
+    )
+    assert only_b.items.len() == 1u64 && only_b.items[0].event_id == "evt_conc_b"
+
+    let .Some(det_a) = show_http_exchange(state, "evt_conc_a") else {
+        std.test.fail_msg("expected det_a")
+        return
+    }
+    let .Some(det_b) = show_http_exchange(state, "evt_conc_b") else {
+        std.test.fail_msg("expected det_b")
+        return
+    }
+    assert det_a.request_headers[0].value_redacted == .Some("alpha")
+    assert det_a.request_body_truncated && !det_a.response_body_truncated
+    assert det_b.request_headers[0].value_redacted == .Some("beta")
+    assert !det_b.request_body_truncated && det_b.summary.status_code.is_none()
+}
+
+test "defensive scrub_http_detail_view strips credential headers, URL secrets, and unapproved previews" {
+    let state = bdev.linkage.State.new()
+    let ev = make_http_event(
+        "evt_scrub_01",
+        1u64,
+        3_000_000u64,
+        .Some(5_000_000u64),
+        bdev.contract.TraceContext {
+            trace_id: .Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+            span_id: .Some("1234567890abcdef"),
+        },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("proj_scrub"),
+            run_id: .Some("run_scrub"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Post,
+            route: "/auth/callback?code=CANARY_Q_SECRET",
+            status_code: 401u64,
+            body_omitted: false,
+            synthetic_payload_allowed: .Some(true),
+            error_message_redacted: .Some("Bearer CANARY_ERR_TOK failed"),
+            request_headers: [
+                bdev.contract.HttpHeaderEntry {
+                    name: "authorization",
+                    value_redacted: .Some("Bearer CANARY_HDR_TOK"),
+                    redacted: false,
+                },
+                bdev.contract.HttpHeaderEntry {
+                    name: "content-type",
+                    value_redacted: .Some("application/json"),
+                    redacted: false,
+                },
+            ],
+            request_body_omitted: .Some(false),
+            request_body_preview: .Some("{\"password\":\"CANARY_BODY_PW\",\"ok\":true}"),
+            redirect_hops: [
+                bdev.contract.HttpRedirectHop {
+                    hop_index: 0u64,
+                    method: .Get,
+                    url_redacted: "https://user:CANARY_HOP_PW@example.test/login?token=CANARY_HOP_Q",
+                    status_code: .Some(302u64),
+                    provenance: "fetch_wrapper",
+                },
+            ],
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev)
+    let .Some(raw_detail) = show_http_exchange(state, "evt_scrub_01") else {
+        std.test.fail_msg("expected raw_detail")
+        return
+    }
+
+    // Default-deny policy wipes body previews AND credentials.
+    let scrubbed_def = scrub_http_detail_view(raw_detail, bdev.redact.RedactionPolicy.default())
+    assert scrubbed_def.request_body_preview.is_none()
+    assert scrubbed_def.request_body_omitted
+    assert scrubbed_def.request_headers[0].redacted && scrubbed_def.request_headers[0].value_redacted.is_none()
+    assert scrubbed_def.redacted_header_names.contains("authorization")
+    assert !scrubbed_def.summary.route.contains("CANARY_Q_SECRET")
+    assert !scrubbed_def.redirect_hops[0].url_redacted.contains("CANARY_HOP_")
+    if scrubbed_def.error_message_redacted is .Some(em) {
+        assert !em.contains("CANARY_ERR_TOK")
+    }
+
+    // Scoped synthetic opt-in keeps non-secret synthetic JSON while still scrubbing password and headers.
+    let synth_pol = bdev.redact.RedactionPolicy.for_local_test_target(
+        "proj_scrub",
+        bdev.redact.SyntheticOptIn.all_for_local_test_target(),
+    )
+    let scrubbed_syn = scrub_http_detail_view(raw_detail, synth_pol)
+    assert scrubbed_syn.request_headers[0].redacted && scrubbed_syn.request_headers[0].value_redacted.is_none()
+    let .Some(prev) = scrubbed_syn.request_body_preview else {
+        std.test.fail_msg("expected scrubbed synthetic preview")
+        return
+    }
+    assert !prev.contains("CANARY_BODY_PW")
+    assert prev.contains("\"ok\":true")
+}
+
+test "http inspector propagates upstream causal-slice truncation even when pagination has no next cursor" {
+    let state = bdev.linkage.State.new()
+    let ev = make_http_event(
+        "evt_slice_trunc_01",
+        1u64,
+        1_000_000u64,
+        .Some(5_000u64),
+        bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            run_id: .Some("run_slice"),
+            request_id: .Some("req_slice_1"),
+        },
+        bdev.contract.HttpRequestPayload {
+            method: .Get,
+            route: "/api/v1/slice",
+            status_code: 200u64,
+            body_omitted: true,
+        },
+    )
+    let _ = bdev.linkage.ingest_event(mut state, ev)
+    let .Some(stored) = bdev.linkage.resolve_stored_event(state, "evt_slice_trunc_01") else {
+        std.test.fail_msg("expected stored event")
+        return
+    }
+    let .Some(ra) = bdev.linkage.resolve_event(state, "evt_slice_trunc_01") else {
+        std.test.fail_msg("expected resolved attribution")
+        return
+    }
+    let entry = HttpInspectorEntry.from_stored_and_resolved(stored, ra)
+
+    let page_trunc = filter_and_paginate_http_entries(
+        [entry.clone()],
+        HttpExchangeFilter.for_run("run_slice"),
+        bdev.store_api.PageRequest { limit: 50u64 },
+        HttpListScopeMeta {
+            run_id: .Some("run_slice"),
+            run_evicted: false,
+            run_already_scoped: true,
+            truncated_by_slice_limit: true,
+        },
+    )
+    assert page_trunc.items.len() == 1u64
+    assert page_trunc.next_cursor.is_none()
+    assert page_trunc.truncated_by_slice_limit
+    assert page_trunc.truncated_by_limit
+
+    let page_complete = filter_and_paginate_http_entries(
+        [entry],
+        HttpExchangeFilter.for_run("run_slice"),
+        bdev.store_api.PageRequest { limit: 50u64 },
+        HttpListScopeMeta {
+            run_id: .Some("run_slice"),
+            run_evicted: false,
+            run_already_scoped: true,
+            truncated_by_slice_limit: false,
+        },
+    )
+    assert !page_complete.truncated_by_slice_limit
+    assert !page_complete.truncated_by_limit
+}

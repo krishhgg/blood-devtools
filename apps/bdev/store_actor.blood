@@ -26,6 +26,7 @@ pub const MAX_RO_READ_ATTEMPTS: u64 = 16u64
 pub enum StoreReadError {
     Busy { message: str },
     InvalidQuery { message: str },
+    NotFound { message: str },
     Failed { message: str },
 }
 
@@ -33,6 +34,7 @@ pub fn StoreReadError.message(err: StoreReadError) -> str {
     match err {
         .Busy { message } => message.clone(),
         .InvalidQuery { message } => message.clone(),
+        .NotFound { message } => message.clone(),
         .Failed { message } => message.clone(),
     }
 }
@@ -226,6 +228,30 @@ pub fn open_collector_store(
         fail e
     }
     (move store, policy)
+}
+
+/// Resolves read-only SQLite store parameters from `--data-dir` without taking
+/// a writer lock or modifying the database file on disk.
+pub fn open_offline_readonly_config(
+    data_dir: str,
+) -> (str, bdev.store_api.StoreConfig, bdev.redact.RedactionPolicy) needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let db_path = std.path.join(data_dir, DEFAULT_DB_FILENAME)
+    let exists = try {
+        std.sys.Fs.exists(db_path)?
+    } catch {
+        e => fail AppError.Io { message: "failed to check database file: $e" }
+    }
+    if !exists {
+        fail AppError.NotFound { message: "database not found in --data-dir" }
+    }
+    let (lo, hi) = try {
+        bdev.store.random_sip_key_words()?
+    } catch {
+        e => fail AppError.Store { message: "failed to generate read-only SipHash key: $e" }
+    }
+    let cfg = bdev.store_api.StoreConfig.new_with_runtime_key(lo, hi)
+    let policy = bdev.redact.RedactionPolicy.from_runtime_words(lo, hi)
+    (db_path, cfg, policy)
 }
 
 /// Opens an existing store offline from `--data-dir` (fails cleanly if DB does not exist).
@@ -979,6 +1005,701 @@ priv fn store_query_events_json_ro(
 ) -> str needs { std.sys.Fs } fails { bdev.store.Error } {
     let res = bdev.store.query_records_ro(mut ro, scope, page)?
     encode_events_page_json(res)
+}
+
+priv fn ro_sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn ro_row_str(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> str fails { bdev.store.Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail bdev.store.Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Text(raw) => try {
+            std.text.from_utf8_slice(raw.view_of())?
+        } catch {
+            _ => fail bdev.store.Error.CorruptData { field: field.clone(), message: "invalid UTF-8 in SQL text" }
+        },
+        _ => fail bdev.store.Error.CorruptData { field: field.clone(), message: "expected SQL TEXT" },
+    }
+}
+
+priv fn ro_row_opt_str(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> Option<str> fails { bdev.store.Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail bdev.store.Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Null => .None,
+        .Text(raw) => {
+            let s = try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                _ => fail bdev.store.Error.CorruptData { field: field.clone(), message: "invalid UTF-8 in SQL text" }
+            }
+            .Some(s)
+        },
+        _ => fail bdev.store.Error.CorruptData { field: field.clone(), message: "expected SQL TEXT or NULL" },
+    }
+}
+
+priv fn ro_row_u64_ord(rs: bsqlite.RowSet, row: u64, col: u64, field: str) -> u64 fails { bdev.store.Error } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail bdev.store.Error.CorruptData { field: field.clone(), message: "missing SQL cell" }
+    }
+    match cell {
+        .Text(raw) => {
+            let s = try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                _ => fail bdev.store.Error.CorruptData { field: field.clone(), message: "invalid UTF-8 in SQL u64" }
+            }
+            bdev.store.parse_u64_exact(s, field)?
+        },
+        .Int(n) => {
+            if n < 0i64 {
+                fail bdev.store.Error.CorruptData { field: field.clone(), message: "negative integer for u64 column" }
+            }
+            n.to_u64()
+        },
+        _ => fail bdev.store.Error.CorruptData { field: field.clone(), message: "expected SQL TEXT/INT for u64" },
+    }
+}
+
+priv fn ro_read_meta_u64(
+    mut db: bsqlite.Database,
+    key: str,
+    default_val: u64,
+) -> u64 needs { std.sys.Fs } fails { bdev.store.Error } {
+    let rs = try {
+        db.query_params("SELECT value FROM store_meta WHERE key = ?", [ro_sql_text(key)])?
+    } catch {
+        e => fail bdev.store.Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return default_val
+    }
+    ro_row_u64_ord(rs, 0u64, 0u64, "store_meta.$key")?
+}
+
+priv fn collect_http_resolved_items(
+    items: Vec<bdev.linkage.ResolvedAttribution>,
+    mut seen_eids: std.SecureMap<str, bool>,
+    mut out: Vec<bdev.linkage.ResolvedAttribution>,
+) {
+    for ra in items {
+        if ra.kind != .HttpRequest {
+            continue
+        }
+        if !seen_eids.contains_str(ra.event_id) {
+            seen_eids.insert(ra.event_id.clone(), true)
+            out.push(ra.clone())
+        }
+    }
+}
+
+priv fn fetch_http_event_by_time_seq_ro(
+    mut ro: bdev.store.SqliteReadOnlyStore,
+    time_unix_ns: u64,
+    ingest_seq: u64,
+    event_id: str,
+) -> Option<bdev.contract.ValidatedEvent> needs { std.sys.Fs } fails { bdev.store.Error } {
+    let scope = bdev.store_api.QueryScope {
+        kind_filter: .Some(.HttpRequest),
+        time_min_ns: .Some(time_unix_ns),
+        time_max_ns: .Some(time_unix_ns),
+    }
+    let cur: Option<str> = if ingest_seq > 0u64 {
+        .Some(bdev.store.encode_page_cursor(time_unix_ns, ingest_seq - 1u64))
+    } else {
+        .None
+    }
+    let pg = bdev.store.query_records_ro(
+        mut ro,
+        scope,
+        bdev.store_api.PageRequest { limit: 4u64, cursor: cur },
+    )?
+    for item in pg.items {
+        if item.ingest_seq == ingest_seq {
+            if item.record is .ContractEvent(ev) {
+                if ev.event_id == event_id {
+                    return .Some(ev.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Shared concurrent WAL and offline read-only HTTP exchange listing for `run_id`.
+/// Guarantees byte-identical JSON across live HTTP API, live CLI, and offline CLI.
+priv fn store_http_list_json_ro(
+    mut ro: bdev.store.SqliteReadOnlyStore,
+    sip_key: std.crypto.SipKey,
+    run_id: str,
+    filter: bdev.inspect.HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+) -> str needs { std.sys.Fs } fails { bdev.store.Error } {
+    store_http_list_json_with_slice_limit_ro(mut ro, sip_key, run_id, filter, page, .None)?
+}
+
+priv fn store_http_list_json_with_slice_limit_ro(
+    mut ro: bdev.store.SqliteReadOnlyStore,
+    sip_key: std.crypto.SipKey,
+    run_id: str,
+    filter: bdev.inspect.HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+    max_slice_records_opt: Option<u64>,
+) -> str needs { std.sys.Fs } fails { bdev.store.Error } {
+    let (rv_res, ledger) = match max_slice_records_opt {
+        .None => bdev.store.query_run_view_with_ledger_ro(
+            mut ro,
+            run_id,
+            filter.list_filter.scope.fork_filter,
+            filter.list_filter.scope.project_filter,
+        )?,
+        .Some(max_slice) => {
+            let res = bdev.store.query_run_view_with_limit_ro(
+                mut ro,
+                run_id,
+                filter.list_filter.scope.fork_filter,
+                filter.list_filter.scope.project_filter,
+                max_slice,
+            )?
+            (res, bdev.store_api.LossLedger {})
+        },
+    }
+    let rv = rv_res.run_view
+
+    let seen_eids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let resolved_http: Vec<bdev.linkage.ResolvedAttribution> = []
+    collect_http_resolved_items(rv.attributed_events, mut seen_eids, mut resolved_http)
+    collect_http_resolved_items(rv.observed_during_run, mut seen_eids, mut resolved_http)
+    collect_http_resolved_items(rv.conflicting_events, mut seen_eids, mut resolved_http)
+
+    let events_by_id: std.SecureMap<str, bdev.contract.ValidatedEvent> = std.SecureMap.with_key(sip_key)
+    if resolved_http.len() > 0u64 {
+        // Bulk-load direct run HTTP records first via indexed `query_records_ro`.
+        let bulk_scope = bdev.store_api.QueryScope {
+            project_filter: filter.list_filter.scope.project_filter.clone(),
+            fork_filter: filter.list_filter.scope.fork_filter.clone(),
+            run_id: .Some(run_id.clone()),
+            kind_filter: .Some(.HttpRequest),
+        }
+        let bulk_cursor: Option<str> = .None
+        let scanned: u64 = 0u64
+        while scanned < MAX_RUN_LIST_SCAN_RECORDS {
+            let rem = MAX_RUN_LIST_SCAN_RECORDS - scanned
+            let lim = if rem > bdev.store_api.MAX_PAGE_LIMIT {
+                bdev.store_api.MAX_PAGE_LIMIT
+            } else {
+                rem
+            }
+            let pg = bdev.store.query_records_ro(
+                mut ro,
+                bulk_scope,
+                bdev.store_api.PageRequest { limit: lim, cursor: bulk_cursor.clone() },
+            )?
+            for item in pg.items {
+                scanned = bdev.linkage.saturating_add_u64(scanned, 1u64)
+                if item.record is .ContractEvent(ev) {
+                    if seen_eids.contains_str(ev.event_id) {
+                        events_by_id.insert(ev.event_id.clone(), ev.clone())
+                    }
+                }
+            }
+            if pg.items.len() == 0u64 || !pg.truncated_by_limit || pg.next_cursor.is_none() {
+                break
+            }
+            bulk_cursor = pg.next_cursor
+        }
+    }
+
+    let entries: Vec<bdev.inspect.HttpInspectorEntry> = []
+    for ra in resolved_http {
+        let ev_opt: Option<bdev.contract.ValidatedEvent> = match events_by_id.get_cloned_str(ra.event_id) {
+            .Some(ev) => .Some(ev),
+            .None => fetch_http_event_by_time_seq_ro(mut ro, ra.time_unix_ns, ra.ingest_seq, ra.event_id)?,
+        }
+        if ev_opt is .Some(ev) {
+            let stored = bdev.contract.StoredEvent {
+                ingest_seq: ra.ingest_seq,
+                event: ev,
+                derived: ra.to_derived_attribution(),
+            }
+            entries.push(bdev.inspect.HttpInspectorEntry.from_stored_and_resolved(stored, ra))
+        }
+    }
+
+    let http_page = bdev.inspect.filter_and_paginate_http_entries(
+        entries,
+        filter,
+        page,
+        bdev.inspect.HttpListScopeMeta {
+            run_id: .Some(run_id.clone()),
+            run_evicted: rv.run_evicted,
+            run_already_scoped: true,
+            truncated_by_slice_limit: rv_res.truncated_by_slice_limit,
+        },
+    )
+    encode_http_list_response_json(run_id, rv_res.db_generation, ledger, http_page)
+}
+
+priv fn find_resolved_in_run_view(
+    rv: bdev.linkage.RunView,
+    event_id: str,
+) -> Option<bdev.linkage.ResolvedAttribution> {
+    for ra in rv.attributed_events {
+        if ra.event_id == event_id {
+            return .Some(ra.clone())
+        }
+    }
+    for ra in rv.observed_during_run {
+        if ra.event_id == event_id {
+            return .Some(ra.clone())
+        }
+    }
+    for ra in rv.conflicting_events {
+        if ra.event_id == event_id {
+            return .Some(ra.clone())
+        }
+    }
+    .None
+}
+
+priv fn load_ro_late_conflicts_for_event(
+    mut db: bsqlite.Database,
+    event_id: str,
+    mut lstate: bdev.linkage.State,
+) -> Option<str> needs { std.sys.Fs } fails { bdev.store.Error } {
+    let rs = try {
+        db.query_params(
+            "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id DESC LIMIT 64",
+            [ro_sql_text(event_id)],
+        )?
+    } catch {
+        e => fail bdev.store.Error.Sqlite(e)
+    }
+    let first_run_claim: Option<str> = .None
+    for i in 0..rs.len() {
+        let f_str = ro_row_str(rs, i, 0u64, "late_carrier_conflicts.field")?
+        let c_json = ro_row_str(rs, i, 1u64, "late_carrier_conflicts.claims_json")?
+        if bdev.contract.CarrierField.from_str(f_str) is .Some(cf) {
+            let claims = bdev.store.decode_carrier_claims_json(c_json, "late_carrier_conflicts.claims_json")?
+            if cf == .RunId && first_run_claim.is_none() && claims.len() > 0u64 {
+                first_run_claim = .Some(claims[0].value.clone())
+            }
+            bdev.linkage.record_carrier_conflict(mut lstate, event_id, cf, claims)
+        }
+    }
+    first_run_claim
+}
+
+priv struct HttpEventLookupProbe {
+    pub ingest_seq: u64,
+    pub event: bdev.contract.ValidatedEvent,
+    pub db_generation: u64,
+    pub candidate_run_id: Option<str>,
+    pub fallback_derived: bdev.contract.DerivedAttribution,
+}
+
+priv const MAX_EXPLICIT_ANCESTOR_LOOKUPS: u64 = 128u64
+
+priv fn extract_event_candidate_run_id(ev: bdev.contract.ValidatedEvent) -> Option<str> {
+    if ev.ids.run_id is .Some(rid) {
+        return .Some(rid.clone())
+    }
+    for lk in ev.links {
+        if lk.run_id is .Some(lrid) {
+            return .Some(lrid.clone())
+        }
+    }
+    if ev.replay is .Some(rp) {
+        if rp.replay_of_run_id is .Some(rrid) {
+            return .Some(rrid.clone())
+        }
+    }
+    for cc in ev.carrier_conflicts {
+        if cc.field == .RunId && cc.claims.len() > 0u64 {
+            return .Some(cc.claims[0].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn enqueue_event_ancestors(
+    ev: bdev.contract.ValidatedEvent,
+    mut pending_parent_spans: Vec<(str, str)>,
+    mut seen_parent_spans: std.SecureMap<str, bool>,
+    mut pending_link_events: Vec<str>,
+    mut seen_link_events: std.SecureMap<str, bool>,
+) {
+    if ev.trace.trace_id is .Some(tid) {
+        if ev.trace.parent_span_id is .Some(psid) {
+            let key = "$tid:$psid"
+            if !seen_parent_spans.contains_str(key) {
+                seen_parent_spans.insert(key, true)
+                pending_parent_spans.push((tid.clone(), psid.clone()))
+            }
+        }
+    }
+    for lk in ev.links {
+        if lk.event_id is .Some(leid) {
+            if !seen_link_events.contains_str(leid) {
+                seen_link_events.insert(leid.clone(), true)
+                pending_link_events.push(leid.clone())
+            }
+        }
+    }
+}
+
+priv fn probe_http_event_by_id_ro(
+    db_path: str,
+    sip_key: std.crypto.SipKey,
+    event_id: str,
+    run_id_hint: Option<str>,
+) -> Option<HttpEventLookupProbe> needs { std.sys.Fs } fails { bdev.store.Error } {
+    let r_db = try {
+        bsqlite.Database.open_with_key(db_path, sip_key)?
+    } catch {
+        e => fail bdev.store.Error.Sqlite(e)
+    }
+    defer bsqlite.Database.close(move r_db)
+
+    let rs = try {
+        r_db.query_params(
+            "SELECT ingest_seq, record_kind, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 1",
+            [ro_sql_text(event_id)],
+        )?
+    } catch {
+        e => fail bdev.store.Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+
+    let ingest_seq = ro_row_u64_ord(rs, 0u64, 0u64, "telemetry_records.ingest_seq")?
+    let rec_kind_s = ro_row_str(rs, 0u64, 1u64, "telemetry_records.record_kind")?
+    let payload_json = ro_row_str(rs, 0u64, 2u64, "telemetry_records.payload_json")?
+    let rec = bdev.store.decode_telemetry_record_json(rec_kind_s, payload_json)?
+    let .ContractEvent(ev) = rec else { return .None }
+    if !(ev.kind is .HttpRequest) {
+        return .None
+    }
+
+    let db_gen = ro_read_meta_u64(mut r_db, "db_generation", 1u64)?
+    let last_ns = ro_read_meta_u64(mut r_db, "last_collector_unix_ns", 0u64)?
+    let lstate = bdev.linkage.State.with_key(sip_key)
+    let loaded_eids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let _ = bdev.linkage.ingest_event(mut lstate, ev)
+    loaded_eids.insert(ev.event_id.clone(), true)
+
+    let candidate_run_id: Option<str> = match run_id_hint {
+        .Some(r) => .Some(r.clone()),
+        .None => extract_event_candidate_run_id(ev),
+    }
+
+    let late_run_claim = load_ro_late_conflicts_for_event(mut r_db, ev.event_id, mut lstate)?
+    if candidate_run_id.is_none() && late_run_claim.is_some() {
+        candidate_run_id = late_run_claim
+    }
+
+    // Walk explicitly referenced parent_span_id and link event_id ancestor chains
+    // independently of the 64-record trace sibling cap so deep or wide traces
+    // resolve stored parents, run-bearing ancestors, tombstones, and conflicts.
+    let pending_parent_spans: Vec<(str, str)> = []
+    let seen_parent_spans: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let pending_link_events: Vec<str> = []
+    let seen_link_events: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    enqueue_event_ancestors(
+        ev,
+        mut pending_parent_spans,
+        mut seen_parent_spans,
+        mut pending_link_events,
+        mut seen_link_events,
+    )
+
+    let span_idx: u64 = 0u64
+    let link_idx: u64 = 0u64
+    let steps: u64 = 0u64
+    while steps < MAX_EXPLICIT_ANCESTOR_LOOKUPS
+        && (span_idx < pending_parent_spans.len() || link_idx < pending_link_events.len())
+    {
+        if span_idx < pending_parent_spans.len() {
+            let (cur_tid, cur_psid) = pending_parent_spans[span_idx]
+            span_idx = bdev.linkage.saturating_add_u64(span_idx, 1u64)
+            steps = bdev.linkage.saturating_add_u64(steps, 1u64)
+
+            let p_rs = try {
+                r_db.query_params(
+                    "SELECT record_kind, payload_json FROM telemetry_records WHERE trace_id = ? AND span_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 4",
+                    [ro_sql_text(cur_tid), ro_sql_text(cur_psid)],
+                )?
+            } catch {
+                e => fail bdev.store.Error.Sqlite(e)
+            }
+            if p_rs.is_empty() {
+                let stid = bdev.store_api.span_target_id(cur_tid, cur_psid)
+                let tomb_rs = try {
+                    r_db.query_params(
+                        "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ? AND expires_at_unix_ns > ? LIMIT 1",
+                        [ro_sql_text(stid), ro_sql_text(bdev.store.u64_to_ord_text(last_ns))],
+                    )?
+                } catch {
+                    e => fail bdev.store.Error.Sqlite(e)
+                }
+                if !tomb_rs.is_empty() {
+                    bdev.linkage.record_evicted_span(mut lstate, cur_tid, cur_psid)
+                }
+            } else {
+                for i in 0..p_rs.len() {
+                    let rk = ro_row_str(p_rs, i, 0u64, "telemetry_records.record_kind")?
+                    let pj = ro_row_str(p_rs, i, 1u64, "telemetry_records.payload_json")?
+                    let prec = bdev.store.decode_telemetry_record_json(rk, pj)?
+                    if prec is .ContractEvent(pev) {
+                        if !loaded_eids.contains_str(pev.event_id) {
+                            let _ = bdev.linkage.ingest_event(mut lstate, pev)
+                            loaded_eids.insert(pev.event_id.clone(), true)
+                            let p_late = load_ro_late_conflicts_for_event(mut r_db, pev.event_id, mut lstate)?
+                            if candidate_run_id.is_none() {
+                                candidate_run_id = extract_event_candidate_run_id(pev)
+                            }
+                            if candidate_run_id.is_none() && p_late.is_some() {
+                                candidate_run_id = p_late
+                            }
+                            enqueue_event_ancestors(
+                                pev,
+                                mut pending_parent_spans,
+                                mut seen_parent_spans,
+                                mut pending_link_events,
+                                mut seen_link_events,
+                            )
+                        }
+                    }
+                }
+            }
+        } else if link_idx < pending_link_events.len() {
+            let leid = pending_link_events[link_idx]
+            link_idx = bdev.linkage.saturating_add_u64(link_idx, 1u64)
+            if loaded_eids.contains_str(leid) {
+                continue
+            }
+            steps = bdev.linkage.saturating_add_u64(steps, 1u64)
+
+            let lk_rs = try {
+                r_db.query_params(
+                    "SELECT record_kind, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 1",
+                    [ro_sql_text(leid)],
+                )?
+            } catch {
+                e => fail bdev.store.Error.Sqlite(e)
+            }
+            if !lk_rs.is_empty() {
+                let rk = ro_row_str(lk_rs, 0u64, 0u64, "telemetry_records.record_kind")?
+                let pj = ro_row_str(lk_rs, 0u64, 1u64, "telemetry_records.payload_json")?
+                let lrec = bdev.store.decode_telemetry_record_json(rk, pj)?
+                if lrec is .ContractEvent(lev) {
+                    if !loaded_eids.contains_str(lev.event_id) {
+                        let _ = bdev.linkage.ingest_event(mut lstate, lev)
+                        loaded_eids.insert(lev.event_id.clone(), true)
+                        let l_late = load_ro_late_conflicts_for_event(mut r_db, lev.event_id, mut lstate)?
+                        if candidate_run_id.is_none() {
+                            candidate_run_id = extract_event_candidate_run_id(lev)
+                        }
+                        if candidate_run_id.is_none() && l_late.is_some() {
+                            candidate_run_id = l_late
+                        }
+                        enqueue_event_ancestors(
+                            lev,
+                            mut pending_parent_spans,
+                            mut seen_parent_spans,
+                            mut pending_link_events,
+                            mut seen_link_events,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Load bounded trace siblings plus any run-bearing trace anchor beyond the
+    // first 64 records so wide traces still resolve full run views cleanly.
+    if ev.trace.trace_id is .Some(tid) {
+        let tr_rs = try {
+            r_db.query_params(
+                "SELECT record_kind, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 64",
+                [ro_sql_text(tid)],
+            )?
+        } catch {
+            e => fail bdev.store.Error.Sqlite(e)
+        }
+        for i in 0..tr_rs.len() {
+            let rk = ro_row_str(tr_rs, i, 0u64, "telemetry_records.record_kind")?
+            let pj = ro_row_str(tr_rs, i, 1u64, "telemetry_records.payload_json")?
+            let trec = bdev.store.decode_telemetry_record_json(rk, pj)?
+            if trec is .ContractEvent(tev) {
+                if !loaded_eids.contains_str(tev.event_id) {
+                    let _ = bdev.linkage.ingest_event(mut lstate, tev)
+                    loaded_eids.insert(tev.event_id.clone(), true)
+                    let t_late = load_ro_late_conflicts_for_event(mut r_db, tev.event_id, mut lstate)?
+                    if candidate_run_id.is_none() && t_late.is_some() {
+                        candidate_run_id = t_late
+                    }
+                }
+                if candidate_run_id.is_none() && tev.ids.run_id.is_some() {
+                    candidate_run_id = tev.ids.run_id.clone()
+                }
+            }
+        }
+
+        if candidate_run_id.is_none() {
+            let run_rs = try {
+                r_db.query_params(
+                    "SELECT record_kind, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' AND run_id IS NOT NULL ORDER BY ingest_seq ASC LIMIT 4",
+                    [ro_sql_text(tid)],
+                )?
+            } catch {
+                e => fail bdev.store.Error.Sqlite(e)
+            }
+            for i in 0..run_rs.len() {
+                let rk = ro_row_str(run_rs, i, 0u64, "telemetry_records.record_kind")?
+                let pj = ro_row_str(run_rs, i, 1u64, "telemetry_records.payload_json")?
+                let rrec = bdev.store.decode_telemetry_record_json(rk, pj)?
+                if rrec is .ContractEvent(rev) {
+                    if !loaded_eids.contains_str(rev.event_id) {
+                        let _ = bdev.linkage.ingest_event(mut lstate, rev)
+                        loaded_eids.insert(rev.event_id.clone(), true)
+                        let _ = load_ro_late_conflicts_for_event(mut r_db, rev.event_id, mut lstate)?
+                    }
+                    if candidate_run_id.is_none() && rev.ids.run_id.is_some() {
+                        candidate_run_id = rev.ids.run_id.clone()
+                    }
+                }
+            }
+        }
+    }
+
+    // For completely runless/traceless concurrent events carrying a process_run_id,
+    // check whether any active run shares that process_run_id so `observed_during_run`
+    // stays consistent between `/api/v1/runs/<run_id>/http` and `/api/v1/http/<event_id>`.
+    if candidate_run_id.is_none() && ev.trace.trace_id.is_none() {
+        if ev.ids.process_run_id is .Some(prid) {
+            let pr_rs = try {
+                r_db.query_params(
+                    "SELECT run_id FROM telemetry_records WHERE run_id IS NOT NULL AND process_run_id = ? LIMIT 1",
+                    [ro_sql_text(prid)],
+                )?
+            } catch {
+                e => fail bdev.store.Error.Sqlite(e)
+            }
+            if !pr_rs.is_empty() {
+                candidate_run_id = ro_row_opt_str(pr_rs, 0u64, 0u64, "telemetry_records.run_id")?
+            }
+        }
+    }
+
+    let fallback_derived = match bdev.linkage.resolve_event(lstate, ev.event_id) {
+        .Some(ra) => ra.to_derived_attribution(),
+        .None => bdev.contract.DerivedAttribution {
+            attribution: .Unattributed,
+            link_state: .Root,
+            attribution_conflicts: [],
+        },
+    }
+
+    .Some(HttpEventLookupProbe {
+        ingest_seq,
+        event: ev,
+        db_generation: db_gen,
+        candidate_run_id,
+        fallback_derived,
+    })
+}
+
+/// Shared concurrent WAL and offline read-only single HTTP exchange detail lookup.
+/// Guarantees byte-identical JSON across live HTTP API, live CLI, and offline CLI.
+priv fn store_http_detail_json_ro(
+    db_path: str,
+    store_config: bdev.store_api.StoreConfig,
+    policy: bdev.redact.RedactionPolicy,
+    event_id: str,
+    run_id_hint: Option<str>,
+) -> Option<str> needs { std.sys.Fs } fails { bdev.store.Error } {
+    let sip_key = store_config.sip_key()
+    let .Some(probe) = probe_http_event_by_id_ro(db_path, sip_key, event_id, run_id_hint)? else {
+        return .None
+    }
+
+    let derived = probe.fallback_derived
+    let db_gen = probe.db_generation
+    if probe.candidate_run_id is .Some(rid) {
+        let ro = bdev.store.SqliteReadOnlyStore.open_with_config(
+            db_path,
+            store_config,
+            policy,
+        )?
+        defer bdev.store.SqliteReadOnlyStore.close(move ro)
+        let (rv_res, _) = bdev.store.query_run_view_with_ledger_ro(
+            mut ro,
+            rid,
+            .All,
+            .All,
+        )?
+        if find_resolved_in_run_view(rv_res.run_view, event_id) is .Some(ra) {
+            derived = ra.to_derived_attribution()
+            db_gen = rv_res.db_generation
+        }
+    }
+
+    let stored = bdev.contract.StoredEvent {
+        ingest_seq: probe.ingest_seq,
+        event: probe.event,
+        derived,
+    }
+    let .Some(detail) = bdev.inspect.inspect_http_detail_from_stored(stored) else {
+        return .None
+    }
+    .Some(encode_http_detail_response_json(db_gen, detail))
+}
+
+/// Offline read-only `bsqlite` HTTP list query (`--data-dir` when collector is stopped).
+pub fn offline_http_list_json(
+    data_dir: str,
+    run_id: str,
+    filter: bdev.inspect.HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let (db_path, store_cfg, policy) = open_offline_readonly_config(data_dir)?
+    let sip_key = store_cfg.sip_key()
+    let ro = try {
+        bdev.store.SqliteReadOnlyStore.open_with_config(db_path, store_cfg, policy)?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("failed to open read-only store: $e", policy) }
+    }
+    defer bdev.store.SqliteReadOnlyStore.close(move ro)
+    try {
+        store_http_list_json_ro(mut ro, sip_key, run_id, filter, page)?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("offline http list failed: $e", policy) }
+    }
+}
+
+/// Offline read-only `bsqlite` HTTP detail query (`--data-dir` when collector is stopped).
+pub fn offline_http_detail_json(
+    data_dir: str,
+    event_id: str,
+    run_id_hint: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let (db_path, store_cfg, policy) = open_offline_readonly_config(data_dir)?
+    let res = try {
+        store_http_detail_json_ro(db_path, store_cfg, policy, event_id, run_id_hint)?
+    } catch {
+        e => fail AppError.Store { message: scrub_diagnostic("offline http show failed: $e", policy) }
+    }
+    let .Some(js) = res else {
+        fail AppError.NotFound { message: "HTTP exchange '$event_id' not found" }
+    }
+    js
 }
 
 /// Paginated sanitized export page with explicit truncation & cursor metadata
@@ -1951,6 +2672,77 @@ pub fn StoreClient.query_events_json(
         }
     }
     .Err(.Busy { message: "events query temporarily unavailable: database busy under concurrent load" })
+}
+
+pub fn StoreClient.list_http_json(
+    c: StoreClient,
+    run_id: str,
+    filter: bdev.inspect.HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+) -> Result<str, StoreReadError> needs { std.sys.Clock, std.sys.Fs } {
+    c.enforce_age_if_expired()
+    let policy = c.read_cfg.redaction_policy.clone()
+    let sip_key = c.read_cfg.store_config.sip_key()
+    let attempt: u64 = 0u64
+    while attempt < MAX_RO_READ_ATTEMPTS {
+        c.read_gate.acquire_read()
+        let res = try {
+            let ro = bdev.store.SqliteReadOnlyStore.open_with_config(
+                c.read_cfg.db_path,
+                c.read_cfg.store_config,
+                c.read_cfg.redaction_policy,
+            )?
+            defer bdev.store.SqliteReadOnlyStore.close(move ro)
+            store_http_list_json_ro(mut ro, sip_key, run_id, filter, page)?
+        }
+        c.read_gate.release_read()
+        match res {
+            .Ok(js) => return .Ok(js.clone()),
+            .Err(e) => match classify_ro_attempt_error("http list query", e, attempt, policy) {
+                .Retry { delay_ms } => {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
+                    attempt = attempt + 1u64
+                },
+                .Fail(read_err) => return .Err(read_err),
+            },
+        }
+    }
+    .Err(.Busy { message: "http list query temporarily unavailable: database busy under concurrent load" })
+}
+
+pub fn StoreClient.http_detail_json(
+    c: StoreClient,
+    event_id: str,
+    run_id_hint: Option<str>,
+) -> Result<str, StoreReadError> needs { std.sys.Clock, std.sys.Fs } {
+    c.enforce_age_if_expired()
+    let policy = c.read_cfg.redaction_policy.clone()
+    let attempt: u64 = 0u64
+    while attempt < MAX_RO_READ_ATTEMPTS {
+        c.read_gate.acquire_read()
+        let res = try {
+            store_http_detail_json_ro(
+                c.read_cfg.db_path,
+                c.read_cfg.store_config,
+                c.read_cfg.redaction_policy,
+                event_id,
+                run_id_hint,
+            )?
+        }
+        c.read_gate.release_read()
+        match res {
+            .Ok(.Some(js)) => return .Ok(js.clone()),
+            .Ok(.None) => return .Err(.NotFound { message: "HTTP exchange not found" }),
+            .Err(e) => match classify_ro_attempt_error("http detail query", e, attempt, policy) {
+                .Retry { delay_ms } => {
+                    std.sys.Clock.sleep(std.time.millis(delay_ms))
+                    attempt = attempt + 1u64
+                },
+                .Fail(read_err) => return .Err(read_err),
+            },
+        }
+    }
+    .Err(.Busy { message: "http detail query temporarily unavailable: database busy under concurrent load" })
 }
 
 pub fn StoreClient.export_page(
