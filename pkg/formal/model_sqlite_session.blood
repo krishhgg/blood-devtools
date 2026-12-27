@@ -178,7 +178,7 @@ priv fn sq_session_initial_state() -> SqSessionTxState {
         extracted_mask: 0u8,
         session_closed_before_commit: false,
         conn_b_overwrote_v2: false,
-        durability: .Pending,
+        durability: .Unknown,
         outcome: .Pending,
         effective_completeness: .Unknown,
         durable_mask: 0u8,
@@ -280,6 +280,10 @@ impl verify.Model<SqSessionTxState, SqTxAct> for SqliteSessionTxModel {
                     phase: .ExtractedPreCommit,
                     extracted_mask: mask,
                     session_closed_before_commit: true,
+                    durability: .Unknown,
+                    outcome: .Pending,
+                    effective_completeness: if mask != 0u8 { .Partial } else { .Unknown },
+                    durable_mask: 0u8,
                     ..s
                 })
             },
@@ -429,23 +433,68 @@ impl verify.Model<SqSessionTxState, SqTxAct> for SqliteSessionTxModel {
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Show)
+pub enum SqSessDriftMode {
+    None,
+    ConnBBleed,
+    SkipPreCommitClose,
+}
+
 pub struct SqliteSessionTxSut {
-    pub shadow: SqSessionTxState,
-    pub drift_bug: bool,
+    pub phase: SqTxPhase,
+    pub wrote_v1: bool,
+    pub sp_pushed: bool,
+    pub sp_open: bool,
+    pub sp_wrote_extra: bool,
+    pub sp_rolled_back: bool,
+    pub session_closed_before_commit: bool,
+    pub conn_b_overwrote_v2: bool,
+    pub extracted_events: Vec<bdev.contract.StoredEvent>,
+    pub drift_mode: SqSessDriftMode,
 }
 
 pub fn SqliteSessionTxSut.new() -> SqliteSessionTxSut {
     SqliteSessionTxSut {
-        shadow: sq_session_initial_state(),
-        drift_bug: false,
+        phase: .Open,
+        wrote_v1: false,
+        sp_pushed: false,
+        sp_open: false,
+        sp_wrote_extra: false,
+        sp_rolled_back: false,
+        session_closed_before_commit: false,
+        conn_b_overwrote_v2: false,
+        extracted_events: [],
+        drift_mode: .None,
     }
 }
 
 pub fn SqliteSessionTxSut.with_drift() -> SqliteSessionTxSut {
     SqliteSessionTxSut {
-        shadow: sq_session_initial_state(),
-        drift_bug: true,
+        phase: .Open,
+        wrote_v1: false,
+        sp_pushed: false,
+        sp_open: false,
+        sp_wrote_extra: false,
+        sp_rolled_back: false,
+        session_closed_before_commit: false,
+        conn_b_overwrote_v2: false,
+        extracted_events: [],
+        drift_mode: .ConnBBleed,
+    }
+}
+
+pub fn SqliteSessionTxSut.with_skip_pre_commit_close_drift() -> SqliteSessionTxSut {
+    SqliteSessionTxSut {
+        phase: .Open,
+        wrote_v1: false,
+        sp_pushed: false,
+        sp_open: false,
+        sp_wrote_extra: false,
+        sp_rolled_back: false,
+        session_closed_before_commit: false,
+        conn_b_overwrote_v2: false,
+        extracted_events: [],
+        drift_mode: .SkipPreCommitClose,
     }
 }
 
@@ -470,217 +519,316 @@ priv fn sq_extract_durable_mask(views: Vec<bdev.store_api.DbRowChangeView>) -> (
     (mask, saw_v2)
 }
 
+priv fn sq_make_extracted_v1_event(seq: u64, dur: bdev.contract.Durability, after_v: str) -> bdev.contract.StoredEvent {
+    sq_make_stored(
+        seq,
+        "evt_sq_a_v1",
+        10_100u64,
+        .DbChange,
+        .SqliteChangeset,
+        .Complete,
+        .Some(dur),
+        .Some("tx_sq_a"),
+        .Some("conn_sq_a"),
+        .Some(PROJ_1),
+        .DbChange(bdev.contract.DbChangePayload {
+            engine: .Sqlite,
+            table: "kv",
+            operation: .Update,
+            primary_key_digest: SQ_PK_K,
+            values_omitted: false,
+            changed_columns: ["v"],
+            approved_columns: ["k", "v"],
+            before_values: [bdev.contract.DbColumnValue {
+                column: "v",
+                value_preview: .Some("v0"),
+                value_type: .Text,
+                redacted: false,
+            }],
+            after_values: [bdev.contract.DbColumnValue {
+                column: "v",
+                value_preview: .Some(after_v.clone()),
+                value_type: .Text,
+                redacted: false,
+            }],
+            tx_id: .Some("tx_sq_a"),
+            capture_mode: .Some(.SqliteChangeset),
+            is_net_change: .Some(true),
+        }),
+    )
+}
+
+priv fn sq_make_extracted_extra_event(seq: u64, dur: bdev.contract.Durability) -> bdev.contract.StoredEvent {
+    sq_make_stored(
+        seq,
+        "evt_sq_a_extra",
+        10_200u64,
+        .DbChange,
+        .SqliteChangeset,
+        .Complete,
+        .Some(dur),
+        .Some("tx_sq_a"),
+        .Some("conn_sq_a"),
+        .Some(PROJ_1),
+        .DbChange(bdev.contract.DbChangePayload {
+            engine: .Sqlite,
+            table: "children",
+            operation: .Insert,
+            primary_key_digest: SQ_PK_EXTRA,
+            values_omitted: true,
+            tx_id: .Some("tx_sq_a"),
+            capture_mode: .Some(.SqliteChangeset),
+            is_net_change: .Some(true),
+        }),
+    )
+}
+
+priv fn sq_retag_event_durability(
+    ev: bdev.contract.StoredEvent,
+    new_dur: bdev.contract.Durability,
+    corrupt_v1_to_v2: bool,
+) -> bdev.contract.StoredEvent {
+    if corrupt_v1_to_v2 && ev.event.event_id == "evt_sq_a_v1" {
+        return sq_make_extracted_v1_event(ev.ingest_seq, new_dur, "v2")
+    }
+    let updated_ev = bdev.contract.ValidatedEvent {
+        durability: .Some(new_dur),
+        ..ev.event.clone()
+    }
+    bdev.contract.StoredEvent {
+        event: updated_ev,
+        ..ev.clone()
+    }
+}
+
 impl verify.Sut<SqSessionTxState, SqTxAct> for SqliteSessionTxSut {
     fn reset(mut sut: Self) {
-        sut.shadow = sq_session_initial_state()
+        sut.phase = .Open
+        sut.wrote_v1 = false
+        sut.sp_pushed = false
+        sut.sp_open = false
+        sut.sp_wrote_extra = false
+        sut.sp_rolled_back = false
+        sut.session_closed_before_commit = false
+        sut.conn_b_overwrote_v2 = false
+        sut.extracted_events = []
     }
 
     fn apply(mut sut: Self, a: SqTxAct) fails { verify.Refused } {
-        let model = SqliteSessionTxModel { mutant: .None }
-        let .Some(nxt) = verify.Model.step(model, sut.shadow, a) else {
-            fail verify.Refused {}
+        // Independent concrete capture lifecycle (ZERO calls to verify.Model.step).
+        match (sut.phase, a) {
+            (.Open, .ConnAWriteV1) => {
+                if sut.wrote_v1 || sut.sp_pushed { fail verify.Refused {} }
+                sut.wrote_v1 = true
+            },
+            (.Open, .SpPush) => {
+                if sut.sp_pushed { fail verify.Refused {} }
+                sut.sp_pushed = true
+                sut.sp_open = true
+            },
+            (.Open, .SpWriteExtra) => {
+                if !sut.sp_open || sut.sp_wrote_extra || sut.sp_rolled_back { fail verify.Refused {} }
+                sut.sp_wrote_extra = true
+            },
+            (.Open, .SpRollbackTo) => {
+                if !sut.sp_open || sut.sp_rolled_back { fail verify.Refused {} }
+                sut.sp_wrote_extra = false
+                sut.sp_rolled_back = true
+            },
+            (.Open, .SpRelease) => {
+                if !sut.sp_open { fail verify.Refused {} }
+                sut.sp_open = false
+            },
+            (.Open, .ExtractAndClosePreCommit) => {
+                // Materialize concrete uncommitted DbChange events BEFORE COMMIT and close session.
+                sut.extracted_events = []
+                let seq: u64 = 2u64
+                if sut.wrote_v1 {
+                    sut.extracted_events.push(sq_make_extracted_v1_event(seq, .Unknown, "v1"))
+                    seq = seq + 1u64
+                }
+                if sut.sp_wrote_extra {
+                    sut.extracted_events.push(sq_make_extracted_extra_event(seq, .Unknown))
+                }
+                sut.session_closed_before_commit = !(sut.drift_mode is .SkipPreCommitClose)
+                sut.phase = .ExtractedPreCommit
+            },
+            (.ExtractedPreCommit, .CommitConfirmed) => {
+                sut.phase = .Committed
+                sut.sp_pushed = false
+                sut.sp_open = false
+            },
+            (.Committed, .ConnBPostCommitOverwriteV2) => {
+                if sut.conn_b_overwrote_v2 { fail verify.Refused {} }
+                sut.phase = .CommittedAfterConnB
+                sut.conn_b_overwrote_v2 = true
+            },
+            (.ExtractedPreCommit, .CommitDeferredFkFailure) => {
+                sut.phase = .RolledBackDeferredFk
+                sut.wrote_v1 = false
+                sut.sp_pushed = false
+                sut.sp_open = false
+                sut.sp_wrote_extra = false
+                sut.sp_rolled_back = false
+            },
+            (.Open, .RollbackExplicit) | (.ExtractedPreCommit, .RollbackExplicit) => {
+                sut.phase = .RolledBackExplicit
+                sut.wrote_v1 = false
+                sut.sp_pushed = false
+                sut.sp_open = false
+                sut.sp_wrote_extra = false
+                sut.sp_rolled_back = false
+            },
+            (.ExtractedPreCommit, .CommitAmbiguous) => {
+                sut.phase = .AmbiguousCommit
+                sut.wrote_v1 = false
+                sut.sp_pushed = false
+                sut.sp_open = false
+                sut.sp_wrote_extra = false
+                sut.sp_rolled_back = false
+            },
+            _ => fail verify.Refused {},
         }
-        sut.shadow = nxt
     }
 
     fn observe(sut: Self) -> SqSessionTxState {
-        let s = sut.shadow
-        if s.phase is .Open | .ExtractedPreCommit {
-            return s
-        }
-
+        // Drive production `bdev.dbdiff_sqlite.fold_sqlite_inspector_events` on EVERY state
+        // (including Open and ExtractedPreCommit!) and derive ALL observed fields from the
+        // production fold output rather than from a model shadow.
         let events: Vec<bdev.contract.StoredEvent> = []
-        let seq: u64 = 1u64
 
-        let (tx_out, tx_dur, tx_comp, def_fk) = match s.phase {
-            .Committed | .CommittedAfterConnB => (
-                bdev.contract.DbTxOutcome.Committed,
-                bdev.contract.Durability.Committed,
-                bdev.contract.Completeness.Complete,
-                false,
-            ),
-            .RolledBackExplicit => (
-                bdev.contract.DbTxOutcome.RolledBack,
-                bdev.contract.Durability.RolledBack,
-                bdev.contract.Completeness.Complete,
-                false,
-            ),
-            .RolledBackDeferredFk => (
-                bdev.contract.DbTxOutcome.RolledBack,
-                bdev.contract.Durability.RolledBack,
-                bdev.contract.Completeness.Complete,
-                true,
-            ),
-            .AmbiguousCommit => (
-                bdev.contract.DbTxOutcome.AmbiguousCommit,
-                bdev.contract.Durability.Unknown,
-                bdev.contract.Completeness.Unknown,
-                false,
-            ),
-            _ => (
-                bdev.contract.DbTxOutcome.RolledBack,
-                bdev.contract.Durability.RolledBack,
-                bdev.contract.Completeness.Complete,
-                false,
-            ),
-        }
+        if sut.phase is .Open {
+            // Nothing extracted or committed yet; fold empty stream to verify zero premature durability.
+        } else if sut.phase is .ExtractedPreCommit {
+            // Feed uncommitted pre-commit extracted events (without any DbTx(Committed)!) into
+            // production `fold_sqlite_inspector_events` to prove zero durable changes pre-commit.
+            for ev in sut.extracted_events {
+                events.push(ev.clone())
+            }
+        } else {
+            let (tx_out, tx_dur, tx_comp, def_fk) = match sut.phase {
+                .Committed | .CommittedAfterConnB => (
+                    bdev.contract.DbTxOutcome.Committed,
+                    bdev.contract.Durability.Committed,
+                    bdev.contract.Completeness.Complete,
+                    false,
+                ),
+                .RolledBackExplicit => (
+                    bdev.contract.DbTxOutcome.RolledBack,
+                    bdev.contract.Durability.RolledBack,
+                    bdev.contract.Completeness.Complete,
+                    false,
+                ),
+                .RolledBackDeferredFk => (
+                    bdev.contract.DbTxOutcome.RolledBack,
+                    bdev.contract.Durability.RolledBack,
+                    bdev.contract.Completeness.Complete,
+                    true,
+                ),
+                .AmbiguousCommit => (
+                    bdev.contract.DbTxOutcome.AmbiguousCommit,
+                    bdev.contract.Durability.Unknown,
+                    bdev.contract.Completeness.Unknown,
+                    false,
+                ),
+                _ => (
+                    bdev.contract.DbTxOutcome.RolledBack,
+                    bdev.contract.Durability.RolledBack,
+                    bdev.contract.Completeness.Complete,
+                    false,
+                ),
+            }
 
-        events.push(sq_make_stored(
-            seq,
-            "evt_sq_tx_a",
-            10_000u64,
-            .DbTx,
-            .SqliteChangeset,
-            tx_comp,
-            .Some(tx_dur),
-            .Some("tx_sq_a"),
-            .Some("conn_sq_a"),
-            .Some(PROJ_1),
-            .DbTx(bdev.contract.DbTxPayload {
-                engine: .Sqlite,
-                tx_id: "tx_sq_a",
-                connection_id: "conn_sq_a",
-                outcome: tx_out,
-                autocommit: false,
-                deferred_constraint_failed: def_fk,
-                statement_count: 1u64,
-            }),
-        ))
-        seq = seq + 1u64
-
-        // Attach Conn A's extracted changes (or uncommitted probe changes on rollback/ambiguous
-        // so production `fold_sqlite_transaction` proves D4 never promotes them to durable!).
-        let ch_dur: bdev.contract.Durability = match s.phase {
-            .Committed | .CommittedAfterConnB => .Committed,
-            .AmbiguousCommit => .Unknown,
-            _ => .RolledBack,
-        }
-        if (s.extracted_mask & SQ_BIT_V1) != 0u8 {
-            let after_v = if sut.drift_bug && (s.phase is .CommittedAfterConnB) { "v2" } else { "v1" }
             events.push(sq_make_stored(
-                seq,
-                "evt_sq_a_v1",
-                10_100u64,
-                .DbChange,
-                .SqliteChangeset,
-                .Complete,
-                .Some(ch_dur),
-                .Some("tx_sq_a"),
-                .Some("conn_sq_a"),
-                .Some(PROJ_1),
-                .DbChange(bdev.contract.DbChangePayload {
-                    engine: .Sqlite,
-                    table: "kv",
-                    operation: .Update,
-                    primary_key_digest: SQ_PK_K,
-                    values_omitted: false,
-                    changed_columns: ["v"],
-                    approved_columns: ["k", "v"],
-                    before_values: [bdev.contract.DbColumnValue {
-                        column: "v",
-                        value_preview: .Some("v0"),
-                        value_type: .Text,
-                        redacted: false,
-                    }],
-                    after_values: [bdev.contract.DbColumnValue {
-                        column: "v",
-                        value_preview: .Some(after_v),
-                        value_type: .Text,
-                        redacted: false,
-                    }],
-                    tx_id: .Some("tx_sq_a"),
-                    capture_mode: .Some(.SqliteChangeset),
-                    is_net_change: .Some(true),
-                }),
-            ))
-            seq = seq + 1u64
-        }
-        if (s.extracted_mask & SQ_BIT_SP_EXTRA) != 0u8 {
-            events.push(sq_make_stored(
-                seq,
-                "evt_sq_a_extra",
-                10_200u64,
-                .DbChange,
-                .SqliteChangeset,
-                .Complete,
-                .Some(ch_dur),
-                .Some("tx_sq_a"),
-                .Some("conn_sq_a"),
-                .Some(PROJ_1),
-                .DbChange(bdev.contract.DbChangePayload {
-                    engine: .Sqlite,
-                    table: "children",
-                    operation: .Insert,
-                    primary_key_digest: SQ_PK_EXTRA,
-                    values_omitted: true,
-                    tx_id: .Some("tx_sq_a"),
-                    capture_mode: .Some(.SqliteChangeset),
-                    is_net_change: .Some(true),
-                }),
-            ))
-            seq = seq + 1u64
-        }
-
-        // If Connection B overwrote `k -> v2` right after Conn A committed, feed Conn B's
-        // committed transaction into the same inspector stream to prove strict separation.
-        if s.phase is .CommittedAfterConnB {
-            events.push(sq_make_stored(
-                seq,
-                "evt_sq_tx_b",
-                10_300u64,
+                1u64,
+                "evt_sq_tx_a",
+                10_000u64,
                 .DbTx,
                 .SqliteChangeset,
-                .Complete,
-                .Some(.Committed),
-                .Some("tx_sq_b"),
-                .Some("conn_sq_b"),
+                tx_comp,
+                .Some(tx_dur),
+                .Some("tx_sq_a"),
+                .Some("conn_sq_a"),
                 .Some(PROJ_1),
                 .DbTx(bdev.contract.DbTxPayload {
                     engine: .Sqlite,
-                    tx_id: "tx_sq_b",
-                    connection_id: "conn_sq_b",
-                    outcome: .Committed,
+                    tx_id: "tx_sq_a",
+                    connection_id: "conn_sq_a",
+                    outcome: tx_out,
                     autocommit: false,
+                    deferred_constraint_failed: def_fk,
                     statement_count: 1u64,
                 }),
             ))
-            seq = seq + 1u64
-            events.push(sq_make_stored(
-                seq,
-                "evt_sq_b_v2",
-                10_400u64,
-                .DbChange,
-                .SqliteChangeset,
-                .Complete,
-                .Some(.Committed),
-                .Some("tx_sq_b"),
-                .Some("conn_sq_b"),
-                .Some(PROJ_1),
-                .DbChange(bdev.contract.DbChangePayload {
-                    engine: .Sqlite,
-                    table: "kv",
-                    operation: .Update,
-                    primary_key_digest: SQ_PK_K,
-                    values_omitted: false,
-                    changed_columns: ["v"],
-                    approved_columns: ["k", "v"],
-                    before_values: [bdev.contract.DbColumnValue {
-                        column: "v",
-                        value_preview: .Some("v1"),
-                        value_type: .Text,
-                        redacted: false,
-                    }],
-                    after_values: [bdev.contract.DbColumnValue {
-                        column: "v",
-                        value_preview: .Some("v2"),
-                        value_type: .Text,
-                        redacted: false,
-                    }],
-                    tx_id: .Some("tx_sq_b"),
-                    capture_mode: .Some(.SqliteChangeset),
-                    is_net_change: .Some(true),
-                }),
-            ))
+
+            let ch_dur: bdev.contract.Durability = match sut.phase {
+                .Committed | .CommittedAfterConnB => .Committed,
+                .AmbiguousCommit => .Unknown,
+                _ => .RolledBack,
+            }
+            let corrupt_v2 = (sut.drift_mode is .ConnBBleed) && (sut.phase is .CommittedAfterConnB)
+            for ev in sut.extracted_events {
+                events.push(sq_retag_event_durability(ev, ch_dur, corrupt_v2))
+            }
+
+            if sut.phase is .CommittedAfterConnB {
+                events.push(sq_make_stored(
+                    10u64,
+                    "evt_sq_tx_b",
+                    10_300u64,
+                    .DbTx,
+                    .SqliteChangeset,
+                    .Complete,
+                    .Some(.Committed),
+                    .Some("tx_sq_b"),
+                    .Some("conn_sq_b"),
+                    .Some(PROJ_1),
+                    .DbTx(bdev.contract.DbTxPayload {
+                        engine: .Sqlite,
+                        tx_id: "tx_sq_b",
+                        connection_id: "conn_sq_b",
+                        outcome: .Committed,
+                        autocommit: false,
+                        statement_count: 1u64,
+                    }),
+                ))
+                events.push(sq_make_stored(
+                    11u64,
+                    "evt_sq_b_v2",
+                    10_400u64,
+                    .DbChange,
+                    .SqliteChangeset,
+                    .Complete,
+                    .Some(.Committed),
+                    .Some("tx_sq_b"),
+                    .Some("conn_sq_b"),
+                    .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite,
+                        table: "kv",
+                        operation: .Update,
+                        primary_key_digest: SQ_PK_K,
+                        values_omitted: false,
+                        changed_columns: ["v"],
+                        approved_columns: ["k", "v"],
+                        before_values: [bdev.contract.DbColumnValue {
+                            column: "v",
+                            value_preview: .Some("v1"),
+                            value_type: .Text,
+                            redacted: false,
+                        }],
+                        after_values: [bdev.contract.DbColumnValue {
+                            column: "v",
+                            value_preview: .Some("v2"),
+                            value_type: .Text,
+                            redacted: false,
+                        }],
+                        tx_id: .Some("tx_sq_b"),
+                        capture_mode: .Some(.SqliteChangeset),
+                        is_net_change: .Some(true),
+                    }),
+                ))
+            }
         }
 
         let report = bdev.dbdiff_sqlite.fold_sqlite_inspector_events(
@@ -702,19 +850,6 @@ impl verify.Sut<SqSessionTxState, SqTxAct> for SqliteSessionTxSut {
             }
         }
 
-        let .Some(fa) = fold_a_opt else {
-            return SqSessionTxState { durability: .Unknown, outcome: .Aborted, ..s }
-        }
-
-        let (dur_mask, saw_v2_in_a) = sq_extract_durable_mask(fa.durable_session_changes)
-        let obs_out: DbOutcomeOpt = match fa.outcome {
-            .Some(o) => db_outcome_opt_of(o),
-            .None => .Pending,
-        }
-        let obs_def = match fa.tx_summary {
-            .Some(sum) => sum.deferred_constraint_failed,
-            .None => false,
-        }
         let b_iso = match fold_b_opt {
             .Some(fb) => {
                 let (bm, saw_v2_in_b) = sq_extract_durable_mask(fb.durable_session_changes)
@@ -723,15 +858,78 @@ impl verify.Sut<SqSessionTxState, SqTxAct> for SqliteSessionTxSut {
             .None => false,
         }
 
-        SqSessionTxState {
-            durability: db_durability_opt_of(fa.durability),
-            outcome: obs_out,
-            effective_completeness: db_completeness_opt_of(fa.effective_completeness),
-            durable_mask: dur_mask,
-            conn_b_bleed_into_a: saw_v2_in_a,
-            conn_b_tx_isolated: b_iso,
-            deferred_failed: obs_def,
-            ..s
+        match fold_a_opt {
+            .None => {
+                if (sut.phase is .Open) || ((sut.phase is .ExtractedPreCommit) && sut.extracted_events.len() == 0u64) {
+                    return SqSessionTxState {
+                        phase: sut.phase,
+                        wrote_v1: sut.wrote_v1,
+                        sp_pushed: sut.sp_pushed,
+                        sp_open: sut.sp_open,
+                        sp_wrote_extra: sut.sp_wrote_extra,
+                        sp_rolled_back: sut.sp_rolled_back,
+                        extracted_mask: 0u8,
+                        session_closed_before_commit: sut.session_closed_before_commit,
+                        conn_b_overwrote_v2: sut.conn_b_overwrote_v2,
+                        durability: .Unknown,
+                        outcome: .Pending,
+                        effective_completeness: .Unknown,
+                        durable_mask: 0u8,
+                        conn_b_bleed_into_a: false,
+                        conn_b_tx_isolated: b_iso,
+                        deferred_failed: false,
+                    }
+                }
+                // Missing required fold on non-empty/terminal state -> unmistakable mismatch sentinel!
+                SqSessionTxState {
+                    phase: sut.phase,
+                    wrote_v1: sut.wrote_v1,
+                    sp_pushed: sut.sp_pushed,
+                    sp_open: sut.sp_open,
+                    sp_wrote_extra: sut.sp_wrote_extra,
+                    sp_rolled_back: sut.sp_rolled_back,
+                    extracted_mask: 255u8,
+                    session_closed_before_commit: sut.session_closed_before_commit,
+                    conn_b_overwrote_v2: sut.conn_b_overwrote_v2,
+                    durability: .Unknown,
+                    outcome: .Aborted,
+                    effective_completeness: .Unknown,
+                    durable_mask: 255u8,
+                    conn_b_bleed_into_a: true,
+                    conn_b_tx_isolated: false,
+                    deferred_failed: false,
+                }
+            },
+            .Some(fa) => {
+                let (ext_mask, _) = sq_extract_durable_mask(fa.session_changes)
+                let (dur_mask, saw_v2_in_a) = sq_extract_durable_mask(fa.durable_session_changes)
+                let obs_out: DbOutcomeOpt = match fa.outcome {
+                    .Some(o) => db_outcome_opt_of(o),
+                    .None => .Pending,
+                }
+                let obs_def = match fa.tx_summary {
+                    .Some(sum) => sum.deferred_constraint_failed,
+                    .None => false,
+                }
+                SqSessionTxState {
+                    phase: sut.phase,
+                    wrote_v1: sut.wrote_v1,
+                    sp_pushed: sut.sp_pushed,
+                    sp_open: sut.sp_open,
+                    sp_wrote_extra: sut.sp_wrote_extra,
+                    sp_rolled_back: sut.sp_rolled_back,
+                    extracted_mask: ext_mask,
+                    session_closed_before_commit: sut.session_closed_before_commit,
+                    conn_b_overwrote_v2: sut.conn_b_overwrote_v2,
+                    durability: db_durability_opt_of(fa.durability),
+                    outcome: obs_out,
+                    effective_completeness: db_completeness_opt_of(fa.effective_completeness),
+                    durable_mask: dur_mask,
+                    conn_b_bleed_into_a: saw_v2_in_a,
+                    conn_b_tx_isolated: b_iso,
+                    deferred_failed: obs_def,
+                }
+            },
         }
     }
 }
@@ -1036,13 +1234,20 @@ impl verify.Model<SqDualState, SqDualAct> for SqliteDualSourceModel {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum SqDualDriftMode {
+    None,
+    RecursiveTriggersDrift,
+    MissingTxFoldDrift,
+}
+
 @derive(Copy)
 pub struct SqliteDualSourceSut {
     pub recursive_triggers: bool,
     pub sess_case: SqSessionCase,
     pub trig_case: SqTriggerCase,
     pub drift_case: SqDriftCase,
-    pub drift_bug: bool,
+    pub drift_mode: SqDualDriftMode,
 }
 
 pub fn SqliteDualSourceSut.new() -> SqliteDualSourceSut {
@@ -1051,7 +1256,7 @@ pub fn SqliteDualSourceSut.new() -> SqliteDualSourceSut {
         sess_case: .Empty,
         trig_case: .Empty,
         drift_case: .NoDrift,
-        drift_bug: false,
+        drift_mode: .None,
     }
 }
 
@@ -1061,7 +1266,17 @@ pub fn SqliteDualSourceSut.with_drift() -> SqliteDualSourceSut {
         sess_case: .Empty,
         trig_case: .Empty,
         drift_case: .NoDrift,
-        drift_bug: true,
+        drift_mode: .RecursiveTriggersDrift,
+    }
+}
+
+pub fn SqliteDualSourceSut.with_missing_fold_drift() -> SqliteDualSourceSut {
+    SqliteDualSourceSut {
+        recursive_triggers: false,
+        sess_case: .Empty,
+        trig_case: .Empty,
+        drift_case: .NoDrift,
+        drift_mode: .MissingTxFoldDrift,
     }
 }
 
@@ -1141,6 +1356,12 @@ impl verify.Sut<SqDualState, SqDualAct> for SqliteDualSourceSut {
             .CrossTxDrift => (.Some(3u64), .Some(3u64)),
         }
 
+        let cur_tx_id = if sut.drift_mode is .MissingTxFoldDrift {
+            "tx_dual_wrong_id"
+        } else {
+            "tx_dual_cur"
+        }
+
         events.push(sq_make_stored(
             seq,
             "evt_dual_tx",
@@ -1149,12 +1370,12 @@ impl verify.Sut<SqDualState, SqDualAct> for SqliteDualSourceSut {
             .SqliteChangeset,
             .Complete,
             .Some(.Committed),
-            .Some("tx_dual_cur"),
+            .Some(cur_tx_id.clone()),
             .Some("conn_dual"),
             .Some(PROJ_1),
             .DbTx(bdev.contract.DbTxPayload {
                 engine: .Sqlite,
-                tx_id: "tx_dual_cur",
+                tx_id: cur_tx_id,
                 connection_id: "conn_dual",
                 outcome: .Committed,
                 autocommit: false,
@@ -1284,7 +1505,11 @@ impl verify.Sut<SqDualState, SqDualAct> for SqliteDualSourceSut {
         let report = bdev.dbdiff_sqlite.fold_sqlite_inspector_events(
             events,
             bdev.dbdiff_sqlite.SqliteFoldOptions {
-                recursive_triggers_enabled: if sut.drift_bug { true } else { sut.recursive_triggers },
+                recursive_triggers_enabled: if sut.drift_mode is .RecursiveTriggersDrift {
+                    true
+                } else {
+                    sut.recursive_triggers
+                },
                 dual_source_expected: true,
             },
         )
@@ -1296,7 +1521,22 @@ impl verify.Sut<SqDualState, SqDualAct> for SqliteDualSourceSut {
             }
         }
         let .Some(cur) = cur_fold_opt else {
-            return compute_sq_dual_state(.None, sut.recursive_triggers, sut.sess_case, sut.trig_case, sut.drift_case)
+            // Unmistakable sentinel state so a missing/dropped tx_dual_cur fold ALWAYS
+            // triggers ConformDrift instead of masking a bug with the expected model state.
+            return SqDualState {
+                recursive_triggers: sut.recursive_triggers,
+                sess_case: sut.sess_case,
+                trig_case: sut.trig_case,
+                drift_case: sut.drift_case,
+                session_len: 255u8,
+                trigger_len: 255u8,
+                trigger_completeness: .Unknown,
+                effective_completeness: .Unknown,
+                has_disagreement: true,
+                first_disagreement: .ProducerReported,
+                intra_tx_drift: false,
+                cross_tx_drift: false,
+            }
         }
 
         let trig_comp: DbCompletenessOpt = match cur.trigger_completeness {
