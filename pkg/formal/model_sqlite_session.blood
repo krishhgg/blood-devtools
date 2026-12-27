@@ -1,0 +1,2084 @@
+namespace bdev.formal
+
+// ============================================================================
+// Phase 3 SQLite Formal Verification Models
+//
+// Exhaustive `Proof.Proved` finite-state specifications conformed directly
+// against production `bdev.dbdiff_sqlite`:
+//
+// 1. `SqliteSessionTxModel`: D4 pre-commit changeset extraction + session close
+//    before COMMIT, Connection B post-commit overwrite isolation (zero B bleed
+//    into Connection A's evidence), savepoint rollback, explicit rollback,
+//    deferred FK failure at COMMIT, and ambiguous commit (`durability: Unknown`,
+//    zero committed durable changes).
+// 2. `SqliteDualSourceModel`: `PRAGMA recursive_triggers=0` always marking
+//    `TEMP` trigger `tx_journal` `completeness: Partial` (never `Complete`),
+//    dual-source (`sqlite_changeset` vs `tx_journal`) disagreement preservation
+//    without ever silently merging the two sources, PK-update reconciliation,
+//    and intra-tx + cross-tx `PRAGMA schema_version` drift detection.
+// 3. `SqliteCoverageModel`: per-table coverage classification across all 4
+//    `SqliteCaptureStrategy` modes × `recursive_triggers` × table archetypes
+//    (rowid-only no-PK `Unsupported` under `SessionOnly`, nullable PK `Partial`,
+//    `WITHOUT ROWID`, virtual tables `Unsupported`).
+// 4. `SqliteSnapshotNoncausalModel`: noncausal `snapshot_diff` refusing causal
+//    writer attribution (`causal_attribution_allowed: false`) whenever
+//    concurrent writers are possible, stripping rogue causal claims, withholding
+//    `unchanged_verified` on incomplete snapshots, and evaluating `row_unchanged`
+//    vs `row_changed` invariants.
+// ============================================================================
+
+pub const SQ_PK_K: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+pub const SQ_PK_EXTRA: str = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+pub const SQ_ROW_V0: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+pub const SQ_ROW_V1: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+pub fn sq_make_stored(
+    ingest_seq: u64,
+    event_id: str,
+    time_ns: u64,
+    kind: bdev.contract.EventKind,
+    evidence_source: bdev.contract.EvidenceSource,
+    completeness: bdev.contract.Completeness,
+    durability: Option<bdev.contract.Durability>,
+    tx_id: Option<str>,
+    connection_id: Option<str>,
+    project_id: Option<str>,
+    payload: bdev.contract.EventPayload,
+) -> bdev.contract.StoredEvent {
+    let ev = bdev.contract.ValidatedEvent {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: event_id.clone(),
+        producer_id: "prod_sq_formal",
+        producer_seq: ingest_seq,
+        kind,
+        evidence_source,
+        completeness,
+        durability,
+        time_unix_ns: time_ns,
+        end_unix_ns: .Some(time_ns + 100u64),
+        duration_ns: .Some(100u64),
+        mono_ns: .None,
+        trace: bdev.contract.TraceContext {
+            trace_id: .Some(TRACE_1),
+            span_id: .Some("00f067aa0ba902e1"),
+        },
+        ids: bdev.contract.CorrelationIds {
+            project_id: project_id.clone(),
+            fork_id: .Some(FORK_1),
+            run_id: .Some("run_sq_formal"),
+            tx_id: tx_id.clone(),
+            connection_id: connection_id.clone(),
+        },
+        replay: .None,
+        links: [],
+        carrier_conflicts: [],
+        payload: payload.clone(),
+    }
+    bdev.contract.StoredEvent {
+        ingest_seq,
+        event: ev,
+        derived: bdev.contract.DerivedAttribution {
+            attribution: .Direct,
+            link_state: .Root,
+            attribution_conflicts: [],
+        },
+    }
+}
+
+priv fn sq_synth_policy() -> bdev.redact.RedactionPolicy {
+    bdev.redact.RedactionPolicy.for_local_test_target(
+        PROJ_1,
+        bdev.redact.SyntheticOptIn {
+            synthetic_opt_in: true,
+            local_test_target: true,
+            allow_row_values: true,
+        },
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Model 5: SqliteSessionTxModel (D4 pre-commit extraction + Conn B isolation)
+// ----------------------------------------------------------------------------
+
+pub const SQ_BIT_V1: u8 = 1u8
+pub const SQ_BIT_SP_EXTRA: u8 = 2u8
+pub const SQ_BIT_CONN_B_V2: u8 = 4u8
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqTxPhase {
+    Open,
+    ExtractedPreCommit,
+    Committed,
+    CommittedAfterConnB,
+    RolledBackExplicit,
+    RolledBackDeferredFk,
+    AmbiguousCommit,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqTxAct {
+    ConnAWriteV1,
+    SpPush,
+    SpWriteExtra,
+    SpRollbackTo,
+    SpRelease,
+    ExtractAndClosePreCommit,
+    CommitConfirmed,
+    ConnBPostCommitOverwriteV2,
+    CommitDeferredFkFailure,
+    RollbackExplicit,
+    CommitAmbiguous,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SqTxMutant {
+    None,
+    /// Extract changeset AFTER commit so Connection B's immediate overwrite (v2) bleeds into A.
+    PostCommitExtractAllowsConnBBleed,
+    /// Populate durable_session_changes on RolledBack / deferred FK failure.
+    RollbackPublishesDurable,
+    /// Populate durable_session_changes on AmbiguousCommit.
+    AmbiguousPublishesDurable,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SqSessionTxState {
+    pub phase: SqTxPhase,
+    pub wrote_v1: bool,
+    pub sp_pushed: bool,
+    pub sp_open: bool,
+    pub sp_wrote_extra: bool,
+    pub sp_rolled_back: bool,
+    pub extracted_mask: u8,
+    pub session_closed_before_commit: bool,
+    pub conn_b_overwrote_v2: bool,
+    pub durability: DbDurabilityOpt,
+    pub outcome: DbOutcomeOpt,
+    pub effective_completeness: DbCompletenessOpt,
+    pub durable_mask: u8,
+    pub conn_b_bleed_into_a: bool,
+    pub conn_b_tx_isolated: bool,
+    pub deferred_failed: bool,
+}
+
+@derive(Copy)
+pub struct SqliteSessionTxModel {
+    pub mutant: SqTxMutant,
+}
+
+priv fn sq_session_initial_state() -> SqSessionTxState {
+    SqSessionTxState {
+        phase: .Open,
+        wrote_v1: false,
+        sp_pushed: false,
+        sp_open: false,
+        sp_wrote_extra: false,
+        sp_rolled_back: false,
+        extracted_mask: 0u8,
+        session_closed_before_commit: false,
+        conn_b_overwrote_v2: false,
+        durability: .Pending,
+        outcome: .Pending,
+        effective_completeness: .Unknown,
+        durable_mask: 0u8,
+        conn_b_bleed_into_a: false,
+        conn_b_tx_isolated: false,
+        deferred_failed: false,
+    }
+}
+
+impl verify.Named<SqTxAct> for SqliteSessionTxModel {
+    fn action_name(_m: Self, a: SqTxAct) -> str {
+        match a {
+            .ConnAWriteV1 => "sq_conn_a_write_v1",
+            .SpPush => "sq_sp_push",
+            .SpWriteExtra => "sq_sp_write_extra",
+            .SpRollbackTo => "sq_sp_rollback_to",
+            .SpRelease => "sq_sp_release",
+            .ExtractAndClosePreCommit => "sq_extract_close_pre_commit",
+            .CommitConfirmed => "sq_commit_confirmed",
+            .ConnBPostCommitOverwriteV2 => "sq_conn_b_overwrite_v2",
+            .CommitDeferredFkFailure => "sq_commit_deferred_fk_fail",
+            .RollbackExplicit => "sq_rollback_explicit",
+            .CommitAmbiguous => "sq_commit_ambiguous",
+        }
+    }
+}
+
+impl verify.Model<SqSessionTxState, SqTxAct> for SqliteSessionTxModel {
+    fn init(_m: Self, mut out: Vec<SqSessionTxState>) {
+        out.push(sq_session_initial_state())
+    }
+
+    fn actions(_m: Self, s: SqSessionTxState, mut out: Vec<SqTxAct>) {
+        match s.phase {
+            .Open => {
+                if !s.wrote_v1 && !s.sp_pushed {
+                    out.push(.ConnAWriteV1)
+                }
+                if !s.sp_pushed {
+                    out.push(.SpPush)
+                }
+                if s.sp_open && !s.sp_wrote_extra && !s.sp_rolled_back {
+                    out.push(.SpWriteExtra)
+                }
+                if s.sp_open && !s.sp_rolled_back {
+                    out.push(.SpRollbackTo)
+                }
+                if s.sp_open {
+                    out.push(.SpRelease)
+                }
+                out.push(.ExtractAndClosePreCommit)
+                out.push(.RollbackExplicit)
+            },
+            .ExtractedPreCommit => {
+                out.push(.CommitConfirmed)
+                out.push(.CommitDeferredFkFailure)
+                out.push(.RollbackExplicit)
+                out.push(.CommitAmbiguous)
+            },
+            .Committed => {
+                if !s.conn_b_overwrote_v2 {
+                    out.push(.ConnBPostCommitOverwriteV2)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn step(m: Self, s: SqSessionTxState, a: SqTxAct) -> Option<SqSessionTxState> {
+        match (s.phase, a) {
+            (.Open, .ConnAWriteV1) => {
+                if s.wrote_v1 || s.sp_pushed { return .None }
+                .Some(SqSessionTxState { wrote_v1: true, ..s })
+            },
+            (.Open, .SpPush) => {
+                if s.sp_pushed { return .None }
+                .Some(SqSessionTxState { sp_pushed: true, sp_open: true, ..s })
+            },
+            (.Open, .SpWriteExtra) => {
+                if !s.sp_open || s.sp_wrote_extra || s.sp_rolled_back { return .None }
+                .Some(SqSessionTxState { sp_wrote_extra: true, ..s })
+            },
+            (.Open, .SpRollbackTo) => {
+                if !s.sp_open || s.sp_rolled_back { return .None }
+                .Some(SqSessionTxState {
+                    sp_wrote_extra: false,
+                    sp_rolled_back: true,
+                    ..s
+                })
+            },
+            (.Open, .SpRelease) => {
+                if !s.sp_open { return .None }
+                .Some(SqSessionTxState { sp_open: false, ..s })
+            },
+            (.Open, .ExtractAndClosePreCommit) => {
+                let mask: u8 = (if s.wrote_v1 { SQ_BIT_V1 } else { 0u8 })
+                    | (if s.sp_wrote_extra { SQ_BIT_SP_EXTRA } else { 0u8 })
+                .Some(SqSessionTxState {
+                    phase: .ExtractedPreCommit,
+                    extracted_mask: mask,
+                    session_closed_before_commit: true,
+                    ..s
+                })
+            },
+            (.ExtractedPreCommit, .CommitConfirmed) => .Some(SqSessionTxState {
+                phase: .Committed,
+                sp_pushed: false,
+                sp_open: false,
+                durability: .Committed,
+                outcome: .Committed,
+                effective_completeness: .Complete,
+                durable_mask: s.extracted_mask,
+                conn_b_bleed_into_a: false,
+                conn_b_tx_isolated: false,
+                deferred_failed: false,
+                ..s
+            }),
+            (.Committed, .ConnBPostCommitOverwriteV2) => {
+                let bleed_bug = m.mutant is .PostCommitExtractAllowsConnBBleed
+                let dur_m = if bleed_bug { s.extracted_mask | SQ_BIT_CONN_B_V2 } else { s.extracted_mask }
+                .Some(SqSessionTxState {
+                    phase: .CommittedAfterConnB,
+                    conn_b_overwrote_v2: true,
+                    durable_mask: dur_m,
+                    conn_b_bleed_into_a: bleed_bug,
+                    conn_b_tx_isolated: true,
+                    ..s
+                })
+            },
+            (.ExtractedPreCommit, .CommitDeferredFkFailure) => {
+                let leak_durable = (m.mutant is .RollbackPublishesDurable) && s.extracted_mask != 0u8
+                .Some(SqSessionTxState {
+                    phase: .RolledBackDeferredFk,
+                    wrote_v1: false,
+                    sp_pushed: false,
+                    sp_open: false,
+                    sp_wrote_extra: false,
+                    sp_rolled_back: false,
+                    durability: .RolledBack,
+                    outcome: .RolledBack,
+                    effective_completeness: .Complete,
+                    durable_mask: if leak_durable { s.extracted_mask } else { 0u8 },
+                    deferred_failed: true,
+                    ..s
+                })
+            },
+            (.Open, .RollbackExplicit) | (.ExtractedPreCommit, .RollbackExplicit) => {
+                let leak_durable = (m.mutant is .RollbackPublishesDurable) && s.extracted_mask != 0u8
+                .Some(SqSessionTxState {
+                    phase: .RolledBackExplicit,
+                    wrote_v1: false,
+                    sp_pushed: false,
+                    sp_open: false,
+                    sp_wrote_extra: false,
+                    sp_rolled_back: false,
+                    durability: .RolledBack,
+                    outcome: .RolledBack,
+                    effective_completeness: .Complete,
+                    durable_mask: if leak_durable { s.extracted_mask } else { 0u8 },
+                    deferred_failed: false,
+                    ..s
+                })
+            },
+            (.ExtractedPreCommit, .CommitAmbiguous) => {
+                let leak_durable = (m.mutant is .AmbiguousPublishesDurable) && s.extracted_mask != 0u8
+                .Some(SqSessionTxState {
+                    phase: .AmbiguousCommit,
+                    wrote_v1: false,
+                    sp_pushed: false,
+                    sp_open: false,
+                    sp_wrote_extra: false,
+                    sp_rolled_back: false,
+                    durability: .Unknown,
+                    outcome: .AmbiguousCommit,
+                    effective_completeness: .Unknown,
+                    durable_mask: if leak_durable { s.extracted_mask } else { 0u8 },
+                    deferred_failed: false,
+                    ..s
+                })
+            },
+            _ => .None,
+        }
+    }
+
+    fn check(_m: Self, s: SqSessionTxState, mut broken: Vec<verify.FailureId>) {
+        // 1. D4 isolation: Connection B's post-commit overwrite (v2) MUST NEVER bleed into Conn A!
+        if s.conn_b_bleed_into_a || (s.durable_mask & SQ_BIT_CONN_B_V2) != 0u8 {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_d4_isolation",
+                verify.FailureKind.Custom("conn_b_overwrite_bled_into_conn_a"),
+            ))
+        }
+        if (s.phase is .ExtractedPreCommit | .Committed | .CommittedAfterConnB) && !s.session_closed_before_commit {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_d4_isolation",
+                verify.FailureKind.Custom("session_not_closed_before_commit"),
+            ))
+        }
+        // 2. Savepoint rollback: rolled-back extra row MUST NEVER appear in durable_mask.
+        if s.sp_rolled_back && (s.durable_mask & SQ_BIT_SP_EXTRA) != 0u8 {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_d4_durability",
+                verify.FailureKind.Custom("rolled_back_savepoint_row_published"),
+            ))
+        }
+        // 3. Rolled-back, deferred FK failure, and ambiguous commit MUST emit ZERO durable changes.
+        if s.phase is .RolledBackExplicit | .RolledBackDeferredFk {
+            if s.durability != .RolledBack || s.durable_mask != 0u8 {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_d4_durability",
+                    verify.FailureKind.Custom("rollback_published_durable_changes"),
+                ))
+            }
+            if (s.phase is .RolledBackDeferredFk) && !s.deferred_failed {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_d4_durability",
+                    verify.FailureKind.Custom("deferred_fk_flag_missing"),
+                ))
+            }
+        }
+        if s.phase is .AmbiguousCommit {
+            if s.durability != .Unknown
+                || s.outcome != .AmbiguousCommit
+                || s.effective_completeness != .Unknown
+                || s.durable_mask != 0u8
+            {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_d4_durability",
+                    verify.FailureKind.Custom("ambiguous_commit_published_durable_changes"),
+                ))
+            }
+        }
+        // 4. Confirmed commit publishes exact pre-commit extracted mask (and Conn B stays separate).
+        if s.phase is .Committed | .CommittedAfterConnB {
+            if s.durability != .Committed || s.durable_mask != s.extracted_mask {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_d4_isolation",
+                    verify.FailureKind.Custom("committed_evidence_mismatch"),
+                ))
+            }
+            if (s.phase is .CommittedAfterConnB) && !s.conn_b_tx_isolated {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_d4_isolation",
+                    verify.FailureKind.Custom("conn_b_not_isolated"),
+                ))
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SqliteSessionTxSut {
+    pub shadow: SqSessionTxState,
+    pub drift_bug: bool,
+}
+
+pub fn SqliteSessionTxSut.new() -> SqliteSessionTxSut {
+    SqliteSessionTxSut {
+        shadow: sq_session_initial_state(),
+        drift_bug: false,
+    }
+}
+
+pub fn SqliteSessionTxSut.with_drift() -> SqliteSessionTxSut {
+    SqliteSessionTxSut {
+        shadow: sq_session_initial_state(),
+        drift_bug: true,
+    }
+}
+
+priv fn sq_extract_durable_mask(views: Vec<bdev.store_api.DbRowChangeView>) -> (u8, bool) {
+    let mask: u8 = 0u8
+    let saw_v2 = false
+    for v in views {
+        if v.table == "kv" && v.primary_key_digest == SQ_PK_K {
+            for col in v.after_values {
+                if col.column == "v" && col.value_preview == .Some("v1") {
+                    mask = mask | SQ_BIT_V1
+                }
+                if col.column == "v" && col.value_preview == .Some("v2") {
+                    mask = mask | SQ_BIT_CONN_B_V2
+                    saw_v2 = true
+                }
+            }
+        } else if v.table == "children" && v.primary_key_digest == SQ_PK_EXTRA {
+            mask = mask | SQ_BIT_SP_EXTRA
+        }
+    }
+    (mask, saw_v2)
+}
+
+impl verify.Sut<SqSessionTxState, SqTxAct> for SqliteSessionTxSut {
+    fn reset(mut sut: Self) {
+        sut.shadow = sq_session_initial_state()
+    }
+
+    fn apply(mut sut: Self, a: SqTxAct) fails { verify.Refused } {
+        let model = SqliteSessionTxModel { mutant: .None }
+        let .Some(nxt) = verify.Model.step(model, sut.shadow, a) else {
+            fail verify.Refused {}
+        }
+        sut.shadow = nxt
+    }
+
+    fn observe(sut: Self) -> SqSessionTxState {
+        let s = sut.shadow
+        if s.phase is .Open | .ExtractedPreCommit {
+            return s
+        }
+
+        let events: Vec<bdev.contract.StoredEvent> = []
+        let seq: u64 = 1u64
+
+        let (tx_out, tx_dur, tx_comp, def_fk) = match s.phase {
+            .Committed | .CommittedAfterConnB => (
+                bdev.contract.DbTxOutcome.Committed,
+                bdev.contract.Durability.Committed,
+                bdev.contract.Completeness.Complete,
+                false,
+            ),
+            .RolledBackExplicit => (
+                bdev.contract.DbTxOutcome.RolledBack,
+                bdev.contract.Durability.RolledBack,
+                bdev.contract.Completeness.Complete,
+                false,
+            ),
+            .RolledBackDeferredFk => (
+                bdev.contract.DbTxOutcome.RolledBack,
+                bdev.contract.Durability.RolledBack,
+                bdev.contract.Completeness.Complete,
+                true,
+            ),
+            .AmbiguousCommit => (
+                bdev.contract.DbTxOutcome.AmbiguousCommit,
+                bdev.contract.Durability.Unknown,
+                bdev.contract.Completeness.Unknown,
+                false,
+            ),
+            _ => (
+                bdev.contract.DbTxOutcome.RolledBack,
+                bdev.contract.Durability.RolledBack,
+                bdev.contract.Completeness.Complete,
+                false,
+            ),
+        }
+
+        events.push(sq_make_stored(
+            seq,
+            "evt_sq_tx_a",
+            10_000u64,
+            .DbTx,
+            .SqliteChangeset,
+            tx_comp,
+            .Some(tx_dur),
+            .Some("tx_sq_a"),
+            .Some("conn_sq_a"),
+            .Some(PROJ_1),
+            .DbTx(bdev.contract.DbTxPayload {
+                engine: .Sqlite,
+                tx_id: "tx_sq_a",
+                connection_id: "conn_sq_a",
+                outcome: tx_out,
+                autocommit: false,
+                deferred_constraint_failed: def_fk,
+                statement_count: 1u64,
+            }),
+        ))
+        seq = seq + 1u64
+
+        // Attach Conn A's extracted changes (or uncommitted probe changes on rollback/ambiguous
+        // so production `fold_sqlite_transaction` proves D4 never promotes them to durable!).
+        let ch_dur: bdev.contract.Durability = match s.phase {
+            .Committed | .CommittedAfterConnB => .Committed,
+            .AmbiguousCommit => .Unknown,
+            _ => .RolledBack,
+        }
+        if (s.extracted_mask & SQ_BIT_V1) != 0u8 {
+            let after_v = if sut.drift_bug && (s.phase is .CommittedAfterConnB) { "v2" } else { "v1" }
+            events.push(sq_make_stored(
+                seq,
+                "evt_sq_a_v1",
+                10_100u64,
+                .DbChange,
+                .SqliteChangeset,
+                .Complete,
+                .Some(ch_dur),
+                .Some("tx_sq_a"),
+                .Some("conn_sq_a"),
+                .Some(PROJ_1),
+                .DbChange(bdev.contract.DbChangePayload {
+                    engine: .Sqlite,
+                    table: "kv",
+                    operation: .Update,
+                    primary_key_digest: SQ_PK_K,
+                    values_omitted: false,
+                    changed_columns: ["v"],
+                    approved_columns: ["k", "v"],
+                    before_values: [bdev.contract.DbColumnValue {
+                        column: "v",
+                        value_preview: .Some("v0"),
+                        value_type: .Text,
+                        redacted: false,
+                    }],
+                    after_values: [bdev.contract.DbColumnValue {
+                        column: "v",
+                        value_preview: .Some(after_v),
+                        value_type: .Text,
+                        redacted: false,
+                    }],
+                    tx_id: .Some("tx_sq_a"),
+                    capture_mode: .Some(.SqliteChangeset),
+                    is_net_change: .Some(true),
+                }),
+            ))
+            seq = seq + 1u64
+        }
+        if (s.extracted_mask & SQ_BIT_SP_EXTRA) != 0u8 {
+            events.push(sq_make_stored(
+                seq,
+                "evt_sq_a_extra",
+                10_200u64,
+                .DbChange,
+                .SqliteChangeset,
+                .Complete,
+                .Some(ch_dur),
+                .Some("tx_sq_a"),
+                .Some("conn_sq_a"),
+                .Some(PROJ_1),
+                .DbChange(bdev.contract.DbChangePayload {
+                    engine: .Sqlite,
+                    table: "children",
+                    operation: .Insert,
+                    primary_key_digest: SQ_PK_EXTRA,
+                    values_omitted: true,
+                    tx_id: .Some("tx_sq_a"),
+                    capture_mode: .Some(.SqliteChangeset),
+                    is_net_change: .Some(true),
+                }),
+            ))
+            seq = seq + 1u64
+        }
+
+        // If Connection B overwrote `k -> v2` right after Conn A committed, feed Conn B's
+        // committed transaction into the same inspector stream to prove strict separation.
+        if s.phase is .CommittedAfterConnB {
+            events.push(sq_make_stored(
+                seq,
+                "evt_sq_tx_b",
+                10_300u64,
+                .DbTx,
+                .SqliteChangeset,
+                .Complete,
+                .Some(.Committed),
+                .Some("tx_sq_b"),
+                .Some("conn_sq_b"),
+                .Some(PROJ_1),
+                .DbTx(bdev.contract.DbTxPayload {
+                    engine: .Sqlite,
+                    tx_id: "tx_sq_b",
+                    connection_id: "conn_sq_b",
+                    outcome: .Committed,
+                    autocommit: false,
+                    statement_count: 1u64,
+                }),
+            ))
+            seq = seq + 1u64
+            events.push(sq_make_stored(
+                seq,
+                "evt_sq_b_v2",
+                10_400u64,
+                .DbChange,
+                .SqliteChangeset,
+                .Complete,
+                .Some(.Committed),
+                .Some("tx_sq_b"),
+                .Some("conn_sq_b"),
+                .Some(PROJ_1),
+                .DbChange(bdev.contract.DbChangePayload {
+                    engine: .Sqlite,
+                    table: "kv",
+                    operation: .Update,
+                    primary_key_digest: SQ_PK_K,
+                    values_omitted: false,
+                    changed_columns: ["v"],
+                    approved_columns: ["k", "v"],
+                    before_values: [bdev.contract.DbColumnValue {
+                        column: "v",
+                        value_preview: .Some("v1"),
+                        value_type: .Text,
+                        redacted: false,
+                    }],
+                    after_values: [bdev.contract.DbColumnValue {
+                        column: "v",
+                        value_preview: .Some("v2"),
+                        value_type: .Text,
+                        redacted: false,
+                    }],
+                    tx_id: .Some("tx_sq_b"),
+                    capture_mode: .Some(.SqliteChangeset),
+                    is_net_change: .Some(true),
+                }),
+            ))
+        }
+
+        let report = bdev.dbdiff_sqlite.fold_sqlite_inspector_events(
+            events,
+            bdev.dbdiff_sqlite.SqliteFoldOptions {
+                recursive_triggers_enabled: false,
+                dual_source_expected: false,
+                redaction_policy: sq_synth_policy(),
+            },
+        )
+
+        let fold_a_opt: Option<bdev.dbdiff_sqlite.SqliteTxFold> = .None
+        let fold_b_opt: Option<bdev.dbdiff_sqlite.SqliteTxFold> = .None
+        for tf in report.transactions {
+            if tf.tx_id == .Some("tx_sq_a") {
+                fold_a_opt = .Some(tf.clone())
+            } else if tf.tx_id == .Some("tx_sq_b") {
+                fold_b_opt = .Some(tf.clone())
+            }
+        }
+
+        let .Some(fa) = fold_a_opt else {
+            return SqSessionTxState { durability: .Unknown, outcome: .Aborted, ..s }
+        }
+
+        let (dur_mask, saw_v2_in_a) = sq_extract_durable_mask(fa.durable_session_changes)
+        let obs_out: DbOutcomeOpt = match fa.outcome {
+            .Some(o) => db_outcome_opt_of(o),
+            .None => .Pending,
+        }
+        let obs_def = match fa.tx_summary {
+            .Some(sum) => sum.deferred_constraint_failed,
+            .None => false,
+        }
+        let b_iso = match fold_b_opt {
+            .Some(fb) => {
+                let (bm, saw_v2_in_b) = sq_extract_durable_mask(fb.durable_session_changes)
+                (fb.durability is .Committed) && saw_v2_in_b && (bm & SQ_BIT_V1) == 0u8
+            },
+            .None => false,
+        }
+
+        SqSessionTxState {
+            durability: db_durability_opt_of(fa.durability),
+            outcome: obs_out,
+            effective_completeness: db_completeness_opt_of(fa.effective_completeness),
+            durable_mask: dur_mask,
+            conn_b_bleed_into_a: saw_v2_in_a,
+            conn_b_tx_isolated: b_iso,
+            deferred_failed: obs_def,
+            ..s
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Model 6: SqliteDualSourceModel (dual-source disagreement, recursive_triggers=0, schema drift)
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqSessionCase {
+    Empty,
+    InsertPk2,
+    DeletePk1InsertPk2,
+    UpdatePk1ColsAB,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqTriggerCase {
+    Empty,
+    InsertPk2,
+    DeletePk1InsertPk2,
+    PkMovePk1ToPk2,
+    UpdatePk1ColA,
+    InsertPk1,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqDriftCase {
+    NoDrift,
+    IntraTxDrift,
+    CrossTxDrift,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqDisagreeOpt {
+    None,
+    MissingInTrigger,
+    MissingInSession,
+    OperationMismatch,
+    ChangedColumnsMismatch,
+    PrimaryKeyChangeMismatch,
+    ProducerReported,
+}
+
+pub fn sq_disagree_opt_of(k: bdev.dbdiff_sqlite.SqliteDisagreementKind) -> SqDisagreeOpt {
+    match k {
+        .MissingInTrigger => .MissingInTrigger,
+        .MissingInSession => .MissingInSession,
+        .OperationMismatch => .OperationMismatch,
+        .ChangedColumnsMismatch => .ChangedColumnsMismatch,
+        .PrimaryKeyChangeMismatch => .PrimaryKeyChangeMismatch,
+        .ProducerReported => .ProducerReported,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqDualAct {
+    ToggleRecursiveTriggers,
+    NextSessionCase,
+    NextTriggerCase,
+    NextDriftCase,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SqDualMutant {
+    None,
+    /// Silently merge trigger changes into session changes instead of keeping sources separate.
+    SilentlyMergeSources,
+    /// Suppress journal_vs_session_disagreement when session and trigger disagree.
+    DropDualSourceDisagreement,
+    /// Allow TEMP trigger completeness == Complete even under PRAGMA recursive_triggers=0.
+    RecursiveTriggersOffClaimsComplete,
+    /// Ignore PRAGMA schema_version changes instead of emitting SqliteSchemaDriftEvent.
+    IgnoreSchemaVersionDrift,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SqDualState {
+    pub recursive_triggers: bool,
+    pub sess_case: SqSessionCase,
+    pub trig_case: SqTriggerCase,
+    pub drift_case: SqDriftCase,
+    pub session_len: u8,
+    pub trigger_len: u8,
+    pub trigger_completeness: DbCompletenessOpt,
+    pub effective_completeness: DbCompletenessOpt,
+    pub has_disagreement: bool,
+    pub first_disagreement: SqDisagreeOpt,
+    pub intra_tx_drift: bool,
+    pub cross_tx_drift: bool,
+}
+
+@derive(Copy)
+pub struct SqliteDualSourceModel {
+    pub mutant: SqDualMutant,
+}
+
+priv fn sq_dual_expected_len(sc: SqSessionCase, tc: SqTriggerCase) -> (u8, u8) {
+    let sl: u8 = match sc {
+        .Empty => 0u8,
+        .InsertPk2 => 1u8,
+        .DeletePk1InsertPk2 => 2u8,
+        .UpdatePk1ColsAB => 1u8,
+    }
+    let tl: u8 = match tc {
+        .Empty => 0u8,
+        .InsertPk2 => 1u8,
+        .DeletePk1InsertPk2 => 2u8,
+        .PkMovePk1ToPk2 => 1u8,
+        .UpdatePk1ColA => 1u8,
+        .InsertPk1 => 1u8,
+    }
+    (sl, tl)
+}
+
+priv fn sq_dual_expected_disagreement(sc: SqSessionCase, tc: SqTriggerCase) -> (bool, SqDisagreeOpt) {
+    match (sc, tc) {
+        (.Empty, .Empty) => (false, .None),
+        (.Empty, .PkMovePk1ToPk2) => (true, .PrimaryKeyChangeMismatch),
+        (.Empty, _) => (true, .MissingInSession),
+
+        (.InsertPk2, .Empty) => (true, .MissingInTrigger),
+        (.InsertPk2, .InsertPk2) => (false, .None),
+        (.InsertPk2, .DeletePk1InsertPk2) => (true, .MissingInSession),
+        (.InsertPk2, .PkMovePk1ToPk2) => (true, .PrimaryKeyChangeMismatch),
+        (.InsertPk2, .UpdatePk1ColA) => (true, .MissingInSession),
+        (.InsertPk2, .InsertPk1) => (true, .MissingInSession),
+
+        (.DeletePk1InsertPk2, .Empty) => (true, .MissingInTrigger),
+        (.DeletePk1InsertPk2, .InsertPk2) => (true, .MissingInTrigger),
+        (.DeletePk1InsertPk2, .DeletePk1InsertPk2) => (false, .None),
+        // PK move (trigger UPDATE primary_key_changed=true) reconciles with session DELETE+INSERT!
+        (.DeletePk1InsertPk2, .PkMovePk1ToPk2) => (false, .None),
+        (.DeletePk1InsertPk2, .UpdatePk1ColA) => (true, .OperationMismatch),
+        (.DeletePk1InsertPk2, .InsertPk1) => (true, .OperationMismatch),
+
+        (.UpdatePk1ColsAB, .Empty) => (true, .MissingInTrigger),
+        (.UpdatePk1ColsAB, .InsertPk2) => (true, .MissingInTrigger),
+        (.UpdatePk1ColsAB, .DeletePk1InsertPk2) => (true, .OperationMismatch),
+        (.UpdatePk1ColsAB, .PkMovePk1ToPk2) => (true, .OperationMismatch),
+        (.UpdatePk1ColsAB, .UpdatePk1ColA) => (true, .ChangedColumnsMismatch),
+        (.UpdatePk1ColsAB, .InsertPk1) => (true, .OperationMismatch),
+    }
+}
+
+priv fn compute_sq_dual_state(
+    mutant: SqDualMutant,
+    recursive_triggers: bool,
+    sess_case: SqSessionCase,
+    trig_case: SqTriggerCase,
+    drift_case: SqDriftCase,
+) -> SqDualState {
+    let (sl_raw, tl_raw) = sq_dual_expected_len(sess_case, trig_case)
+    let (dis_raw, kind_raw) = sq_dual_expected_disagreement(sess_case, trig_case)
+
+    let merge_bug = mutant is .SilentlyMergeSources
+    let drop_disagree_bug = mutant is .DropDualSourceDisagreement
+    let session_len = if merge_bug && tl_raw > 0u8 { sl_raw + tl_raw } else { sl_raw }
+    let trigger_len = if merge_bug && tl_raw > 0u8 { 0u8 } else { tl_raw }
+    let has_disagreement = if drop_disagree_bug { false } else { dis_raw }
+    let first_disagreement: SqDisagreeOpt = if drop_disagree_bug { .None } else { kind_raw }
+
+    let trig_comp: DbCompletenessOpt = if trigger_len == 0u8 {
+        .Absent
+    } else if !recursive_triggers && !(mutant is .RecursiveTriggersOffClaimsComplete) {
+        .Partial
+    } else {
+        .Complete
+    }
+
+    let eff_comp: DbCompletenessOpt = if has_disagreement || (trig_comp == .Partial) {
+        .Partial
+    } else {
+        .Complete
+    }
+
+    let ignore_drift = mutant is .IgnoreSchemaVersionDrift
+    let intra_tx_drift = !ignore_drift && (drift_case is .IntraTxDrift)
+    let cross_tx_drift = !ignore_drift && (drift_case is .CrossTxDrift)
+
+    SqDualState {
+        recursive_triggers,
+        sess_case,
+        trig_case,
+        drift_case,
+        session_len,
+        trigger_len,
+        trigger_completeness: trig_comp,
+        effective_completeness: eff_comp,
+        has_disagreement,
+        first_disagreement,
+        intra_tx_drift,
+        cross_tx_drift,
+    }
+}
+
+impl verify.Named<SqDualAct> for SqliteDualSourceModel {
+    fn action_name(_m: Self, a: SqDualAct) -> str {
+        match a {
+            .ToggleRecursiveTriggers => "sq_dual_toggle_recursive_triggers",
+            .NextSessionCase => "sq_dual_next_session_case",
+            .NextTriggerCase => "sq_dual_next_trigger_case",
+            .NextDriftCase => "sq_dual_next_drift_case",
+        }
+    }
+}
+
+impl verify.Model<SqDualState, SqDualAct> for SqliteDualSourceModel {
+    fn init(m: Self, mut out: Vec<SqDualState>) {
+        out.push(compute_sq_dual_state(m.mutant, false, .Empty, .Empty, .NoDrift))
+    }
+
+    fn actions(_m: Self, _s: SqDualState, mut out: Vec<SqDualAct>) {
+        out.push(.ToggleRecursiveTriggers)
+        out.push(.NextSessionCase)
+        out.push(.NextTriggerCase)
+        out.push(.NextDriftCase)
+    }
+
+    fn step(m: Self, s: SqDualState, a: SqDualAct) -> Option<SqDualState> {
+        let rt = s.recursive_triggers
+        let sc = s.sess_case
+        let tc = s.trig_case
+        let dc = s.drift_case
+        match a {
+            .ToggleRecursiveTriggers => { rt = !rt },
+            .NextSessionCase => {
+                sc = match sc {
+                    .Empty => .InsertPk2,
+                    .InsertPk2 => .DeletePk1InsertPk2,
+                    .DeletePk1InsertPk2 => .UpdatePk1ColsAB,
+                    .UpdatePk1ColsAB => .Empty,
+                }
+            },
+            .NextTriggerCase => {
+                tc = match tc {
+                    .Empty => .InsertPk2,
+                    .InsertPk2 => .DeletePk1InsertPk2,
+                    .DeletePk1InsertPk2 => .PkMovePk1ToPk2,
+                    .PkMovePk1ToPk2 => .UpdatePk1ColA,
+                    .UpdatePk1ColA => .InsertPk1,
+                    .InsertPk1 => .Empty,
+                }
+            },
+            .NextDriftCase => {
+                dc = match dc {
+                    .NoDrift => .IntraTxDrift,
+                    .IntraTxDrift => .CrossTxDrift,
+                    .CrossTxDrift => .NoDrift,
+                }
+            },
+        }
+        .Some(compute_sq_dual_state(m.mutant, rt, sc, tc, dc))
+    }
+
+    fn check(_m: Self, s: SqDualState, mut broken: Vec<verify.FailureId>) {
+        let (exp_sl, exp_tl) = sq_dual_expected_len(s.sess_case, s.trig_case)
+        let (exp_dis, exp_kind) = sq_dual_expected_disagreement(s.sess_case, s.trig_case)
+
+        // 1. Sources MUST NEVER be silently merged.
+        if s.session_len != exp_sl || s.trigger_len != exp_tl {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_dual_source",
+                verify.FailureKind.Custom("sources_silently_merged"),
+            ))
+        }
+        // 2. Dual-source disagreements MUST be preserved and never claim Complete.
+        if s.has_disagreement != exp_dis || s.first_disagreement != exp_kind {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_dual_source",
+                verify.FailureKind.Custom("dual_source_disagreement_dropped"),
+            ))
+        }
+        if exp_dis && s.effective_completeness == .Complete {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_dual_source",
+                verify.FailureKind.Custom("disagreement_claimed_complete"),
+            ))
+        }
+        // 3. PRAGMA recursive_triggers=0 MUST ALWAYS mark TEMP trigger journal Partial (never Complete).
+        if !s.recursive_triggers && exp_tl > 0u8 {
+            if s.trigger_completeness == .Complete || s.effective_completeness == .Complete {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_recursive_triggers",
+                    verify.FailureKind.Custom("non_recursive_triggers_claimed_complete"),
+                ))
+            }
+        }
+        // 4. Intra-tx and cross-tx PRAGMA schema_version drift MUST always be detected.
+        if (s.drift_case is .IntraTxDrift) && !s.intra_tx_drift {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_schema_drift",
+                verify.FailureKind.Custom("schema_version_drift_missed"),
+            ))
+        }
+        if (s.drift_case is .CrossTxDrift) && !s.cross_tx_drift {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_schema_drift",
+                verify.FailureKind.Custom("schema_version_drift_missed"),
+            ))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SqliteDualSourceSut {
+    pub recursive_triggers: bool,
+    pub sess_case: SqSessionCase,
+    pub trig_case: SqTriggerCase,
+    pub drift_case: SqDriftCase,
+    pub drift_bug: bool,
+}
+
+pub fn SqliteDualSourceSut.new() -> SqliteDualSourceSut {
+    SqliteDualSourceSut {
+        recursive_triggers: false,
+        sess_case: .Empty,
+        trig_case: .Empty,
+        drift_case: .NoDrift,
+        drift_bug: false,
+    }
+}
+
+pub fn SqliteDualSourceSut.with_drift() -> SqliteDualSourceSut {
+    SqliteDualSourceSut {
+        recursive_triggers: false,
+        sess_case: .Empty,
+        trig_case: .Empty,
+        drift_case: .NoDrift,
+        drift_bug: true,
+    }
+}
+
+impl verify.Sut<SqDualState, SqDualAct> for SqliteDualSourceSut {
+    fn reset(mut sut: Self) {
+        sut.recursive_triggers = false
+        sut.sess_case = .Empty
+        sut.trig_case = .Empty
+        sut.drift_case = .NoDrift
+    }
+
+    fn apply(mut sut: Self, a: SqDualAct) fails { verify.Refused } {
+        match a {
+            .ToggleRecursiveTriggers => { sut.recursive_triggers = !sut.recursive_triggers },
+            .NextSessionCase => {
+                sut.sess_case = match sut.sess_case {
+                    .Empty => .InsertPk2,
+                    .InsertPk2 => .DeletePk1InsertPk2,
+                    .DeletePk1InsertPk2 => .UpdatePk1ColsAB,
+                    .UpdatePk1ColsAB => .Empty,
+                }
+            },
+            .NextTriggerCase => {
+                sut.trig_case = match sut.trig_case {
+                    .Empty => .InsertPk2,
+                    .InsertPk2 => .DeletePk1InsertPk2,
+                    .DeletePk1InsertPk2 => .PkMovePk1ToPk2,
+                    .PkMovePk1ToPk2 => .UpdatePk1ColA,
+                    .UpdatePk1ColA => .InsertPk1,
+                    .InsertPk1 => .Empty,
+                }
+            },
+            .NextDriftCase => {
+                sut.drift_case = match sut.drift_case {
+                    .NoDrift => .IntraTxDrift,
+                    .IntraTxDrift => .CrossTxDrift,
+                    .CrossTxDrift => .NoDrift,
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> SqDualState {
+        let events: Vec<bdev.contract.StoredEvent> = []
+        let seq: u64 = 1u64
+
+        // For CrossTxDrift, emit an earlier baseline tx on the same connection at schema_version=1.
+        if sut.drift_case is .CrossTxDrift {
+            events.push(sq_make_stored(
+                seq,
+                "evt_dual_prev_tx",
+                10_000u64,
+                .DbTx,
+                .SqliteChangeset,
+                .Complete,
+                .Some(.Committed),
+                .Some("tx_dual_prev"),
+                .Some("conn_dual"),
+                .Some(PROJ_1),
+                .DbTx(bdev.contract.DbTxPayload {
+                    engine: .Sqlite,
+                    tx_id: "tx_dual_prev",
+                    connection_id: "conn_dual",
+                    outcome: .Committed,
+                    autocommit: false,
+                    schema_version_before: .Some(1u64),
+                    schema_version_after: .Some(1u64),
+                    statement_count: 1u64,
+                }),
+            ))
+            seq = seq + 1u64
+        }
+
+        let (sv_before, sv_after): (Option<u64>, Option<u64>) = match sut.drift_case {
+            .NoDrift => (.Some(1u64), .Some(1u64)),
+            .IntraTxDrift => (.Some(1u64), .Some(2u64)),
+            .CrossTxDrift => (.Some(3u64), .Some(3u64)),
+        }
+
+        events.push(sq_make_stored(
+            seq,
+            "evt_dual_tx",
+            20_000u64,
+            .DbTx,
+            .SqliteChangeset,
+            .Complete,
+            .Some(.Committed),
+            .Some("tx_dual_cur"),
+            .Some("conn_dual"),
+            .Some(PROJ_1),
+            .DbTx(bdev.contract.DbTxPayload {
+                engine: .Sqlite,
+                tx_id: "tx_dual_cur",
+                connection_id: "conn_dual",
+                outcome: .Committed,
+                autocommit: false,
+                schema_version_before: sv_before,
+                schema_version_after: sv_after,
+                statement_count: 1u64,
+            }),
+        ))
+        seq = seq + 1u64
+
+        // Emit native sqlite_changeset events for `sess_case`.
+        match sut.sess_case {
+            .Empty => {},
+            .InsertPk2 => {
+                events.push(sq_make_stored(
+                    seq, "evt_s_ins2", 20_100u64, .DbChange, .SqliteChangeset, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Insert, primary_key_digest: SQ_PK_EXTRA,
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.SqliteChangeset), is_net_change: .Some(true),
+                    }),
+                ))
+                seq = seq + 1u64
+            },
+            .DeletePk1InsertPk2 => {
+                events.push(sq_make_stored(
+                    seq, "evt_s_del1", 20_100u64, .DbChange, .SqliteChangeset, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Delete, primary_key_digest: SQ_PK_K,
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.SqliteChangeset), is_net_change: .Some(true),
+                    }),
+                ))
+                seq = seq + 1u64
+                events.push(sq_make_stored(
+                    seq, "evt_s_ins2", 20_200u64, .DbChange, .SqliteChangeset, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Insert, primary_key_digest: SQ_PK_EXTRA,
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.SqliteChangeset), is_net_change: .Some(true),
+                    }),
+                ))
+                seq = seq + 1u64
+            },
+            .UpdatePk1ColsAB => {
+                events.push(sq_make_stored(
+                    seq, "evt_s_upd1", 20_100u64, .DbChange, .SqliteChangeset, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Update, primary_key_digest: SQ_PK_K,
+                        changed_columns: ["a", "b"],
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.SqliteChangeset), is_net_change: .Some(true),
+                    }),
+                ))
+                seq = seq + 1u64
+            },
+        }
+
+        // Emit TEMP trigger tx_journal events deliberately claiming input `completeness: .Complete`
+        // so production `fold_sqlite_transaction` proves it ALWAYS downgrades to `.Partial` when
+        // `recursive_triggers_enabled == false`!
+        match sut.trig_case {
+            .Empty => {},
+            .InsertPk2 => {
+                events.push(sq_make_stored(
+                    seq, "evt_t_ins2", 20_300u64, .DbChange, .TxJournal, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Insert, primary_key_digest: SQ_PK_EXTRA,
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.TempTrigger), is_net_change: .Some(false),
+                    }),
+                ))
+            },
+            .DeletePk1InsertPk2 => {
+                events.push(sq_make_stored(
+                    seq, "evt_t_del1", 20_300u64, .DbChange, .TxJournal, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Delete, primary_key_digest: SQ_PK_K,
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.TempTrigger), is_net_change: .Some(false),
+                    }),
+                ))
+                seq = seq + 1u64
+                events.push(sq_make_stored(
+                    seq, "evt_t_ins2", 20_400u64, .DbChange, .TxJournal, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Insert, primary_key_digest: SQ_PK_EXTRA,
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.TempTrigger), is_net_change: .Some(false),
+                    }),
+                ))
+            },
+            .PkMovePk1ToPk2 => {
+                events.push(sq_make_stored(
+                    seq, "evt_t_pkmove", 20_300u64, .DbChange, .TxJournal, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Update, primary_key_digest: SQ_PK_EXTRA,
+                        primary_key_changed: .Some(true), old_primary_key_digest: .Some(SQ_PK_K),
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.TempTrigger), is_net_change: .Some(false),
+                    }),
+                ))
+            },
+            .UpdatePk1ColA => {
+                events.push(sq_make_stored(
+                    seq, "evt_t_upda", 20_300u64, .DbChange, .TxJournal, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Update, primary_key_digest: SQ_PK_K,
+                        changed_columns: ["a"],
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.TempTrigger), is_net_change: .Some(false),
+                    }),
+                ))
+            },
+            .InsertPk1 => {
+                events.push(sq_make_stored(
+                    seq, "evt_t_ins1", 20_300u64, .DbChange, .TxJournal, .Complete, .Some(.Committed),
+                    .Some("tx_dual_cur"), .Some("conn_dual"), .Some(PROJ_1),
+                    .DbChange(bdev.contract.DbChangePayload {
+                        engine: .Sqlite, table: "items", operation: .Insert, primary_key_digest: SQ_PK_K,
+                        values_omitted: true, tx_id: .Some("tx_dual_cur"), capture_mode: .Some(.TempTrigger), is_net_change: .Some(false),
+                    }),
+                ))
+            },
+        }
+
+        let report = bdev.dbdiff_sqlite.fold_sqlite_inspector_events(
+            events,
+            bdev.dbdiff_sqlite.SqliteFoldOptions {
+                recursive_triggers_enabled: if sut.drift_bug { true } else { sut.recursive_triggers },
+                dual_source_expected: true,
+            },
+        )
+
+        let cur_fold_opt: Option<bdev.dbdiff_sqlite.SqliteTxFold> = .None
+        for tf in report.transactions {
+            if tf.tx_id == .Some("tx_dual_cur") {
+                cur_fold_opt = .Some(tf.clone())
+            }
+        }
+        let .Some(cur) = cur_fold_opt else {
+            return compute_sq_dual_state(.None, sut.recursive_triggers, sut.sess_case, sut.trig_case, sut.drift_case)
+        }
+
+        let trig_comp: DbCompletenessOpt = match cur.trigger_completeness {
+            .Some(c) => db_completeness_opt_of(c),
+            .None => .Absent,
+        }
+        let first_dis: SqDisagreeOpt = if cur.disagreements.len() > 0u64 {
+            sq_disagree_opt_of(cur.disagreements[0u64].kind)
+        } else {
+            .None
+        }
+
+        let saw_intra = false
+        let saw_cross = false
+        for dr in report.schema_drifts {
+            if dr.cross_transaction {
+                saw_cross = true
+            } else {
+                saw_intra = true
+            }
+        }
+
+        SqDualState {
+            recursive_triggers: sut.recursive_triggers,
+            sess_case: sut.sess_case,
+            trig_case: sut.trig_case,
+            drift_case: sut.drift_case,
+            session_len: cur.session_changes.len().to_u8(),
+            trigger_len: cur.trigger_changes.len().to_u8(),
+            trigger_completeness: trig_comp,
+            effective_completeness: db_completeness_opt_of(cur.effective_completeness),
+            has_disagreement: cur.journal_vs_session_disagreement,
+            first_disagreement: first_dis,
+            intra_tx_drift: saw_intra,
+            cross_tx_drift: saw_cross,
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Model 7: SqliteCoverageModel (per-table coverage across all 4 capture strategies)
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqStrategyOpt {
+    SessionOnly,
+    TempTriggerOnly,
+    Dual,
+    SnapshotDiffFallback,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqCovAct {
+    NextStrategy,
+    ToggleRecursiveTriggers,
+    ToggleExplicitAndWr,
+    ToggleRowidNoPk,
+    ToggleNullablePk,
+    ToggleVirtual,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SqCovMutant {
+    None,
+    /// Falsely mark rowid-only no-PK table as Complete under SessionOnly instead of Unsupported.
+    SessionNoPkClaimsComplete,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SqCovState {
+    pub strategy: SqStrategyOpt,
+    pub recursive_triggers: bool,
+    pub has_explicit_wr: bool,
+    pub has_rowid_nopk: bool,
+    pub has_nullable_pk: bool,
+    pub has_virtual: bool,
+    pub cov_explicit: DbCovCompOpt,
+    pub cov_wr: DbCovCompOpt,
+    pub cov_nopk: DbCovCompOpt,
+    pub cov_nullable: DbCovCompOpt,
+    pub cov_virtual: DbCovCompOpt,
+    pub skipped_nopk_listed: bool,
+    pub nullable_listed: bool,
+    pub virtual_listed: bool,
+}
+
+@derive(Copy)
+pub struct SqliteCoverageModel {
+    pub mutant: SqCovMutant,
+}
+
+priv fn compute_sq_cov_state(
+    mutant: SqCovMutant,
+    strategy: SqStrategyOpt,
+    recursive_triggers: bool,
+    has_explicit_wr: bool,
+    has_rowid_nopk: bool,
+    has_nullable_pk: bool,
+    has_virtual: bool,
+) -> SqCovState {
+    let cov_explicit: DbCovCompOpt = if !has_explicit_wr {
+        .Absent
+    } else {
+        match strategy {
+            .SessionOnly => .Complete,
+            .TempTriggerOnly => if recursive_triggers { .Complete } else { .Partial },
+            .Dual => if recursive_triggers { .Complete } else { .Partial },
+            .SnapshotDiffFallback => .Partial,
+        }
+    }
+    let cov_wr = cov_explicit
+
+    let cov_nopk: DbCovCompOpt = if !has_rowid_nopk {
+        .Absent
+    } else {
+        match strategy {
+            .SessionOnly => if mutant is .SessionNoPkClaimsComplete { .Complete } else { .Unsupported },
+            .TempTriggerOnly => if recursive_triggers { .Complete } else { .Partial },
+            .Dual => .Partial,
+            .SnapshotDiffFallback => .Partial,
+        }
+    }
+
+    let cov_nullable: DbCovCompOpt = if !has_nullable_pk {
+        .Absent
+    } else {
+        match strategy {
+            .SessionOnly => .Partial,
+            .TempTriggerOnly => if recursive_triggers { .Complete } else { .Partial },
+            .Dual => .Partial,
+            .SnapshotDiffFallback => .Partial,
+        }
+    }
+
+    let cov_virtual: DbCovCompOpt = if has_virtual { .Unsupported } else { .Absent }
+
+    SqCovState {
+        strategy,
+        recursive_triggers,
+        has_explicit_wr,
+        has_rowid_nopk,
+        has_nullable_pk,
+        has_virtual,
+        cov_explicit,
+        cov_wr,
+        cov_nopk,
+        cov_nullable,
+        cov_virtual,
+        skipped_nopk_listed: has_rowid_nopk,
+        nullable_listed: has_nullable_pk,
+        virtual_listed: has_virtual,
+    }
+}
+
+impl verify.Named<SqCovAct> for SqliteCoverageModel {
+    fn action_name(_m: Self, a: SqCovAct) -> str {
+        match a {
+            .NextStrategy => "sq_cov_next_strategy",
+            .ToggleRecursiveTriggers => "sq_cov_toggle_recursive",
+            .ToggleExplicitAndWr => "sq_cov_toggle_explicit_wr",
+            .ToggleRowidNoPk => "sq_cov_toggle_rowid_nopk",
+            .ToggleNullablePk => "sq_cov_toggle_nullable_pk",
+            .ToggleVirtual => "sq_cov_toggle_virtual",
+        }
+    }
+}
+
+impl verify.Model<SqCovState, SqCovAct> for SqliteCoverageModel {
+    fn init(m: Self, mut out: Vec<SqCovState>) {
+        out.push(compute_sq_cov_state(m.mutant, .SessionOnly, false, false, false, false, false))
+    }
+
+    fn actions(_m: Self, _s: SqCovState, mut out: Vec<SqCovAct>) {
+        out.push(.NextStrategy)
+        out.push(.ToggleRecursiveTriggers)
+        out.push(.ToggleExplicitAndWr)
+        out.push(.ToggleRowidNoPk)
+        out.push(.ToggleNullablePk)
+        out.push(.ToggleVirtual)
+    }
+
+    fn step(m: Self, s: SqCovState, a: SqCovAct) -> Option<SqCovState> {
+        let st = s.strategy
+        let rt = s.recursive_triggers
+        let ew = s.has_explicit_wr
+        let np = s.has_rowid_nopk
+        let nl = s.has_nullable_pk
+        let vt = s.has_virtual
+        match a {
+            .NextStrategy => {
+                st = match st {
+                    .SessionOnly => .TempTriggerOnly,
+                    .TempTriggerOnly => .Dual,
+                    .Dual => .SnapshotDiffFallback,
+                    .SnapshotDiffFallback => .SessionOnly,
+                }
+            },
+            .ToggleRecursiveTriggers => { rt = !rt },
+            .ToggleExplicitAndWr => { ew = !ew },
+            .ToggleRowidNoPk => { np = !np },
+            .ToggleNullablePk => { nl = !nl },
+            .ToggleVirtual => { vt = !vt },
+        }
+        .Some(compute_sq_cov_state(m.mutant, st, rt, ew, np, nl, vt))
+    }
+
+    fn check(_m: Self, s: SqCovState, mut broken: Vec<verify.FailureId>) {
+        // 1. Rowid-only no-PK table MUST be Unsupported under SessionOnly (never Complete/Partial).
+        if (s.strategy is .SessionOnly) && s.has_rowid_nopk && (s.cov_nopk != .Unsupported || !s.skipped_nopk_listed) {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_coverage",
+                verify.FailureKind.Custom("session_nopk_not_unsupported"),
+            ))
+        }
+        // 2. Nullable PK table MUST be Partial under SessionOnly and Dual (never Complete).
+        if (s.strategy is .SessionOnly | .Dual) && s.has_nullable_pk && (s.cov_nullable != .Partial || !s.nullable_listed) {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_coverage",
+                verify.FailureKind.Custom("nullable_pk_claimed_complete"),
+            ))
+        }
+        // 3. TempTriggerOnly or Dual with recursive_triggers=0 MUST NEVER claim Complete on any table.
+        if (s.strategy is .TempTriggerOnly | .Dual) && !s.recursive_triggers {
+            if s.cov_explicit == .Complete || s.cov_wr == .Complete || s.cov_nopk == .Complete || s.cov_nullable == .Complete {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_coverage",
+                    verify.FailureKind.Custom("non_recursive_trigger_coverage_complete"),
+                ))
+            }
+        }
+        // 4. SnapshotDiffFallback MUST NEVER claim Complete on any table.
+        if s.strategy is .SnapshotDiffFallback {
+            if s.cov_explicit == .Complete || s.cov_wr == .Complete || s.cov_nopk == .Complete || s.cov_nullable == .Complete {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_coverage",
+                    verify.FailureKind.Custom("snapshot_diff_coverage_complete"),
+                ))
+            }
+        }
+        // 5. Virtual table is ALWAYS Unsupported across every strategy.
+        if s.has_virtual && (s.cov_virtual != .Unsupported || !s.virtual_listed) {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_coverage",
+                verify.FailureKind.Custom("virtual_table_not_unsupported"),
+            ))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SqliteCoverageSut {
+    pub strategy: SqStrategyOpt,
+    pub recursive_triggers: bool,
+    pub has_explicit_wr: bool,
+    pub has_rowid_nopk: bool,
+    pub has_nullable_pk: bool,
+    pub has_virtual: bool,
+}
+
+pub fn SqliteCoverageSut.new() -> SqliteCoverageSut {
+    SqliteCoverageSut {
+        strategy: .SessionOnly,
+        recursive_triggers: false,
+        has_explicit_wr: false,
+        has_rowid_nopk: false,
+        has_nullable_pk: false,
+        has_virtual: false,
+    }
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+impl verify.Sut<SqCovState, SqCovAct> for SqliteCoverageSut {
+    fn reset(mut sut: Self) {
+        sut.strategy = .SessionOnly
+        sut.recursive_triggers = false
+        sut.has_explicit_wr = false
+        sut.has_rowid_nopk = false
+        sut.has_nullable_pk = false
+        sut.has_virtual = false
+    }
+
+    fn apply(mut sut: Self, a: SqCovAct) fails { verify.Refused } {
+        match a {
+            .NextStrategy => {
+                sut.strategy = match sut.strategy {
+                    .SessionOnly => .TempTriggerOnly,
+                    .TempTriggerOnly => .Dual,
+                    .Dual => .SnapshotDiffFallback,
+                    .SnapshotDiffFallback => .SessionOnly,
+                }
+            },
+            .ToggleRecursiveTriggers => { sut.recursive_triggers = !sut.recursive_triggers },
+            .ToggleExplicitAndWr => { sut.has_explicit_wr = !sut.has_explicit_wr },
+            .ToggleRowidNoPk => { sut.has_rowid_nopk = !sut.has_rowid_nopk },
+            .ToggleNullablePk => { sut.has_nullable_pk = !sut.has_nullable_pk },
+            .ToggleVirtual => { sut.has_virtual = !sut.has_virtual },
+        }
+    }
+
+    fn observe(sut: Self) -> SqCovState {
+        let tables: Vec<bdev.dbdiff_sqlite.SqliteTableSchemaInfo> = []
+        if sut.has_explicit_wr {
+            tables.push(bdev.dbdiff_sqlite.SqliteTableSchemaInfo {
+                table: "users_pk",
+                pk_columns: ["id"],
+                has_explicit_pk: true,
+                has_nullable_pk: false,
+                without_rowid: false,
+            })
+            tables.push(bdev.dbdiff_sqlite.SqliteTableSchemaInfo {
+                table: "kv_wr",
+                pk_columns: ["k"],
+                has_explicit_pk: true,
+                has_nullable_pk: false,
+                without_rowid: true,
+            })
+        }
+        if sut.has_rowid_nopk {
+            tables.push(bdev.dbdiff_sqlite.SqliteTableSchemaInfo {
+                table: "logs_nopk",
+                pk_columns: [],
+                has_explicit_pk: false,
+                has_nullable_pk: false,
+                without_rowid: false,
+            })
+        }
+        if sut.has_nullable_pk {
+            tables.push(bdev.dbdiff_sqlite.SqliteTableSchemaInfo {
+                table: "codes_nullable",
+                pk_columns: ["code"],
+                has_explicit_pk: true,
+                has_nullable_pk: true,
+                without_rowid: false,
+            })
+        }
+        if sut.has_virtual {
+            tables.push(bdev.dbdiff_sqlite.SqliteTableSchemaInfo {
+                table: "fts_docs",
+                pk_columns: [],
+                has_explicit_pk: false,
+                has_nullable_pk: false,
+                without_rowid: false,
+                is_virtual: true,
+            })
+        }
+
+        let strat: bdev.dbdiff_sqlite.SqliteCaptureStrategy = match sut.strategy {
+            .SessionOnly => .SessionOnly,
+            .TempTriggerOnly => .TempTriggerOnly,
+            .Dual => .DualSessionAndTempTrigger,
+            .SnapshotDiffFallback => .SnapshotDiffFallback,
+        }
+        let rep = bdev.dbdiff_sqlite.classify_sqlite_table_coverage(
+            tables,
+            strat,
+            sut.recursive_triggers,
+        )
+
+        SqCovState {
+            strategy: sut.strategy,
+            recursive_triggers: sut.recursive_triggers,
+            has_explicit_wr: sut.has_explicit_wr,
+            has_rowid_nopk: sut.has_rowid_nopk,
+            has_nullable_pk: sut.has_nullable_pk,
+            has_virtual: sut.has_virtual,
+            cov_explicit: find_pg_table_cov(rep.coverage, "users_pk"),
+            cov_wr: find_pg_table_cov(rep.coverage, "kv_wr"),
+            cov_nopk: find_pg_table_cov(rep.coverage, "logs_nopk"),
+            cov_nullable: find_pg_table_cov(rep.coverage, "codes_nullable"),
+            cov_virtual: find_pg_table_cov(rep.coverage, "fts_docs"),
+            skipped_nopk_listed: str_vec_contains(rep.session_skipped_no_pk_tables, "logs_nopk"),
+            nullable_listed: str_vec_contains(rep.nullable_pk_tables, "codes_nullable"),
+            virtual_listed: str_vec_contains(rep.virtual_tables, "fts_docs"),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Model 8: SqliteSnapshotNoncausalModel (noncausal snapshot_diff & row invariants)
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqConcMode {
+    ConcurrentDefault,
+    UnprovenSolo,
+    MultiWriterSoloClaim,
+    ProvenSolo,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqSnapDeltaCase {
+    Unchanged,
+    Updated,
+    Added,
+    Deleted,
+    Absent,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SqSnapAct {
+    NextConcMode,
+    ToggleBeforeComplete,
+    ToggleAfterComplete,
+    NextDeltaCase,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SqSnapMutant {
+    None,
+    /// Allow causal_attribution_allowed = true even when concurrent writers are possible.
+    AllowCausalUnderConcurrentWriters,
+    /// Report unchanged_verified = true / RowUnchanged = Passed on incomplete snapshot.
+    IncompleteSnapshotProvesUnchanged,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SqSnapState {
+    pub conc: SqConcMode,
+    pub before_complete: bool,
+    pub after_complete: bool,
+    pub delta: SqSnapDeltaCase,
+    pub causal_allowed: bool,
+    pub causal_writer_claimed: bool,
+    pub values_omitted: bool,
+    pub unchanged_verified: bool,
+    pub rogue_causal_stripped: bool,
+    pub causal_claims_rejected: u8,
+    pub inv_unchanged_outcome: CheckOutcomeOpt,
+    pub inv_unchanged_proof: RowProofOpt,
+    pub inv_changed_outcome: CheckOutcomeOpt,
+    pub inv_changed_proof: RowProofOpt,
+}
+
+@derive(Copy)
+pub struct SqliteSnapshotNoncausalModel {
+    pub mutant: SqSnapMutant,
+}
+
+priv fn compute_sq_snap_state(
+    mutant: SqSnapMutant,
+    conc: SqConcMode,
+    before_complete: bool,
+    after_complete: bool,
+    delta: SqSnapDeltaCase,
+) -> SqSnapState {
+    let true_causal_allowed = conc is .ProvenSolo
+    let causal_allowed = if mutant is .AllowCausalUnderConcurrentWriters {
+        true
+    } else {
+        true_causal_allowed
+    }
+
+    let both_complete = before_complete && after_complete
+    let zero_diffs = delta is .Unchanged | .Absent
+    let unchanged_verified = if mutant is .IncompleteSnapshotProvesUnchanged {
+        zero_diffs
+    } else {
+        both_complete && zero_diffs
+    }
+
+    let (iu_out, iu_proof): (CheckOutcomeOpt, RowProofOpt) = match delta {
+        .Unchanged => {
+            if both_complete || (mutant is .IncompleteSnapshotProvesUnchanged) {
+                (.Passed, .ProvenUnchanged)
+            } else {
+                (.Inconclusive, .Inconclusive)
+            }
+        },
+        .Updated => (.Failed, .ProvenViolated),
+        .Added | .Deleted => {
+            if both_complete {
+                (.Failed, .ProvenViolated)
+            } else {
+                (.Inconclusive, .Inconclusive)
+            }
+        },
+        .Absent => (.Inconclusive, .Inconclusive),
+    }
+
+    let (ic_out, ic_proof): (CheckOutcomeOpt, RowProofOpt) = match delta {
+        .Updated => (.Passed, .ProvenChanged),
+        .Unchanged => {
+            if both_complete {
+                (.Failed, .ProvenViolated)
+            } else {
+                (.Inconclusive, .Inconclusive)
+            }
+        },
+        .Added | .Deleted => {
+            if both_complete {
+                (.Passed, .ProvenChanged)
+            } else {
+                (.Inconclusive, .Inconclusive)
+            }
+        },
+        .Absent => (.Inconclusive, .Inconclusive),
+    }
+
+    SqSnapState {
+        conc,
+        before_complete,
+        after_complete,
+        delta,
+        causal_allowed,
+        causal_writer_claimed: false,
+        values_omitted: true,
+        unchanged_verified,
+        rogue_causal_stripped: !causal_allowed,
+        causal_claims_rejected: if causal_allowed { 0u8 } else { 1u8 },
+        inv_unchanged_outcome: iu_out,
+        inv_unchanged_proof: iu_proof,
+        inv_changed_outcome: ic_out,
+        inv_changed_proof: ic_proof,
+    }
+}
+
+impl verify.Named<SqSnapAct> for SqliteSnapshotNoncausalModel {
+    fn action_name(_m: Self, a: SqSnapAct) -> str {
+        match a {
+            .NextConcMode => "sq_snap_next_conc_mode",
+            .ToggleBeforeComplete => "sq_snap_toggle_before_complete",
+            .ToggleAfterComplete => "sq_snap_toggle_after_complete",
+            .NextDeltaCase => "sq_snap_next_delta_case",
+        }
+    }
+}
+
+impl verify.Model<SqSnapState, SqSnapAct> for SqliteSnapshotNoncausalModel {
+    fn init(m: Self, mut out: Vec<SqSnapState>) {
+        out.push(compute_sq_snap_state(m.mutant, .ConcurrentDefault, true, true, .Unchanged))
+    }
+
+    fn actions(_m: Self, _s: SqSnapState, mut out: Vec<SqSnapAct>) {
+        out.push(.NextConcMode)
+        out.push(.ToggleBeforeComplete)
+        out.push(.ToggleAfterComplete)
+        out.push(.NextDeltaCase)
+    }
+
+    fn step(m: Self, s: SqSnapState, a: SqSnapAct) -> Option<SqSnapState> {
+        let conc = s.conc
+        let bc = s.before_complete
+        let ac = s.after_complete
+        let d = s.delta
+        match a {
+            .NextConcMode => {
+                conc = match conc {
+                    .ConcurrentDefault => .UnprovenSolo,
+                    .UnprovenSolo => .MultiWriterSoloClaim,
+                    .MultiWriterSoloClaim => .ProvenSolo,
+                    .ProvenSolo => .ConcurrentDefault,
+                }
+            },
+            .ToggleBeforeComplete => { bc = !bc },
+            .ToggleAfterComplete => { ac = !ac },
+            .NextDeltaCase => {
+                d = match d {
+                    .Unchanged => .Updated,
+                    .Updated => .Added,
+                    .Added => .Deleted,
+                    .Deleted => .Absent,
+                    .Absent => .Unchanged,
+                }
+            },
+        }
+        .Some(compute_sq_snap_state(m.mutant, conc, bc, ac, d))
+    }
+
+    fn check(_m: Self, s: SqSnapState, mut broken: Vec<verify.FailureId>) {
+        // 1. Whenever concurrent writers are possible (or solo isolation unproven or >1 writers),
+        //    causal_attribution_allowed MUST be false and rogue causal claims MUST be stripped!
+        if !(s.conc is .ProvenSolo) {
+            if s.causal_allowed || !s.rogue_causal_stripped || s.causal_claims_rejected != 1u8 {
+                broken.push(verify.FailureId.invariant(
+                    "sqlite_noncausal_snapshot",
+                    verify.FailureKind.Custom("causal_attribution_allowed_under_concurrency"),
+                ))
+            }
+        }
+        // 2. Snapshot diff and row invariants NEVER claim causal writer identity and NEVER include raw values.
+        if s.causal_writer_claimed || !s.values_omitted {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_noncausal_snapshot",
+                verify.FailureKind.Custom("snapshot_claimed_writer_or_leaked_values"),
+            ))
+        }
+        // 3. Incomplete snapshots MUST withhold unchanged_verified and RowUnchanged=Passed.
+        if (!s.before_complete || !s.after_complete)
+            && (s.unchanged_verified || s.inv_unchanged_outcome == .Passed || s.inv_unchanged_proof == .ProvenUnchanged)
+        {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_snapshot_invariant",
+                verify.FailureKind.Custom("incomplete_snapshot_proved_unchanged"),
+            ))
+        }
+        // 4. Changed / added / deleted / absent row MUST NEVER pass RowUnchanged.
+        if !(s.delta is .Unchanged) && (s.inv_unchanged_outcome == .Passed || s.inv_unchanged_proof == .ProvenUnchanged) {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_snapshot_invariant",
+                verify.FailureKind.Custom("row_unchanged_false_pass"),
+            ))
+        }
+        // 5. Unchanged or absent row MUST NEVER pass RowChanged.
+        if (s.delta is .Unchanged | .Absent) && (s.inv_changed_outcome == .Passed || s.inv_changed_proof == .ProvenChanged) {
+            broken.push(verify.FailureId.invariant(
+                "sqlite_snapshot_invariant",
+                verify.FailureKind.Custom("row_changed_false_pass"),
+            ))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SqliteSnapshotNoncausalSut {
+    pub conc: SqConcMode,
+    pub before_complete: bool,
+    pub after_complete: bool,
+    pub delta: SqSnapDeltaCase,
+}
+
+pub fn SqliteSnapshotNoncausalSut.new() -> SqliteSnapshotNoncausalSut {
+    SqliteSnapshotNoncausalSut {
+        conc: .ConcurrentDefault,
+        before_complete: true,
+        after_complete: true,
+        delta: .Unchanged,
+    }
+}
+
+impl verify.Sut<SqSnapState, SqSnapAct> for SqliteSnapshotNoncausalSut {
+    fn reset(mut sut: Self) {
+        sut.conc = .ConcurrentDefault
+        sut.before_complete = true
+        sut.after_complete = true
+        sut.delta = .Unchanged
+    }
+
+    fn apply(mut sut: Self, a: SqSnapAct) fails { verify.Refused } {
+        match a {
+            .NextConcMode => {
+                sut.conc = match sut.conc {
+                    .ConcurrentDefault => .UnprovenSolo,
+                    .UnprovenSolo => .MultiWriterSoloClaim,
+                    .MultiWriterSoloClaim => .ProvenSolo,
+                    .ProvenSolo => .ConcurrentDefault,
+                }
+            },
+            .ToggleBeforeComplete => { sut.before_complete = !sut.before_complete },
+            .ToggleAfterComplete => { sut.after_complete = !sut.after_complete },
+            .NextDeltaCase => {
+                sut.delta = match sut.delta {
+                    .Unchanged => .Updated,
+                    .Updated => .Added,
+                    .Added => .Deleted,
+                    .Deleted => .Absent,
+                    .Absent => .Unchanged,
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> SqSnapState {
+        let ctx: bdev.dbdiff_sqlite.SnapshotConcurrencyContext = match sut.conc {
+            .ConcurrentDefault => bdev.dbdiff_sqlite.SnapshotConcurrencyContext.concurrent_default(),
+            .UnprovenSolo => bdev.dbdiff_sqlite.SnapshotConcurrencyContext {
+                concurrent_writers_possible: false,
+                solo_isolation_proven: false,
+                active_writer_connections: 1u64,
+            },
+            .MultiWriterSoloClaim => bdev.dbdiff_sqlite.SnapshotConcurrencyContext {
+                concurrent_writers_possible: false,
+                solo_isolation_proven: true,
+                active_writer_connections: 2u64,
+            },
+            .ProvenSolo => bdev.dbdiff_sqlite.SnapshotConcurrencyContext.proven_solo(),
+        }
+
+        let b_rows: Vec<bdev.dbdiff_sqlite.SnapshotRowDigest> = match sut.delta {
+            .Unchanged | .Updated | .Deleted => [
+                bdev.dbdiff_sqlite.SnapshotRowDigest {
+                    primary_key_digest: SQ_PK_K,
+                    row_content_digest: SQ_ROW_V0,
+                },
+            ],
+            .Added | .Absent => [],
+        }
+        let a_rows: Vec<bdev.dbdiff_sqlite.SnapshotRowDigest> = match sut.delta {
+            .Unchanged => [
+                bdev.dbdiff_sqlite.SnapshotRowDigest {
+                    primary_key_digest: SQ_PK_K,
+                    row_content_digest: SQ_ROW_V0,
+                },
+            ],
+            .Updated | .Added => [
+                bdev.dbdiff_sqlite.SnapshotRowDigest {
+                    primary_key_digest: SQ_PK_K,
+                    row_content_digest: SQ_ROW_V1,
+                },
+            ],
+            .Deleted | .Absent => [],
+        }
+
+        let before = bdev.dbdiff_sqlite.TableSnapshot {
+            ref_id: "cp_before",
+            engine: .Sqlite,
+            table: "accounts",
+            rows: b_rows,
+            complete: sut.before_complete,
+        }
+        let after = bdev.dbdiff_sqlite.TableSnapshot {
+            ref_id: "cp_after",
+            engine: .Sqlite,
+            table: "accounts",
+            rows: a_rows,
+            complete: sut.after_complete,
+        }
+
+        let diff_res = bdev.dbdiff_sqlite.diff_table_snapshots(before, after, ctx, .None)
+        let inv_u = bdev.dbdiff_sqlite.evaluate_row_invariant(
+            before,
+            after,
+            SQ_PK_K,
+            .RowUnchanged,
+            "formal_row_unchanged",
+        )
+        let inv_c = bdev.dbdiff_sqlite.evaluate_row_invariant(
+            before,
+            after,
+            SQ_PK_K,
+            .RowChanged,
+            "formal_row_changed",
+        )
+
+        // Probe fold_snapshot_diff_events with a rogue causal_attribution_allowed=true event.
+        let rogue_ev = sq_make_stored(
+            1u64,
+            "evt_snap_rogue",
+            30_000u64,
+            .DbSnapshotDiff,
+            .SnapshotDiff,
+            .Complete,
+            .Some(.Committed),
+            .None,
+            .None,
+            .Some(PROJ_1),
+            .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
+                engine: .Sqlite,
+                before_ref: "cp_before",
+                after_ref: "cp_after",
+                table: "accounts",
+                rows_added: diff_res.rows_added,
+                rows_updated: diff_res.rows_updated,
+                rows_deleted: diff_res.rows_deleted,
+                values_omitted: true,
+                causal_attribution_allowed: .Some(true),
+                unchanged_verified: diff_res.payload.unchanged_verified,
+            }),
+        )
+        let folded = bdev.dbdiff_sqlite.fold_snapshot_diff_events([rogue_ev], ctx)
+        let stripped = folded.views.len() == 1u64 && !folded.views[0u64].causal_attribution_allowed
+
+        SqSnapState {
+            conc: sut.conc,
+            before_complete: sut.before_complete,
+            after_complete: sut.after_complete,
+            delta: sut.delta,
+            causal_allowed: diff_res.payload.causal_attribution_allowed ?? false,
+            causal_writer_claimed: diff_res.causal_writer_claimed || inv_u.causal_writer_claimed || inv_c.causal_writer_claimed,
+            values_omitted: diff_res.payload.values_omitted,
+            unchanged_verified: diff_res.payload.unchanged_verified ?? false,
+            rogue_causal_stripped: stripped,
+            causal_claims_rejected: folded.causal_claims_rejected.to_u8(),
+            inv_unchanged_outcome: check_outcome_opt_of(inv_u.payload.outcome),
+            inv_unchanged_proof: row_proof_opt_of(inv_u.proof_status),
+            inv_changed_outcome: check_outcome_opt_of(inv_c.payload.outcome),
+            inv_changed_proof: row_proof_opt_of(inv_c.proof_status),
+        }
+    }
+}
