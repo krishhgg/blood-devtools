@@ -73,22 +73,24 @@ pub fn redact_error_text_at(
         report.record_redacted("error.inline_secret")
     }
 
-    // Step 3: Scrub local filesystem paths and private non-loopback network hosts
-    // on export and diagnostic boundaries.
+    // Step 3: Always scrub private non-loopback network hosts BEFORE truncation
+    // on every boundary so capture-time caps cannot strip private DNS suffixes.
+    let host_scrubbed = scrub_private_hosts(current)
+    current = host_scrubbed.text
+    if host_scrubbed.redacted {
+        report.record_redacted("error.private_host")
+    }
+
+    // Step 4: Scrub local filesystem paths on export and diagnostic boundaries.
     if boundary is .PreExport | .PreDiagnosticLogging {
         let path_scrubbed = scrub_local_paths(current)
         current = path_scrubbed.text
         if path_scrubbed.redacted {
             report.record_redacted("error.local_path")
         }
-        let host_scrubbed = scrub_private_hosts(current)
-        current = host_scrubbed.text
-        if host_scrubbed.redacted {
-            report.record_redacted("error.private_host")
-        }
     }
 
-    // Step 4: Enforce byte cap on UTF-8 boundary.
+    // Step 5: Enforce byte cap on UTF-8 boundary.
     let capped = truncate_utf8_bytes(current, eff.max_field_bytes)
     if capped.truncated {
         report.record_truncated("error.text")
@@ -106,7 +108,46 @@ priv struct PgStripResult {
     pub redacted_statement: bool,
 }
 
-/// Strips Postgres `DETAIL:` clauses ONLY without rewriting SQL literals.
+/// Scans a PostgreSQL `DETAIL:` / `CONTEXT:` clause across all continuation lines
+/// (including indented and blank-line-separated continuations) until a recognized
+/// top-level log/PG/header prefix or connection-string line at column 0.
+priv fn scan_pg_detail_clause_end(raw: str, start: u64) -> u64 {
+    let n = raw.len()
+    let scan = start
+    while scan < n && raw.byte(scan) != '\n' && raw.byte(scan) != '\r' {
+        scan = scan + 1u64
+    }
+    let clause_end = scan
+
+    while scan < n {
+        let p = scan
+        while p < n && (raw.byte(p) == '\n' || raw.byte(p) == '\r' || raw.byte(p) == ' ' || raw.byte(p) == '\t') {
+            p = p + 1u64
+        }
+        if p >= n {
+            break
+        }
+        let line_start = p
+        while line_start > scan && raw.byte(line_start - 1u64) != '\n' && raw.byte(line_start - 1u64) != '\r' {
+            line_start = line_start - 1u64
+        }
+        let line_end = p
+        while line_end < n && raw.byte(line_end) != '\n' && raw.byte(line_end) != '\r' {
+            line_end = line_end + 1u64
+        }
+        let is_unindented = p == line_start
+        if is_unindented
+            && (starts_with_non_sql_log_prefix(raw, p) || line_contains_url_scheme(raw, p, line_end))
+        {
+            break
+        }
+        clause_end = line_end
+        scan = line_end
+    }
+    clause_end
+}
+
+/// Strips Postgres `DETAIL:` / `CONTEXT:` clauses ONLY without rewriting SQL literals.
 /// Used on synthetic SQL opt-in paths after credential literals have been scrubbed.
 priv fn strip_postgres_detail_only(raw: str) -> PgStripResult {
     let n = raw.len()
@@ -121,11 +162,15 @@ priv fn strip_postgres_detail_only(raw: str) -> PgStripResult {
             out.push_str("DETAIL: ")
             out.push_str(REDACTED_MARKER)
             stripped_detail = true
-            let scan = i + 7u64
-            while scan < n && raw.byte(scan) != '\n' && raw.byte(scan) != '\r' {
-                scan = scan + 1u64
-            }
-            i = scan
+            i = scan_pg_detail_clause_end(raw, i + 7u64)
+            continue
+        }
+
+        if at_clause_boundary && matches_ascii_icase_at(raw, i, "context:") {
+            out.push_str("CONTEXT: ")
+            out.push_str(REDACTED_MARKER)
+            stripped_detail = true
+            i = scan_pg_detail_clause_end(raw, i + 8u64)
             continue
         }
 
@@ -154,17 +199,57 @@ priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
             out.push_str("DETAIL: ")
             out.push_str(REDACTED_MARKER)
             stripped_detail = true
-            let scan = i + 7u64
-            while scan < n && raw.byte(scan) != '\n' && raw.byte(scan) != '\r' {
-                scan = scan + 1u64
-            }
-            i = scan
+            i = scan_pg_detail_clause_end(raw, i + 7u64)
+            continue
+        }
+
+        if at_clause_boundary && matches_ascii_icase_at(raw, i, "context:") {
+            out.push_str("CONTEXT: ")
+            out.push_str(REDACTED_MARKER)
+            stripped_detail = true
+            i = scan_pg_detail_clause_end(raw, i + 8u64)
             continue
         }
 
         if at_clause_boundary && matches_ascii_icase_at(raw, i, "statement:") {
             out.push_str("STATEMENT: ")
             let scan = i + 10u64
+            while scan < n && (raw.byte(scan) == ' ' || raw.byte(scan) == '\t') {
+                scan = scan + 1u64
+            }
+            let stmt_end = scan_multiline_sql_end(raw, scan)
+            let stmt_buf = std.bytes.Bytes.with_capacity(stmt_end - scan)
+            stmt_buf.push_str_range(raw, scan, stmt_end - scan)
+            let red_stmt = redact_sql_literal(stmt_buf.into_str_lossy())
+            out.push_str(red_stmt.text)
+            if red_stmt.report.has_redactions() {
+                redacted_statement = true
+            }
+            i = stmt_end
+            continue
+        }
+
+        if at_clause_boundary && matches_ascii_icase_at(raw, i, "query:") {
+            out.push_str("QUERY: ")
+            let scan = i + 6u64
+            while scan < n && (raw.byte(scan) == ' ' || raw.byte(scan) == '\t') {
+                scan = scan + 1u64
+            }
+            let stmt_end = scan_multiline_sql_end(raw, scan)
+            let stmt_buf = std.bytes.Bytes.with_capacity(stmt_end - scan)
+            stmt_buf.push_str_range(raw, scan, stmt_end - scan)
+            let red_stmt = redact_sql_literal(stmt_buf.into_str_lossy())
+            out.push_str(red_stmt.text)
+            if red_stmt.report.has_redactions() {
+                redacted_statement = true
+            }
+            i = stmt_end
+            continue
+        }
+
+        if at_clause_boundary && matches_ascii_icase_at(raw, i, "where:") {
+            out.push_str("WHERE: ")
+            let scan = i + 6u64
             while scan < n && (raw.byte(scan) == ' ' || raw.byte(scan) == '\t') {
                 scan = scan + 1u64
             }
@@ -229,6 +314,7 @@ priv fn is_standalone_sql_start(raw: str, i: u64) -> bool {
     let n = raw.len()
     match_sql_kw_at(raw, i, n, "select")
         || match_sql_kw_at(raw, i, n, "insert")
+        || match_sql_kw_at(raw, i, n, "replace")
         || match_sql_kw_at(raw, i, n, "update")
         || match_sql_kw_at(raw, i, n, "delete")
         || match_sql_kw_at(raw, i, n, "with")
@@ -330,6 +416,10 @@ priv fn looks_like_dml_sql_span(raw: str, start: u64, end: u64) -> bool {
         }
         return false
     }
+    if match_sql_kw_at(raw, start, end, "replace") {
+        let p = skip_sql_ws_range(raw, start + 7u64, end)
+        return match_sql_kw_at(raw, p, end, "into")
+    }
     if match_sql_kw_at(raw, start, end, "delete") {
         let p = skip_sql_ws_range(raw, start + 6u64, end)
         return match_sql_kw_at(raw, p, end, "from")
@@ -340,11 +430,21 @@ priv fn looks_like_dml_sql_span(raw: str, start: u64, end: u64) -> bool {
     }
     if match_sql_kw_at(raw, start, end, "update") {
         let p = skip_sql_ws_range(raw, start + 6u64, end)
+        if match_sql_kw_at(raw, p, end, "or") {
+            let p2 = skip_sql_ws_range(raw, p + 2u64, end)
+            let p3 = skip_sql_ident_token(raw, p2, end)
+            p = skip_sql_ws_range(raw, p3, end)
+        }
         let after_tbl = skip_sql_ident_token(raw, p, end)
         if after_tbl <= p {
             return false
         }
         let p2 = skip_sql_ws_range(raw, after_tbl, end)
+        if match_sql_kw_at(raw, p2, end, "as") {
+            let p3 = skip_sql_ws_range(raw, p2 + 2u64, end)
+            let p4 = skip_sql_ident_token(raw, p3, end)
+            p2 = skip_sql_ws_range(raw, p4, end)
+        }
         return match_sql_kw_at(raw, p2, end, "set")
     }
     if match_sql_kw_at(raw, start, end, "with") {
@@ -390,6 +490,8 @@ priv fn starts_with_non_sql_log_prefix(raw: str, pos: u64) -> bool {
         || matches_ascii_icase_at(raw, pos, "info:")
         || matches_ascii_icase_at(raw, pos, "log:")
         || matches_ascii_icase_at(raw, pos, "statement:")
+        || matches_ascii_icase_at(raw, pos, "query:")
+        || matches_ascii_icase_at(raw, pos, "where:")
         || matches_ascii_icase_at(raw, pos, "authorization:")
         || matches_ascii_icase_at(raw, pos, "proxy-authorization:")
         || matches_ascii_icase_at(raw, pos, "cookie:")
@@ -625,27 +727,35 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
             if nl_end >= n {
                 return i
             }
-            // Inside unclosed parentheses, continue scanning across lines.
+            // Skip any intermediate blank lines so multiline SQL separated by `\n\n`
+            // continues scrubbing literals cleanly.
+            let p = nl_end
+            while p < n && (raw.byte(p) == '\n' || raw.byte(p) == '\r' || raw.byte(p) == ' ' || raw.byte(p) == '\t') {
+                p = p + 1u64
+            }
+            if p >= n {
+                return i
+            }
+            let next_line_start = p
+            while next_line_start > nl_end
+                && raw.byte(next_line_start - 1u64) != '\n'
+                && raw.byte(next_line_start - 1u64) != '\r'
+            {
+                next_line_start = next_line_start - 1u64
+            }
+            let next_line_end = p
+            while next_line_end < n && raw.byte(next_line_end) != '\n' && raw.byte(next_line_end) != '\r' {
+                next_line_end = next_line_end + 1u64
+            }
+            let trimmed = p
+            // Inside unclosed parentheses, continue scanning across normal or blank lines.
             if paren_depth > 0u64 {
-                i = nl_end
-                line_start = nl_end
+                i = next_line_start
+                line_start = next_line_start
                 continue
             }
             // Terminated SQL statement ends at the newline after `;`.
             if ended_with_semi {
-                return i
-            }
-            // Inspect next line to decide whether it continues this SQL statement.
-            let next_line_end = nl_end
-            while next_line_end < n && raw.byte(next_line_end) != '\n' && raw.byte(next_line_end) != '\r' {
-                next_line_end = next_line_end + 1u64
-            }
-            let trimmed = nl_end
-            while trimmed < next_line_end && (raw.byte(trimmed) == ' ' || raw.byte(trimmed) == '\t') {
-                trimmed = trimmed + 1u64
-            }
-            // Blank line ends the SQL statement.
-            if trimmed >= next_line_end {
                 return i
             }
             if starts_with_non_sql_log_prefix(raw, trimmed) {
@@ -654,11 +764,16 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
             if line_contains_url_scheme(raw, trimmed, next_line_end) {
                 return i
             }
-            let is_indented = trimmed > nl_end
+            let is_indented = trimmed > next_line_start
             let prev_line_open = line_ends_with_sql_continuation(raw, line_start, i)
-            if is_indented || prev_line_open || starts_with_sql_continuation_clause(raw, trimmed, next_line_end) {
-                i = nl_end
-                line_start = nl_end
+            let has_sql_lit = line_contains_sql_quote_or_dollar(raw, trimmed, next_line_end)
+            if is_indented
+                || prev_line_open
+                || has_sql_lit
+                || starts_with_sql_continuation_clause(raw, trimmed, next_line_end)
+            {
+                i = next_line_start
+                line_start = next_line_start
                 continue
             }
             return i
@@ -1172,345 +1287,110 @@ priv struct SqlTok {
     pub force_redact: bool,
 }
 
-/// Scrubs credential/password SQL literals even when synthetic SQL opt-in is active.
+priv fn line_contains_sql_quote_or_dollar(raw: str, start: u64, end: u64) -> bool {
+    for p in start..end {
+        let b = raw.byte(p)
+        if b == '\'' {
+            return true
+        }
+        if b == '$' && p + 1u64 < end && (raw.byte(p + 1u64) == '$' || is_sql_digit(raw.byte(p + 1u64))) {
+            return true
+        }
+    }
+    false
+}
+
+/// Fail-closed SQL credential scrubber for synthetic SQL opt-in.
 ///
 /// Hard invariant: synthetic opt-in NEVER authorizes credentials.
-/// - Redacts literals assigned to or compared with any sensitive column
-///   (`password = '...'`, `users.api_key IN (...)`, `SET secret := crypt('...', ...)`,
-///   `ALTER USER ... PASSWORD '...'`, `IDENTIFIED BY '...'`, `'...' = password`).
-/// - Redacts sensitive column positions in `INSERT INTO tbl (col0, col1, ...) VALUES (...)`
-///   (including multi-row `VALUES`) and `INSERT INTO tbl (col0, col1, ...) SELECT ...`,
-///   failing closed when the target table itself is sensitive (`secrets`, `credentials`, etc.).
-/// - Scrubs inline credentials/tokens/auth schemes inside every remaining string literal
-///   and SQL comment, and fails closed on ambiguous backslash-quote sequences.
+/// Tokenizes the SQL statement and checks EVERY identifier (table names, column
+/// names, aliases, CTEs, functions, quoted `"..."` / `` `...` `` / `[...]`
+/// identifiers), literal, and comment. If ANY credential identifier/keyword,
+/// ambiguous/unterminated quote, or inline secret appears ANYWHERE in the
+/// statement (regardless of SQL dialect or form: `REPLACE INTO`, aliased
+/// `INSERT INTO t AS u`, tuple `SET (a, password) = (...)`, `IS` / `IS NOT`,
+/// etc.), fails closed and redacts ALL literals in the entire SQL statement
+/// using `redact_sql_literal`. Non-credential synthetic SQL is preserved.
 pub fn redact_sql_credential_literals(sql: str) -> RedactedText {
     let n = sql.len()
-    let report = RedactionReport.new(n)
     let toks = tokenize_sql_for_credentials(sql)
     let tn = toks.len()
-    let redact_lit: Vec<bool> = []
-    for k in 0..tn {
-        redact_lit.push(toks[k].force_redact)
-    }
 
-    // Pass 1: INSERT INTO <table> [(cols...)] VALUES (...), (...) / SELECT ...
-    let idx: u64 = 0
-    while idx < tn {
-        if toks[idx].kind is .Ident && tok_eq_icase(sql, toks[idx], "insert") {
-            let p_opt = next_sig_tok(toks, idx)
-            if p_opt is .Some(p0) {
-                let p = p0
-                // Optional SQLite `OR REPLACE/IGNORE/...` or MySQL `IGNORE` / `LOW_PRIORITY`.
-                if toks[p].kind is .Ident && tok_eq_icase(sql, toks[p], "or") {
-                    if next_sig_tok(toks, p) is .Some(p_act) {
-                        if next_sig_tok(toks, p_act) is .Some(p_next) {
-                            p = p_next
-                        }
-                    }
-                } else if toks[p].kind is .Ident
-                    && (tok_eq_icase(sql, toks[p], "ignore") || tok_eq_icase(sql, toks[p], "low_priority"))
-                {
-                    if next_sig_tok(toks, p) is .Some(p_next) {
-                        p = p_next
-                    }
-                }
-                if toks[p].kind is .Ident && tok_eq_icase(sql, toks[p], "into") {
-                    if next_sig_tok(toks, p) is .Some(tbl_idx) {
-                        let leaf_tbl = consume_qualified_ident_leaf(sql, toks, tbl_idx)
-                        let tbl_name = tok_ident_name(sql, toks[leaf_tbl.leaf_idx])
-                        let table_sensitive = is_sensitive_key(tbl_name)
-                        let after_tbl_opt = next_sig_tok(toks, leaf_tbl.leaf_idx)
-                        if after_tbl_opt is .Some(after_tbl) {
-                            let col_sens: Vec<bool> = []
-                            let cur_opt: Option<u64> = .Some(after_tbl)
-
-                            // Optional column list `(col0, col1, ...)`.
-                            if tok_eq_exact(sql, toks[after_tbl], "(") {
-                                let scan = next_sig_tok(toks, after_tbl)
-                                let cur_col_sens = table_sensitive
-                                let closed_idx: Option<u64> = .None
-                                while scan is .Some(si) {
-                                    if tok_eq_exact(sql, toks[si], ")") {
-                                        col_sens.push(cur_col_sens)
-                                        closed_idx = .Some(si)
-                                        break
-                                    }
-                                    if tok_eq_exact(sql, toks[si], ",") {
-                                        col_sens.push(cur_col_sens)
-                                        cur_col_sens = table_sensitive
-                                    } else if toks[si].kind is .Ident | .QuotedIdent {
-                                        let cname = tok_ident_name(sql, toks[si])
-                                        if is_sensitive_key(cname) {
-                                            cur_col_sens = true
-                                        }
-                                    }
-                                    scan = next_sig_tok(toks, si)
-                                }
-                                if closed_idx is .Some(ci) {
-                                    cur_opt = next_sig_tok(toks, ci)
-                                } else {
-                                    cur_opt = .None
-                                }
-                            }
-
-                            if cur_opt is .Some(cur) {
-                                // `VALUES (...), (...)`
-                                if toks[cur].kind is .Ident
-                                    && (tok_eq_icase(sql, toks[cur], "values") || tok_eq_icase(sql, toks[cur], "value"))
-                                {
-                                    let vp = next_sig_tok(toks, cur)
-                                    while vp is .Some(vi) {
-                                        if !tok_eq_exact(sql, toks[vi], "(") {
-                                            break
-                                        }
-                                        let depth: u64 = 1
-                                        let col_idx: u64 = 0
-                                        let inner = next_sig_tok(toks, vi)
-                                        let tuple_end: Option<u64> = .None
-                                        while inner is .Some(ii) {
-                                            if tok_eq_exact(sql, toks[ii], "(") {
-                                                depth = depth + 1u64
-                                            } else if tok_eq_exact(sql, toks[ii], ")") {
-                                                depth = depth - 1u64
-                                                if depth == 0u64 {
-                                                    tuple_end = .Some(ii)
-                                                    break
-                                                }
-                                            } else if depth == 1u64 && tok_eq_exact(sql, toks[ii], ",") {
-                                                col_idx = col_idx + 1u64
-                                            } else if toks[ii].kind is .Literal {
-                                                let sens = table_sensitive
-                                                    || (col_idx < col_sens.len() && col_sens[col_idx])
-                                                if sens {
-                                                    redact_lit[ii] = true
-                                                }
-                                            }
-                                            inner = next_sig_tok(toks, ii)
-                                        }
-                                        let .Some(te) = tuple_end else { break }
-                                        let after_tuple = next_sig_tok(toks, te)
-                                        if after_tuple is .Some(comma_i) && tok_eq_exact(sql, toks[comma_i], ",") {
-                                            vp = next_sig_tok(toks, comma_i)
-                                        } else {
-                                            break
-                                        }
-                                    }
-                                } else if toks[cur].kind is .Ident && tok_eq_icase(sql, toks[cur], "select") {
-                                    // `INSERT INTO tbl (c0, c1) SELECT expr0, expr1 ...`
-                                    let depth: u64 = 0
-                                    let col_idx: u64 = 0
-                                    let sp = next_sig_tok(toks, cur)
-                                    while sp is .Some(si) {
-                                        if tok_eq_exact(sql, toks[si], "(") {
-                                            depth = depth + 1u64
-                                        } else if tok_eq_exact(sql, toks[si], ")") {
-                                            if depth == 0u64 {
-                                                break
-                                            }
-                                            depth = depth - 1u64
-                                        } else if depth == 0u64 {
-                                            if tok_eq_exact(sql, toks[si], ";")
-                                                || (toks[si].kind is .Ident
-                                                    && (tok_eq_icase(sql, toks[si], "from")
-                                                        || tok_eq_icase(sql, toks[si], "where")
-                                                        || tok_eq_icase(sql, toks[si], "union")
-                                                        || tok_eq_icase(sql, toks[si], "except")
-                                                        || tok_eq_icase(sql, toks[si], "intersect")))
-                                            {
-                                                break
-                                            }
-                                            if tok_eq_exact(sql, toks[si], ",") {
-                                                col_idx = col_idx + 1u64
-                                                sp = next_sig_tok(toks, si)
-                                                continue
-                                            }
-                                        }
-                                        if toks[si].kind is .Literal {
-                                            let sens = table_sensitive
-                                                || (col_idx < col_sens.len() && col_sens[col_idx])
-                                            if sens {
-                                                redact_lit[si] = true
-                                            }
-                                        }
-                                        sp = next_sig_tok(toks, si)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        idx = idx + 1u64
-    }
-
-    // Pass 2: Sensitive column assignments, comparisons, PASSWORD/IDENTIFIED BY,
-    // and reversed `<literal> = <sensitive_col>` predicates.
-    let k: u64 = 0
-    while k < tn {
-        // `IDENTIFIED BY <expr>`
-        if toks[k].kind is .Ident && tok_eq_icase(sql, toks[k], "identified") {
-            if next_sig_tok(toks, k) is .Some(by_i)
-                && toks[by_i].kind is .Ident
-                && tok_eq_icase(sql, toks[by_i], "by")
-            {
-                if next_sig_tok(toks, by_i) is .Some(rhs_i) {
-                    mark_rhs_expr_literals(sql, toks, rhs_i, mut redact_lit)
-                }
-            }
-        }
-
-        // Reversed comparison: `<literal> = <sensitive_col>`
-        if toks[k].kind is .Literal {
-            if next_sig_tok(toks, k) is .Some(op_i) && is_sql_eq_op(sql, toks[op_i]) {
-                if next_sig_tok(toks, op_i) is .Some(col_start) {
-                    if toks[col_start].kind is .Ident | .QuotedIdent {
-                        let leaf = consume_qualified_ident_leaf(sql, toks, col_start)
-                        if is_sensitive_key(tok_ident_name(sql, toks[leaf.leaf_idx])) {
-                            redact_lit[k] = true
-                        }
-                    }
-                }
-            }
-        }
-
-        // Forward assignment/comparison: `<sensitive_col> <op> <expr>`
-        if toks[k].kind is .Ident | .QuotedIdent {
-            // Only classify the leaf identifier (skip table prefix before `.`).
-            let followed_by_dot = match next_sig_tok(toks, k) {
-                .Some(ni) => tok_eq_exact(sql, toks[ni], "."),
-                .None => false,
-            }
-            if !followed_by_dot && is_sensitive_key(tok_ident_name(sql, toks[k])) {
-                if next_sig_tok(toks, k) is .Some(op_i) {
-                    if is_sql_assign_or_cmp_op(sql, toks[op_i])
-                        || (toks[op_i].kind is .Ident
-                            && (tok_eq_icase(sql, toks[op_i], "to")
-                                || tok_eq_icase(sql, toks[op_i], "like")
-                                || tok_eq_icase(sql, toks[op_i], "ilike")))
-                    {
-                        if next_sig_tok(toks, op_i) is .Some(rhs_i) {
-                            mark_rhs_expr_literals(sql, toks, rhs_i, mut redact_lit)
-                        }
-                    } else if toks[op_i].kind is .Ident && tok_eq_icase(sql, toks[op_i], "in") {
-                        if next_sig_tok(toks, op_i) is .Some(lp_i) && tok_eq_exact(sql, toks[lp_i], "(") {
-                            mark_paren_group_literals(sql, toks, lp_i, mut redact_lit)
-                        }
-                    } else if toks[op_i].kind is .Ident && tok_eq_icase(sql, toks[op_i], "between") {
-                        if next_sig_tok(toks, op_i) is .Some(b1) {
-                            mark_between_literals(sql, toks, b1, mut redact_lit)
-                        }
-                    } else if toks[op_i].kind is .Ident && tok_eq_icase(sql, toks[op_i], "similar") {
-                        if next_sig_tok(toks, op_i) is .Some(to_i)
-                            && toks[to_i].kind is .Ident
-                            && tok_eq_icase(sql, toks[to_i], "to")
-                        {
-                            if next_sig_tok(toks, to_i) is .Some(rhs_i) {
-                                mark_rhs_expr_literals(sql, toks, rhs_i, mut redact_lit)
-                            }
-                        }
-                    } else if toks[op_i].kind is .Ident && tok_eq_icase(sql, toks[op_i], "not") {
-                        if next_sig_tok(toks, op_i) is .Some(op2) && toks[op2].kind is .Ident {
-                            if tok_eq_icase(sql, toks[op2], "like") || tok_eq_icase(sql, toks[op2], "ilike") {
-                                if next_sig_tok(toks, op2) is .Some(rhs_i) {
-                                    mark_rhs_expr_literals(sql, toks, rhs_i, mut redact_lit)
-                                }
-                            } else if tok_eq_icase(sql, toks[op2], "in") {
-                                if next_sig_tok(toks, op2) is .Some(lp_i) && tok_eq_exact(sql, toks[lp_i], "(") {
-                                    mark_paren_group_literals(sql, toks, lp_i, mut redact_lit)
-                                }
-                            } else if tok_eq_icase(sql, toks[op2], "between") {
-                                if next_sig_tok(toks, op2) is .Some(b1) {
-                                    mark_between_literals(sql, toks, b1, mut redact_lit)
-                                }
-                            } else if tok_eq_icase(sql, toks[op2], "similar") {
-                                if next_sig_tok(toks, op2) is .Some(to_i)
-                                    && toks[to_i].kind is .Ident
-                                    && tok_eq_icase(sql, toks[to_i], "to")
-                                {
-                                    if next_sig_tok(toks, to_i) is .Some(rhs_i) {
-                                        mark_rhs_expr_literals(sql, toks, rhs_i, mut redact_lit)
-                                    }
-                                }
-                            }
-                        }
-                    } else if toks[op_i].kind is .Ident && tok_eq_icase(sql, toks[op_i], "is") {
-                        // `col IS [NOT] DISTINCT FROM <expr>`
-                        if next_sig_tok(toks, op_i) is .Some(p1) {
-                            let d_opt: Option<u64> = if toks[p1].kind is .Ident && tok_eq_icase(sql, toks[p1], "not") {
-                                next_sig_tok(toks, p1)
-                            } else {
-                                .Some(p1)
-                            }
-                            if d_opt is .Some(di) && toks[di].kind is .Ident && tok_eq_icase(sql, toks[di], "distinct") {
-                                if next_sig_tok(toks, di) is .Some(fi)
-                                    && toks[fi].kind is .Ident
-                                    && tok_eq_icase(sql, toks[fi], "from")
-                                {
-                                    if next_sig_tok(toks, fi) is .Some(rhs_i) {
-                                        mark_rhs_expr_literals(sql, toks, rhs_i, mut redact_lit)
-                                    }
-                                }
-                            }
-                        }
-                    } else if toks[op_i].kind is .Literal {
-                        // Direct literal following sensitive keyword such as `ALTER USER u WITH PASSWORD 'secret'`.
-                        redact_lit[op_i] = true
-                    }
-                }
-            }
-        }
-        k = k + 1u64
-    }
-
-    // Emit tokens, redacting marked credential literals and scrubbing inline secrets inside
-    // any remaining literals and SQL comments.
-    let out = std.bytes.Bytes.with_capacity(n)
     for ti in 0..tn {
         let tok = toks[ti]
-        let tlen = tok.end - tok.start
-        match tok.kind {
-            .Comment => {
-                let cbuf = std.bytes.Bytes.with_capacity(tlen)
-                cbuf.push_str_range(sql, tok.start, tlen)
-                let cscrub = scrub_inline_secrets(cbuf.into_str_lossy())
-                out.push_str(cscrub.text)
-                if cscrub.redacted {
-                    report.record_redacted("sql.comment")
-                }
-            },
-            .Literal => {
-                if redact_lit[ti] {
-                    out.push_byte('?')
-                    report.record_redacted("sql.credential_literal")
-                } else {
-                    let lbuf = std.bytes.Bytes.with_capacity(tlen)
-                    lbuf.push_str_range(sql, tok.start, tlen)
-                    let lstr = lbuf.into_str_lossy()
-                    let lscrub = scrub_inline_secrets(lstr)
-                    if lscrub.redacted {
-                        out.push_byte('?')
-                        report.record_redacted("sql.inline_secret")
-                    } else {
-                        out.push_str(lstr)
-                    }
-                }
-            },
-            _ => {
-                out.push_str_range(sql, tok.start, tlen)
-            },
+        if tok.force_redact {
+            return redact_sql_literal(sql)
+        }
+        if tok.kind is .Ident | .QuotedIdent {
+            let ident = tok_ident_name(sql, tok)
+            if is_sql_credential_identifier(ident) {
+                return redact_sql_literal(sql)
+            }
+        } else if tok.kind is .Literal | .Comment {
+            let tlen = tok.end - tok.start
+            let buf = std.bytes.Bytes.with_capacity(tlen)
+            buf.push_str_range(sql, tok.start, tlen)
+            if scrub_inline_secrets(buf.into_str_lossy()).redacted {
+                return redact_sql_literal(sql)
+            }
         }
     }
 
-    let final_scrub = scrub_inline_secrets(out.into_str_lossy())
-    if final_scrub.redacted {
-        report.record_redacted("sql.inline_secret")
+    let report = RedactionReport.new(n)
+    let scrubbed = scrub_inline_secrets(sql)
+    if scrubbed.redacted {
+        return redact_sql_literal(sql)
     }
 
     RedactedText {
-        text: final_scrub.text,
+        text: sql.clone(),
         report,
     }
+}
+
+priv fn is_sql_word_sep(b: u8) -> bool {
+    b == '_' || b == '-' || b == '.' || b == '$'
+}
+
+priv fn has_ident_word(ident: str, word: str) -> bool {
+    let n = ident.len()
+    let wn = word.len()
+    if wn == 0u64 || wn > n {
+        return false
+    }
+    let last = n - wn
+    let pos: u64 = 0
+    while pos <= last {
+        if matches_ascii_icase_at(ident, pos, word) {
+            let left_ok = pos == 0u64
+                || is_sql_word_sep(ident.byte(pos - 1u64))
+                || (ident.byte(pos - 1u64) >= 'a'
+                    && ident.byte(pos - 1u64) <= 'z'
+                    && ident.byte(pos) >= 'A'
+                    && ident.byte(pos) <= 'Z')
+            let right_pos = pos + wn
+            let right_ok = right_pos == n
+                || is_sql_word_sep(ident.byte(right_pos))
+                || (ident.byte(right_pos) >= 'A' && ident.byte(right_pos) <= 'Z')
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        pos = pos + 1u64
+    }
+    false
+}
+
+priv fn is_sql_credential_identifier(ident: str) -> bool {
+    if is_sensitive_key(ident) {
+        return true
+    }
+    contains_ascii_icase(ident, "salt")
+        || has_ident_word(ident, "otp")
+        || has_ident_word(ident, "totp")
+        || has_ident_word(ident, "hotp")
+        || has_ident_word(ident, "mfa")
+        || has_ident_word(ident, "pin")
 }
 
 priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
@@ -1562,7 +1442,7 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
             continue
         }
 
-        // Quoted identifier `"..."` or `` `...` ``
+        // Quoted identifier `"..."`, `` `...` ``, or SQLite/MSSQL `[...]`
         if b == '"' || b == '`' {
             let start = i
             let q = b
@@ -1577,6 +1457,18 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
                         break
                     }
                 }
+            }
+            toks.push(SqlTok { kind: .QuotedIdent, start, end: i, force_redact: false })
+            continue
+        }
+        if b == '[' {
+            let start = i
+            i = i + 1u64
+            while i < n && sql.byte(i) != ']' {
+                i = i + 1u64
+            }
+            if i < n && sql.byte(i) == ']' {
+                i = i + 1u64
             }
             toks.push(SqlTok { kind: .QuotedIdent, start, end: i, force_redact: false })
             continue
@@ -1642,35 +1534,6 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
             continue
         }
 
-        // Punctuation
-        if b == '(' || b == ')' || b == ',' || b == ';' || b == '.' {
-            toks.push(SqlTok { kind: .Punct, start: i, end: i + 1u64, force_redact: false })
-            i = i + 1u64
-            continue
-        }
-
-        // Multi-char operators: `!=`, `<>`, `:=`, `==`, `<=`, `>=`, `||`
-        if i + 1u64 < n {
-            let b2 = sql.byte(i + 1u64)
-            let is_two = (b == '!' && b2 == '=')
-                || (b == '<' && (b2 == '>' || b2 == '='))
-                || (b == '>' && b2 == '=')
-                || (b == ':' && b2 == '=')
-                || (b == '=' && b2 == '=')
-                || (b == '|' && b2 == '|')
-            if is_two {
-                toks.push(SqlTok { kind: .Op, start: i, end: i + 2u64, force_redact: false })
-                i = i + 2u64
-                continue
-            }
-        }
-
-        if b == '=' || b == '<' || b == '>' {
-            toks.push(SqlTok { kind: .Op, start: i, end: i + 1u64, force_redact: false })
-            i = i + 1u64
-            continue
-        }
-
         toks.push(SqlTok { kind: .Other, start: i, end: i + 1u64, force_redact: false })
         i = i + 1u64
     }
@@ -1678,35 +1541,18 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
     toks
 }
 
-priv fn next_sig_tok(toks: Vec<SqlTok>, idx: u64) -> Option<u64> {
-    let tn = toks.len()
-    let p = idx + 1u64
-    while p < tn {
-        if !(toks[p].kind is .Ws | .Comment) {
-            return .Some(p)
-        }
-        p = p + 1u64
-    }
-    .None
-}
-
-priv fn tok_eq_exact(sql: str, tok: SqlTok, target: str) -> bool {
-    let tlen = tok.end - tok.start
-    tlen == target.len() && matches_exact_at(sql, tok.start, target)
-}
-
-priv fn tok_eq_icase(sql: str, tok: SqlTok, target: str) -> bool {
-    let tlen = tok.end - tok.start
-    tlen == target.len() && matches_ascii_icase_at(sql, tok.start, target)
-}
-
 priv fn tok_ident_name(sql: str, tok: SqlTok) -> str {
     let tlen = tok.end - tok.start
     if tok.kind is .QuotedIdent && tlen >= 2u64 {
         let q = sql.byte(tok.start)
+        let end = tok.end - 1u64
+        if q == '[' && sql.byte(end) == ']' {
+            let out = std.bytes.Bytes.with_capacity(tlen - 2u64)
+            out.push_str_range(sql, tok.start + 1u64, tlen - 2u64)
+            return out.into_str_lossy()
+        }
         let out = std.bytes.Bytes.with_capacity(tlen - 2u64)
         let p = tok.start + 1u64
-        let end = tok.end - 1u64
         while p < end {
             let b = sql.byte(p)
             out.push_byte(b)
@@ -1721,156 +1567,4 @@ priv fn tok_ident_name(sql: str, tok: SqlTok) -> str {
     let buf = std.bytes.Bytes.with_capacity(tlen)
     buf.push_str_range(sql, tok.start, tlen)
     buf.into_str_lossy()
-}
-
-@derive(Copy)
-priv struct QualifiedIdentLeaf {
-    pub leaf_idx: u64,
-}
-
-priv fn consume_qualified_ident_leaf(sql: str, toks: Vec<SqlTok>, start_idx: u64) -> QualifiedIdentLeaf {
-    let leaf = start_idx
-    while true {
-        let dot_opt = next_sig_tok(toks, leaf)
-        let .Some(di) = dot_opt else { break }
-        if !tok_eq_exact(sql, toks[di], ".") {
-            break
-        }
-        let next_opt = next_sig_tok(toks, di)
-        let .Some(ni) = next_opt else { break }
-        if !(toks[ni].kind is .Ident | .QuotedIdent) {
-            break
-        }
-        leaf = ni
-    }
-    QualifiedIdentLeaf { leaf_idx: leaf }
-}
-
-priv fn is_sql_eq_op(sql: str, tok: SqlTok) -> bool {
-    tok.kind is .Op
-        && (tok_eq_exact(sql, tok, "=")
-            || tok_eq_exact(sql, tok, "!=")
-            || tok_eq_exact(sql, tok, "<>")
-            || tok_eq_exact(sql, tok, "=="))
-}
-
-priv fn is_sql_assign_or_cmp_op(sql: str, tok: SqlTok) -> bool {
-    is_sql_eq_op(sql, tok) || (tok.kind is .Op && tok_eq_exact(sql, tok, ":="))
-}
-
-priv fn is_rhs_expr_stop_kw(sql: str, tok: SqlTok) -> bool {
-    if !(tok.kind is .Ident) {
-        return false
-    }
-    tok_eq_icase(sql, tok, "and")
-        || tok_eq_icase(sql, tok, "or")
-        || tok_eq_icase(sql, tok, "where")
-        || tok_eq_icase(sql, tok, "set")
-        || tok_eq_icase(sql, tok, "from")
-        || tok_eq_icase(sql, tok, "order")
-        || tok_eq_icase(sql, tok, "group")
-        || tok_eq_icase(sql, tok, "limit")
-        || tok_eq_icase(sql, tok, "offset")
-        || tok_eq_icase(sql, tok, "returning")
-        || tok_eq_icase(sql, tok, "having")
-        || tok_eq_icase(sql, tok, "on")
-        || tok_eq_icase(sql, tok, "values")
-        || tok_eq_icase(sql, tok, "union")
-        || tok_eq_icase(sql, tok, "except")
-        || tok_eq_icase(sql, tok, "intersect")
-        || tok_eq_icase(sql, tok, "then")
-        || tok_eq_icase(sql, tok, "else")
-        || tok_eq_icase(sql, tok, "end")
-        || tok_eq_icase(sql, tok, "when")
-}
-
-priv fn mark_rhs_expr_literals(
-    sql: str,
-    toks: Vec<SqlTok>,
-    start_idx: u64,
-    mut redact_lit: Vec<bool>,
-) {
-    let depth: u64 = 0
-    let cur: Option<u64> = .Some(start_idx)
-    while cur is .Some(ci) {
-        if tok_eq_exact(sql, toks[ci], "(") {
-            depth = depth + 1u64
-        } else if tok_eq_exact(sql, toks[ci], ")") {
-            if depth == 0u64 {
-                break
-            }
-            depth = depth - 1u64
-        } else if depth == 0u64 {
-            if tok_eq_exact(sql, toks[ci], ",")
-                || tok_eq_exact(sql, toks[ci], ";")
-                || is_rhs_expr_stop_kw(sql, toks[ci])
-            {
-                break
-            }
-        }
-        if toks[ci].kind is .Literal {
-            redact_lit[ci] = true
-        }
-        cur = next_sig_tok(toks, ci)
-    }
-}
-
-priv fn mark_paren_group_literals(
-    sql: str,
-    toks: Vec<SqlTok>,
-    lparen_idx: u64,
-    mut redact_lit: Vec<bool>,
-) {
-    let depth: u64 = 1
-    let cur = next_sig_tok(toks, lparen_idx)
-    while cur is .Some(ci) {
-        if tok_eq_exact(sql, toks[ci], "(") {
-            depth = depth + 1u64
-        } else if tok_eq_exact(sql, toks[ci], ")") {
-            depth = depth - 1u64
-            if depth == 0u64 {
-                break
-            }
-        } else if toks[ci].kind is .Literal {
-            redact_lit[ci] = true
-        }
-        cur = next_sig_tok(toks, ci)
-    }
-}
-
-priv fn mark_between_literals(
-    sql: str,
-    toks: Vec<SqlTok>,
-    start_idx: u64,
-    mut redact_lit: Vec<bool>,
-) {
-    let depth: u64 = 0
-    let seen_and = false
-    let cur: Option<u64> = .Some(start_idx)
-    while cur is .Some(ci) {
-        if tok_eq_exact(sql, toks[ci], "(") {
-            depth = depth + 1u64
-        } else if tok_eq_exact(sql, toks[ci], ")") {
-            if depth == 0u64 {
-                break
-            }
-            depth = depth - 1u64
-        } else if depth == 0u64 {
-            if !seen_and && toks[ci].kind is .Ident && tok_eq_icase(sql, toks[ci], "and") {
-                seen_and = true
-                cur = next_sig_tok(toks, ci)
-                continue
-            }
-            if tok_eq_exact(sql, toks[ci], ",")
-                || tok_eq_exact(sql, toks[ci], ";")
-                || is_rhs_expr_stop_kw(sql, toks[ci])
-            {
-                break
-            }
-        }
-        if toks[ci].kind is .Literal {
-            redact_lit[ci] = true
-        }
-        cur = next_sig_tok(toks, ci)
-    }
 }
