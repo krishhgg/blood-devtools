@@ -8,10 +8,33 @@ priv struct ParentWalkResult {
     pub inherited_run_carrier: Option<str>,
     pub inherited_project_id: Option<str>,
     pub inherited_project_carrier: Option<str>,
+    pub inherited_fork_id: Option<str>,
+    pub inherited_fork_carrier: Option<str>,
+}
+
+priv struct ReplayRefSet {
+    pub run_ids: Vec<str>,
+    pub trace_ids: Vec<str>,
+    pub request_ids: Vec<str>,
+    pub event_ids: Vec<str>,
+}
+
+priv struct EventCausalCtx {
+    pub run_val: Option<str>,
+    pub run_carrier: Option<str>,
+    pub run_conflicted: bool,
+    pub proj_val: Option<str>,
+    pub proj_carrier: Option<str>,
+    pub proj_conflicted: bool,
+    pub fork_ctx_val: Option<str>,
+    pub fork_ctx_carrier: Option<str>,
+    pub fork_conflicted: bool,
+    pub conflicts: Vec<bdev.contract.DerivedConflict>,
 }
 
 priv struct TxGroupAnalysis {
     pub durability: bdev.contract.Durability,
+    pub durability_conflict: bool,
     pub writer_known: bool,
     pub has_conflict: bool,
     pub conflicts: Vec<bdev.contract.DerivedConflict>,
@@ -23,18 +46,15 @@ priv struct TxGroupAnalysis {
     pub event_ids: Vec<str>,
 }
 
-priv struct LinkReplayAnalysis {
+priv struct EventTxInheritance {
+    pub tx_has_conflict: bool,
     pub conflicts: Vec<bdev.contract.DerivedConflict>,
-    pub inherited_run_id: Option<str>,
-    pub inherited_run_carrier: Option<str>,
+    pub anchor_event_id: Option<str>,
+    pub anchor_label: str,
     pub inherited_project_id: Option<str>,
-    pub inherited_project_carrier: Option<str>,
-    pub replay_of_run_ids: Vec<str>,
-    pub replay_of_trace_ids: Vec<str>,
-    pub replay_of_request_ids: Vec<str>,
-    pub replay_of_event_ids: Vec<str>,
-    pub replay_violates_isolation: bool,
-    pub is_child_of_original_trace: bool,
+    pub inherited_run_id: Option<str>,
+    pub inherited_trace_id: Option<str>,
+    pub inherited_request_id: Option<str>,
 }
 
 priv struct FieldResolution {
@@ -47,6 +67,20 @@ priv struct ReplayValidationResult {
     pub replay_violates_isolation: bool,
     pub is_child_of_original_trace: bool,
     pub lineage: Option<ReplayLineageSummary>,
+}
+
+priv struct RunActivityKeys {
+    pub process_ids: std.SecureMap<str, bool>,
+    pub connection_ids: std.SecureMap<str, bool>,
+}
+
+priv struct ResolvedStore {
+    pub l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
+    pub parent_walks: Vec<ParentWalkResult>,
+    pub pre_tx_causal_ctx: Vec<EventCausalCtx>,
+    pub replay_results: Vec<ReplayValidationResult>,
+    pub tx_groups: std.SecureMap<str, TxGroupAnalysis>,
+    pub resolved: Vec<ResolvedAttribution>,
 }
 
 priv fn cmp_event_order(time_a: u64, id_a: str, time_b: u64, id_b: str) -> Ordering {
@@ -125,26 +159,37 @@ priv fn push_all_conflicts(
     }
 }
 
-priv fn sort_indices_canonical(state: State, idxs: Vec<u64>) -> Vec<u64> {
+priv fn push_conflicts_for_field(
+    mut dst: Vec<bdev.contract.DerivedConflict>,
+    src: Vec<bdev.contract.DerivedConflict>,
+    field: bdev.contract.CarrierField,
+) {
+    for c in src {
+        if c.field == field {
+            dst.push(c.clone())
+        }
+    }
+}
+
+/// Deterministic, timestamp-free, arrival-order-independent ordering strictly by `event_id`.
+/// Used for ALL attribution, parent selection, link-target resolution, and tx anchor selection.
+priv fn sort_indices_by_event_id(state: State, idxs: Vec<u64>) -> Vec<u64> {
     let sorted = idxs.clone()
     sorted.sort_by { (ia: u64, ib: u64) -> Ordering =>
-        let ea = state.events[ia].event
-        let eb = state.events[ib].event
-        cmp_event_order(ea.time_unix_ns, ea.event_id, eb.time_unix_ns, eb.event_id)
+        std.text.cmp(state.events[ia].event.event_id, state.events[ib].event.event_id)
     }
     sorted
 }
 
-priv fn canonical_idx_in_group(state: State, idxs: Vec<u64>) -> Option<u64> {
+/// Selects the deterministic minimum index strictly by `event_id` (never timestamps or `ingest_seq`).
+priv fn canonical_idx_by_event_id(state: State, idxs: Vec<u64>) -> Option<u64> {
     if idxs.len() == 0 {
         return .None
     }
     let best = idxs[0]
     for i in 1..idxs.len() {
         let cand = idxs[i]
-        let ev_best = state.events[best].event
-        let ev_cand = state.events[cand].event
-        if cmp_event_order(ev_cand.time_unix_ns, ev_cand.event_id, ev_best.time_unix_ns, ev_best.event_id) is .Less {
+        if std.text.cmp(state.events[cand].event.event_id, state.events[best].event.event_id) is .Less {
             best = cand
         }
     }
@@ -156,6 +201,43 @@ priv fn opt_or_str(a: Option<str>, b: Option<str>) -> Option<str> {
         return .Some(v.clone())
     }
     b.clone()
+}
+
+priv fn empty_tx_inheritance() -> EventTxInheritance {
+    EventTxInheritance {
+        tx_has_conflict: false,
+        conflicts: [],
+        anchor_event_id: .None,
+        anchor_label: "tx_anchor",
+        inherited_project_id: .None,
+        inherited_run_id: .None,
+        inherited_trace_id: .None,
+        inherited_request_id: .None,
+    }
+}
+
+priv fn tx_inheritance_eq(a: EventTxInheritance, b: EventTxInheritance) -> bool {
+    a.tx_has_conflict == b.tx_has_conflict
+        && a.conflicts == b.conflicts
+        && a.anchor_event_id == b.anchor_event_id
+        && a.anchor_label == b.anchor_label
+        && a.inherited_project_id == b.inherited_project_id
+        && a.inherited_run_id == b.inherited_run_id
+        && a.inherited_trace_id == b.inherited_trace_id
+        && a.inherited_request_id == b.inherited_request_id
+}
+
+priv fn causal_ctx_eq(a: EventCausalCtx, b: EventCausalCtx) -> bool {
+    a.run_val == b.run_val
+        && a.run_carrier == b.run_carrier
+        && a.run_conflicted == b.run_conflicted
+        && a.proj_val == b.proj_val
+        && a.proj_carrier == b.proj_carrier
+        && a.proj_conflicted == b.proj_conflicted
+        && a.fork_ctx_val == b.fork_ctx_val
+        && a.fork_ctx_carrier == b.fork_ctx_carrier
+        && a.fork_conflicted == b.fork_conflicted
+        && a.conflicts == b.conflicts
 }
 
 /// Resolves a field across ALL non-None attribution sources without silently choosing a winner.
@@ -214,15 +296,17 @@ priv fn collect_event_carrier_conflicts(
     }
     if state.late_carrier_conflicts.get_cloned_str(ev.event_id) is .Some(late_list) {
         for lc in late_list {
-            let claims = lc.claims.clone()
             if event_carrier_field_value(ev, lc.field) is .Some(existing_val) {
+                let claims = lc.claims.clone()
                 claims.push(dclaim("event:${ev.event_id}", existing_val))
+                out.push(bdev.contract.DerivedConflict {
+                    field: lc.field,
+                    claims: sort_and_dedup_derived_claims(claims),
+                    claims_truncated: .None,
+                })
+            } else {
+                out.push(lc.clone())
             }
-            out.push(bdev.contract.DerivedConflict {
-                field: lc.field,
-                claims: sort_and_dedup_derived_claims(claims),
-                claims_truncated: .None,
-            })
         }
     }
     out
@@ -298,7 +382,7 @@ priv fn span_group_conflicts(
     if raw_idxs.len() < 2 {
         return []
     }
-    let idxs = sort_indices_canonical(state, raw_idxs)
+    let idxs = sort_indices_by_event_id(state, raw_idxs)
     let out: Vec<bdev.contract.DerivedConflict> = []
 
     let strict_fields: Vec<bdev.contract.CarrierField> = [
@@ -371,9 +455,7 @@ priv fn collect_event_layer1_conflicts(
     out
 }
 
-/// Layer 2: Bounded, cycle-safe ancestor walk over explicit `(trace_id, parent_span_id)` references.
-/// Records parent-chain `run_id` and `project_id` independently so cross-source conflict detection
-/// never silently favors one attribution source over another.
+/// Layer 2: Bounded, cycle-safe, timestamp-free ancestor walk over explicit `(trace_id, parent_span_id)` references.
 priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
     let start_ev = state.events[start_idx].event
     let .Some(first_parent_sid) = start_ev.trace.parent_span_id else {
@@ -385,6 +467,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             inherited_run_carrier: .None,
             inherited_project_id: .None,
             inherited_project_carrier: .None,
+            inherited_fork_id: .None,
+            inherited_fork_carrier: .None,
         }
     }
 
@@ -402,6 +486,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             inherited_run_carrier: .None,
             inherited_project_id: .None,
             inherited_project_carrier: .None,
+            inherited_fork_id: .None,
+            inherited_fork_carrier: .None,
         }
     }
 
@@ -419,6 +505,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             inherited_run_carrier: .None,
             inherited_project_id: .None,
             inherited_project_carrier: .None,
+            inherited_fork_id: .None,
+            inherited_fork_carrier: .None,
         }
     }
 
@@ -431,6 +519,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             inherited_run_carrier: .None,
             inherited_project_id: .None,
             inherited_project_carrier: .None,
+            inherited_fork_id: .None,
+            inherited_fork_carrier: .None,
         }
     }
 
@@ -446,6 +536,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
                     inherited_run_carrier: .None,
                     inherited_project_id: .None,
                     inherited_project_carrier: .None,
+                    inherited_fork_id: .None,
+                    inherited_fork_carrier: .None,
                 }
             }
         }
@@ -457,6 +549,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             inherited_run_carrier: .None,
             inherited_project_id: .None,
             inherited_project_carrier: .None,
+            inherited_fork_id: .None,
+            inherited_fork_carrier: .None,
         }
     }
 
@@ -467,6 +561,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
     let inherited_run_carrier: Option<str> = .None
     let inherited_project_id: Option<str> = .None
     let inherited_project_carrier: Option<str> = .None
+    let inherited_fork_id: Option<str> = .None
+    let inherited_fork_carrier: Option<str> = .None
 
     let seen_project_eid: Option<str> = if start_ev.ids.project_id.is_some() {
         .Some(start_ev.event_id.clone())
@@ -521,7 +617,7 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
         if raw_group_idxs.len() == 0 {
             break
         }
-        let group_idxs = sort_indices_canonical(state, raw_group_idxs)
+        let group_idxs = sort_indices_by_event_id(state, raw_group_idxs)
 
         let sg_conflicts = span_group_conflicts(state, tid, cur_sid)
         if sg_conflicts.len() > 0 {
@@ -565,6 +661,10 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             }
 
             if g_ev.ids.fork_id is .Some(gf) {
+                if inherited_fork_id.is_none() {
+                    inherited_fork_id = .Some(gf.clone())
+                    inherited_fork_carrier = .Some("parent_span:${g_ev.event_id}")
+                }
                 if seen_fork_val is .Some(prev_f) {
                     if gf != prev_f {
                         let feid = seen_fork_eid ?? start_ev.event_id
@@ -607,7 +707,7 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             }
         }
 
-        let .Some(canon_idx) = canonical_idx_in_group(state, group_idxs) else {
+        let .Some(canon_idx) = canonical_idx_by_event_id(state, group_idxs) else {
             break
         }
         if hop == 0 && !immediate_invalid {
@@ -630,6 +730,8 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
             inherited_run_carrier,
             inherited_project_id,
             inherited_project_carrier,
+            inherited_fork_id,
+            inherited_fork_carrier,
         }
     }
 
@@ -641,11 +743,26 @@ priv fn walk_parent_chain(state: State, start_idx: u64) -> ParentWalkResult {
         inherited_run_carrier,
         inherited_project_id,
         inherited_project_carrier,
+        inherited_fork_id,
+        inherited_fork_carrier,
     }
 }
 
 priv fn is_tx_evidence_source(s: bdev.contract.EvidenceSource) -> bool {
     s is .TxJournal | .SqliteChangeset
+}
+
+priv fn has_causal_anchor_id(ev: bdev.contract.ValidatedEvent) -> bool {
+    ev.trace.trace_id.is_some()
+        || ev.ids.request_id.is_some()
+        || ev.ids.action_id.is_some()
+        || ev.ids.job_id.is_some()
+        || ev.ids.model_call_id.is_some()
+        || ev.ids.verification_id.is_some()
+        || (ev.kind == .CheckInvariant
+            && ev.evidence_source == .ExplicitCheck
+            && ev.ids.run_id.is_some())
+        || (ev.kind == .ReplayExecution && ev.ids.run_id.is_some())
 }
 
 priv fn is_tx_anchor_event(ev: bdev.contract.ValidatedEvent) -> bool {
@@ -660,6 +777,16 @@ priv fn is_tx_anchor_event(ev: bdev.contract.ValidatedEvent) -> bool {
         || ev.ids.action_id.is_some()
         || ev.ids.job_id.is_some()
         || ((ev.evidence_source is .InstrumentedSpan | .LocalhostRequest) && ev.ids.run_id.is_some())
+}
+
+priv fn is_db_writer_event(ev: bdev.contract.ValidatedEvent) -> bool {
+    if is_tx_evidence_source(ev.evidence_source) || ev.kind == .DbChange {
+        return true
+    }
+    match ev.payload {
+        .DbQuery(qp) => qp.operation is .Insert | .Update | .Delete | .Ddl,
+        _ => false,
+    }
 }
 
 priv fn resolve_link_target_indices(state: State, link: bdev.contract.EventLink) -> Vec<u64> {
@@ -680,7 +807,7 @@ priv fn resolve_link_target_indices(state: State, link: bdev.contract.EventLink)
             }
         }
     }
-    sort_indices_canonical(state, out)
+    sort_indices_by_event_id(state, out)
 }
 
 priv fn has_job_origin_link(ev: bdev.contract.ValidatedEvent) -> bool {
@@ -720,681 +847,445 @@ priv fn is_propagated_event(ev: bdev.contract.ValidatedEvent) -> bool {
         || (ev.evidence_source == .ExternalOtlp && ev.trace.trace_id.is_some())
 }
 
-priv fn process_run_matches_any_run(state: State, process_run_id: Option<str>) -> bool {
-    let .Some(prid) = process_run_id else {
-        return false
-    }
-    for rec in state.events {
-        if rec.event.ids.process_run_id == .Some(prid.clone()) && rec.event.ids.run_id.is_some() {
-            return true
-        }
-    }
-    false
-}
-
-/// Layer 3A: Explicit `links[]` and `ReplayLink` consistency, causal-link run/project claims,
-/// and replay reference extraction (depends only on Layer 1 and Layer 2).
-priv fn analyze_links_and_replay(
-    state: State,
-    event_idx: u64,
-) -> LinkReplayAnalysis {
-    let ev = state.events[event_idx].event
-    let conflicts: Vec<bdev.contract.DerivedConflict> = []
-    let replay_violates_isolation = false
-    let is_child_of_original_trace = false
-
-    let allow_caused_by_run_inherit = ev.kind != .JobExecution && !is_replay_event(ev)
-    let seen_caused_by_run_src: Option<str> = .None
-    let seen_caused_by_run_val: Option<str> = .None
-    let caused_by_run_conflict = false
-
-    let seen_link_project_src: Option<str> = .None
-    let seen_link_project_val: Option<str> = .None
-    let link_project_conflict = false
-
-    let seen_causal_fork_src: Option<str> = if ev.ids.fork_id.is_some() {
-        .Some("event:${ev.event_id}")
-    } else {
-        .None
-    }
-    let seen_causal_fork_val: Option<str> = ev.ids.fork_id.clone()
-
-    let replay_of_run_ids: Vec<str> = []
-    let replay_of_trace_ids: Vec<str> = []
-    let replay_of_request_ids: Vec<str> = []
-    let replay_of_event_ids: Vec<str> = []
-
-    if ev.replay is .Some(r) {
-        if r.replay_of_run_id is .Some(v) {
-            replay_of_run_ids.push(v.clone())
-        }
-        if r.replay_of_trace_id is .Some(v) {
-            replay_of_trace_ids.push(v.clone())
-        }
-        if r.replay_of_request_id is .Some(v) {
-            replay_of_request_ids.push(v.clone())
-        }
-        if r.replay_of_event_id is .Some(v) {
-            replay_of_event_ids.push(v.clone())
-        }
-    }
-
-    let sorted_links = sort_and_dedup_links(ev.links)
-    for link in sorted_links {
-        let targets = resolve_link_target_indices(state, link)
-        let is_causal = link.kind is .JobOrigin | .CausedBy
-
-        if link.kind == .ReplayOf {
-            if link.run_id is .Some(v) {
-                replay_of_run_ids.push(v.clone())
-            }
-            if link.trace_id is .Some(v) {
-                replay_of_trace_ids.push(v.clone())
-            }
-            if link.request_id is .Some(v) {
-                replay_of_request_ids.push(v.clone())
-            }
-            if link.event_id is .Some(v) {
-                replay_of_event_ids.push(v.clone())
-            }
-        }
-
-        // Direct run_id on CausedBy links resolves run context for non-job/non-replay events.
-        if link.kind == .CausedBy && allow_caused_by_run_inherit {
-            if link.run_id is .Some(lrun) {
-                if seen_caused_by_run_val is .Some(prev_r) {
-                    if lrun != prev_r {
-                        let prev_src = seen_caused_by_run_src ?? "link:caused_by"
-                        conflicts.push(make_field_conflict(
-                            .RunId,
-                            dclaim(prev_src, prev_r),
-                            dclaim("link:caused_by", lrun),
-                        ))
-                        caused_by_run_conflict = true
-                    }
-                } else {
-                    seen_caused_by_run_src = .Some("link:caused_by")
-                    seen_caused_by_run_val = .Some(lrun.clone())
-                }
-            }
-        }
-
-        // Direct fork_id on a causal link must not conflict with event or other causal links.
-        if is_causal {
-            if link.fork_id is .Some(lf) {
-                if seen_causal_fork_val is .Some(prev_f) {
-                    if lf != prev_f {
-                        let prev_src = seen_causal_fork_src ?? "event:${ev.event_id}"
-                        conflicts.push(make_field_conflict(
-                            .ForkId,
-                            dclaim(prev_src, prev_f),
-                            dclaim("link:${link.kind.as_str()}", lf),
-                        ))
-                    }
-                } else {
-                    seen_causal_fork_src = .Some("link:${link.kind.as_str()}")
-                    seen_causal_fork_val = .Some(lf.clone())
-                }
-            }
-        }
-
-        for tidx in targets {
-            let tev = state.events[tidx].event
-            let t_l1 = collect_event_layer1_conflicts(state, tidx)
-            let t_pw = walk_parent_chain(state, tidx)
-            let target_project = opt_or_str(tev.ids.project_id, t_pw.inherited_project_id)
-
-            // Cross-project links are forbidden across all link kinds.
-            if ev.ids.project_id is .Some(ep) {
-                if target_project is .Some(tp) {
-                    if ep != tp {
-                        conflicts.push(make_field_conflict(
-                            .ProjectId,
-                            dclaim("event:${ev.event_id}", ep),
-                            dclaim("link_target:${tev.event_id}", tp),
-                        ))
-                    }
-                }
-            }
-
-            if is_causal {
-                if target_project is .Some(tp) {
-                    if seen_link_project_val is .Some(prev_p) {
-                        if tp != prev_p {
-                            let prev_src = seen_link_project_src ?? "link_target"
-                            conflicts.push(make_field_conflict(
-                                .ProjectId,
-                                dclaim(prev_src, prev_p),
-                                dclaim("link_target:${tev.event_id}", tp),
-                            ))
-                            link_project_conflict = true
-                        }
-                    } else {
-                        seen_link_project_src = .Some("link_target:${tev.event_id}")
-                        seen_link_project_val = .Some(tp.clone())
-                    }
-                }
-
-                if tev.ids.fork_id is .Some(tf) {
-                    if seen_causal_fork_val is .Some(prev_f) {
-                        if tf != prev_f {
-                            let prev_src = seen_causal_fork_src ?? "event:${ev.event_id}"
-                            conflicts.push(make_field_conflict(
-                                .ForkId,
-                                dclaim(prev_src, prev_f),
-                                dclaim("link_target:${tev.event_id}", tf),
-                            ))
-                        }
-                    } else {
-                        seen_causal_fork_src = .Some("link_target:${tev.event_id}")
-                        seen_causal_fork_val = .Some(tf.clone())
-                    }
-                }
-
-                for tc in t_l1 {
-                    if tc.field is .ProjectId | .ForkId {
-                        conflicts.push(tc.clone())
-                    }
-                }
-                for tc in t_pw.conflicts {
-                    if tc.field is .ProjectId | .ForkId {
-                        conflicts.push(tc.clone())
-                    }
-                }
-            }
-
-            // CausedBy target run resolution for non-job/non-replay events.
-            if link.kind == .CausedBy && allow_caused_by_run_inherit {
-                let target_run_conflicted = false
-                for tc in t_l1 {
-                    if tc.field == .RunId {
-                        conflicts.push(tc.clone())
-                        target_run_conflicted = true
-                        caused_by_run_conflict = true
-                    }
-                }
-                for tc in t_pw.conflicts {
-                    if tc.field == .RunId {
-                        conflicts.push(tc.clone())
-                        target_run_conflicted = true
-                        caused_by_run_conflict = true
-                    }
-                }
-                if !target_run_conflicted {
-                    let target_run = opt_or_str(tev.ids.run_id, t_pw.inherited_run_id)
-                    if target_run is .Some(trun) {
-                        if seen_caused_by_run_val is .Some(prev_r) {
-                            if trun != prev_r {
-                                let prev_src = seen_caused_by_run_src ?? "link:caused_by"
-                                conflicts.push(make_field_conflict(
-                                    .RunId,
-                                    dclaim(prev_src, prev_r),
-                                    dclaim("link_target:${tev.event_id}", trun),
-                                ))
-                                caused_by_run_conflict = true
-                            }
-                        } else {
-                            seen_caused_by_run_src = .Some("link_target:${tev.event_id}")
-                            seen_caused_by_run_val = .Some(trun.clone())
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let sorted_ref_runs = sort_and_dedup_strings(replay_of_run_ids)
-    let sorted_ref_traces = sort_and_dedup_strings(replay_of_trace_ids)
-    let sorted_ref_requests = sort_and_dedup_strings(replay_of_request_ids)
-    let sorted_ref_events = sort_and_dedup_strings(replay_of_event_ids)
-
-    // Pre-check direct replay self-reuses so Layer 3B tx anchor checks also reject invalid replays.
-    if is_replay_event(ev) {
-        if ev.ids.run_id.is_none() || ev.trace.trace_id.is_none() {
-            replay_violates_isolation = true
-        }
-        if ev.kind == .ReplayExecution {
-            let has_rid = match ev.replay {
-                .Some(r) => r.replay_id.is_some(),
-                .None => false,
-            }
-            if !has_rid {
-                replay_violates_isolation = true
-            }
-        }
-        if ev.ids.run_id is .Some(er) {
-            if sorted_ref_runs.contains(er) {
-                replay_violates_isolation = true
-            }
-        }
-        if ev.trace.trace_id is .Some(et) {
-            if sorted_ref_traces.contains(et) {
-                replay_violates_isolation = true
-                if ev.trace.parent_span_id.is_some() {
-                    is_child_of_original_trace = true
-                }
-            }
-        }
-        if ev.ids.request_id is .Some(erq) {
-            if sorted_ref_requests.contains(erq) {
-                replay_violates_isolation = true
-            }
-        }
-        if sorted_ref_events.contains(ev.event_id) {
-            replay_violates_isolation = true
-        }
-    }
-
-    let inherited_run_id: Option<str> = if allow_caused_by_run_inherit && !caused_by_run_conflict {
-        seen_caused_by_run_val
-    } else {
-        .None
-    }
-    let inherited_run_carrier: Option<str> = if inherited_run_id.is_some() {
-        seen_caused_by_run_src
-    } else {
-        .None
-    }
-
-    let inherited_project_id: Option<str> = if !link_project_conflict {
-        seen_link_project_val
-    } else {
-        .None
-    }
-    let inherited_project_carrier: Option<str> = if inherited_project_id.is_some() {
-        seen_link_project_src
-    } else {
-        .None
-    }
-
-    LinkReplayAnalysis {
-        conflicts,
-        inherited_run_id,
-        inherited_run_carrier,
-        inherited_project_id,
-        inherited_project_carrier,
-        replay_of_run_ids: sorted_ref_runs,
-        replay_of_trace_ids: sorted_ref_traces,
-        replay_of_request_ids: sorted_ref_requests,
-        replay_of_event_ids: sorted_ref_events,
-        replay_violates_isolation,
-        is_child_of_original_trace,
-    }
-}
-
-priv fn check_group_optional_field_disagreement(
-    state: State,
-    idxs: Vec<u64>,
-    field: bdev.contract.CarrierField,
-    carrier_prefix: str,
-) -> Option<bdev.contract.DerivedConflict> {
-    let first: Option<str> = .None
-    let disagrees = false
-    for idx in idxs {
-        if event_carrier_field_value(state.events[idx].event, field) is .Some(v) {
-            if first is .Some(fv) {
-                if fv != v {
-                    disagrees = true
-                }
-            } else {
-                first = .Some(v)
-            }
-        }
-    }
-    if !disagrees {
-        return .None
-    }
-    let claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    for idx in idxs {
-        let ev = state.events[idx].event
-        if event_carrier_field_value(ev, field) is .Some(v) {
-            claims.push(dclaim("$carrier_prefix:${ev.event_id}", v))
-        }
-    }
-    .Some(bdev.contract.DerivedConflict {
-        field,
-        claims: sort_and_dedup_derived_claims(claims),
-        claims_truncated: .None,
-    })
-}
-
-/// Layer 3B: Analyzes all events sharing `(connection_id, tx_id)` using Layer 1, Layer 2, and Layer 3A.
-/// Disqualifies any anchor carrying layer-1, parent-chain, link, cross-source, or replay conflicts.
-priv fn analyze_tx_group(
-    state: State,
-    connection_id: str,
-    tx_id: str,
-) -> Option<TxGroupAnalysis> {
-    let tkey = make_tx_key(connection_id, tx_id)
-    let .Some(raw_idxs) = state.tx_index.get_cloned_str(tkey) else {
-        return .None
-    }
-    if raw_idxs.len() == 0 {
-        return .None
-    }
-    let idxs = sort_indices_canonical(state, raw_idxs)
-
-    let conflicts: Vec<bdev.contract.DerivedConflict> = []
-    let tx_fields: Vec<bdev.contract.CarrierField> = [
-        .ProjectId,
-        .ForkId,
-        .RunId,
-        .TraceId,
-        .RequestId,
-    ]
-    for f in tx_fields {
-        if check_group_optional_field_disagreement(state, idxs, f, "tx_event") is .Some(c) {
-            conflicts.push(move c)
-        }
-    }
-
-    let saw_committed = false
-    let saw_rolled_back = false
-    let anchor_invalid = false
-    let anchor_idxs: Vec<u64> = []
-    let preferred_anchor_idxs: Vec<u64> = []
+priv fn extract_replay_refs(ev: bdev.contract.ValidatedEvent) -> ReplayRefSet {
+    let run_ids: Vec<str> = []
+    let trace_ids: Vec<str> = []
+    let request_ids: Vec<str> = []
     let event_ids: Vec<str> = []
 
-    let tx_run_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    let tx_project_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    let tx_trace_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    let tx_request_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-
-    for idx in idxs {
-        let ev = state.events[idx].event
-        event_ids.push(ev.event_id.clone())
-        if ev.durability == .Some(.Committed) {
-            saw_committed = true
-        } else if ev.durability == .Some(.RolledBack) {
-            saw_rolled_back = true
-        }
-        if ev.ids.run_id is .Some(v) {
-            tx_run_claims.push(dclaim("tx_event:${ev.event_id}", v))
-        }
-        if ev.ids.project_id is .Some(v) {
-            tx_project_claims.push(dclaim("tx_event:${ev.event_id}", v))
-        }
-        if ev.trace.trace_id is .Some(v) {
-            tx_trace_claims.push(dclaim("tx_event:${ev.event_id}", v))
-        }
-        if ev.ids.request_id is .Some(v) {
-            tx_request_claims.push(dclaim("tx_event:${ev.event_id}", v))
-        }
-
-        if is_tx_anchor_event(ev) {
-            anchor_idxs.push(idx)
-            if !is_tx_evidence_source(ev.evidence_source) {
-                preferred_anchor_idxs.push(idx)
-            }
-            let l1 = collect_event_layer1_conflicts(state, idx)
-            push_all_conflicts(mut conflicts, l1)
-            let pw = walk_parent_chain(state, idx)
-            push_all_conflicts(mut conflicts, pw.conflicts)
-            if pw.link_state == .InvalidParent {
-                anchor_invalid = true
-            }
-            let lr = analyze_links_and_replay(state, idx)
-            push_all_conflicts(mut conflicts, lr.conflicts)
-            if lr.replay_violates_isolation {
-                anchor_invalid = true
-            }
-
-            if pw.inherited_run_id is .Some(v) {
-                tx_run_claims.push(dclaim(pw.inherited_run_carrier ?? "parent_span", v))
-            }
-            if lr.inherited_run_id is .Some(v) {
-                tx_run_claims.push(dclaim(lr.inherited_run_carrier ?? "caused_by", v))
-            }
-            if pw.inherited_project_id is .Some(v) {
-                tx_project_claims.push(dclaim(pw.inherited_project_carrier ?? "parent_span", v))
-            }
-            if lr.inherited_project_id is .Some(v) {
-                tx_project_claims.push(dclaim(lr.inherited_project_carrier ?? "causal_link", v))
-            }
-        }
+    if ev.replay is .Some(r) {
+        if r.replay_of_run_id is .Some(v) { run_ids.push(v.clone()) }
+        if r.replay_of_trace_id is .Some(v) { trace_ids.push(v.clone()) }
+        if r.replay_of_request_id is .Some(v) { request_ids.push(v.clone()) }
+        if r.replay_of_event_id is .Some(v) { event_ids.push(v.clone()) }
     }
-
-    let run_res = resolve_field_across_sources(.RunId, conflicts, tx_run_claims)
-    if run_res.conflict is .Some(c) {
-        conflicts.push(move c)
-    }
-    let proj_res = resolve_field_across_sources(.ProjectId, conflicts, tx_project_claims)
-    if proj_res.conflict is .Some(c) {
-        conflicts.push(move c)
-    }
-    let trace_res = resolve_field_across_sources(.TraceId, conflicts, tx_trace_claims)
-    if trace_res.conflict is .Some(c) {
-        conflicts.push(move c)
-    }
-    let req_res = resolve_field_across_sources(.RequestId, conflicts, tx_request_claims)
-    if req_res.conflict is .Some(c) {
-        conflicts.push(move c)
-    }
-
-    let durability_conflict = saw_committed && saw_rolled_back
-    let durability: bdev.contract.Durability = if durability_conflict {
-        .Unknown
-    } else if saw_committed {
-        .Committed
-    } else if saw_rolled_back {
-        .RolledBack
-    } else {
-        .Unknown
-    }
-
-    let norm_conflicts = normalize_derived_conflicts(conflicts)
-    let has_conflict = norm_conflicts.len() > 0 || durability_conflict || anchor_invalid
-    let sorted_ids = sort_and_dedup_strings(event_ids)
-
-    let chosen_anchor: Option<u64> = if has_conflict || anchor_idxs.len() == 0 {
-        .None
-    } else if preferred_anchor_idxs.len() > 0 {
-        canonical_idx_in_group(state, preferred_anchor_idxs)
-    } else {
-        canonical_idx_in_group(state, anchor_idxs)
-    }
-
-    let anchor_event_id: Option<str> = .None
-    let attributed_project_id: Option<str> = .None
-    let attributed_run_id: Option<str> = .None
-    let attributed_trace_id: Option<str> = .None
-    let attributed_request_id: Option<str> = .None
-    let writer_known = false
-
-    if chosen_anchor is .Some(aidx) {
-        writer_known = true
-        let aev = state.events[aidx].event
-        anchor_event_id = .Some(aev.event_id.clone())
-        attributed_project_id = proj_res.value
-        attributed_run_id = run_res.value
-        attributed_trace_id = trace_res.value
-        attributed_request_id = req_res.value
-    }
-
-    .Some(TxGroupAnalysis {
-        durability,
-        writer_known,
-        has_conflict,
-        conflicts: norm_conflicts,
-        anchor_event_id,
-        attributed_project_id,
-        attributed_run_id,
-        attributed_trace_id,
-        attributed_request_id,
-        event_ids: sorted_ids,
-    })
-}
-
-priv fn is_unlinked_or_conflicted_db_writer(state: State, event_idx: u64) -> bool {
-    let other = state.events[event_idx].event
-    if !(is_tx_evidence_source(other.evidence_source) || other.kind == .DbChange) {
-        return false
-    }
-    if other.trace.trace_id.is_some() || other.ids.request_id.is_some() {
-        let l1 = collect_event_layer1_conflicts(state, event_idx)
-        if l1.len() > 0 {
-            return true
-        }
-        let pw = walk_parent_chain(state, event_idx)
-        if pw.conflicts.len() > 0 || pw.link_state == .InvalidParent {
-            return true
-        }
-        let lr = analyze_links_and_replay(state, event_idx)
-        if lr.conflicts.len() > 0 || lr.replay_violates_isolation {
-            return true
-        }
-        if other.ids.connection_id is .Some(cid) {
-            if other.ids.tx_id is .Some(txid) {
-                if analyze_tx_group(state, cid, txid) is .Some(txg) {
-                    if txg.has_conflict {
-                        return true
-                    }
-                }
-            }
-        }
-        return false
-    }
-
-    if other.ids.connection_id is .Some(cid) {
-        if other.ids.tx_id is .Some(txid) {
-            if analyze_tx_group(state, cid, txid) is .Some(txg) {
-                if !txg.has_conflict && txg.writer_known {
-                    return false
-                }
-            }
-        }
-    }
-    true
-}
-
-/// Layer 4: Verifies whether a `db.snapshot_diff` is explicitly scoped to a solo isolated
-/// `check.invariant` with zero competing unlinked or runless process-associated DB writers.
-priv fn check_snapshot_diff_solo_isolated_check(
-    state: State,
-    event_idx: u64,
-    snap_run_id: Option<str>,
-    snap_project_id: Option<str>,
-) -> bool {
-    let ev = state.events[event_idx].event
-    if !(ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff) {
-        return false
-    }
-
-    if ev.ids.verification_id.is_none() && ev.ids.fork_id.is_none() {
-        return false
-    }
-
-    let snap_process_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
-    if ev.ids.process_run_id is .Some(prid) {
-        snap_process_ids.insert(prid.clone(), true)
-    }
-
-    let linked_to_check = false
     for link in ev.links {
-        if link.kind == .CausedBy {
-            let targets = resolve_link_target_indices(state, link)
-            for tidx in targets {
-                let tev = state.events[tidx].event
-                if tev.kind == .CheckInvariant && tev.evidence_source == .ExplicitCheck {
-                    let t_l1 = collect_event_layer1_conflicts(state, tidx)
-                    let t_pw = walk_parent_chain(state, tidx)
-                    let t_lr = analyze_links_and_replay(state, tidx)
-                    if t_l1.len() == 0
-                        && t_pw.conflicts.len() == 0
-                        && t_pw.link_state != .InvalidParent
-                        && t_lr.conflicts.len() == 0
-                        && !t_lr.replay_violates_isolation
-                    {
-                        linked_to_check = true
-                        if tev.ids.process_run_id is .Some(tprid) {
-                            snap_process_ids.insert(tprid.clone(), true)
+        if link.kind == .ReplayOf {
+            if link.run_id is .Some(v) { run_ids.push(v.clone()) }
+            if link.trace_id is .Some(v) { trace_ids.push(v.clone()) }
+            if link.request_id is .Some(v) { request_ids.push(v.clone()) }
+            if link.event_id is .Some(v) { event_ids.push(v.clone()) }
+        }
+    }
+
+    ReplayRefSet {
+        run_ids: sort_and_dedup_strings(run_ids),
+        trace_ids: sort_and_dedup_strings(trace_ids),
+        request_ids: sort_and_dedup_strings(request_ids),
+        event_ids: sort_and_dedup_strings(event_ids),
+    }
+}
+
+/// Stage 2: Deterministic, cycle-safe bounded fixed-point resolving multi-hop `CausedBy` / `JobOrigin`
+/// and `parent_span_id` inheritance for `run_id`, `project_id`, and transitive `fork_id` conflict checks.
+/// Preserves separate execution runs for `JobExecution` and replay events, never fabricates `fork_id`
+/// onto forkless events, and respects `allowed_mask` when computing strictly in-scope views.
+priv fn run_causal_fixed_point(
+    state: State,
+    l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
+    parent_walks: Vec<ParentWalkResult>,
+    tx_inherited: Vec<EventTxInheritance>,
+    use_mask: bool,
+    allowed_mask: Vec<bool>,
+) -> Vec<EventCausalCtx> {
+    let n = state.events.len()
+    let cur: Vec<EventCausalCtx> = []
+    let has_any_graph_edge = false
+
+    // Precompute layer-1 field conflict flags once so Jacobi rounds never repeatedly re-normalize large L1 claim sets.
+    let l1_proj_conf: Vec<bool> = []
+    let l1_run_conf: Vec<bool> = []
+    let l1_fork_conf: Vec<bool> = []
+    for i in 0..n {
+        l1_proj_conf.push(has_conflict_for_field(l1_conflicts[i], .ProjectId))
+        l1_run_conf.push(has_conflict_for_field(l1_conflicts[i], .RunId))
+        l1_fork_conf.push(has_conflict_for_field(l1_conflicts[i], .ForkId))
+        let ev = state.events[i].event
+        if ev.links.len() > 0 || parent_walks[i].link_state == .Resolved {
+            has_any_graph_edge = true
+        }
+    }
+
+    // Round 0: base direct, layer-1 flags, parent-walk, direct link fields, and current tx inheritance.
+    for i in 0..n {
+        if use_mask && !allowed_mask[i] {
+            cur.push(EventCausalCtx {
+                run_val: .None,
+                run_carrier: .None,
+                run_conflicted: false,
+                proj_val: .None,
+                proj_carrier: .None,
+                proj_conflicted: false,
+                fork_ctx_val: .None,
+                fork_ctx_carrier: .None,
+                fork_conflicted: false,
+                conflicts: [],
+            })
+            continue
+        }
+        let ev = state.events[i].event
+        let pw = parent_walks[i]
+        let txi = tx_inherited[i]
+        let allow_caused_by_run = ev.kind != .JobExecution && !is_replay_event(ev)
+
+        let conflicts: Vec<bdev.contract.DerivedConflict> = []
+        push_all_conflicts(mut conflicts, pw.conflicts)
+        push_all_conflicts(mut conflicts, txi.conflicts)
+
+        let proj_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+        if ev.ids.project_id is .Some(v) {
+            proj_claims.push(dclaim("event:${ev.event_id}", v))
+        }
+        if !use_mask {
+            if pw.inherited_project_id is .Some(v) {
+                proj_claims.push(dclaim(pw.inherited_project_carrier ?? "parent_span", v))
+            }
+        }
+        if txi.inherited_project_id is .Some(v) {
+            proj_claims.push(dclaim(txi.anchor_label, v))
+        }
+
+        let run_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+        if ev.ids.run_id is .Some(v) {
+            run_claims.push(dclaim("event:${ev.event_id}", v))
+        }
+        if !use_mask {
+            if pw.inherited_run_id is .Some(v) {
+                run_claims.push(dclaim(pw.inherited_run_carrier ?? "parent_span", v))
+            }
+        }
+        if txi.inherited_run_id is .Some(v) {
+            run_claims.push(dclaim(txi.anchor_label, v))
+        }
+
+        let fork_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+        if ev.ids.fork_id is .Some(v) {
+            fork_claims.push(dclaim("event:${ev.event_id}", v))
+        }
+        if !use_mask {
+            if pw.inherited_fork_id is .Some(v) {
+                fork_claims.push(dclaim(pw.inherited_fork_carrier ?? "parent_span", v))
+            }
+        }
+
+        let sorted_links = sort_and_dedup_links(ev.links)
+        for link in sorted_links {
+            if link.kind == .CausedBy && allow_caused_by_run {
+                if link.run_id is .Some(lrun) {
+                    run_claims.push(dclaim("link:caused_by", lrun))
+                }
+            }
+            if link.kind is .JobOrigin | .CausedBy {
+                if link.fork_id is .Some(lf) {
+                    fork_claims.push(dclaim("link:${link.kind.as_str()}", lf))
+                }
+            }
+        }
+
+        let proj_res = resolve_field_across_sources(.ProjectId, conflicts, proj_claims)
+        if proj_res.conflict is .Some(c) { conflicts.push(move c) }
+        let run_res = resolve_field_across_sources(.RunId, conflicts, run_claims)
+        if run_res.conflict is .Some(c) { conflicts.push(move c) }
+        let fork_res = resolve_field_across_sources(.ForkId, conflicts, fork_claims)
+        if fork_res.conflict is .Some(c) { conflicts.push(move c) }
+
+        let norm = if conflicts.len() > 0 { normalize_derived_conflicts(conflicts) } else { [] }
+        let proj_conf = l1_proj_conf[i] || has_conflict_for_field(norm, .ProjectId)
+        let run_conf = l1_run_conf[i] || has_conflict_for_field(norm, .RunId)
+        let fork_conf = l1_fork_conf[i] || has_conflict_for_field(norm, .ForkId)
+
+        let proj_val: Option<str> = if proj_conf { .None } else { proj_res.value }
+        let proj_carrier: Option<str> = if proj_val.is_some() && proj_claims.len() > 0 {
+            .Some(proj_claims[0].carrier.clone())
+        } else {
+            .None
+        }
+        let run_val: Option<str> = if run_conf { .None } else { run_res.value }
+        let run_carrier: Option<str> = if run_val.is_some() && run_claims.len() > 0 {
+            .Some(run_claims[0].carrier.clone())
+        } else {
+            .None
+        }
+        let fork_ctx_val: Option<str> = if fork_conf { .None } else { fork_res.value }
+        let fork_ctx_carrier: Option<str> = if fork_ctx_val.is_some() && fork_claims.len() > 0 {
+            .Some(fork_claims[0].carrier.clone())
+        } else {
+            .None
+        }
+
+        cur.push(EventCausalCtx {
+            run_val,
+            run_carrier,
+            run_conflicted: run_conf,
+            proj_val,
+            proj_carrier,
+            proj_conflicted: proj_conf,
+            fork_ctx_val,
+            fork_ctx_carrier,
+            fork_conflicted: fork_conf,
+            conflicts: norm,
+        })
+    }
+
+    if !has_any_graph_edge {
+        return cur
+    }
+
+    // Synchronous Jacobi relaxation (bounded at n + 1 iterations, strictly monotonic on conflicts).
+    let max_iters = saturating_add_u64(n, 1)
+    let iter: u64 = 0
+    while iter < max_iters {
+        let next: Vec<EventCausalCtx> = []
+        let changed = false
+
+        for i in 0..n {
+            if use_mask && !allowed_mask[i] {
+                next.push(cur[i].clone())
+                continue
+            }
+            let ev = state.events[i].event
+            let pw = parent_walks[i]
+            let txi = tx_inherited[i]
+            let prev_self = cur[i]
+            let allow_caused_by_run = ev.kind != .JobExecution && !is_replay_event(ev)
+
+            if ev.links.len() == 0 && pw.link_state != .Resolved {
+                next.push(prev_self.clone())
+                continue
+            }
+
+            let conflicts: Vec<bdev.contract.DerivedConflict> = []
+            push_all_conflicts(mut conflicts, pw.conflicts)
+            push_all_conflicts(mut conflicts, txi.conflicts)
+            push_all_conflicts(mut conflicts, prev_self.conflicts)
+
+            let proj_conf = prev_self.proj_conflicted
+            let run_conf = prev_self.run_conflicted
+            let fork_conf = prev_self.fork_conflicted
+
+            let proj_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+            if ev.ids.project_id is .Some(v) {
+                proj_claims.push(dclaim("event:${ev.event_id}", v))
+            }
+            if !use_mask {
+                if pw.inherited_project_id is .Some(v) {
+                    proj_claims.push(dclaim(pw.inherited_project_carrier ?? "parent_span", v))
+                }
+            }
+            if txi.inherited_project_id is .Some(v) {
+                proj_claims.push(dclaim(txi.anchor_label, v))
+            }
+
+            let run_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+            if ev.ids.run_id is .Some(v) {
+                run_claims.push(dclaim("event:${ev.event_id}", v))
+            }
+            if !use_mask {
+                if pw.inherited_run_id is .Some(v) {
+                    run_claims.push(dclaim(pw.inherited_run_carrier ?? "parent_span", v))
+                }
+            }
+            if txi.inherited_run_id is .Some(v) {
+                run_claims.push(dclaim(txi.anchor_label, v))
+            }
+
+            let fork_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+            if ev.ids.fork_id is .Some(v) {
+                fork_claims.push(dclaim("event:${ev.event_id}", v))
+            }
+            if !use_mask {
+                if pw.inherited_fork_id is .Some(v) {
+                    fork_claims.push(dclaim(pw.inherited_fork_carrier ?? "parent_span", v))
+                }
+            }
+
+            // Propagate from immediate parent span events so mixed CausedBy + parent_span chains resolve.
+            if pw.link_state == .Resolved {
+                if ev.trace.trace_id is .Some(tid) {
+                    if ev.trace.parent_span_id is .Some(psid) {
+                        let skey = make_span_key(tid, psid)
+                        if state.span_index.get_cloned_str(skey) is .Some(raw_pidxs) {
+                            let pidxs = sort_indices_by_event_id(state, raw_pidxs)
+                            for pidx in pidxs {
+                                if pidx == i || (use_mask && !allowed_mask[pidx]) {
+                                    continue
+                                }
+                                let pev = state.events[pidx].event
+                                let pctx = cur[pidx]
+                                if pctx.proj_conflicted {
+                                    push_conflicts_for_field(mut conflicts, l1_conflicts[pidx], .ProjectId)
+                                    push_conflicts_for_field(mut conflicts, pctx.conflicts, .ProjectId)
+                                    proj_conf = true
+                                } else if pctx.proj_val is .Some(pv) {
+                                    proj_claims.push(dclaim("parent_span:${pev.event_id}", pv))
+                                }
+                                if pctx.fork_conflicted {
+                                    push_conflicts_for_field(mut conflicts, l1_conflicts[pidx], .ForkId)
+                                    push_conflicts_for_field(mut conflicts, pctx.conflicts, .ForkId)
+                                    fork_conf = true
+                                } else if pctx.fork_ctx_val is .Some(fv) {
+                                    fork_claims.push(dclaim("parent_span:${pev.event_id}", fv))
+                                }
+                                if pctx.run_conflicted {
+                                    push_conflicts_for_field(mut conflicts, l1_conflicts[pidx], .RunId)
+                                    push_conflicts_for_field(mut conflicts, pctx.conflicts, .RunId)
+                                    run_conf = true
+                                } else if pctx.run_val is .Some(rv) {
+                                    run_claims.push(dclaim("parent_span:${pev.event_id}", rv))
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-    }
-    if !linked_to_check {
-        return false
-    }
 
-    if snap_run_id is .Some(srid) {
-        for i in 0..state.events.len() {
-            let other = state.events[i].event
-            let other_pw = walk_parent_chain(state, i)
-            let other_lr = analyze_links_and_replay(state, i)
-            let other_run = opt_or_str(opt_or_str(other.ids.run_id, other_pw.inherited_run_id), other_lr.inherited_run_id)
-            if other_run == .Some(srid.clone()) || other.ids.run_id == .Some(srid.clone()) {
-                if other.ids.process_run_id is .Some(oprid) {
-                    snap_process_ids.insert(oprid.clone(), true)
-                }
-            }
-        }
-    }
-
-    for i in 0..state.events.len() {
-        if i == event_idx {
-            continue
-        }
-        if !is_unlinked_or_conflicted_db_writer(state, i) {
-            continue
-        }
-        let other = state.events[i].event
-
-        if snap_project_id is .Some(sp) {
-            if other.ids.project_id is .Some(op) {
-                if sp != op {
-                    continue
-                }
-            }
-        }
-
-        if ev.ids.fork_id is .Some(sf) {
-            if other.ids.fork_id is .Some(ofk) {
-                if sf != ofk {
-                    continue
-                }
-            }
-        }
-
-        if other.ids.run_id is .Some(orid) {
-            if snap_run_id.is_none() || snap_run_id == .Some(orid.clone()) {
-                return false
-            }
-        } else {
-            match other.ids.process_run_id {
-                .Some(oprid) => {
-                    let shares_process = snap_process_ids.contains_str(oprid)
-                    let shares_fork = ev.ids.fork_id.is_some() && other.ids.fork_id == ev.ids.fork_id
-                    let run_has_no_process_ids = snap_process_ids.len() == 0
-                    if shares_process || shares_fork || run_has_no_process_ids {
-                        return false
+            // Propagate from explicit links (direct link fields + resolved target contexts).
+            let sorted_links = sort_and_dedup_links(ev.links)
+            for link in sorted_links {
+                let is_causal = link.kind is .JobOrigin | .CausedBy
+                if link.kind == .CausedBy && allow_caused_by_run {
+                    if link.run_id is .Some(lrun) {
+                        run_claims.push(dclaim("link:caused_by", lrun))
                     }
-                },
-                .None => {
-                    return false
-                },
+                }
+                if is_causal {
+                    if link.fork_id is .Some(lf) {
+                        fork_claims.push(dclaim("link:${link.kind.as_str()}", lf))
+                    }
+                }
+
+                let targets = resolve_link_target_indices(state, link)
+                for tidx in targets {
+                    if use_mask && !allowed_mask[tidx] {
+                        continue
+                    }
+                    let tev = state.events[tidx].event
+                    let tctx = cur[tidx]
+
+                    // Cross-project links are forbidden across ALL link kinds.
+                    if ev.ids.project_id is .Some(ep) {
+                        if tctx.proj_val is .Some(tp) {
+                            if ep != tp {
+                                conflicts.push(make_field_conflict(
+                                    .ProjectId,
+                                    dclaim("event:${ev.event_id}", ep),
+                                    dclaim("link_target:${tev.event_id}", tp),
+                                ))
+                                proj_conf = true
+                            }
+                        }
+                    }
+
+                    if is_causal {
+                        if tctx.proj_conflicted {
+                            push_conflicts_for_field(mut conflicts, l1_conflicts[tidx], .ProjectId)
+                            push_conflicts_for_field(mut conflicts, tctx.conflicts, .ProjectId)
+                            proj_conf = true
+                        } else if tctx.proj_val is .Some(tp) {
+                            proj_claims.push(dclaim("link_target:${tev.event_id}", tp))
+                        }
+
+                        if tctx.fork_conflicted {
+                            push_conflicts_for_field(mut conflicts, l1_conflicts[tidx], .ForkId)
+                            push_conflicts_for_field(mut conflicts, tctx.conflicts, .ForkId)
+                            fork_conf = true
+                        } else if tctx.fork_ctx_val is .Some(tf) {
+                            fork_claims.push(dclaim("link_target:${tev.event_id}", tf))
+                        }
+                    }
+
+                    if link.kind == .CausedBy && allow_caused_by_run {
+                        if tctx.run_conflicted {
+                            push_conflicts_for_field(mut conflicts, l1_conflicts[tidx], .RunId)
+                            push_conflicts_for_field(mut conflicts, tctx.conflicts, .RunId)
+                            run_conf = true
+                        } else if tctx.run_val is .Some(tr) {
+                            run_claims.push(dclaim("link_target:${tev.event_id}", tr))
+                        }
+                    }
+                }
             }
+
+            let proj_res = resolve_field_across_sources(.ProjectId, conflicts, proj_claims)
+            if proj_res.conflict is .Some(c) {
+                conflicts.push(move c)
+                proj_conf = true
+            }
+            let run_res = resolve_field_across_sources(.RunId, conflicts, run_claims)
+            if run_res.conflict is .Some(c) {
+                conflicts.push(move c)
+                run_conf = true
+            }
+            let fork_res = resolve_field_across_sources(.ForkId, conflicts, fork_claims)
+            if fork_res.conflict is .Some(c) {
+                conflicts.push(move c)
+                fork_conf = true
+            }
+
+            let norm = if conflicts.len() > 0 { normalize_derived_conflicts(conflicts) } else { [] }
+            if has_conflict_for_field(norm, .ProjectId) { proj_conf = true }
+            if has_conflict_for_field(norm, .RunId) { run_conf = true }
+            if has_conflict_for_field(norm, .ForkId) { fork_conf = true }
+
+            let proj_val: Option<str> = if proj_conf { .None } else { proj_res.value }
+            let proj_carrier: Option<str> = if proj_val.is_some() && proj_claims.len() > 0 {
+                .Some(proj_claims[0].carrier.clone())
+            } else {
+                .None
+            }
+            let run_val: Option<str> = if run_conf { .None } else { run_res.value }
+            let run_carrier: Option<str> = if run_val.is_some() && run_claims.len() > 0 {
+                .Some(run_claims[0].carrier.clone())
+            } else {
+                .None
+            }
+            let fork_ctx_val: Option<str> = if fork_conf { .None } else { fork_res.value }
+            let fork_ctx_carrier: Option<str> = if fork_ctx_val.is_some() && fork_claims.len() > 0 {
+                .Some(fork_claims[0].carrier.clone())
+            } else {
+                .None
+            }
+
+            let updated = EventCausalCtx {
+                run_val,
+                run_carrier,
+                run_conflicted: run_conf,
+                proj_val,
+                proj_carrier,
+                proj_conflicted: proj_conf,
+                fork_ctx_val,
+                fork_ctx_carrier,
+                fork_conflicted: fork_conf,
+                conflicts: norm,
+            }
+            if !causal_ctx_eq(prev_self, updated) {
+                changed = true
+            }
+            next.push(move updated)
         }
+
+        cur = next
+        if !changed {
+            break
+        }
+        iter = saturating_add_u64(iter, 1)
     }
-    true
+
+    cur
 }
 
-/// Validates replay isolation against BOTH explicit IDs AND resolved/inherited context across
-/// run-only, trace-only, request-only, and event-only replay references in either arrival order.
-priv fn validate_replay_isolation(
+/// Evaluates full replay isolation for a single event using finalized/current multi-hop causal-link,
+/// parent-span, and transaction contexts, discovering ALL original events attributed to referenced runs.
+priv fn validate_replay_isolation_at_idx(
     state: State,
     event_idx: u64,
-    parent_walk: ParentWalkResult,
-    link_replay: LinkReplayAnalysis,
-    tx_inherited_run_id: Option<str>,
-    tx_inherited_trace_id: Option<str>,
-    tx_inherited_request_id: Option<str>,
-    tx_inherited_project_id: Option<str>,
-    resolved_run_id: Option<str>,
-    resolved_trace_id: Option<str>,
-    resolved_request_id: Option<str>,
-    resolved_project_id: Option<str>,
+    parent_walks: Vec<ParentWalkResult>,
+    causal_ctx: Vec<EventCausalCtx>,
+    tx_inherited: Vec<EventTxInheritance>,
+    replay_refs: Vec<ReplayRefSet>,
+    replay_violated_latch: Vec<bool>,
+    replay_conflicts_latch: Vec<Vec<bdev.contract.DerivedConflict>>,
+    replay_is_child_latch: Vec<bool>,
 ) -> ReplayValidationResult {
     let ev = state.events[event_idx].event
     if !is_replay_event(ev) {
@@ -1406,9 +1297,15 @@ priv fn validate_replay_isolation(
         }
     }
 
+    let refs = replay_refs[event_idx]
+    let pw = parent_walks[event_idx]
+    let ctx = causal_ctx[event_idx]
+    let txi = tx_inherited[event_idx]
+
     let conflicts: Vec<bdev.contract.DerivedConflict> = []
-    let violates = false
-    let is_child_of_original = link_replay.is_child_of_original_trace
+    push_all_conflicts(mut conflicts, replay_conflicts_latch[event_idx])
+    let violates = replay_violated_latch[event_idx]
+    let is_child_of_original = replay_is_child_latch[event_idx]
 
     let replay_id_val: Option<str> = match ev.replay {
         .Some(r) => r.replay_id.clone(),
@@ -1441,7 +1338,8 @@ priv fn validate_replay_isolation(
         ))
     }
 
-    // Resolve all stored original events matching event-only, trace-only, request-only, or run-only refs.
+    // Discover ALL stored original events matching event-only, trace-only, request-only, or run-only refs,
+    // including original events whose effective run came from parent spans, multi-hop CausedBy links, or clean txs!
     let orig_idxs: Vec<u64> = []
     for i in 0..state.events.len() {
         if i == event_idx {
@@ -1457,34 +1355,52 @@ priv fn validate_replay_isolation(
             }
         }
         let matched = false
-        if link_replay.replay_of_event_ids.contains(cand.event_id) {
+        if refs.event_ids.contains(cand.event_id) {
             matched = true
         }
         if !matched {
-            if cand.trace.trace_id is .Some(ctid) {
-                if link_replay.replay_of_trace_ids.contains(ctid) {
+            let cand_trace = opt_or_str(cand.trace.trace_id, tx_inherited[i].inherited_trace_id)
+            if cand_trace is .Some(ctid) {
+                if refs.trace_ids.contains(ctid) {
                     matched = true
                 }
             }
         }
         if !matched {
-            if cand.ids.request_id is .Some(crq) {
-                if link_replay.replay_of_request_ids.contains(crq) {
+            let cand_req = opt_or_str(cand.ids.request_id, tx_inherited[i].inherited_request_id)
+            if cand_req is .Some(crq) {
+                if refs.request_ids.contains(crq) {
                     matched = true
                 }
             }
         }
-        if !matched && link_replay.replay_of_run_ids.len() > 0 {
-            if cand.ids.run_id is .Some(crid) {
-                if link_replay.replay_of_run_ids.contains(crid) {
-                    matched = true
+        if !matched && refs.run_ids.len() > 0 && !replay_violated_latch[i] {
+            let cand_replays_same_run = false
+            if is_replay_event(cand) {
+                for rrun in refs.run_ids {
+                    if replay_refs[i].run_ids.contains(rrun) {
+                        cand_replays_same_run = true
+                    }
                 }
             }
-            if !matched {
-                let cand_pw = walk_parent_chain(state, i)
-                if cand_pw.inherited_run_id is .Some(c_inh_rid) {
-                    if link_replay.replay_of_run_ids.contains(c_inh_rid) {
+            if !cand_replays_same_run {
+                if causal_ctx[i].run_val is .Some(crid) {
+                    if refs.run_ids.contains(crid) {
                         matched = true
+                    }
+                }
+                if !matched {
+                    if cand.ids.run_id is .Some(crid) {
+                        if refs.run_ids.contains(crid) {
+                            matched = true
+                        }
+                    }
+                }
+                if !matched {
+                    if parent_walks[i].inherited_run_id is .Some(c_inh_rid) {
+                        if refs.run_ids.contains(c_inh_rid) {
+                            matched = true
+                        }
                     }
                 }
             }
@@ -1493,25 +1409,31 @@ priv fn validate_replay_isolation(
             orig_idxs.push(i)
         }
     }
-    let sorted_orig_idxs = sort_indices_canonical(state, orig_idxs)
+    let sorted_orig_idxs = sort_indices_by_event_id(state, orig_idxs)
 
-    let orig_runs = link_replay.replay_of_run_ids.clone()
-    let orig_traces = link_replay.replay_of_trace_ids.clone()
-    let orig_requests = link_replay.replay_of_request_ids.clone()
-    let orig_events = link_replay.replay_of_event_ids.clone()
+    let orig_runs = refs.run_ids.clone()
+    let orig_traces = refs.trace_ids.clone()
+    let orig_requests = refs.request_ids.clone()
+    let orig_events = refs.event_ids.clone()
     let orig_projects: Vec<str> = []
     let orig_span_keys: Vec<str> = []
 
     for oidx in sorted_orig_idxs {
         let oev = state.events[oidx].event
-        let opw = walk_parent_chain(state, oidx)
+        let opw = parent_walks[oidx]
+        let octx = causal_ctx[oidx]
+        let otxi = tx_inherited[oidx]
         orig_events.push(oev.event_id.clone())
         if oev.ids.run_id is .Some(v) { orig_runs.push(v.clone()) }
         if opw.inherited_run_id is .Some(v) { orig_runs.push(v.clone()) }
+        if octx.run_val is .Some(v) { orig_runs.push(v.clone()) }
         if oev.trace.trace_id is .Some(v) { orig_traces.push(v.clone()) }
+        if otxi.inherited_trace_id is .Some(v) { orig_traces.push(v.clone()) }
         if oev.ids.request_id is .Some(v) { orig_requests.push(v.clone()) }
+        if otxi.inherited_request_id is .Some(v) { orig_requests.push(v.clone()) }
         if oev.ids.project_id is .Some(v) { orig_projects.push(v.clone()) }
         if opw.inherited_project_id is .Some(v) { orig_projects.push(v.clone()) }
+        if octx.proj_val is .Some(v) { orig_projects.push(v.clone()) }
         if oev.trace.trace_id is .Some(otid) {
             if oev.trace.span_id is .Some(osid) {
                 orig_span_keys.push(make_span_key(otid, osid))
@@ -1528,31 +1450,29 @@ priv fn validate_replay_isolation(
     // Collect BOTH explicit AND inherited candidate replay IDs.
     let replay_runs: Vec<str> = []
     if ev.ids.run_id is .Some(v) { replay_runs.push(v.clone()) }
-    if parent_walk.inherited_run_id is .Some(v) { replay_runs.push(v.clone()) }
-    if tx_inherited_run_id is .Some(v) { replay_runs.push(v.clone()) }
-    if resolved_run_id is .Some(v) { replay_runs.push(v.clone()) }
+    if pw.inherited_run_id is .Some(v) { replay_runs.push(v.clone()) }
+    if txi.inherited_run_id is .Some(v) { replay_runs.push(v.clone()) }
+    if ctx.run_val is .Some(v) { replay_runs.push(v.clone()) }
     let uniq_replay_runs = sort_and_dedup_strings(replay_runs)
 
     let replay_traces: Vec<str> = []
     if ev.trace.trace_id is .Some(v) { replay_traces.push(v.clone()) }
-    if tx_inherited_trace_id is .Some(v) { replay_traces.push(v.clone()) }
-    if resolved_trace_id is .Some(v) { replay_traces.push(v.clone()) }
+    if txi.inherited_trace_id is .Some(v) { replay_traces.push(v.clone()) }
     let uniq_replay_traces = sort_and_dedup_strings(replay_traces)
 
     let replay_requests: Vec<str> = []
     if ev.ids.request_id is .Some(v) { replay_requests.push(v.clone()) }
-    if tx_inherited_request_id is .Some(v) { replay_requests.push(v.clone()) }
-    if resolved_request_id is .Some(v) { replay_requests.push(v.clone()) }
+    if txi.inherited_request_id is .Some(v) { replay_requests.push(v.clone()) }
     let uniq_replay_requests = sort_and_dedup_strings(replay_requests)
 
     let replay_projects: Vec<str> = []
     if ev.ids.project_id is .Some(v) { replay_projects.push(v.clone()) }
-    if parent_walk.inherited_project_id is .Some(v) { replay_projects.push(v.clone()) }
-    if tx_inherited_project_id is .Some(v) { replay_projects.push(v.clone()) }
-    if resolved_project_id is .Some(v) { replay_projects.push(v.clone()) }
+    if pw.inherited_project_id is .Some(v) { replay_projects.push(v.clone()) }
+    if txi.inherited_project_id is .Some(v) { replay_projects.push(v.clone()) }
+    if ctx.proj_val is .Some(v) { replay_projects.push(v.clone()) }
     let uniq_replay_projects = sort_and_dedup_strings(replay_projects)
 
-    // Check run reuse (explicit OR inherited from parent/tx!).
+    // Check run reuse (explicit OR inherited from parent/tx/causal!).
     for rr in uniq_replay_runs {
         if uniq_orig_runs.contains(rr) {
             violates = true
@@ -1592,7 +1512,7 @@ priv fn validate_replay_isolation(
                 ))
             }
         }
-        if parent_walk.parent_event_id is .Some(peid) {
+        if pw.parent_event_id is .Some(peid) {
             if uniq_orig_events.contains(peid) {
                 is_child_of_original = true
                 violates = true
@@ -1618,7 +1538,7 @@ priv fn validate_replay_isolation(
     }
 
     // Check event_id self-replay.
-    if link_replay.replay_of_event_ids.contains(ev.event_id) {
+    if refs.event_ids.contains(ev.event_id) {
         violates = true
         conflicts.push(make_field_conflict(
             .ReplayId,
@@ -1641,39 +1561,40 @@ priv fn validate_replay_isolation(
         }
     }
 
-    // Derive ReplayLineageSummary fields strictly at the supplied reference granularity.
-    // Never independently pick the first event/trace/request across multiple ambiguous candidates;
-    // only derive an omitted finer-grained field when ALL matching lineage candidates unambiguously
-    // agree on a single non-None value (and for event_id, only when exactly 1 candidate matches).
+    // Derive ReplayLineageSummary strictly at the supplied reference granularity,
+    // using complete causal-link + parent-span + direct original discovery.
     let lineage_cand_idxs: Vec<u64> = []
     for oidx in sorted_orig_idxs {
         let oev = state.events[oidx].event
-        let evt_ok = if link_replay.replay_of_event_ids.len() > 0 {
-            link_replay.replay_of_event_ids.contains(oev.event_id)
+        let otxi = tx_inherited[oidx]
+        let evt_ok = if refs.event_ids.len() > 0 {
+            refs.event_ids.contains(oev.event_id)
         } else {
             true
         }
-        let trace_ok = if link_replay.replay_of_trace_ids.len() > 0 {
-            match oev.trace.trace_id {
-                .Some(otid) => link_replay.replay_of_trace_ids.contains(otid),
+        let trace_ok = if refs.trace_ids.len() > 0 {
+            match opt_or_str(oev.trace.trace_id, otxi.inherited_trace_id) {
+                .Some(otid) => refs.trace_ids.contains(otid),
                 .None => false,
             }
         } else {
             true
         }
-        let req_ok = if link_replay.replay_of_request_ids.len() > 0 {
-            match oev.ids.request_id {
-                .Some(orq) => link_replay.replay_of_request_ids.contains(orq),
+        let req_ok = if refs.request_ids.len() > 0 {
+            match opt_or_str(oev.ids.request_id, otxi.inherited_request_id) {
+                .Some(orq) => refs.request_ids.contains(orq),
                 .None => false,
             }
         } else {
             true
         }
-        let run_ok = if link_replay.replay_of_run_ids.len() > 0 {
-            let opw = walk_parent_chain(state, oidx)
-            let orun = opt_or_str(oev.ids.run_id, opw.inherited_run_id)
+        let run_ok = if refs.run_ids.len() > 0 {
+            let orun = opt_or_str(
+                causal_ctx[oidx].run_val,
+                opt_or_str(oev.ids.run_id, parent_walks[oidx].inherited_run_id),
+            )
             match orun {
-                .Some(orid) => link_replay.replay_of_run_ids.contains(orid),
+                .Some(orid) => refs.run_ids.contains(orid),
                 .None => false,
             }
         } else {
@@ -1693,20 +1614,24 @@ priv fn validate_replay_isolation(
 
     for cidx in lineage_cand_idxs {
         let cev = state.events[cidx].event
-        let cpw = walk_parent_chain(state, cidx)
-        let crun = opt_or_str(cev.ids.run_id, cpw.inherited_run_id)
+        let crun = opt_or_str(
+            causal_ctx[cidx].run_val,
+            opt_or_str(cev.ids.run_id, parent_walks[cidx].inherited_run_id),
+        )
         if crun is .Some(v) {
             cand_runs.push(v)
         } else {
             all_cands_have_run = false
         }
-        if cev.trace.trace_id is .Some(v) {
-            cand_traces.push(v.clone())
+        let ctrace = opt_or_str(cev.trace.trace_id, tx_inherited[cidx].inherited_trace_id)
+        if ctrace is .Some(v) {
+            cand_traces.push(v)
         } else {
             all_cands_have_trace = false
         }
-        if cev.ids.request_id is .Some(v) {
-            cand_requests.push(v.clone())
+        let creq = opt_or_str(cev.ids.request_id, tx_inherited[cidx].inherited_request_id)
+        if creq is .Some(v) {
+            cand_requests.push(v)
         } else {
             all_cands_have_request = false
         }
@@ -1715,34 +1640,36 @@ priv fn validate_replay_isolation(
     let uniq_cand_traces = sort_and_dedup_strings(cand_traces)
     let uniq_cand_requests = sort_and_dedup_strings(cand_requests)
 
-    let resolved_of_run: Option<str> = if link_replay.replay_of_run_ids.len() == 1 {
-        .Some(link_replay.replay_of_run_ids[0].clone())
-    } else if link_replay.replay_of_run_ids.len() == 0 && all_cands_have_run && uniq_cand_runs.len() == 1 {
+    let resolved_of_run: Option<str> = if refs.run_ids.len() == 1 {
+        .Some(refs.run_ids[0].clone())
+    } else if refs.run_ids.len() == 0 && all_cands_have_run && uniq_cand_runs.len() == 1 {
         .Some(uniq_cand_runs[0].clone())
     } else {
         .None
     }
-    let resolved_of_trace: Option<str> = if link_replay.replay_of_trace_ids.len() == 1 {
-        .Some(link_replay.replay_of_trace_ids[0].clone())
-    } else if link_replay.replay_of_trace_ids.len() == 0 && all_cands_have_trace && uniq_cand_traces.len() == 1 {
+    let resolved_of_trace: Option<str> = if refs.trace_ids.len() == 1 {
+        .Some(refs.trace_ids[0].clone())
+    } else if refs.trace_ids.len() == 0 && all_cands_have_trace && uniq_cand_traces.len() == 1 {
         .Some(uniq_cand_traces[0].clone())
     } else {
         .None
     }
-    let resolved_of_req: Option<str> = if link_replay.replay_of_request_ids.len() == 1 {
-        .Some(link_replay.replay_of_request_ids[0].clone())
-    } else if link_replay.replay_of_request_ids.len() == 0 && all_cands_have_request && uniq_cand_requests.len() == 1 {
+    let resolved_of_req: Option<str> = if refs.request_ids.len() == 1 {
+        .Some(refs.request_ids[0].clone())
+    } else if refs.request_ids.len() == 0 && all_cands_have_request && uniq_cand_requests.len() == 1 {
         .Some(uniq_cand_requests[0].clone())
     } else {
         .None
     }
-    let resolved_of_evt: Option<str> = if link_replay.replay_of_event_ids.len() == 1 {
-        .Some(link_replay.replay_of_event_ids[0].clone())
-    } else if link_replay.replay_of_event_ids.len() == 0 && lineage_cand_idxs.len() == 1 {
+    let resolved_of_evt: Option<str> = if refs.event_ids.len() == 1 {
+        .Some(refs.event_ids[0].clone())
+    } else if refs.event_ids.len() == 0 && lineage_cand_idxs.len() == 1 {
         .Some(state.events[lineage_cand_idxs[0]].event.event_id.clone())
     } else {
         .None
     }
+
+    let norm_conflicts = normalize_derived_conflicts(conflicts)
 
     let lineage = ReplayLineageSummary {
         replay_event_id: ev.event_id.clone(),
@@ -1760,287 +1687,932 @@ priv fn validate_replay_isolation(
     }
 
     ReplayValidationResult {
-        conflicts,
+        conflicts: norm_conflicts,
         replay_violates_isolation: violates,
         is_child_of_original_trace: is_child_of_original,
         lineage: .Some(lineage),
     }
 }
 
-/// Layer 5: Deterministic read-time resolution for event at `event_idx`.
-priv fn resolve_event_at_idx(state: State, event_idx: u64) -> ResolvedAttribution {
-    let rec = state.events[event_idx]
-    let ev = rec.event
+priv fn check_group_optional_field_disagreement(
+    state: State,
+    idxs: Vec<u64>,
+    field: bdev.contract.CarrierField,
+    carrier_prefix: str,
+) -> Option<bdev.contract.DerivedConflict> {
+    let first: Option<str> = .None
+    let disagrees = false
+    for idx in idxs {
+        if event_carrier_field_value(state.events[idx].event, field) is .Some(v) {
+            if first is .Some(fv) {
+                if fv != v {
+                    disagrees = true
+                }
+            } else {
+                first = .Some(v)
+            }
+        }
+    }
+    if !disagrees {
+        return .None
+    }
+    let claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    for idx in idxs {
+        let ev = state.events[idx].event
+        if event_carrier_field_value(ev, field) is .Some(v) {
+            claims.push(dclaim("$carrier_prefix:${ev.event_id}", v))
+        }
+    }
+    .Some(bdev.contract.DerivedConflict {
+        field,
+        claims: sort_and_dedup_derived_claims(claims),
+        claims_truncated: .None,
+    })
+}
 
-    let all_conflicts = collect_event_layer1_conflicts(state, event_idx)
-    let parent_walk = walk_parent_chain(state, event_idx)
-    push_all_conflicts(mut all_conflicts, parent_walk.conflicts)
+/// Selects a deterministic, timestamp-free transaction anchor from non-conflicting candidates.
+/// Prefers non-tx-evidence anchors with direct trace/request or causal anchor IDs, tie-breaking strictly by `event_id`.
+priv fn select_tx_anchor_idx(state: State, anchor_idxs: Vec<u64>) -> Option<u64> {
+    if anchor_idxs.len() == 0 {
+        return .None
+    }
+    let tier1: Vec<u64> = []
+    let tier2: Vec<u64> = []
+    let tier3: Vec<u64> = []
+    for idx in anchor_idxs {
+        let ev = state.events[idx].event
+        if !is_tx_evidence_source(ev.evidence_source) {
+            if ev.trace.trace_id.is_some() || ev.ids.request_id.is_some() {
+                tier1.push(idx)
+            } else if has_causal_anchor_id(ev) {
+                tier2.push(idx)
+            } else {
+                tier3.push(idx)
+            }
+        }
+    }
+    if tier1.len() > 0 {
+        return canonical_idx_by_event_id(state, tier1)
+    }
+    if tier2.len() > 0 {
+        return canonical_idx_by_event_id(state, tier2)
+    }
+    if tier3.len() > 0 {
+        return canonical_idx_by_event_id(state, tier3)
+    }
+    canonical_idx_by_event_id(state, anchor_idxs)
+}
 
-    let link_replay = analyze_links_and_replay(state, event_idx)
-    push_all_conflicts(mut all_conflicts, link_replay.conflicts)
+/// Analyzes a transaction group `(connection_id, tx_id)` over `raw_idxs` using finalized causal contexts
+/// and full replay-isolation disqualifications. Completely timestamp-free and arrival-order-independent.
+priv fn analyze_tx_group_from_contexts(
+    state: State,
+    raw_idxs: Vec<u64>,
+    l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
+    parent_walks: Vec<ParentWalkResult>,
+    causal_ctx: Vec<EventCausalCtx>,
+    replay_violated_latch: Vec<bool>,
+    replay_conflicts_latch: Vec<Vec<bdev.contract.DerivedConflict>>,
+) -> Option<TxGroupAnalysis> {
+    if raw_idxs.len() == 0 {
+        return .None
+    }
+    let idxs = sort_indices_by_event_id(state, raw_idxs)
 
-    let tx_anchor_event_id: Option<str> = .None
-    let tx_inherited_project_id: Option<str> = .None
-    let tx_inherited_run_id: Option<str> = .None
-    let tx_inherited_trace_id: Option<str> = .None
-    let tx_inherited_request_id: Option<str> = .None
-    let tx_anchor_label = "tx_anchor"
+    let conflicts: Vec<bdev.contract.DerivedConflict> = []
+    let tx_fields: Vec<bdev.contract.CarrierField> = [
+        .ProjectId,
+        .ForkId,
+        .RunId,
+        .TraceId,
+        .RequestId,
+    ]
+    for f in tx_fields {
+        if check_group_optional_field_disagreement(state, idxs, f, "tx_event") is .Some(c) {
+            conflicts.push(move c)
+        }
+    }
 
+    let saw_committed = false
+    let saw_rolled_back = false
+    let anchor_invalid = false
+    let anchor_idxs: Vec<u64> = []
+    let event_ids: Vec<str> = []
+
+    let tx_run_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    let tx_project_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    let tx_trace_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    let tx_request_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    let tx_fork_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+
+    for idx in idxs {
+        let ev = state.events[idx].event
+        let ctx = causal_ctx[idx]
+        let pw = parent_walks[idx]
+        event_ids.push(ev.event_id.clone())
+
+        if ev.durability == .Some(.Committed) {
+            saw_committed = true
+        } else if ev.durability == .Some(.RolledBack) {
+            saw_rolled_back = true
+        }
+
+        if ev.ids.run_id is .Some(v) {
+            tx_run_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if ev.ids.project_id is .Some(v) {
+            tx_project_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if ev.trace.trace_id is .Some(v) {
+            tx_trace_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if ev.ids.request_id is .Some(v) {
+            tx_request_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if ev.ids.fork_id is .Some(v) {
+            tx_fork_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+
+        if ctx.run_val is .Some(v) {
+            tx_run_claims.push(dclaim(ctx.run_carrier ?? "tx_event:${ev.event_id}", v))
+        }
+        if ctx.proj_val is .Some(v) {
+            tx_project_claims.push(dclaim(ctx.proj_carrier ?? "tx_event:${ev.event_id}", v))
+        }
+        if ctx.fork_ctx_val is .Some(v) {
+            tx_fork_claims.push(dclaim(ctx.fork_ctx_carrier ?? "tx_event:${ev.event_id}", v))
+        }
+
+        // Any conflicting replay member disqualifies the transaction immediately.
+        if replay_violated_latch[idx] {
+            anchor_invalid = true
+            push_all_conflicts(mut conflicts, replay_conflicts_latch[idx])
+        }
+
+        if is_tx_anchor_event(ev) {
+            anchor_idxs.push(idx)
+            push_all_conflicts(mut conflicts, l1_conflicts[idx])
+            push_all_conflicts(mut conflicts, ctx.conflicts)
+            if pw.link_state == .InvalidParent {
+                anchor_invalid = true
+            }
+            if l1_conflicts[idx].len() > 0 || ctx.conflicts.len() > 0 {
+                anchor_invalid = true
+            }
+        } else {
+            // Propagate run/project/fork conflicts from non-anchor members as well.
+            if ctx.run_conflicted {
+                push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .RunId)
+                push_conflicts_for_field(mut conflicts, ctx.conflicts, .RunId)
+            }
+            if ctx.proj_conflicted {
+                push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .ProjectId)
+                push_conflicts_for_field(mut conflicts, ctx.conflicts, .ProjectId)
+            }
+            if ctx.fork_conflicted {
+                push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .ForkId)
+                push_conflicts_for_field(mut conflicts, ctx.conflicts, .ForkId)
+            }
+        }
+    }
+
+    let run_res = resolve_field_across_sources(.RunId, conflicts, tx_run_claims)
+    if run_res.conflict is .Some(c) { conflicts.push(move c) }
+    let proj_res = resolve_field_across_sources(.ProjectId, conflicts, tx_project_claims)
+    if proj_res.conflict is .Some(c) { conflicts.push(move c) }
+    let trace_res = resolve_field_across_sources(.TraceId, conflicts, tx_trace_claims)
+    if trace_res.conflict is .Some(c) { conflicts.push(move c) }
+    let req_res = resolve_field_across_sources(.RequestId, conflicts, tx_request_claims)
+    if req_res.conflict is .Some(c) { conflicts.push(move c) }
+    let fork_res = resolve_field_across_sources(.ForkId, conflicts, tx_fork_claims)
+    if fork_res.conflict is .Some(c) { conflicts.push(move c) }
+
+    let durability_conflict = saw_committed && saw_rolled_back
+    let durability: bdev.contract.Durability = if durability_conflict {
+        .Unknown
+    } else if saw_committed {
+        .Committed
+    } else if saw_rolled_back {
+        .RolledBack
+    } else {
+        .Unknown
+    }
+
+    let norm_conflicts = normalize_derived_conflicts(conflicts)
+    let has_conflict = norm_conflicts.len() > 0 || durability_conflict || anchor_invalid
+    let sorted_ids = sort_and_dedup_strings(event_ids)
+
+    let chosen_anchor: Option<u64> = if has_conflict || anchor_idxs.len() == 0 {
+        .None
+    } else {
+        select_tx_anchor_idx(state, anchor_idxs)
+    }
+
+    let anchor_event_id: Option<str> = .None
+    let attributed_project_id: Option<str> = .None
+    let attributed_run_id: Option<str> = .None
+    let attributed_trace_id: Option<str> = .None
+    let attributed_request_id: Option<str> = .None
+    let writer_known = false
+
+    if chosen_anchor is .Some(aidx) {
+        writer_known = true
+        let aev = state.events[aidx].event
+        anchor_event_id = .Some(aev.event_id.clone())
+        attributed_project_id = proj_res.value
+        attributed_run_id = run_res.value
+        attributed_trace_id = trace_res.value
+        attributed_request_id = req_res.value
+    }
+
+    .Some(TxGroupAnalysis {
+        durability,
+        durability_conflict,
+        writer_known,
+        has_conflict,
+        conflicts: norm_conflicts,
+        anchor_event_id,
+        attributed_project_id,
+        attributed_run_id,
+        attributed_trace_id,
+        attributed_request_id,
+        event_ids: sorted_ids,
+    })
+}
+
+/// Unified activity-key collector (direct, parent-span, transitive causal-link, AND tx-derived runs).
+/// Used identically by active-process detection, `query_run_scoped`, and snapshot isolation checks.
+priv fn collect_active_keys_any_run(
+    state: State,
+    effective_runs: Vec<Option<str>>,
+) -> RunActivityKeys {
+    let process_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
+    let connection_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
+    for i in 0..state.events.len() {
+        if effective_runs[i].is_some() {
+            let ev = state.events[i].event
+            if ev.ids.process_run_id is .Some(prid) {
+                process_ids.insert(prid.clone(), true)
+            }
+            if ev.ids.connection_id is .Some(cid) {
+                connection_ids.insert(cid.clone(), true)
+            }
+        }
+    }
+    RunActivityKeys { process_ids, connection_ids }
+}
+
+priv fn collect_run_activity_keys(
+    state: State,
+    resolved_all: Vec<ResolvedAttribution>,
+    run_id: str,
+    use_scope: bool,
+    fork_filter: ForkFilter,
+    project_filter: ProjectFilter,
+    exclude_other_project: Option<str>,
+) -> RunActivityKeys {
+    let process_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
+    let connection_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
+    for i in 0..state.events.len() {
+        let ev = state.events[i].event
+        let res = resolved_all[i]
+        if use_scope && !event_matches_scope_strict(ev, res, fork_filter, project_filter) {
+            continue
+        }
+        if exclude_other_project is .Some(target_proj) {
+            let ev_proj = opt_or_str(res.effective_project_id, ev.ids.project_id)
+            if ev_proj is .Some(ep) {
+                if ep != target_proj {
+                    continue
+                }
+            }
+        }
+        if res.effective_run_id == .Some(run_id.clone()) {
+            if ev.ids.process_run_id is .Some(prid) {
+                process_ids.insert(prid.clone(), true)
+            }
+            if ev.ids.connection_id is .Some(cid) {
+                connection_ids.insert(cid.clone(), true)
+            }
+        }
+    }
+    RunActivityKeys { process_ids, connection_ids }
+}
+
+priv fn event_matches_activity_keys(
+    ev: bdev.contract.ValidatedEvent,
+    keys: RunActivityKeys,
+) -> bool {
+    if ev.ids.process_run_id is .Some(prid) {
+        if keys.process_ids.contains_str(prid) {
+            return true
+        }
+    }
     if ev.ids.connection_id is .Some(cid) {
-        if ev.ids.tx_id is .Some(txid) {
-            if analyze_tx_group(state, cid, txid) is .Some(txg) {
-                push_all_conflicts(mut all_conflicts, txg.conflicts)
-                if !txg.has_conflict {
-                    if txg.anchor_event_id is .Some(aeid) {
-                        tx_anchor_label = "tx_anchor:$aeid"
-                        if aeid != ev.event_id {
-                            tx_inherited_project_id = txg.attributed_project_id.clone()
-                            tx_inherited_run_id = txg.attributed_run_id.clone()
-                            tx_inherited_trace_id = txg.attributed_trace_id.clone()
-                            tx_inherited_request_id = txg.attributed_request_id.clone()
-                            if is_tx_evidence_source(ev.evidence_source)
-                                && ev.trace.trace_id.is_none()
-                                && ev.ids.request_id.is_none()
-                            {
-                                tx_anchor_event_id = .Some(aeid)
-                            }
-                        }
+        if keys.connection_ids.contains_str(cid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Unified competing-writer predicate shared between snapshot isolation and `query_run_scoped`.
+/// Returns `true` iff `other_ev` (with finalized resolution `other_res`) is an unlinked or conflicted
+/// DB writer that competes with a snapshot in `(target_run_id, target_fork_id, target_project_id)`.
+priv fn is_competing_db_writer_for_snapshot(
+    other_ev: bdev.contract.ValidatedEvent,
+    other_res: ResolvedAttribution,
+    target_run_id: Option<str>,
+    target_fork_id: Option<str>,
+    target_project_id: Option<str>,
+    active_keys: RunActivityKeys,
+) -> bool {
+    if !is_db_writer_event(other_ev) {
+        return false
+    }
+    // Attributed writers with a proven causal writer are NOT competing unlinked writers.
+    if (other_res.attribution is .Direct | .Propagated | .Linked) && other_res.writer_known {
+        return false
+    }
+
+    if target_project_id is .Some(sp) {
+        let op_opt = opt_or_str(other_res.effective_project_id, other_ev.ids.project_id)
+        if op_opt is .Some(op) {
+            if sp != op {
+                return false
+            }
+        }
+    }
+
+    if target_fork_id is .Some(sf) {
+        let of_opt = opt_or_str(other_res.effective_fork_id, other_ev.ids.fork_id)
+        if of_opt is .Some(ofk) {
+            if sf != ofk {
+                return false
+            }
+        }
+    }
+
+    let other_run = opt_or_str(other_res.effective_run_id, other_ev.ids.run_id)
+    if other_run is .Some(orid) {
+        if target_run_id.is_none() || target_run_id == .Some(orid.clone()) {
+            return true
+        }
+        return false
+    }
+
+    if other_res.attribution == .Conflicting {
+        if target_run_id is .Some(srid) {
+            if conflict_claims_value(other_res.attribution_conflicts, .RunId, srid) {
+                return true
+            }
+        }
+    }
+
+    let shares_conn = match other_ev.ids.connection_id {
+        .Some(cid) => active_keys.connection_ids.contains_str(cid),
+        .None => false,
+    }
+    match other_ev.ids.process_run_id {
+        .Some(oprid) => {
+            let shares_process = active_keys.process_ids.contains_str(oprid)
+            let shares_fork = target_fork_id.is_some() && other_ev.ids.fork_id == target_fork_id
+            let run_has_no_process_ids = active_keys.process_ids.len() == 0
+            shares_process || shares_conn || shares_fork || run_has_no_process_ids
+        },
+        .None => true,
+    }
+}
+
+/// Stage 5: Verifies whether a `db.snapshot_diff` is explicitly scoped to a solo isolated,
+/// non-conflicting `check.invariant` with zero competing unlinked/observed/conflicted DB writers.
+priv fn check_snapshot_diff_solo_isolated_check(
+    state: State,
+    resolved_all: Vec<ResolvedAttribution>,
+    event_idx: u64,
+    use_scope: bool,
+    fork_filter: ForkFilter,
+    project_filter: ProjectFilter,
+) -> bool {
+    let ev = state.events[event_idx].event
+    let snap_res = resolved_all[event_idx]
+    if !(ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff) {
+        return false
+    }
+    if snap_res.attribution == .Conflicting {
+        return false
+    }
+    if ev.ids.verification_id.is_none() && ev.ids.fork_id.is_none() {
+        return false
+    }
+
+    let active_keys = match snap_res.effective_run_id {
+        .Some(srid) => collect_run_activity_keys(
+            state,
+            resolved_all,
+            srid,
+            use_scope,
+            fork_filter,
+            project_filter,
+            snap_res.effective_project_id,
+        ),
+        .None => RunActivityKeys {
+            process_ids: std.SecureMap.with_key(state.sip_key),
+            connection_ids: std.SecureMap.with_key(state.sip_key),
+        },
+    }
+    if ev.ids.process_run_id is .Some(prid) {
+        active_keys.process_ids.insert(prid.clone(), true)
+    }
+    if ev.ids.connection_id is .Some(cid) {
+        active_keys.connection_ids.insert(cid.clone(), true)
+    }
+
+    // Require an explicit CausedBy link to a finalized non-conflicting check.invariant.
+    let linked_to_check = false
+    for link in ev.links {
+        if link.kind == .CausedBy {
+            let targets = resolve_link_target_indices(state, link)
+            for tidx in targets {
+                let tev = state.events[tidx].event
+                let tres = resolved_all[tidx]
+                if use_scope && !event_matches_scope_strict(tev, tres, fork_filter, project_filter) {
+                    continue
+                }
+                if tev.kind == .CheckInvariant
+                    && tev.evidence_source == .ExplicitCheck
+                    && tres.attribution != .Conflicting
+                {
+                    linked_to_check = true
+                    if tev.ids.process_run_id is .Some(tprid) {
+                        active_keys.process_ids.insert(tprid.clone(), true)
+                    }
+                    if tev.ids.connection_id is .Some(tcid) {
+                        active_keys.connection_ids.insert(tcid.clone(), true)
                     }
                 }
             }
         }
     }
-
-    // Cross-source conflict detection across explicit event, parent span, tx anchor, and CausedBy links.
-    let project_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    if ev.ids.project_id is .Some(v) {
-        project_claims.push(dclaim("event:${ev.event_id}", v))
-    }
-    if parent_walk.inherited_project_id is .Some(v) {
-        project_claims.push(dclaim(parent_walk.inherited_project_carrier ?? "parent_span", v))
-    }
-    if tx_inherited_project_id is .Some(v) {
-        project_claims.push(dclaim(tx_anchor_label, v))
-    }
-    if link_replay.inherited_project_id is .Some(v) {
-        project_claims.push(dclaim(link_replay.inherited_project_carrier ?? "causal_link", v))
-    }
-    let proj_res = resolve_field_across_sources(.ProjectId, all_conflicts, project_claims)
-    if proj_res.conflict is .Some(c) {
-        all_conflicts.push(move c)
+    if !linked_to_check {
+        return false
     }
 
-    let run_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    if ev.ids.run_id is .Some(v) {
-        run_claims.push(dclaim("event:${ev.event_id}", v))
-    }
-    if parent_walk.inherited_run_id is .Some(v) {
-        run_claims.push(dclaim(parent_walk.inherited_run_carrier ?? "parent_span", v))
-    }
-    if tx_inherited_run_id is .Some(v) {
-        run_claims.push(dclaim(tx_anchor_label, v))
-    }
-    if link_replay.inherited_run_id is .Some(v) {
-        run_claims.push(dclaim(link_replay.inherited_run_carrier ?? "caused_by", v))
-    }
-    let run_res = resolve_field_across_sources(.RunId, all_conflicts, run_claims)
-    if run_res.conflict is .Some(c) {
-        all_conflicts.push(move c)
-    }
-
-    let trace_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    if ev.trace.trace_id is .Some(v) {
-        trace_claims.push(dclaim("event:${ev.event_id}", v))
-    }
-    if tx_inherited_trace_id is .Some(v) {
-        trace_claims.push(dclaim(tx_anchor_label, v))
-    }
-    let trace_res = resolve_field_across_sources(.TraceId, all_conflicts, trace_claims)
-    if trace_res.conflict is .Some(c) {
-        all_conflicts.push(move c)
-    }
-
-    let req_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-    if ev.ids.request_id is .Some(v) {
-        req_claims.push(dclaim("event:${ev.event_id}", v))
-    }
-    if tx_inherited_request_id is .Some(v) {
-        req_claims.push(dclaim(tx_anchor_label, v))
-    }
-    let req_res = resolve_field_across_sources(.RequestId, all_conflicts, req_claims)
-    if req_res.conflict is .Some(c) {
-        all_conflicts.push(move c)
-    }
-
-    // Validate replay isolation against BOTH explicit AND resolved/inherited context.
-    let replay_val = validate_replay_isolation(
-        state,
-        event_idx,
-        parent_walk,
-        link_replay,
-        tx_inherited_run_id,
-        tx_inherited_trace_id,
-        tx_inherited_request_id,
-        tx_inherited_project_id,
-        run_res.value,
-        trace_res.value,
-        req_res.value,
-        proj_res.value,
-    )
-    push_all_conflicts(mut all_conflicts, replay_val.conflicts)
-
-    let norm_conflicts = normalize_derived_conflicts(all_conflicts)
-
-    let link_state = if replay_val.replay_violates_isolation && ev.trace.parent_span_id.is_some() {
-        bdev.contract.LinkState.InvalidParent
-    } else {
-        parent_walk.link_state
-    }
-
-    let parent_event_id: Option<str> = if link_state == .Resolved
-        && norm_conflicts.len() == 0
-        && !replay_val.replay_violates_isolation
-    {
-        parent_walk.parent_event_id.clone()
-    } else {
-        .None
-    }
-
-    let is_orphan_job = ev.kind == .JobExecution
-        && !has_job_origin_link(ev)
-        && ev.trace.parent_span_id.is_none()
-
-    let effective_project_id: Option<str> = if has_conflict_for_field(norm_conflicts, .ProjectId) {
-        .None
-    } else {
-        proj_res.value
-    }
-
-    // Never fabricate fork_id onto a forkless event from an ancestor, transaction partner, or link.
-    let effective_fork_id: Option<str> = if has_conflict_for_field(norm_conflicts, .ForkId) {
-        .None
-    } else {
-        ev.ids.fork_id.clone()
-    }
-
-    let effective_run_id: Option<str> = if replay_val.replay_violates_isolation
-        || has_conflict_for_field(norm_conflicts, .RunId)
-    {
-        .None
-    } else {
-        run_res.value
-    }
-
-    let effective_trace_id: Option<str> = if replay_val.replay_violates_isolation
-        || has_conflict_for_field(norm_conflicts, .TraceId)
-    {
-        .None
-    } else {
-        trace_res.value
-    }
-
-    let effective_request_id: Option<str> = if replay_val.replay_violates_isolation
-        || has_conflict_for_field(norm_conflicts, .RequestId)
-    {
-        .None
-    } else {
-        req_res.value
-    }
-
-    let attribution: bdev.contract.Attribution = .Unattributed
-    let writer_known = false
-
-    if norm_conflicts.len() > 0
-        || link_state == .InvalidParent
-        || replay_val.replay_violates_isolation
-    {
-        attribution = .Conflicting
-        writer_known = false
-        tx_anchor_event_id = .None
-    } else if ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff {
-        // Snapshot diffs NEVER assert a causal writer.
-        writer_known = false
-        let solo_isolated = check_snapshot_diff_solo_isolated_check(
-            state,
-            event_idx,
-            effective_run_id,
-            effective_project_id,
-        )
-        if solo_isolated {
-            attribution = .Linked
-        } else if effective_run_id.is_some() || process_run_matches_any_run(state, ev.ids.process_run_id) {
-            attribution = .ObservedDuringRun
-        } else {
-            attribution = .Unattributed
+    for i in 0..state.events.len() {
+        if i == event_idx {
+            continue
         }
-    } else if is_tx_evidence_source(ev.evidence_source) {
-        if ev.trace.trace_id.is_some() || ev.ids.request_id.is_some() {
-            writer_known = true
-            attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
-        } else if tx_anchor_event_id.is_some() {
-            writer_known = true
-            attribution = .Linked
-        } else if has_causal_link(ev) {
-            writer_known = true
-            attribution = .Linked
+        let other_ev = state.events[i].event
+        let other_res = resolved_all[i]
+        if use_scope && !event_matches_scope_strict(other_ev, other_res, fork_filter, project_filter) {
+            continue
+        }
+        if is_competing_db_writer_for_snapshot(
+            other_ev,
+            other_res,
+            snap_res.effective_run_id,
+            snap_res.effective_fork_id,
+            snap_res.effective_project_id,
+            active_keys,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whole-store deterministic, timestamp-free, arrival-order-independent multi-stage resolution pipeline:
+/// - Stage 1: Layer 1 carrier/span conflicts + Layer 2 parent-span walks + static replay refs.
+/// - Stage 2: Bounded causal fixed-point (`CausedBy`, `JobOrigin`, `parent_span_id`) for `run`/`project`/`fork`.
+/// - Stage 3: Coupled fixed-point of full replay isolation (BEFORE tx anchor eligibility) and tx groups
+///            (with timestamp-free anchor selection and uniform inheritance for all tx members).
+/// - Stage 4: Finalized effective IDs, unified active process/connection detection (including link-derived
+///            and tx-derived runs), and non-snapshot attribution.
+/// - Stage 5: Finalized snapshot isolation & promotion using finalized check conflict state and the
+///            unified competing-writer predicate.
+priv fn resolve_store(state: State) -> ResolvedStore {
+    let n = state.events.len()
+    let l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>> = []
+    let parent_walks: Vec<ParentWalkResult> = []
+    let replay_refs: Vec<ReplayRefSet> = []
+    let empty_txi: Vec<EventTxInheritance> = []
+    let empty_mask: Vec<bool> = []
+
+    for i in 0..n {
+        l1_conflicts.push(collect_event_layer1_conflicts(state, i))
+        parent_walks.push(walk_parent_chain(state, i))
+        replay_refs.push(extract_replay_refs(state.events[i].event))
+        empty_txi.push(empty_tx_inheritance())
+        empty_mask.push(true)
+    }
+
+    // Stage 2: Pre-TX transitive causal-link + parent-span context propagation.
+    let pre_tx_causal_ctx = run_causal_fixed_point(
+        state,
+        l1_conflicts,
+        parent_walks,
+        empty_txi,
+        false,
+        empty_mask,
+    )
+
+    // Stage 3: Coupled replay isolation (first!) and transaction resolution fixed-point.
+    let cur_ctx = pre_tx_causal_ctx.clone()
+    let tx_inherited = empty_txi.clone()
+    let replay_violated_latch: Vec<bool> = []
+    let replay_conflicts_latch: Vec<Vec<bdev.contract.DerivedConflict>> = []
+    let replay_is_child_latch: Vec<bool> = []
+    for _ in 0..n {
+        replay_violated_latch.push(false)
+        replay_conflicts_latch.push([])
+        replay_is_child_latch.push(false)
+    }
+
+    let tx_groups: std.SecureMap<str, TxGroupAnalysis> = std.SecureMap.with_key(state.sip_key)
+    let has_any_replay = false
+    for i in 0..n {
+        if is_replay_event(state.events[i].event) {
+            has_any_replay = true
+        }
+    }
+    let has_any_tx = state.tx_index.len() > 0
+
+    if has_any_replay || has_any_tx {
+        let max_stage3_iters = saturating_add_u64(n, 2)
+        let s3_iter: u64 = 0
+
+        while s3_iter < max_stage3_iters {
+            let changed = false
+
+            // Stage 3A: Synchronous replay isolation evaluation BEFORE transaction anchor selection.
+            if has_any_replay {
+                let next_violated = replay_violated_latch.clone()
+                let next_conflicts = replay_conflicts_latch.clone()
+                let next_is_child = replay_is_child_latch.clone()
+                for i in 0..n {
+                    if is_replay_event(state.events[i].event) {
+                        let rv = validate_replay_isolation_at_idx(
+                            state,
+                            i,
+                            parent_walks,
+                            cur_ctx,
+                            tx_inherited,
+                            replay_refs,
+                            replay_violated_latch,
+                            replay_conflicts_latch,
+                            replay_is_child_latch,
+                        )
+                        if rv.replay_violates_isolation && !next_violated[i] {
+                            next_violated[i] = true
+                            changed = true
+                        }
+                        if rv.is_child_of_original_trace && !next_is_child[i] {
+                            next_is_child[i] = true
+                            changed = true
+                        }
+                        if rv.conflicts != next_conflicts[i] {
+                            next_conflicts[i] = rv.conflicts
+                            changed = true
+                        }
+                    }
+                }
+                replay_violated_latch = next_violated
+                replay_conflicts_latch = next_conflicts
+                replay_is_child_latch = next_is_child
+            }
+
+            if !has_any_tx {
+                if !changed {
+                    break
+                }
+                s3_iter = saturating_add_u64(s3_iter, 1)
+                continue
+            }
+
+            // Stage 3B: Evaluate all transaction groups using finalized replay disqualifications and causal contexts.
+            let next_tx_groups: std.SecureMap<str, TxGroupAnalysis> = std.SecureMap.with_key(state.sip_key)
+            let next_txi: Vec<EventTxInheritance> = []
+            for _ in 0..n {
+                next_txi.push(empty_tx_inheritance())
+            }
+
+            let tx_keys: Vec<str> = []
+            state.tx_index.for_each { tkey, _ =>
+                tx_keys.push(tkey.clone())
+            }
+            let sorted_tx_keys = sort_and_dedup_strings(tx_keys)
+
+            for tkey in sorted_tx_keys {
+                if state.tx_index.get_cloned_str(tkey) is .Some(raw_idxs) {
+                    if analyze_tx_group_from_contexts(
+                        state,
+                        raw_idxs,
+                        l1_conflicts,
+                        parent_walks,
+                        cur_ctx,
+                        replay_violated_latch,
+                        replay_conflicts_latch,
+                    ) is .Some(txg) {
+                        let sorted_idxs = sort_indices_by_event_id(state, raw_idxs)
+                        for idx in sorted_idxs {
+                            let ev = state.events[idx].event
+                            let entry = empty_tx_inheritance()
+                            entry.tx_has_conflict = txg.has_conflict
+                            entry.conflicts = txg.conflicts.clone()
+                            if !txg.has_conflict {
+                                if txg.anchor_event_id is .Some(aeid) {
+                                    // Apply resolved tx context uniformly to ALL tx members (including the anchor!).
+                                    entry.anchor_label = "tx_anchor:$aeid"
+                                    entry.inherited_project_id = txg.attributed_project_id.clone()
+                                    entry.inherited_run_id = txg.attributed_run_id.clone()
+                                    entry.inherited_trace_id = txg.attributed_trace_id.clone()
+                                    entry.inherited_request_id = txg.attributed_request_id.clone()
+                                    if aeid != ev.event_id
+                                        && is_tx_evidence_source(ev.evidence_source)
+                                        && ev.trace.trace_id.is_none()
+                                        && ev.ids.request_id.is_none()
+                                    {
+                                        entry.anchor_event_id = .Some(aeid.clone())
+                                    }
+                                }
+                            }
+                            next_txi[idx] = entry
+                        }
+                        next_tx_groups.insert(tkey.clone(), move txg)
+                    }
+                }
+            }
+
+            let txi_changed = false
+            for i in 0..n {
+                if !tx_inheritance_eq(tx_inherited[i], next_txi[i]) {
+                    changed = true
+                    txi_changed = true
+                }
+            }
+
+            tx_groups = next_tx_groups
+            tx_inherited = next_txi
+
+            // Stage 3C: Propagate tx-derived run/project/conflict updates through causal links and spans.
+            if txi_changed {
+                let next_ctx = run_causal_fixed_point(
+                    state,
+                    l1_conflicts,
+                    parent_walks,
+                    tx_inherited,
+                    false,
+                    empty_mask,
+                )
+                for i in 0..n {
+                    if !causal_ctx_eq(cur_ctx[i], next_ctx[i]) {
+                        changed = true
+                    }
+                }
+                cur_ctx = next_ctx
+            }
+
+            if !changed {
+                break
+            }
+            s3_iter = saturating_add_u64(s3_iter, 1)
+        }
+    }
+
+    // Finalize replay results against converged contexts and tx inheritance.
+    let replay_results: Vec<ReplayValidationResult> = []
+    for i in 0..n {
+        replay_results.push(validate_replay_isolation_at_idx(
+            state,
+            i,
+            parent_walks,
+            cur_ctx,
+            tx_inherited,
+            replay_refs,
+            replay_violated_latch,
+            replay_conflicts_latch,
+            replay_is_child_latch,
+        ))
+    }
+
+    // Stage 4A: Finalize conflicts, link_state, parent/tx anchors, and effective IDs for every event.
+    let norm_conflicts_all: Vec<Vec<bdev.contract.DerivedConflict>> = []
+    let link_states_all: Vec<bdev.contract.LinkState> = []
+    let parent_event_ids_all: Vec<Option<str>> = []
+    let tx_anchor_ids_all: Vec<Option<str>> = []
+    let eff_projects_all: Vec<Option<str>> = []
+    let eff_forks_all: Vec<Option<str>> = []
+    let eff_runs_all: Vec<Option<str>> = []
+    let eff_traces_all: Vec<Option<str>> = []
+    let eff_reqs_all: Vec<Option<str>> = []
+    let is_conflicting_all: Vec<bool> = []
+
+    for i in 0..n {
+        let ev = state.events[i].event
+        let pw = parent_walks[i]
+        let ctx = cur_ctx[i]
+        let txi = tx_inherited[i]
+        let rv = replay_results[i]
+
+        let all_conflicts: Vec<bdev.contract.DerivedConflict> = []
+        push_all_conflicts(mut all_conflicts, l1_conflicts[i])
+        push_all_conflicts(mut all_conflicts, ctx.conflicts)
+        push_all_conflicts(mut all_conflicts, txi.conflicts)
+        push_all_conflicts(mut all_conflicts, rv.conflicts)
+
+        let trace_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+        if ev.trace.trace_id is .Some(v) {
+            trace_claims.push(dclaim("event:${ev.event_id}", v))
+        }
+        if txi.inherited_trace_id is .Some(v) {
+            trace_claims.push(dclaim(txi.anchor_label, v))
+        }
+        let trace_res = resolve_field_across_sources(.TraceId, all_conflicts, trace_claims)
+        if trace_res.conflict is .Some(c) {
+            all_conflicts.push(move c)
+        }
+
+        let req_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+        if ev.ids.request_id is .Some(v) {
+            req_claims.push(dclaim("event:${ev.event_id}", v))
+        }
+        if txi.inherited_request_id is .Some(v) {
+            req_claims.push(dclaim(txi.anchor_label, v))
+        }
+        let req_res = resolve_field_across_sources(.RequestId, all_conflicts, req_claims)
+        if req_res.conflict is .Some(c) {
+            all_conflicts.push(move c)
+        }
+
+        let norm = normalize_derived_conflicts(all_conflicts)
+        let link_state = if rv.replay_violates_isolation && ev.trace.parent_span_id.is_some() {
+            bdev.contract.LinkState.InvalidParent
         } else {
+            pw.link_state
+        }
+        let is_conflicting = norm.len() > 0
+            || link_state == .InvalidParent
+            || rv.replay_violates_isolation
+
+        let parent_event_id: Option<str> = if link_state == .Resolved && !is_conflicting {
+            pw.parent_event_id.clone()
+        } else {
+            .None
+        }
+        let tx_anchor_event_id: Option<str> = if is_conflicting {
+            .None
+        } else {
+            txi.anchor_event_id.clone()
+        }
+
+        let eff_project: Option<str> = if has_conflict_for_field(norm, .ProjectId) {
+            .None
+        } else {
+            ctx.proj_val.clone()
+        }
+        // Never fabricate fork_id onto a forkless event from an ancestor, transaction partner, or link.
+        let eff_fork: Option<str> = if has_conflict_for_field(norm, .ForkId) {
+            .None
+        } else {
+            ev.ids.fork_id.clone()
+        }
+        let eff_run: Option<str> = if rv.replay_violates_isolation || has_conflict_for_field(norm, .RunId) {
+            .None
+        } else {
+            ctx.run_val.clone()
+        }
+        let eff_trace: Option<str> = if rv.replay_violates_isolation || has_conflict_for_field(norm, .TraceId) {
+            .None
+        } else {
+            trace_res.value
+        }
+        let eff_req: Option<str> = if rv.replay_violates_isolation || has_conflict_for_field(norm, .RequestId) {
+            .None
+        } else {
+            req_res.value
+        }
+
+        norm_conflicts_all.push(move norm)
+        link_states_all.push(link_state)
+        parent_event_ids_all.push(move parent_event_id)
+        tx_anchor_ids_all.push(move tx_anchor_event_id)
+        eff_projects_all.push(move eff_project)
+        eff_forks_all.push(move eff_fork)
+        eff_runs_all.push(move eff_run)
+        eff_traces_all.push(move eff_trace)
+        eff_reqs_all.push(move eff_req)
+        is_conflicting_all.push(is_conflicting)
+    }
+
+    // Stage 4B: Unified active process & connection detection using ALL finalized effective runs
+    // (direct, parent-span, transitive CausedBy links, and transaction-derived runs!).
+    let any_active_keys = collect_active_keys_any_run(state, eff_runs_all)
+
+    let resolved: Vec<ResolvedAttribution> = []
+    for i in 0..n {
+        let rec = state.events[i]
+        let ev = rec.event
+        let is_orphan_job = ev.kind == .JobExecution
+            && !has_job_origin_link(ev)
+            && ev.trace.parent_span_id.is_none()
+
+        let attribution: bdev.contract.Attribution = .Unattributed
+        let writer_known = false
+
+        if is_conflicting_all[i] {
+            attribution = .Conflicting
             writer_known = false
-            attribution = if effective_run_id.is_some()
-                || process_run_matches_any_run(state, ev.ids.process_run_id)
+        } else if ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff {
+            // Snapshot promotion is finalized in Stage 5 once all checks and DB writers are finalized.
+            writer_known = false
+            attribution = if eff_runs_all[i].is_some()
+                || event_matches_activity_keys(ev, any_active_keys)
             {
                 .ObservedDuringRun
             } else {
                 .Unattributed
             }
-        }
-    } else {
-        let has_causal_anchor = ev.trace.trace_id.is_some()
-            || ev.ids.request_id.is_some()
-            || ev.ids.action_id.is_some()
-            || ev.ids.job_id.is_some()
-            || ev.ids.model_call_id.is_some()
-            || ev.ids.verification_id.is_some()
-            || (ev.kind == .CheckInvariant
-                && ev.evidence_source == .ExplicitCheck
-                && ev.ids.run_id.is_some())
-            || (ev.kind == .ReplayExecution && ev.ids.run_id.is_some())
-
-        if has_causal_anchor {
-            writer_known = true
-            attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
-        } else if has_causal_link(ev) {
-            writer_known = true
-            attribution = .Linked
-        } else if effective_run_id.is_some()
-            || process_run_matches_any_run(state, ev.ids.process_run_id)
-        {
-            writer_known = false
-            attribution = .ObservedDuringRun
+        } else if is_tx_evidence_source(ev.evidence_source) {
+            if ev.trace.trace_id.is_some() || ev.ids.request_id.is_some() {
+                writer_known = true
+                attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
+            } else if tx_anchor_ids_all[i].is_some() {
+                writer_known = true
+                attribution = .Linked
+            } else if has_causal_link(ev) {
+                writer_known = true
+                attribution = .Linked
+            } else {
+                writer_known = false
+                attribution = if eff_runs_all[i].is_some()
+                    || event_matches_activity_keys(ev, any_active_keys)
+                {
+                    .ObservedDuringRun
+                } else {
+                    .Unattributed
+                }
+            }
         } else {
-            writer_known = false
-            attribution = .Unattributed
+            if has_causal_anchor_id(ev) {
+                writer_known = true
+                attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
+            } else if has_causal_link(ev) {
+                writer_known = true
+                attribution = .Linked
+            } else if eff_runs_all[i].is_some()
+                || event_matches_activity_keys(ev, any_active_keys)
+            {
+                writer_known = false
+                attribution = .ObservedDuringRun
+            } else {
+                writer_known = false
+                attribution = .Unattributed
+            }
+        }
+
+        resolved.push(ResolvedAttribution {
+            event_id: ev.event_id.clone(),
+            ingest_seq: rec.ingest_seq,
+            time_unix_ns: ev.time_unix_ns,
+            kind: ev.kind,
+            evidence_source: ev.evidence_source,
+            attribution,
+            link_state: link_states_all[i],
+            attribution_conflicts: norm_conflicts_all[i].clone(),
+            parent_event_id: parent_event_ids_all[i].clone(),
+            tx_anchor_event_id: tx_anchor_ids_all[i].clone(),
+            effective_project_id: eff_projects_all[i].clone(),
+            effective_fork_id: eff_forks_all[i].clone(),
+            effective_run_id: eff_runs_all[i].clone(),
+            effective_trace_id: eff_traces_all[i].clone(),
+            effective_request_id: eff_reqs_all[i].clone(),
+            writer_known,
+            is_orphan_job,
+            replay_lineage: replay_results[i].lineage.clone(),
+        })
+    }
+
+    // Stage 5: Finalize snapshot promotion using finalized check conflicts and the unified competing-writer predicate.
+    let final_resolved = resolved.clone()
+    for i in 0..n {
+        let ev = state.events[i].event
+        if !is_conflicting_all[i]
+            && (ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff)
+        {
+            if check_snapshot_diff_solo_isolated_check(state, resolved, i, false, .All, .All) {
+                final_resolved[i].attribution = .Linked
+                final_resolved[i].writer_known = false
+            }
         }
     }
 
-    ResolvedAttribution {
-        event_id: ev.event_id.clone(),
-        ingest_seq: rec.ingest_seq,
-        time_unix_ns: ev.time_unix_ns,
-        kind: ev.kind,
-        evidence_source: ev.evidence_source,
-        attribution,
-        link_state,
-        attribution_conflicts: norm_conflicts,
-        parent_event_id,
-        tx_anchor_event_id,
-        effective_project_id,
-        effective_fork_id,
-        effective_run_id,
-        effective_trace_id,
-        effective_request_id,
-        writer_known,
-        is_orphan_job,
-        replay_lineage: replay_val.lineage,
+    ResolvedStore {
+        l1_conflicts,
+        parent_walks,
+        pre_tx_causal_ctx,
+        replay_results,
+        tx_groups,
+        resolved: final_resolved,
     }
 }
 
@@ -2049,7 +2621,8 @@ pub fn resolve_event(state: State, event_id: str) -> Option<ResolvedAttribution>
     let .Some(idx) = state.event_index.get_cloned_str(event_id) else {
         return .None
     }
-    .Some(resolve_event_at_idx(state, idx))
+    let store = resolve_store(state)
+    .Some(store.resolved[idx].clone())
 }
 
 /// Produces a contract `StoredEvent` with read-time derived attribution for `event_id`.
@@ -2057,7 +2630,8 @@ pub fn resolve_stored_event(state: State, event_id: str) -> Option<bdev.contract
     let .Some(idx) = state.event_index.get_cloned_str(event_id) else {
         return .None
     }
-    let resolved = resolve_event_at_idx(state, idx)
+    let store = resolve_store(state)
+    let resolved = store.resolved[idx]
     let rec = state.events[idx]
     .Some(bdev.contract.StoredEvent {
         ingest_seq: rec.ingest_seq,
@@ -2068,10 +2642,8 @@ pub fn resolve_stored_event(state: State, event_id: str) -> Option<bdev.contract
 
 /// Resolves every ingested event in canonical `(time_unix_ns, event_id)` order.
 pub fn resolve_all_events(state: State) -> Vec<ResolvedAttribution> {
-    let out: Vec<ResolvedAttribution> = []
-    for i in 0..state.events.len() {
-        out.push(resolve_event_at_idx(state, i))
-    }
+    let store = resolve_store(state)
+    let out = store.resolved.clone()
     out.sort_by { (a: ResolvedAttribution, b: ResolvedAttribution) -> Ordering =>
         cmp_resolved_attribution(a, b)
     }
@@ -2081,11 +2653,11 @@ pub fn resolve_all_events(state: State) -> Vec<ResolvedAttribution> {
 /// Unfiltered diagnostic view of all unresolved `Conflicting` events across the entire store
 /// (including cross-fork, cross-project, and cross-run conflicts excluded from narrowed scoped views).
 pub fn query_unresolved_conflicts(state: State) -> Vec<ResolvedAttribution> {
+    let store = resolve_store(state)
     let out: Vec<ResolvedAttribution> = []
-    for i in 0..state.events.len() {
-        let res = resolve_event_at_idx(state, i)
+    for res in store.resolved {
         if res.attribution == .Conflicting {
-            out.push(move res)
+            out.push(res.clone())
         }
     }
     out.sort_by { (a: ResolvedAttribution, b: ResolvedAttribution) -> Ordering =>
@@ -2124,6 +2696,7 @@ priv fn make_attempt_summary(
 
 priv fn build_job_summary_from_indices(
     state: State,
+    resolved_all: Vec<ResolvedAttribution>,
     job_id: str,
     idxs: Vec<u64>,
 ) -> JobSummary {
@@ -2135,11 +2708,11 @@ priv fn build_job_summary_from_indices(
     let has_any_parent_span = false
     let has_conflict = false
 
-    let sorted_idxs = sort_indices_canonical(state, idxs)
+    let sorted_idxs = sort_indices_by_event_id(state, idxs)
 
     for idx in sorted_idxs {
         let ev = state.events[idx].event
-        let res = resolve_event_at_idx(state, idx)
+        let res = resolved_all[idx]
         event_ids.push(ev.event_id.clone())
         if res.attribution == .Conflicting {
             has_conflict = true
@@ -2193,11 +2766,13 @@ pub fn query_job(state: State, job_id: str) -> Option<JobSummary> {
     if idxs.len() == 0 {
         return .None
     }
-    .Some(build_job_summary_from_indices(state, job_id, idxs))
+    let store = resolve_store(state)
+    .Some(build_job_summary_from_indices(state, store.resolved, job_id, idxs))
 }
 
 priv fn build_action_summary_from_indices(
     state: State,
+    resolved_all: Vec<ResolvedAttribution>,
     action_id: str,
     idxs: Vec<u64>,
 ) -> ActionSummary {
@@ -2210,7 +2785,7 @@ priv fn build_action_summary_from_indices(
 
     for idx in idxs {
         let ev = state.events[idx].event
-        let res = resolve_event_at_idx(state, idx)
+        let res = resolved_all[idx]
         event_ids.push(ev.event_id.clone())
         if res.attribution == .Conflicting {
             has_conflict = true
@@ -2252,7 +2827,8 @@ pub fn query_action(state: State, action_id: str) -> Option<ActionSummary> {
     if idxs.len() == 0 {
         return .None
     }
-    .Some(build_action_summary_from_indices(state, action_id, idxs))
+    let store = resolve_store(state)
+    .Some(build_action_summary_from_indices(state, store.resolved, action_id, idxs))
 }
 
 priv fn conflict_claims_value(
@@ -2325,13 +2901,356 @@ priv fn event_matches_scope_strict(
         && event_matches_project_strict(ev, res, project_filter)
 }
 
+/// Computes in-scope non-tx causal context strictly over events matching `(fork_filter, project_filter)`.
+priv fn compute_in_scope_pre_tx_ctx(
+    state: State,
+    store: ResolvedStore,
+    in_scope_mask: Vec<bool>,
+) -> Vec<EventCausalCtx> {
+    let empty_txi: Vec<EventTxInheritance> = []
+    for _ in 0..state.events.len() {
+        empty_txi.push(empty_tx_inheritance())
+    }
+    run_causal_fixed_point(
+        state,
+        store.l1_conflicts,
+        store.parent_walks,
+        empty_txi,
+        true,
+        in_scope_mask,
+    )
+}
+
+/// Derives a scoped `TxGroupAnalysis` strictly from in-scope members (never leaking anchor, trace,
+/// request, run, or `writer_known: true` from out-of-scope/forkless/projectless anchors), while
+/// preserving global transaction conflict status and cross-fork/cross-project exclusions.
+priv fn analyze_tx_group_scoped_internal(
+    state: State,
+    store: ResolvedStore,
+    in_scope_mask: Vec<bool>,
+    in_scope_pre_tx_ctx: Vec<EventCausalCtx>,
+    connection_id: str,
+    tx_id: str,
+    fork_filter: ForkFilter,
+    project_filter: ProjectFilter,
+) -> Option<TxGroupAnalysis> {
+    let tkey = make_tx_key(connection_id, tx_id)
+    let .Some(global_txg) = store.tx_groups.get_cloned_str(tkey) else {
+        return .None
+    }
+    let narrowed_fork = !(fork_filter is .All)
+    let narrowed_project = !(project_filter is .All)
+    if narrowed_fork && has_conflict_for_field(global_txg.conflicts, .ForkId) {
+        return .None
+    }
+    if narrowed_project && has_conflict_for_field(global_txg.conflicts, .ProjectId) {
+        return .None
+    }
+    if !narrowed_fork && !narrowed_project {
+        return .Some(global_txg)
+    }
+
+    let .Some(raw_idxs) = state.tx_index.get_cloned_str(tkey) else {
+        return .None
+    }
+    let scoped_idxs: Vec<u64> = []
+    for idx in sort_indices_by_event_id(state, raw_idxs) {
+        if in_scope_mask[idx] {
+            scoped_idxs.push(idx)
+        }
+    }
+    if scoped_idxs.len() == 0 {
+        return .None
+    }
+
+    let scoped_anchor_idxs: Vec<u64> = []
+    let scoped_event_ids: Vec<str> = []
+    let saw_committed = false
+    let saw_rolled_back = false
+
+    let tx_run_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    let tx_project_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    let tx_trace_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+    let tx_request_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+
+    for idx in scoped_idxs {
+        let ev = state.events[idx].event
+        let sctx = in_scope_pre_tx_ctx[idx]
+        scoped_event_ids.push(ev.event_id.clone())
+        if ev.durability == .Some(.Committed) {
+            saw_committed = true
+        } else if ev.durability == .Some(.RolledBack) {
+            saw_rolled_back = true
+        }
+        if ev.ids.run_id is .Some(v) {
+            tx_run_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if sctx.run_val is .Some(v) {
+            tx_run_claims.push(dclaim(sctx.run_carrier ?? "tx_event:${ev.event_id}", v))
+        }
+        if ev.ids.project_id is .Some(v) {
+            tx_project_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if sctx.proj_val is .Some(v) {
+            tx_project_claims.push(dclaim(sctx.proj_carrier ?? "tx_event:${ev.event_id}", v))
+        }
+        if ev.trace.trace_id is .Some(v) {
+            tx_trace_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if ev.ids.request_id is .Some(v) {
+            tx_request_claims.push(dclaim("tx_event:${ev.event_id}", v))
+        }
+        if is_tx_anchor_event(ev) {
+            scoped_anchor_idxs.push(idx)
+        }
+    }
+
+    let durability_conflict = global_txg.durability_conflict || (saw_committed && saw_rolled_back)
+    let durability: bdev.contract.Durability = if durability_conflict {
+        .Unknown
+    } else if saw_committed {
+        .Committed
+    } else if saw_rolled_back {
+        .RolledBack
+    } else {
+        .Unknown
+    }
+
+    let chosen_anchor: Option<u64> = if global_txg.has_conflict || scoped_anchor_idxs.len() == 0 {
+        .None
+    } else {
+        select_tx_anchor_idx(state, scoped_anchor_idxs)
+    }
+
+    let anchor_event_id: Option<str> = .None
+    let attributed_project_id: Option<str> = .None
+    let attributed_run_id: Option<str> = .None
+    let attributed_trace_id: Option<str> = .None
+    let attributed_request_id: Option<str> = .None
+    let writer_known = false
+
+    if chosen_anchor is .Some(aidx) {
+        let run_res = resolve_field_across_sources(.RunId, global_txg.conflicts, tx_run_claims)
+        let proj_res = resolve_field_across_sources(.ProjectId, global_txg.conflicts, tx_project_claims)
+        let trace_res = resolve_field_across_sources(.TraceId, global_txg.conflicts, tx_trace_claims)
+        let req_res = resolve_field_across_sources(.RequestId, global_txg.conflicts, tx_request_claims)
+        writer_known = true
+        anchor_event_id = .Some(state.events[aidx].event.event_id.clone())
+        attributed_project_id = proj_res.value
+        attributed_run_id = run_res.value
+        attributed_trace_id = trace_res.value
+        attributed_request_id = req_res.value
+    }
+
+    .Some(TxGroupAnalysis {
+        durability,
+        durability_conflict,
+        writer_known,
+        has_conflict: global_txg.has_conflict,
+        conflicts: global_txg.conflicts,
+        anchor_event_id,
+        attributed_project_id,
+        attributed_run_id,
+        attributed_trace_id,
+        attributed_request_id,
+        event_ids: sort_and_dedup_strings(scoped_event_ids),
+    })
+}
+
+/// Projects global event resolutions into a narrowed `(fork_filter, project_filter)` scope so
+/// NO out-of-scope anchor ID, trace ID, request ID, run ID, or `writer_known: true` leaks onto
+/// in-scope journal/transaction events, keeping per-event writer state 100% consistent with
+/// scoped transaction summaries.
+priv fn build_scoped_resolutions(
+    state: State,
+    store: ResolvedStore,
+    fork_filter: ForkFilter,
+    project_filter: ProjectFilter,
+) -> (Vec<bool>, Vec<EventCausalCtx>, Vec<ResolvedAttribution>) {
+    let n = state.events.len()
+    let narrowed_scope = !(fork_filter is .All) || !(project_filter is .All)
+    let in_scope_mask: Vec<bool> = []
+    for i in 0..n {
+        in_scope_mask.push(event_matches_scope_strict(
+            state.events[i].event,
+            store.resolved[i],
+            fork_filter,
+            project_filter,
+        ))
+    }
+    if !narrowed_scope {
+        return (in_scope_mask, store.pre_tx_causal_ctx.clone(), store.resolved.clone())
+    }
+
+    let in_scope_pre_tx_ctx = compute_in_scope_pre_tx_ctx(state, store, in_scope_mask)
+    let in_scope_event_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
+    for i in 0..n {
+        if in_scope_mask[i] {
+            in_scope_event_ids.insert(state.events[i].event.event_id.clone(), true)
+        }
+    }
+
+    // Re-project every in-scope event's tx-inherited fields and parent_event_id strictly from in-scope evidence.
+    let scoped_txi: Vec<EventTxInheritance> = []
+    for i in 0..n {
+        let entry = empty_tx_inheritance()
+        if in_scope_mask[i] && store.resolved[i].attribution != .Conflicting {
+            let ev = state.events[i].event
+            if ev.ids.connection_id is .Some(cid) {
+                if ev.ids.tx_id is .Some(txid) {
+                    if analyze_tx_group_scoped_internal(
+                        state,
+                        store,
+                        in_scope_mask,
+                        in_scope_pre_tx_ctx,
+                        cid,
+                        txid,
+                        fork_filter,
+                        project_filter,
+                    ) is .Some(stx) {
+                        entry.tx_has_conflict = stx.has_conflict
+                        entry.conflicts = stx.conflicts
+                        if !stx.has_conflict && stx.writer_known {
+                            if stx.anchor_event_id is .Some(aeid) {
+                                entry.anchor_label = "tx_anchor:$aeid"
+                                entry.inherited_project_id = stx.attributed_project_id
+                                entry.inherited_run_id = stx.attributed_run_id
+                                entry.inherited_trace_id = stx.attributed_trace_id
+                                entry.inherited_request_id = stx.attributed_request_id
+                                if aeid != ev.event_id
+                                    && is_tx_evidence_source(ev.evidence_source)
+                                    && ev.trace.trace_id.is_none()
+                                    && ev.ids.request_id.is_none()
+                                {
+                                    entry.anchor_event_id = .Some(aeid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scoped_txi.push(move entry)
+    }
+
+    let in_scope_ctx = run_causal_fixed_point(
+        state,
+        store.l1_conflicts,
+        store.parent_walks,
+        scoped_txi,
+        true,
+        in_scope_mask,
+    )
+
+    let projected = store.resolved.clone()
+    let eff_runs: Vec<Option<str>> = []
+    for i in 0..n {
+        if !in_scope_mask[i] {
+            eff_runs.push(.None)
+            continue
+        }
+        let ev = state.events[i].event
+        let res = projected[i].clone()
+        let sctx = in_scope_ctx[i]
+        let stxi = scoped_txi[i]
+
+        // Never leak an out-of-scope parent_event_id into a narrowed scope view.
+        if res.parent_event_id is .Some(peid) {
+            if !in_scope_event_ids.contains_str(peid) {
+                res.parent_event_id = .None
+            }
+        }
+
+        if res.attribution != .Conflicting {
+            let has_tx = ev.ids.connection_id.is_some() && ev.ids.tx_id.is_some()
+            res.effective_project_id = sctx.proj_val.clone()
+            res.effective_run_id = sctx.run_val.clone()
+            if has_tx {
+                res.effective_trace_id = opt_or_str(ev.trace.trace_id, stxi.inherited_trace_id)
+                res.effective_request_id = opt_or_str(ev.ids.request_id, stxi.inherited_request_id)
+                res.tx_anchor_event_id = stxi.anchor_event_id.clone()
+
+                // Keep per-event writer_known and attribution 100% consistent with scoped tx anchor.
+                if is_tx_evidence_source(ev.evidence_source) {
+                    if ev.trace.trace_id.is_some() || ev.ids.request_id.is_some() {
+                        res.writer_known = true
+                        res.attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
+                    } else if res.tx_anchor_event_id.is_some() {
+                        res.writer_known = true
+                        res.attribution = .Linked
+                    } else if has_causal_link(ev) {
+                        res.writer_known = true
+                        res.attribution = .Linked
+                    } else {
+                        res.writer_known = false
+                        res.attribution = if res.effective_run_id.is_some() {
+                            .ObservedDuringRun
+                        } else {
+                            .Unattributed
+                        }
+                    }
+                }
+            }
+        }
+
+        eff_runs.push(res.effective_run_id.clone())
+        projected[i] = res
+    }
+
+    // Re-evaluate scoped active process/connection ObservedDuringRun classification strictly from in-scope runs.
+    let scoped_active_keys = collect_active_keys_any_run(state, eff_runs)
+    for i in 0..n {
+        if !in_scope_mask[i] {
+            continue
+        }
+        let ev = state.events[i].event
+        let res = projected[i].clone()
+        if res.attribution is .ObservedDuringRun | .Unattributed {
+            if res.effective_run_id.is_some() || event_matches_activity_keys(ev, scoped_active_keys) {
+                res.attribution = .ObservedDuringRun
+            } else {
+                res.attribution = .Unattributed
+            }
+            projected[i] = res
+        }
+    }
+
+    // Re-verify snapshot isolation against scoped event projections so a journal event demoted
+    // from Linked -> ObservedDuringRun in this narrowed scope prevents snapshot promotion here too.
+    let pre_snap = projected.clone()
+    for i in 0..n {
+        if !in_scope_mask[i] {
+            continue
+        }
+        let ev = state.events[i].event
+        if projected[i].attribution == .Linked
+            && (ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff)
+        {
+            if !check_snapshot_diff_solo_isolated_check(state, pre_snap, i, true, fork_filter, project_filter) {
+                projected[i].attribution = if projected[i].effective_run_id.is_some()
+                    || event_matches_activity_keys(ev, scoped_active_keys)
+                {
+                    .ObservedDuringRun
+                } else {
+                    .Unattributed
+                }
+                projected[i].writer_known = false
+            }
+        }
+    }
+
+    (in_scope_mask, in_scope_pre_tx_ctx, projected)
+}
+
 /// Queries the unfiltered causal transaction summary for `(connection_id, tx_id)`.
 pub fn query_transaction(
     state: State,
     connection_id: str,
     tx_id: str,
 ) -> Option<TransactionSummary> {
-    let .Some(txg) = analyze_tx_group(state, connection_id, tx_id) else {
+    let store = resolve_store(state)
+    let tkey = make_tx_key(connection_id, tx_id)
+    let .Some(txg) = store.tx_groups.get_cloned_str(tkey) else {
         return .None
     }
     .Some(TransactionSummary {
@@ -2348,42 +3267,66 @@ pub fn query_transaction(
     })
 }
 
-/// Queries a transaction under strict scope isolation (`run_id`, `fork_filter`, `project_filter`).
-/// Excludes transactions with cross-fork/cross-project conflicts from narrowed fork/project views
-/// and filters `event_ids` strictly to the requested scope.
-pub fn query_transaction_scoped(
+priv fn query_transaction_scoped_with_context(
     state: State,
+    store: ResolvedStore,
+    in_scope_mask: Vec<bool>,
+    in_scope_pre_tx_ctx: Vec<EventCausalCtx>,
+    scoped_resolved: Vec<ResolvedAttribution>,
     connection_id: str,
     tx_id: str,
     scope: ScopeFilter,
 ) -> Option<TransactionSummary> {
-    let .Some(txg) = analyze_tx_group(state, connection_id, tx_id) else {
-        return .None
-    }
-    let narrowed_fork = !(scope.fork_filter is .All)
-    let narrowed_project = !(scope.project_filter is .All)
-    if narrowed_fork && has_conflict_for_field(txg.conflicts, .ForkId) {
-        return .None
-    }
-    if narrowed_project && has_conflict_for_field(txg.conflicts, .ProjectId) {
+    let .Some(stx) = analyze_tx_group_scoped_internal(
+        state,
+        store,
+        in_scope_mask,
+        in_scope_pre_tx_ctx,
+        connection_id,
+        tx_id,
+        scope.fork_filter,
+        scope.project_filter,
+    ) else {
         return .None
     }
 
+    let narrowed_fork = !(scope.fork_filter is .All)
+    let narrowed_project = !(scope.project_filter is .All)
     let tkey = make_tx_key(connection_id, tx_id)
     let .Some(raw_idxs) = state.tx_index.get_cloned_str(tkey) else {
         return .None
     }
+
+    let run_activity_opt: Option<RunActivityKeys> = match scope.run_id {
+        .Some(rid) => .Some(collect_run_activity_keys(
+            state,
+            scoped_resolved,
+            rid,
+            narrowed_fork || narrowed_project,
+            scope.fork_filter,
+            scope.project_filter,
+            .None,
+        )),
+        .None => .None,
+    }
+
     let scoped_event_ids: Vec<str> = []
-    for idx in raw_idxs {
-        let ev = state.events[idx].event
-        let res = resolve_event_at_idx(state, idx)
-        if !event_matches_scope_strict(ev, res, scope.fork_filter, scope.project_filter) {
+    for idx in sort_indices_by_event_id(state, raw_idxs) {
+        if !in_scope_mask[idx] {
             continue
         }
+        let ev = state.events[idx].event
+        let res = scoped_resolved[idx]
         let run_ok = match scope.run_id {
             .None => true,
             .Some(rid) => res.effective_run_id == .Some(rid.clone())
                 || ev.ids.run_id == .Some(rid.clone())
+                || (res.effective_run_id.is_none()
+                    && ev.ids.run_id.is_none()
+                    && match run_activity_opt {
+                        .Some(keys) => event_matches_activity_keys(ev, keys),
+                        .None => false,
+                    })
                 || (!narrowed_fork && !narrowed_project && conflict_claims_value(res.attribution_conflicts, .RunId, rid)),
         }
         if run_ok {
@@ -2395,22 +3338,52 @@ pub fn query_transaction_scoped(
     }
 
     let sorted_ids = sort_and_dedup_strings(scoped_event_ids)
-    let anchor_event_id: Option<str> = match txg.anchor_event_id {
+    let anchor_event_id: Option<str> = match stx.anchor_event_id {
         .Some(aeid) => if sorted_ids.contains(aeid) { .Some(aeid) } else { .None },
         .None => .None,
     }
+    let writer_known = stx.writer_known && anchor_event_id.is_some()
+
+    // Never leak attributed run/trace/request IDs when no valid in-scope anchor exists!
+    let attributed_run_id: Option<str> = if writer_known { stx.attributed_run_id } else { .None }
+    let attributed_trace_id: Option<str> = if writer_known { stx.attributed_trace_id } else { .None }
+    let attributed_request_id: Option<str> = if writer_known { stx.attributed_request_id } else { .None }
+
     .Some(TransactionSummary {
         connection_id: connection_id.clone(),
         tx_id: tx_id.clone(),
-        durability: txg.durability,
-        writer_known: txg.writer_known && anchor_event_id.is_some(),
-        has_conflict: txg.has_conflict,
+        durability: stx.durability,
+        writer_known,
+        has_conflict: stx.has_conflict,
         anchor_event_id,
-        attributed_run_id: txg.attributed_run_id,
-        attributed_trace_id: txg.attributed_trace_id,
-        attributed_request_id: txg.attributed_request_id,
+        attributed_run_id,
+        attributed_trace_id,
+        attributed_request_id,
         event_ids: sorted_ids,
     })
+}
+
+/// Queries a transaction under strict scope isolation (`run_id`, `fork_filter`, `project_filter`).
+/// Derives anchor, writer status, and attributed IDs strictly from in-scope evidence so out-of-scope
+/// or forkless anchors never leak trace/request/run/event IDs into narrowed scoped views.
+pub fn query_transaction_scoped(
+    state: State,
+    connection_id: str,
+    tx_id: str,
+    scope: ScopeFilter,
+) -> Option<TransactionSummary> {
+    let store = resolve_store(state)
+    let scoped = build_scoped_resolutions(state, store, scope.fork_filter, scope.project_filter)
+    query_transaction_scoped_with_context(
+        state,
+        store,
+        scoped.0,
+        scoped.1,
+        scoped.2,
+        connection_id,
+        tx_id,
+        scope,
+    )
 }
 
 priv fn cmp_replay_lineage(a: ReplayLineageSummary, b: ReplayLineageSummary) -> Ordering {
@@ -2420,20 +3393,20 @@ priv fn cmp_replay_lineage(a: ReplayLineageSummary, b: ReplayLineageSummary) -> 
 /// Returns all replay lineage records involving `event_id` (either as the replay event or as the replayed original),
 /// matching strictly at the replay's explicit or unambiguously derived reference granularity.
 pub fn query_replay_lineage(state: State, event_id: str) -> Vec<ReplayLineageSummary> {
+    let store = resolve_store(state)
     let orig_trace_id: Option<str> = .None
     let orig_run_id: Option<str> = .None
     let orig_request_id: Option<str> = .None
     if state.event_index.get_cloned_str(event_id) is .Some(idx) {
         let ev = state.events[idx].event
-        let orig_res = resolve_event_at_idx(state, idx)
+        let orig_res = store.resolved[idx]
         orig_trace_id = opt_or_str(orig_res.effective_trace_id, ev.trace.trace_id)
         orig_run_id = opt_or_str(orig_res.effective_run_id, ev.ids.run_id)
         orig_request_id = opt_or_str(orig_res.effective_request_id, ev.ids.request_id)
     }
 
     let out: Vec<ReplayLineageSummary> = []
-    for i in 0..state.events.len() {
-        let res = resolve_event_at_idx(state, i)
+    for res in store.resolved {
         if res.replay_lineage is .Some(rl) {
             let matches = if rl.replay_event_id == event_id {
                 true
@@ -2457,7 +3430,7 @@ pub fn query_replay_lineage(state: State, event_id: str) -> Vec<ReplayLineageSum
                 orig_run_id.is_some() && rl.replay_of_run_id == orig_run_id
             }
             if matches {
-                out.push(move rl)
+                out.push(rl.clone())
             }
         }
     }
@@ -2636,7 +3609,7 @@ priv fn build_invariant_check_summary(
 }
 
 /// Pure, deterministic read-time query for a run under strict fork and project isolation
-/// applied consistently across every event bucket, summary, and diagnostic stream.
+/// applied consistently across every event bucket, transaction summary, and diagnostic stream.
 pub fn query_run_scoped(
     state: State,
     run_id: str,
@@ -2648,25 +3621,23 @@ pub fn query_run_scoped(
     let narrowed_project = !(project_filter is .All)
     let narrowed_scope = narrowed_fork || narrowed_project
 
-    let resolved_all: Vec<ResolvedAttribution> = []
-    for i in 0..state.events.len() {
-        resolved_all.push(resolve_event_at_idx(state, i))
-    }
+    let store = resolve_store(state)
+    let scoped = build_scoped_resolutions(state, store, fork_filter, project_filter)
+    let in_scope_mask = scoped.0
+    let in_scope_pre_tx_ctx = scoped.1
+    let resolved_all = scoped.2
 
-    // Collect process_run_ids strictly from events matching `run_id` and scope filters.
-    let run_process_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
-    for i in 0..state.events.len() {
-        let ev = state.events[i].event
-        let res = resolved_all[i]
-        if !event_matches_scope_strict(ev, res, fork_filter, project_filter) {
-            continue
-        }
-        if res.effective_run_id == .Some(run_id.clone()) || ev.ids.run_id == .Some(run_id.clone()) {
-            if ev.ids.process_run_id is .Some(prid) {
-                run_process_ids.insert(prid.clone(), true)
-            }
-        }
-    }
+    // Collect active process_run_ids and connection_ids strictly from in-scope events matching `run_id`
+    // (covering direct, parent-span, transitive CausedBy link, and in-scope tx-derived runs!).
+    let run_activity = collect_run_activity_keys(
+        state,
+        resolved_all,
+        run_id,
+        narrowed_scope,
+        fork_filter,
+        project_filter,
+        .None,
+    )
 
     let attributed_events: Vec<ResolvedAttribution> = []
     let observed_during_run: Vec<ResolvedAttribution> = []
@@ -2685,15 +3656,12 @@ pub fn query_run_scoped(
     for i in 0..state.events.len() {
         let ev = state.events[i].event
         let res = resolved_all[i]
-        let matches_scope = event_matches_scope_strict(ev, res, fork_filter, project_filter)
+        let matches_scope = in_scope_mask[i]
 
         let in_run_direct = res.effective_run_id == .Some(run_id.clone())
         let in_run_raw = ev.ids.run_id == .Some(run_id.clone())
         let in_run_conflict_claim = conflict_claims_value(res.attribution_conflicts, .RunId, run_id)
-        let in_run_process = match ev.ids.process_run_id {
-            .Some(prid) => run_process_ids.contains_str(prid),
-            .None => false,
-        }
+        let in_run_activity = event_matches_activity_keys(ev, run_activity)
         let job_origin_matches_run = false
         for link in ev.links {
             if link.kind == .JobOrigin && link.run_id == .Some(run_id.clone()) {
@@ -2732,7 +3700,8 @@ pub fn query_run_scoped(
         }
 
         if res.attribution == .ObservedDuringRun {
-            let obs_for_run = in_run_direct || in_run_raw || (ev.ids.run_id.is_none() && in_run_process)
+            let obs_for_run = in_run_direct
+                || (res.effective_run_id.is_none() && ev.ids.run_id.is_none() && in_run_activity)
             if obs_for_run && matches_scope {
                 observed_during_run.push(res.clone())
                 touched_producers.insert(ev.producer_id.clone(), true)
@@ -2833,26 +3802,23 @@ pub fn query_run_scoped(
         let all_job_idxs: Vec<u64> = []
         for i in 0..state.events.len() {
             let ev = state.events[i].event
-            let res = resolved_all[i]
-            if ev.ids.job_id == .Some(jid.clone())
-                && event_matches_scope_strict(ev, res, fork_filter, project_filter)
-            {
+            if ev.ids.job_id == .Some(jid.clone()) && in_scope_mask[i] {
                 all_job_idxs.push(i)
             }
         }
         if all_job_idxs.len() > 0 {
-            jobs.push(build_job_summary_from_indices(state, jid, all_job_idxs))
+            jobs.push(build_job_summary_from_indices(state, resolved_all, jid, all_job_idxs))
         }
     }
     for oidx in orphan_job_events {
         let ev = state.events[oidx].event
-        jobs.push(build_job_summary_from_indices(state, ev.event_id, [oidx]))
+        jobs.push(build_job_summary_from_indices(state, resolved_all, ev.event_id, [oidx]))
     }
     jobs.sort_by { (a: JobSummary, b: JobSummary) -> Ordering => cmp_job_summary(a, b) }
 
     let actions: Vec<ActionSummary> = []
     action_ids_seen.for_each { aid, raw_idxs =>
-        actions.push(build_action_summary_from_indices(state, aid, raw_idxs))
+        actions.push(build_action_summary_from_indices(state, resolved_all, aid, raw_idxs))
     }
     actions.sort_by { (a: ActionSummary, b: ActionSummary) -> Ordering => cmp_action_summary(a, b) }
 
@@ -2867,7 +3833,16 @@ pub fn query_run_scoped(
     }
     let transactions: Vec<TransactionSummary> = []
     tx_keys_seen.for_each { _, pair =>
-        if query_transaction_scoped(state, pair.0, pair.1, tx_scope) is .Some(txs) {
+        if query_transaction_scoped_with_context(
+            state,
+            store,
+            in_scope_mask,
+            in_scope_pre_tx_ctx,
+            resolved_all,
+            pair.0,
+            pair.1,
+            tx_scope,
+        ) is .Some(txs) {
             transactions.push(move txs)
         }
     }
