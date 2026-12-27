@@ -847,81 +847,284 @@ priv fn has_job_origin_link(ev: bdev.contract.ValidatedEvent) -> bool {
     false
 }
 
-/// Checks whether `ev` carries at least one causal link (`JobOrigin`, `ReplayOf`, `CausedBy`)
-/// whose target is in-scope (under `allowed_mask`) AND not disqualified (conflicting or rejected replay).
-priv fn has_valid_causal_writer_link(
+priv fn has_direct_writer_anchor(ev: bdev.contract.ValidatedEvent) -> bool {
+    if ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff {
+        return false
+    }
+    if is_tx_evidence_source(ev.evidence_source) {
+        return ev.trace.trace_id.is_some() || ev.ids.request_id.is_some()
+    }
+    has_causal_anchor_id(ev)
+        || ev.ids.attempt_id.is_some()
+        || ((ev.evidence_source is .InstrumentedSpan | .LocalhostRequest) && ev.ids.run_id.is_some())
+}
+
+/// Computes well-founded writer grounding via a synchronous (Jacobi) inductive least fixed-point
+/// over non-disqualified in-scope events:
+/// - Base case: non-snapshot, non-disqualified in-scope events carrying genuine direct writer
+///   attribution (`has_direct_writer_anchor`).
+/// - Inductive step: events whose resolved parent span, resolved tx anchor, or valid causal link
+///   (`JobOrigin`, `ReplayOf`, `CausedBy`) reaches an existing grounded event `k != i` — or a
+///   concrete external writer/run target (`trace_id`, `request_id`, `run_id`, `job_id`) without
+///   referencing any missing, self, out-of-scope, disqualified, or exclusively ungrounded stored event.
+/// Self-cycles, journal cycles, missing `event_id`s, scope-only links (`fork_id`, `checkpoint_id`,
+/// `verification_id`, `scenario_id`), and unattributed intermediaries behind rejected replays all
+/// remain strictly `false`.
+priv fn compute_writer_grounded(
     state: State,
-    ev: bdev.contract.ValidatedEvent,
     use_mask: bool,
     allowed_mask: Vec<bool>,
-    disqualified: Vec<bool>,
-) -> bool {
-    for link in ev.links {
-        if !(link.kind is .JobOrigin | .ReplayOf | .CausedBy) {
-            continue
+    writer_disqualified: Vec<bool>,
+    parent_event_ids_all: Vec<Option<str>>,
+    tx_anchor_ids_all: Vec<Option<str>>,
+    eff_runs_all: Vec<Option<str>>,
+) -> Vec<bool> {
+    let n = state.events.len()
+    let grounded: Vec<bool> = []
+    for i in 0..n {
+        if (use_mask && !allowed_mask[i]) || writer_disqualified[i] {
+            grounded.push(false)
+        } else {
+            grounded.push(has_direct_writer_anchor(state.events[i].event))
         }
-        let targets = resolve_link_target_indices(state, link)
-        if targets.len() > 0 {
-            for tidx in targets {
-                if (!use_mask || allowed_mask[tidx]) && !disqualified[tidx] {
-                    return true
+    }
+
+    let max_iters = saturating_add_u64(n, 1)
+    let iter: u64 = 0
+    while iter < max_iters {
+        let next_grounded = grounded.clone()
+        let changed = false
+
+        for i in 0..n {
+            if grounded[i] || (use_mask && !allowed_mask[i]) || writer_disqualified[i] {
+                continue
+            }
+            let ev = state.events[i].event
+            if ev.kind == .DbSnapshotDiff || ev.evidence_source == .SnapshotDiff {
+                continue
+            }
+
+            let becomes_grounded = false
+
+            // 1. Grounded resolved parent span.
+            if parent_event_ids_all[i] is .Some(peid) {
+                if state.event_index.get_cloned_str(peid) is .Some(pidx) {
+                    if pidx != i && grounded[pidx] {
+                        becomes_grounded = true
+                    }
                 }
             }
-            continue
-        }
-        // Check trace-only, request-only, or run-only references against stored events so links
-        // pointing solely to excluded or disqualified (rejected/conflicting) events never claim
-        // a known causal writer.
-        if link.event_id.is_none() && link.span_id.is_none() {
-            if link.trace_id is .Some(ltid) {
-                let any_stored = false
-                let any_valid = false
-                for i in 0..state.events.len() {
-                    if state.events[i].event.trace.trace_id == .Some(ltid.clone()) {
-                        any_stored = true
-                        if (!use_mask || allowed_mask[i]) && !disqualified[i] {
-                            any_valid = true
+
+            // 2. Grounded in-scope non-disqualified transaction anchor.
+            if !becomes_grounded {
+                if tx_anchor_ids_all[i] is .Some(aeid) {
+                    if state.event_index.get_cloned_str(aeid) is .Some(aidx) {
+                        if aidx != i && grounded[aidx] {
+                            becomes_grounded = true
                         }
                     }
                 }
-                if any_stored && !any_valid {
-                    continue
-                }
             }
-            if link.request_id is .Some(lrq) {
-                let any_stored = false
-                let any_valid = false
-                for i in 0..state.events.len() {
-                    if state.events[i].event.ids.request_id == .Some(lrq.clone()) {
-                        any_stored = true
-                        if (!use_mask || allowed_mask[i]) && !disqualified[i] {
-                            any_valid = true
+
+            // 3. Well-founded causal link (`JobOrigin`, `ReplayOf`, `CausedBy`).
+            if !becomes_grounded {
+                for link in ev.links {
+                    if !(link.kind is .JobOrigin | .ReplayOf | .CausedBy) {
+                        continue
+                    }
+
+                    // Case 3A: Explicit `event_id` MUST resolve to a distinct existing in-scope
+                    // non-disqualified grounded event (missing/self/cycle/disqualified/ungrounded rejected!).
+                    if link.event_id is .Some(leid) {
+                        if state.event_index.get_cloned_str(leid) is .Some(tidx) {
+                            if tidx != i
+                                && (!use_mask || allowed_mask[tidx])
+                                && !writer_disqualified[tidx]
+                                && grounded[tidx]
+                            {
+                                becomes_grounded = true
+                                break
+                            }
+                        }
+                        continue
+                    }
+
+                    // Case 3B: Explicit `(trace_id, span_id)` reference.
+                    if link.span_id is .Some(lsid) {
+                        if link.trace_id is .Some(ltid) {
+                            let skey = make_span_key(ltid, lsid)
+                            if state.span_index.get_cloned_str(skey) is .Some(sidxs) {
+                                if sidxs.len() > 0 {
+                                    for sidx in sidxs {
+                                        if sidx != i
+                                            && (!use_mask || allowed_mask[sidx])
+                                            && !writer_disqualified[sidx]
+                                            && grounded[sidx]
+                                        {
+                                            becomes_grounded = true
+                                            break
+                                        }
+                                    }
+                                    if becomes_grounded {
+                                        break
+                                    }
+                                    continue
+                                }
+                            }
+                            // Un-ingested external `(trace_id, span_id)`: reject if stored events
+                            // for `ltid` exist and none of them are grounded.
+                            let any_stored = false
+                            let any_grounded = false
+                            for j in 0..n {
+                                if state.events[j].event.trace.trace_id == .Some(ltid.clone()) {
+                                    any_stored = true
+                                    if j != i
+                                        && (!use_mask || allowed_mask[j])
+                                        && !writer_disqualified[j]
+                                        && grounded[j]
+                                    {
+                                        any_grounded = true
+                                    }
+                                }
+                            }
+                            if !any_stored || any_grounded {
+                                becomes_grounded = true
+                                break
+                            }
+                            continue
                         }
                     }
-                }
-                if any_stored && !any_valid {
-                    continue
-                }
-            }
-            if link.trace_id.is_none() && link.request_id.is_none() {
-                if link.run_id is .Some(lrun) {
-                    let any_stored = false
-                    let any_valid = false
-                    for i in 0..state.events.len() {
-                        if state.events[i].event.ids.run_id == .Some(lrun.clone()) {
-                            any_stored = true
-                            if (!use_mask || allowed_mask[i]) && !disqualified[i] {
-                                any_valid = true
+
+                    // Case 3C: Concrete writer/execution target (`trace_id`, `request_id`, `run_id`, `job_id`).
+                    // Scope-only links (`fork_id`, `checkpoint_id`, `verification_id`, `scenario_id`) NEVER ground a writer.
+                    let has_concrete_target = link.trace_id.is_some()
+                        || link.request_id.is_some()
+                        || link.run_id.is_some()
+                        || link.job_id.is_some()
+                    if !has_concrete_target {
+                        continue
+                    }
+
+                    let link_ok = true
+                    if link.trace_id is .Some(ltid) {
+                        let any_stored = false
+                        let any_grounded = false
+                        for j in 0..n {
+                            if state.events[j].event.trace.trace_id == .Some(ltid.clone()) {
+                                any_stored = true
+                                if j != i
+                                    && (!use_mask || allowed_mask[j])
+                                    && !writer_disqualified[j]
+                                    && grounded[j]
+                                {
+                                    any_grounded = true
+                                }
+                            }
+                        }
+                        if any_stored && !any_grounded {
+                            link_ok = false
+                        }
+                    }
+                    if link_ok {
+                        if link.request_id is .Some(lrq) {
+                            let any_stored = false
+                            let any_grounded = false
+                            for j in 0..n {
+                                if state.events[j].event.ids.request_id == .Some(lrq.clone()) {
+                                    any_stored = true
+                                    if j != i
+                                        && (!use_mask || allowed_mask[j])
+                                        && !writer_disqualified[j]
+                                        && grounded[j]
+                                    {
+                                        any_grounded = true
+                                    }
+                                }
+                            }
+                            if any_stored && !any_grounded {
+                                link_ok = false
                             }
                         }
                     }
-                    if any_stored && !any_valid {
-                        continue
+                    if link_ok {
+                        if link.job_id is .Some(ljid) {
+                            let any_stored = false
+                            let any_grounded = false
+                            for j in 0..n {
+                                if state.events[j].event.ids.job_id == .Some(ljid.clone()) {
+                                    any_stored = true
+                                    if j != i
+                                        && (!use_mask || allowed_mask[j])
+                                        && !writer_disqualified[j]
+                                        && grounded[j]
+                                    {
+                                        any_grounded = true
+                                    }
+                                }
+                            }
+                            if any_stored && !any_grounded {
+                                link_ok = false
+                            }
+                        }
+                    }
+                    if link_ok {
+                        if link.run_id is .Some(lrun) {
+                            let any_stored = false
+                            let any_grounded = false
+                            for j in 0..n {
+                                if state.events[j].event.ids.run_id == .Some(lrun.clone())
+                                    || eff_runs_all[j] == .Some(lrun.clone())
+                                {
+                                    any_stored = true
+                                    if j != i
+                                        && (!use_mask || allowed_mask[j])
+                                        && !writer_disqualified[j]
+                                        && grounded[j]
+                                    {
+                                        any_grounded = true
+                                    }
+                                }
+                            }
+                            if any_stored && !any_grounded {
+                                link_ok = false
+                            }
+                        }
+                    }
+                    if link_ok {
+                        becomes_grounded = true
+                        break
                     }
                 }
             }
+
+            if becomes_grounded {
+                next_grounded[i] = true
+                changed = true
+            }
         }
-        return true
+
+        grounded = next_grounded
+        if !changed {
+            break
+        }
+        iter = saturating_add_u64(iter, 1)
+    }
+
+    grounded
+}
+
+priv fn replay_conflict_stole_run(
+    conflicts: Vec<bdev.contract.DerivedConflict>,
+    run_id: str,
+) -> bool {
+    for c in conflicts {
+        if c.field == .RunId {
+            for cl in c.claims {
+                if cl.carrier == "replay_original_run" && cl.value == run_id {
+                    return true
+                }
+            }
+        }
     }
     false
 }
@@ -1563,20 +1766,28 @@ priv fn validate_replay_isolation_at_idx(
                 }
             }
         }
-        if !matched && refs.run_ids.len() > 0 && !replay_violated_latch[i] && !causal_ctx[i].run_conflicted {
-            let cand_replays_same_run = false
-            if is_replay_event(cand) {
-                for rrun in refs.run_ids {
-                    if replay_refs[i].run_ids.contains(rrun) {
-                        cand_replays_same_run = true
+        if !matched && refs.run_ids.len() > 0 {
+            let matched_run: Option<str> = match causal_ctx[i].run_val {
+                .Some(crid) => if refs.run_ids.contains(crid) { .Some(crid.clone()) } else { .None },
+                .None => .None,
+            }
+            // For isolation reuse detection, NEVER drop a candidate whose explicit `run_id`
+            // matches `refs.run_ids` solely because that candidate was disqualified during replay
+            // validation (still excluding sibling replays of the same run or runs stolen from
+            // an original, and keeping lineage inference strictly post-disqualification below!).
+            if matched_run.is_none() {
+                if cand.ids.run_id is .Some(crid) {
+                    if refs.run_ids.contains(crid) {
+                        matched_run = .Some(crid.clone())
                     }
                 }
             }
-            if !cand_replays_same_run {
-                if causal_ctx[i].run_val is .Some(crid) {
-                    if refs.run_ids.contains(crid) {
-                        matched = true
-                    }
+            if matched_run is .Some(crid) {
+                let cand_replays_same_run = is_replay_event(cand)
+                    && (replay_refs[i].run_ids.contains(crid)
+                        || replay_conflict_stole_run(replay_conflicts_latch[i], crid))
+                if !cand_replays_same_run {
+                    matched = true
                 }
             }
         }
@@ -2460,6 +2671,7 @@ priv fn snapshot_has_clean_check_link(
 priv fn is_competing_db_writer_for_snapshot(
     state: State,
     resolved_all: Vec<ResolvedAttribution>,
+    writer_grounded: Vec<bool>,
     other_idx: u64,
     target_run_id: Option<str>,
     target_fork_id: Option<str>,
@@ -2473,8 +2685,11 @@ priv fn is_competing_db_writer_for_snapshot(
     if !is_db_writer_event(other_ev) {
         return false
     }
-    // Attributed writers with a proven causal writer are NOT competing unlinked writers.
-    if (other_res.attribution is .Direct | .Propagated | .Linked) && other_res.writer_known {
+    // Attributed writers with a well-founded grounded writer are NOT competing unlinked writers.
+    if (other_res.attribution is .Direct | .Propagated | .Linked)
+        && other_res.writer_known
+        && writer_grounded[other_idx]
+    {
         return false
     }
     // Another non-conflicting snapshot diff that is itself linked to a clean solo check is not
@@ -2571,6 +2786,7 @@ priv fn is_competing_db_writer_for_snapshot(
 priv fn check_snapshot_diff_solo_isolated_check(
     state: State,
     resolved_all: Vec<ResolvedAttribution>,
+    writer_grounded: Vec<bool>,
     event_idx: u64,
     use_mask: bool,
     allowed_mask: Vec<bool>,
@@ -2635,6 +2851,7 @@ priv fn check_snapshot_diff_solo_isolated_check(
         if is_competing_db_writer_for_snapshot(
             state,
             resolved_all,
+            writer_grounded,
             i,
             snap_res.effective_run_id,
             snap_res.effective_fork_id,
@@ -2930,10 +3147,16 @@ priv fn resolve_store_core(
             }
         }
 
-        // Step 3 (Tier 1): Evaluate replay isolation FIRST. If any replay newly violates isolation,
-        // disqualify it and immediately restart from Step 1 before latching downstream conflicts.
+        // Step 3 (Tier 1): Synchronous (Jacobi) replay isolation evaluation against the frozen
+        // snapshot of the current iteration — NEVER mutate `disqualified` or `replay_violated_latch`
+        // in place while iterating across replays, guaranteeing 100% arrival-order invariance!
         let any_new_replay_disq = false
         if has_any_replay {
+            let next_replay_violated = replay_violated_latch.clone()
+            let next_replay_is_child = replay_is_child_latch.clone()
+            let next_replay_conflicts = replay_conflicts_latch.clone()
+            let next_disqualified = disqualified.clone()
+
             for i in 0..n {
                 if (!use_mask || allowed_mask[i]) && is_replay_event(state.events[i].event) {
                     let rv = validate_replay_isolation_at_idx(
@@ -2953,30 +3176,35 @@ priv fn resolve_store_core(
                         hints,
                     )
                     if rv.replay_violates_isolation {
-                        if !replay_violated_latch[i] {
-                            replay_violated_latch[i] = true
+                        if !next_replay_violated[i] {
+                            next_replay_violated[i] = true
                             any_new_replay_disq = true
                         }
-                        if !disqualified[i] {
-                            disqualified[i] = true
+                        if !next_disqualified[i] {
+                            next_disqualified[i] = true
                             any_new_replay_disq = true
                         }
                     }
-                    if rv.is_child_of_original_trace && !replay_is_child_latch[i] {
-                        replay_is_child_latch[i] = true
+                    if rv.is_child_of_original_trace && !next_replay_is_child[i] {
+                        next_replay_is_child[i] = true
                         any_new_replay_disq = true
                     }
                     if rv.conflicts.len() > 0 {
-                        let combined = replay_conflicts_latch[i].clone()
+                        let combined = next_replay_conflicts[i].clone()
                         push_all_conflicts(mut combined, rv.conflicts)
                         let merged = normalize_derived_conflicts(combined)
-                        if merged != replay_conflicts_latch[i] {
-                            replay_conflicts_latch[i] = merged
+                        if merged != next_replay_conflicts[i] {
+                            next_replay_conflicts[i] = merged
                             any_new_replay_disq = true
                         }
                     }
                 }
             }
+
+            replay_violated_latch = next_replay_violated
+            replay_is_child_latch = next_replay_is_child
+            replay_conflicts_latch = next_replay_conflicts
+            disqualified = next_disqualified
         }
         if any_new_replay_disq {
             outer_iter = saturating_add_u64(outer_iter, 1)
@@ -3291,12 +3519,21 @@ priv fn resolve_store_core(
     }
 
     // Stage 4B: Unified active process & connection detection using ALL finalized effective runs
-    // in the active scope (direct, parent-span, transitive CausedBy links, and transaction-derived runs!).
+    // in the active scope, plus well-founded inductive writer grounding (`writer_grounded`).
     let any_active_keys = collect_active_keys_any_run(state, eff_runs_all, use_mask, allowed_mask)
     let writer_disqualified: Vec<bool> = []
     for i in 0..n {
         writer_disqualified.push(disqualified[i] || is_conflicting_all[i])
     }
+    let writer_grounded = compute_writer_grounded(
+        state,
+        use_mask,
+        allowed_mask,
+        writer_disqualified,
+        parent_event_ids_all,
+        tx_anchor_ids_all,
+        eff_runs_all,
+    )
 
     let resolved: Vec<ResolvedAttribution> = []
     for i in 0..n {
@@ -3346,41 +3583,20 @@ priv fn resolve_store_core(
             } else {
                 .Unattributed
             }
-        } else if is_tx_evidence_source(ev.evidence_source) {
-            if ev.trace.trace_id.is_some() || ev.ids.request_id.is_some() {
-                writer_known = true
-                attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
-            } else if tx_anchor_ids_all[i].is_some() {
-                writer_known = true
-                attribution = .Linked
-            } else if has_valid_causal_writer_link(state, ev, use_mask, allowed_mask, writer_disqualified) {
-                writer_known = true
-                attribution = .Linked
-            } else {
-                writer_known = false
-                attribution = if eff_runs_all[i].is_some()
-                    || event_matches_activity_keys(ev, any_active_keys)
-                {
-                    .ObservedDuringRun
-                } else {
-                    .Unattributed
-                }
-            }
+        } else if has_direct_writer_anchor(ev) {
+            writer_known = true
+            attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
+        } else if writer_grounded[i] {
+            writer_known = true
+            attribution = .Linked
         } else {
-            if has_causal_anchor_id(ev) {
-                writer_known = true
-                attribution = if is_propagated_event(ev) { .Propagated } else { .Direct }
-            } else if has_valid_causal_writer_link(state, ev, use_mask, allowed_mask, writer_disqualified) {
-                writer_known = true
-                attribution = .Linked
-            } else if eff_runs_all[i].is_some()
+            writer_known = false
+            attribution = if eff_runs_all[i].is_some()
                 || event_matches_activity_keys(ev, any_active_keys)
             {
-                writer_known = false
-                attribution = .ObservedDuringRun
+                .ObservedDuringRun
             } else {
-                writer_known = false
-                attribution = .Unattributed
+                .Unattributed
             }
         }
 
@@ -3419,7 +3635,14 @@ priv fn resolve_store_core(
         {
             let global_allows = !hints.active || hints.event_snapshot_global_linked[i]
             if global_allows
-                && check_snapshot_diff_solo_isolated_check(state, resolved, i, use_mask, allowed_mask)
+                && check_snapshot_diff_solo_isolated_check(
+                    state,
+                    resolved,
+                    writer_grounded,
+                    i,
+                    use_mask,
+                    allowed_mask,
+                )
             {
                 final_resolved[i].attribution = .Linked
                 final_resolved[i].writer_known = false
