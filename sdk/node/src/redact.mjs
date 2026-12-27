@@ -7,6 +7,11 @@ export const DEFAULT_MAX_FIELD_BYTES = 65536;
 
 const SAFE_CONTRACT_META_KEYS = new Set([
   "primary_key_digest",
+  "primary_key_columns",
+  "primary_key_changed",
+  "old_primary_key_digest",
+  "target_primary_key_digest",
+  "journal_vs_session_disagreement",
   "key_pattern",
   "target_key",
   "input_tokens",
@@ -164,14 +169,11 @@ export function isSafeContractMetaKey(key) {
   return SAFE_CONTRACT_META_KEYS.has(key.toLowerCase());
 }
 
-export function isSensitiveKey(key) {
+export function isStrictSensitiveKey(key) {
   if (typeof key !== "string" || key.length === 0) {
     return true;
   }
   const lower = key.toLowerCase();
-  if (SAFE_CONTRACT_META_KEYS.has(lower)) {
-    return false;
-  }
   if (EXACT_SENSITIVE_KEYS.has(lower)) {
     return true;
   }
@@ -181,6 +183,17 @@ export function isSensitiveKey(key) {
     }
   }
   return false;
+}
+
+export function isSensitiveKey(key) {
+  if (typeof key !== "string" || key.length === 0) {
+    return true;
+  }
+  const lower = key.toLowerCase();
+  if (SAFE_CONTRACT_META_KEYS.has(lower)) {
+    return false;
+  }
+  return isStrictSensitiveKey(key);
 }
 
 export function isSensitiveHeader(name) {
@@ -825,6 +838,47 @@ export function scrubInlineSecrets(input) {
                       redacted = true;
                     }
                     i = valEnd;
+                    continue;
+                  }
+
+                  if (firstV === 91 || firstV === 123) {
+                    let depth = 0;
+                    let inQuote = 0;
+                    let scan = valStart;
+                    while (scan < n) {
+                      const cb = s.charCodeAt(scan);
+                      if (inQuote !== 0) {
+                        if (cb === 92 && scan + 1 < n) {
+                          scan += 2;
+                          continue;
+                        }
+                        if (cb === inQuote) {
+                          inQuote = 0;
+                        }
+                        scan += 1;
+                        continue;
+                      }
+                      if (cb === 34 || cb === 39) {
+                        inQuote = cb;
+                        scan += 1;
+                        continue;
+                      }
+                      if (cb === 91 || cb === 123) {
+                        depth += 1;
+                      } else if (cb === 93 || cb === 125) {
+                        if (depth > 0) {
+                          depth -= 1;
+                        }
+                        if (depth === 0) {
+                          scan += 1;
+                          break;
+                        }
+                      }
+                      scan += 1;
+                    }
+                    out += s.slice(i, valStart) + REDACTED_MARKER;
+                    redacted = true;
+                    i = scan;
                     continue;
                   }
 
@@ -2970,4 +3024,517 @@ export function normalizeRedisKeyPattern(rawKey) {
     redacted,
     truncated: capped.truncated,
   };
+}
+
+const MAX_HTTP_HEADERS_CAP = 64;
+const MAX_HTTP_STREAM_EVENTS_CAP = 32;
+const MAX_HTTP_REDIRECT_HOPS_CAP = 16;
+const MAX_DB_COLUMN_VALUES_CAP = 64;
+const VALID_DB_VALUE_TYPES = new Set([
+  "null",
+  "int",
+  "float",
+  "text",
+  "blob_digest",
+  "bool",
+  "json",
+]);
+const VALID_HTTP_METHODS_REDACT = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+  "TRACE",
+  "CONNECT",
+]);
+const SHA256_DIGEST_RE_REDACT = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * Sanitizes Phase 3 HTTP request/response header entries under strict default-deny
+ * rules. Credential and non-allowlisted headers are unconditionally redacted even
+ * when synthetic payloads are enabled.
+ */
+export function sanitizeHttpHeaderEntries(rawHeaders, options = {}) {
+  const maxEntries = Math.min(options.maxEntries ?? MAX_HTTP_HEADERS_CAP, MAX_HTTP_HEADERS_CAP);
+  const maxValueBytes = Math.min(options.maxValueBytes ?? 512, 512);
+  const entries = [];
+  const redactedSet = new Set();
+  let truncated = false;
+  let redacted = false;
+
+  const pairs = [];
+  if (Array.isArray(rawHeaders)) {
+    for (const item of rawHeaders) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      const rawVal =
+        item.value_redacted !== undefined
+          ? item.value_redacted
+          : item.value !== undefined
+            ? item.value
+            : null;
+      pairs.push({
+        name: String(item.name ?? ""),
+        value: rawVal,
+        redacted: Boolean(item.redacted),
+      });
+    }
+  } else if (rawHeaders && typeof rawHeaders === "object") {
+    const rawEntries =
+      typeof rawHeaders.entries === "function"
+        ? Array.from(rawHeaders.entries())
+        : Object.entries(rawHeaders);
+    for (const [k, v] of rawEntries) {
+      const val = Array.isArray(v) ? v.join(", ") : v;
+      pairs.push({ name: String(k ?? ""), value: val ?? null, redacted: false });
+    }
+  }
+
+  for (const item of pairs) {
+    if (entries.length >= maxEntries) {
+      truncated = true;
+      break;
+    }
+    const name = normalizeContractHeaderName(item.name);
+    if (!isSafeHeader(name)) {
+      redactedSet.add(name);
+      redacted = true;
+      entries.push({
+        name,
+        value_redacted: null,
+        redacted: true,
+      });
+      continue;
+    }
+    if (item.value === null || item.value === undefined) {
+      entries.push({
+        name,
+        value_redacted: null,
+        redacted: Boolean(item.redacted),
+      });
+      continue;
+    }
+    const scrubbed = redactErrorText(String(item.value), { maxBytes: maxValueBytes });
+    if (scrubbed.redacted) {
+      redactedSet.add(name);
+      redacted = true;
+    }
+    if (scrubbed.truncated) {
+      truncated = true;
+    }
+    entries.push({
+      name,
+      value_redacted: scrubbed.text,
+      redacted: Boolean(item.redacted || scrubbed.redacted),
+    });
+  }
+
+  return {
+    entries,
+    redactedHeaderNames: Array.from(redactedSet).sort().slice(0, MAX_HTTP_HEADERS_CAP),
+    truncated,
+    redacted,
+  };
+}
+
+/**
+ * Sanitizes Phase 3 HTTP redirect hop entries (max 16), stripping userinfo,
+ * queries, fragments, and credential path segments from every hop URL.
+ */
+export function sanitizeHttpRedirectHops(rawHops, options = {}) {
+  const maxHops = Math.min(options.maxHops ?? MAX_HTTP_REDIRECT_HOPS_CAP, MAX_HTTP_REDIRECT_HOPS_CAP);
+  const hops = [];
+  let truncated = false;
+  let redacted = false;
+  if (!Array.isArray(rawHops)) {
+    return { hops, truncated, redacted };
+  }
+
+  for (let i = 0; i < rawHops.length; i += 1) {
+    if (hops.length >= maxHops) {
+      truncated = true;
+      break;
+    }
+    const item = rawHops[i];
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const hopIndex =
+      Number.isInteger(item.hop_index) && item.hop_index >= 0 ? item.hop_index : hops.length;
+    const rawMethod = typeof item.method === "string" ? item.method.trim().toUpperCase() : "GET";
+    const method = VALID_HTTP_METHODS_REDACT.has(rawMethod) ? rawMethod : "GET";
+    const rawUrl = String(item.url_redacted ?? item.url ?? "/");
+    const urlRes = redactUrl(rawUrl, { maxFieldBytes: 512 });
+    if (urlRes.url !== rawUrl || urlRes.hadUserinfo || urlRes.hadQuery || urlRes.hadFragment) {
+      redacted = true;
+    }
+    const cappedUrl = truncateUtf8Bytes(urlRes.url || REDACTED_MALFORMED_URL, 512);
+    if (cappedUrl.truncated || urlRes.truncated) {
+      truncated = true;
+    }
+    const rawProv = String(item.provenance ?? "unknown")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_.-]/g, "_");
+    const provenance = truncateUtf8Bytes(rawProv.length > 0 ? rawProv : "unknown", 64).text || "unknown";
+
+    const clean = {
+      hop_index: hopIndex,
+      method,
+      url_redacted: cappedUrl.text.length > 0 ? cappedUrl.text : REDACTED_MALFORMED_URL,
+      provenance,
+    };
+
+    const rawHost = item.target_host ?? item.targetHost ?? urlRes.targetHost;
+    const safeHost = sanitizeHost(rawHost);
+    if (safeHost !== null) {
+      clean.target_host = safeHost;
+    }
+    const sc = item.status_code ?? item.statusCode;
+    if (Number.isInteger(sc) && sc >= 100 && sc <= 599) {
+      clean.status_code = sc;
+    } else if (sc === null) {
+      clean.status_code = null;
+    }
+    const dur = item.duration_ns ?? item.durationNs;
+    if (typeof dur === "bigint" && dur >= 0n) {
+      clean.duration_ns = dur.toString();
+    } else if (typeof dur === "number" && Number.isInteger(dur) && dur >= 0 && dur <= Number.MAX_SAFE_INTEGER) {
+      clean.duration_ns = String(dur);
+    } else if (typeof dur === "string" && /^(0|[1-9][0-9]{0,19})$/.test(dur)) {
+      clean.duration_ns = dur;
+    }
+
+    hops.push(clean);
+  }
+
+  return { hops, truncated, redacted };
+}
+
+const MAX_PREVIEW_JSON_DEPTH = 32;
+
+function sanitizeJsonPreviewNode(node, maxBytes, depth, state) {
+  if (depth > MAX_PREVIEW_JSON_DEPTH) {
+    state.failedClosed = true;
+    return null;
+  }
+  if (node === null || typeof node === "boolean" || typeof node === "number") {
+    return node;
+  }
+  if (typeof node === "string") {
+    const trimmed = node.trimStart();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      const nested = sanitizeStructuredPreview(node, { maxBytes, forceJson: true });
+      if (nested.omitted) {
+        state.redacted = true;
+        return REDACTED_MARKER;
+      }
+      if (nested.redacted) {
+        state.redacted = true;
+      }
+      if (nested.truncated) {
+        state.truncated = true;
+      }
+      return nested.text;
+    }
+    const clean = redactErrorText(node, { maxBytes });
+    if (clean.redacted) {
+      state.redacted = true;
+    }
+    if (clean.truncated) {
+      state.truncated = true;
+    }
+    return clean.text;
+  }
+  if (Array.isArray(node)) {
+    const arr = [];
+    for (const elem of node) {
+      arr.push(sanitizeJsonPreviewNode(elem, maxBytes, depth + 1, state));
+      if (state.failedClosed) {
+        return null;
+      }
+    }
+    return arr;
+  }
+  if (typeof node === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (isStrictSensitiveKey(k)) {
+        out[k] = REDACTED_MARKER;
+        state.redacted = true;
+        continue;
+      }
+      out[k] = sanitizeJsonPreviewNode(v, maxBytes, depth + 1, state);
+      if (state.failedClosed) {
+        return null;
+      }
+    }
+    return out;
+  }
+  return REDACTED_MARKER;
+}
+
+/**
+ * Sanitizes synthetic HTTP body, SSE data, and DB column value previews using
+ * structure-aware JSON credential scrubbing. Any value under a sensitive key
+ * (including arrays and nested objects) is replaced with `[REDACTED]`.
+ * Malformed/truncated JSON or excessively nested JSON fails closed by omitting
+ * the preview (`omitted: true, text: null`).
+ */
+export function sanitizeStructuredPreview(raw, options = {}) {
+  const maxBytes = options.maxBytes ?? 4096;
+  const forceJson = Boolean(options.forceJson);
+  const contentType = typeof options.contentType === "string" ? options.contentType.toLowerCase() : "";
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
+  const trimmed = s.trimStart();
+  const ctIsJson = contentType.includes("json") || contentType.includes("+json");
+  const looksLikeJson =
+    forceJson || ctIsJson || trimmed.startsWith("{") || trimmed.startsWith("[");
+
+  if (looksLikeJson) {
+    let parsed;
+    try {
+      parsed = JSON.parse(s);
+    } catch {
+      return { text: null, omitted: true, redacted: true, truncated: false };
+    }
+    const state = { redacted: false, truncated: false, failedClosed: false };
+    const cleaned = sanitizeJsonPreviewNode(parsed, maxBytes, 0, state);
+    if (state.failedClosed) {
+      return { text: null, omitted: true, redacted: true, truncated: false };
+    }
+    const serialized = JSON.stringify(cleaned);
+    const capped = truncateUtf8Bytes(serialized, maxBytes);
+    return {
+      text: capped.text,
+      omitted: false,
+      redacted: state.redacted,
+      truncated: state.truncated || capped.truncated,
+    };
+  }
+
+  // Handle SSE-style `data: {...}` / `data: [...]` lines structurally before text scrubbing.
+  if (/(?:^|\n)\s*data\s*:\s*[\[{]/i.test(s)) {
+    const lines = s.split("\n");
+    let anyRedacted = false;
+    let anyTruncated = false;
+    const outLines = [];
+    for (const line of lines) {
+      const m = /^(\s*data\s*:\s*)([\s\S]*)$/i.exec(line);
+      if (m && (m[2].trimStart().startsWith("{") || m[2].trimStart().startsWith("["))) {
+        const res = sanitizeStructuredPreview(m[2], { maxBytes, forceJson: true });
+        if (res.omitted) {
+          return { text: null, omitted: true, redacted: true, truncated: false };
+        }
+        if (res.redacted) {
+          anyRedacted = true;
+        }
+        if (res.truncated) {
+          anyTruncated = true;
+        }
+        outLines.push(`${m[1]}${res.text}`);
+      } else {
+        const cleanLine = redactErrorText(line, { maxBytes });
+        if (cleanLine.redacted) {
+          anyRedacted = true;
+        }
+        if (cleanLine.truncated) {
+          anyTruncated = true;
+        }
+        outLines.push(cleanLine.text);
+      }
+    }
+    const joined = truncateUtf8Bytes(outLines.join("\n"), maxBytes);
+    return {
+      text: joined.text,
+      omitted: false,
+      redacted: anyRedacted,
+      truncated: anyTruncated || joined.truncated,
+    };
+  }
+
+  const clean = redactErrorText(s, { maxBytes });
+  return {
+    text: clean.text,
+    omitted: false,
+    redacted: clean.redacted,
+    truncated: clean.truncated,
+  };
+}
+
+/**
+ * Sanitizes Phase 3 HTTP SSE/streaming event entries (max 32). Previews are
+ * stripped by default unless `options.allowPreview === true`, and even then
+ * structured JSON credentials, inline credentials, PG DETAIL, URLs, and local
+ * paths are scrubbed (failing closed by omitting malformed JSON previews).
+ */
+export function sanitizeHttpStreamEvents(rawEvents, options = {}) {
+  const maxEvents = Math.min(options.maxEvents ?? MAX_HTTP_STREAM_EVENTS_CAP, MAX_HTTP_STREAM_EVENTS_CAP);
+  const allowPreview = Boolean(options.allowPreview);
+  const events = [];
+  let truncated = false;
+  let redacted = false;
+  if (!Array.isArray(rawEvents)) {
+    return { events, truncated, redacted };
+  }
+
+  for (const item of rawEvents) {
+    if (events.length >= maxEvents) {
+      truncated = true;
+      break;
+    }
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const index =
+      Number.isInteger(item.index) && item.index >= 0 ? item.index : events.length;
+    const bytes =
+      Number.isInteger(item.bytes) && item.bytes >= 0 && item.bytes <= Number.MAX_SAFE_INTEGER
+        ? item.bytes
+        : 0;
+    const clean = {
+      index,
+      bytes,
+      truncated: Boolean(item.truncated),
+    };
+    if (typeof item.event_type === "string" && item.event_type.trim().length > 0) {
+      const et = redactErrorText(item.event_type.trim(), { maxBytes: 128 });
+      if (et.text.length > 0) {
+        clean.event_type = et.text;
+      }
+      if (et.redacted) {
+        redacted = true;
+      }
+    }
+    const rawPreview = item.data_preview ?? item.dataPreview;
+    if (rawPreview !== undefined && rawPreview !== null) {
+      if (allowPreview) {
+        const dp = sanitizeStructuredPreview(String(rawPreview), { maxBytes: 1024 });
+        if (dp.omitted) {
+          redacted = true;
+        } else {
+          clean.data_preview = dp.text;
+          if (dp.redacted) {
+            redacted = true;
+          }
+          if (dp.truncated) {
+            clean.truncated = true;
+            truncated = true;
+          }
+        }
+      } else {
+        redacted = true;
+      }
+    }
+    events.push(clean);
+  }
+
+  return { events, truncated, redacted };
+}
+
+/**
+ * Sanitizes Phase 3 DB row column values (`before_values`/`after_values`).
+ * Strictly omits all values unless `options.allowValues === true`, strips any
+ * column absent from `approvedColumns`, unconditionally redacts credential
+ * columns, and applies structure-aware JSON credential scrubbing to JSON and
+ * JSON-shaped column previews.
+ */
+export function sanitizeDbColumnValues(rawValues, approvedColumns = [], options = {}) {
+  const allowValues = Boolean(options.allowValues);
+  const maxEntries = Math.min(options.maxEntries ?? MAX_DB_COLUMN_VALUES_CAP, MAX_DB_COLUMN_VALUES_CAP);
+  if (!Array.isArray(rawValues) || rawValues.length === 0) {
+    return { values: [], truncated: false, redacted: false, omitted: false };
+  }
+  if (!allowValues) {
+    return { values: [], truncated: false, redacted: true, omitted: true };
+  }
+
+  const approvedSet = new Set(
+    Array.isArray(approvedColumns)
+      ? approvedColumns.filter((c) => typeof c === "string" && c.trim().length > 0).map((c) => c.trim())
+      : [],
+  );
+  const values = [];
+  let truncated = false;
+  let redacted = false;
+  let omitted = false;
+
+  for (const item of rawValues) {
+    if (values.length >= maxEntries) {
+      truncated = true;
+      break;
+    }
+    if (!item || typeof item !== "object" || typeof item.column !== "string") {
+      continue;
+    }
+    const col = item.column.trim();
+    if (col.length === 0 || !approvedSet.has(col)) {
+      omitted = true;
+      redacted = true;
+      continue;
+    }
+    const valueType = VALID_DB_VALUE_TYPES.has(item.value_type) ? item.value_type : "text";
+    if (isStrictSensitiveKey(col)) {
+      redacted = true;
+      values.push({
+        column: truncateUtf8Bytes(col, 128).text,
+        value_preview: null,
+        value_type: valueType,
+        redacted: true,
+      });
+      continue;
+    }
+    const rawPrev = item.value_preview;
+    if (rawPrev === null || rawPrev === undefined) {
+      values.push({
+        column: truncateUtf8Bytes(col, 128).text,
+        value_preview: null,
+        value_type: valueType,
+        redacted: Boolean(item.redacted),
+      });
+      continue;
+    }
+    const prevStr = String(rawPrev);
+    if (valueType === "blob_digest" && SHA256_DIGEST_RE_REDACT.test(prevStr)) {
+      values.push({
+        column: truncateUtf8Bytes(col, 128).text,
+        value_preview: prevStr,
+        value_type: "blob_digest",
+        redacted: Boolean(item.redacted),
+      });
+      continue;
+    }
+    const cleanPrev = sanitizeStructuredPreview(prevStr, {
+      maxBytes: 512,
+      forceJson: valueType === "json",
+    });
+    if (cleanPrev.omitted) {
+      redacted = true;
+      values.push({
+        column: truncateUtf8Bytes(col, 128).text,
+        value_preview: null,
+        value_type: valueType,
+        redacted: true,
+      });
+      continue;
+    }
+    if (cleanPrev.redacted) {
+      redacted = true;
+    }
+    if (cleanPrev.truncated) {
+      truncated = true;
+    }
+    values.push({
+      column: truncateUtf8Bytes(col, 128).text,
+      value_preview: cleanPrev.text,
+      value_type: valueType,
+      redacted: Boolean(item.redacted || cleanPrev.redacted),
+    });
+  }
+
+  return { values, truncated, redacted, omitted };
 }
