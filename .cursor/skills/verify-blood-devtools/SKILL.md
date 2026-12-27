@@ -1,6 +1,6 @@
 ---
 name: verify-blood-devtools
-description: "End-to-end verification for Blood DevTools across the bdev-devtools CLI, loopback HTTP collector, SQLite store, and Node SDK (sdk/node). Run on every PR or edit that changes user-visible behavior in apps/bdev/, sdk/node/, pkg/otlp/, pkg/store/, pkg/store_api/, pkg/redact/, pkg/linkage/, or pkg/contract/."
+description: "End-to-end verification for Blood DevTools across the bdev-devtools CLI, loopback HTTP collector, SQLite store, Node SDK (sdk/node), HTTP inspector, SQLite inspector, PostgreSQL 16 inspector (sdk/node-pg), and dual-DB Conversation 42 scenario. Run on every PR or edit that changes user-visible behavior in apps/bdev/, sdk/node/, sdk/node-pg/, pkg/inspect/, pkg/dbdiff_pg/, pkg/dbdiff_sqlite/, pkg/otlp/, pkg/store/, pkg/store_api/, pkg/redact/, pkg/linkage/, or pkg/contract/."
 ---
 
 # End-to-end verification for Blood DevTools
@@ -98,14 +98,17 @@ Direct CLI check against a known URL and admin token file:
 
 ## Drive
 
-Drive one mapped feature or all four features through the real binary, loopback HTTP endpoints, OTLP fixtures (`pkg/otlp/fixtures/`), and `sdk/node`:
+Drive one mapped feature or all nine mapped features through the real binary, loopback HTTP endpoints, OTLP fixtures (`pkg/otlp/fixtures/`), `sdk/node`, `node:sqlite`, and `sdk/node-pg` against PostgreSQL 16:
 
 ```bash
 .cursor/skills/verify-blood-devtools/scripts/drive.mjs \
   --state "$SCRATCH_DIR/instance.json" \
   --evidence-dir "$EVIDENCE_DIR" \
-  --feature all
+  --feature all \
+  --require-pg
 ```
+
+Pass `--require-pg` whenever local PostgreSQL 16 is expected (including CI) so unreachable PostgreSQL 16 fails loudly instead of being recorded as skipped. Without `--require-pg`, unreachable PostgreSQL 16 marks `postgres-inspector` and `dual-db-conversation-42` explicitly as `skipped` in `drive-summary.json` and sets `all_features_passed: false`.
 
 To drive a single feature independently, set `--feature` to one of:
 
@@ -113,6 +116,11 @@ To drive a single feature independently, set `--feature` to one of:
 - `ingest-and-attribution`
 - `redaction-export-and-deletion`
 - `fail-open-node-sdk`
+- `http-and-db-evidence-contract`
+- `http-inspector`
+- `sqlite-inspector`
+- `postgres-inspector`
+- `dual-db-conversation-42`
 
 ### Direct CLI and HTTP recipes
 
@@ -123,6 +131,8 @@ Use these exact commands when driving or inspecting a live instance manually (`U
 "$BIN" status --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json
 "$BIN" runs --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json
 "$BIN" run "$RUN_ID" --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json
+"$BIN" http list --run "$RUN_ID" --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json
+"$BIN" http show "$EVENT_ID" --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json
 "$BIN" export --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --format json --out "$EVIDENCE_DIR/export.json" --json
 "$BIN" delete --run-id "$RUN_ID" --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json
 "$BIN" shutdown --url "$URL" --token-file "$ADMIN_TOKEN_FILE" --json
@@ -131,6 +141,8 @@ Use these exact commands when driving or inspecting a live instance manually (`U
 "$BIN" status --data-dir "$SCRATCH_DIR/data" --json
 "$BIN" runs --data-dir "$SCRATCH_DIR/data" --json
 "$BIN" run "$RUN_ID" --data-dir "$SCRATCH_DIR/data" --json
+"$BIN" http list --run "$RUN_ID" --data-dir "$SCRATCH_DIR/data" --json
+"$BIN" http show "$EVENT_ID" --data-dir "$SCRATCH_DIR/data" --json
 "$BIN" export --data-dir "$SCRATCH_DIR/data" --format jsonl --out "$EVIDENCE_DIR/export.jsonl" --json
 ```
 
@@ -138,8 +150,9 @@ Direct HTTP endpoints:
 
 - Public liveness (`Host` and `Origin` still enforced): `GET /healthz`
 - Producer bearer token routes: `POST /v1/bdev/events`, `POST /v1/traces`, `POST /v1/logs`, `POST /v1/metrics`
-- Admin bearer token routes: `GET /v1/admin/status`, `GET /v1/admin/runs`, `GET /v1/admin/runs/<run_id>`, `GET /v1/admin/events`, `POST /v1/admin/conflicts`, `POST /v1/admin/delete`, `POST /v1/admin/export`, `POST /v1/admin/shutdown`
-- Node SDK modes (`sdk/node/src/index.mjs`): `BDEV_MODE=full`, `BDEV_MODE=null_sink`, and `BDEV_MODE=off`
+- Admin bearer token routes: `GET /v1/admin/status`, `GET /v1/admin/runs`, `GET /v1/admin/runs/<run_id>`, `GET /v1/admin/events`, `POST /v1/admin/conflicts`, `POST /v1/admin/delete`, `POST /v1/admin/export`, `POST /v1/admin/shutdown`, `GET /api/v1/runs/<run_id>/http`, `GET /api/v1/http/<event_id>`
+- Node SDK exports (`sdk/node/src/index.mjs`): `BDEV_MODE=full`, `BDEV_MODE=null_sink`, `BDEV_MODE=off`, HTTP instrumentation (`wrapHttpHandler`, `instrumentedFetch`), and SQLite inspector (`createSqliteInspector`, `inspectSqliteSchema`, `captureSqliteSnapshot`, `diffSqliteSnapshots`, `decodeSqliteChangeset`, `computePrimaryKeyDigest`)
+- PostgreSQL 16 adapter (`sdk/node-pg/src/index.mjs`): `createPostgresInspector`, `verifyPgRowInvariant`, `computePgPkDigest`
 
 See the feature map files in [features/](./features/README.md) for the exact preconditions, step-by-step commands, observable end states, and gotchas for each feature.
 
@@ -184,6 +197,11 @@ After a full run and cleanup, `--evidence-dir` holds:
 - `redaction-export-and-deletion/disk-canary-scan.json`
 - `redaction-export-and-deletion/delete-proof.json`
 - `fail-open-node-sdk/sdk-modes-and-fail-open.json`
+- `http-and-db-evidence-contract/contract-and-evidence.json`
+- `http-inspector/http-inspector-proof.json`
+- `sqlite-inspector/sqlite-inspector-proof.json`
+- `postgres-inspector/postgres-inspector-proof.json` (or `postgres-inspector-skipped.json` only when `--require-pg` is omitted and PostgreSQL 16 is unreachable)
+- `dual-db-conversation-42/conversation-42-proof.json` (or `conversation-42-skipped.json` only when `--require-pg` is omitted and PostgreSQL 16 is unreachable)
 
 ## Cleanup
 
@@ -213,7 +231,7 @@ Cleanup rules:
 | --- | --- | --- |
 | `scripts/launch.mjs` | Executable (`0755`): build (if needed), start detached collector from empty `--data-dir` on `--port 0`, verify ready JSON, tokens, and `doctor --json`, write `instance.json` and `launch.json` | `.cursor/skills/verify-blood-devtools/scripts/launch.mjs --scratch-dir "$SCRATCH_DIR" --evidence-dir "$EVIDENCE_DIR" [--binary <path>]` |
 | `scripts/doctor.mjs` | Executable (`0755`): read-only check of recorded PID, token file modes, `/healthz`, `bdev-devtools doctor --json`, and zero token leaks | `.cursor/skills/verify-blood-devtools/scripts/doctor.mjs --state "$SCRATCH_DIR/instance.json" [--evidence-dir "$EVIDENCE_DIR"]` |
-| `scripts/drive.mjs` | Executable (`0755`): drive one mapped feature or `all` with known-good and negative controls, writing proof artifacts to `--evidence-dir` | `.cursor/skills/verify-blood-devtools/scripts/drive.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR" --feature <name\|all>` |
+| `scripts/drive.mjs` | Executable (`0755`): drive one mapped feature or `all` (with optional `--require-pg`) with known-good and negative controls, writing proof artifacts to `--evidence-dir` | `.cursor/skills/verify-blood-devtools/scripts/drive.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR" --feature <name\|all> [--require-pg]` |
 | `scripts/cleanup.mjs` | Executable (`0755`): gracefully stop or kill only recorded PIDs, remove `$SCRATCH_DIR`, and verify `$EVIDENCE_DIR` survived intact | `.cursor/skills/verify-blood-devtools/scripts/cleanup.mjs --state "$SCRATCH_DIR/instance.json" [--evidence-dir "$EVIDENCE_DIR"]` |
 | `scripts/lib.mjs` | Shared library module (`0644`): process, HTTP, raw TCP, token check, and SQLite/WAL byte-scan helpers | Imported internally by the 4 executable entry scripts |
 
@@ -226,7 +244,7 @@ EVIDENCE_DIR="/tmp/bdev-verify-evidence-${RUN_ID}"
 
 .cursor/skills/verify-blood-devtools/scripts/launch.mjs --scratch-dir "$SCRATCH_DIR" --evidence-dir "$EVIDENCE_DIR"
 .cursor/skills/verify-blood-devtools/scripts/doctor.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR"
-.cursor/skills/verify-blood-devtools/scripts/drive.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR" --feature all
+.cursor/skills/verify-blood-devtools/scripts/drive.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR" --feature all --require-pg
 .cursor/skills/verify-blood-devtools/scripts/cleanup.mjs --state "$SCRATCH_DIR/instance.json" --evidence-dir "$EVIDENCE_DIR"
 ```
 

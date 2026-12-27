@@ -1,10 +1,19 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
-import { createDevToolsClient, wrapHttpHandler } from "../../../../sdk/node/src/index.mjs";
+import {
+  computePrimaryKeyDigest,
+  createDevToolsClient,
+  createSqliteInspector,
+  instrumentedFetch,
+  wrapHttpHandler,
+} from "../../../../sdk/node/src/index.mjs";
 import {
   EXPECTED_SCHEMA_VERSION,
   EXPECTED_SERVICE,
@@ -36,7 +45,14 @@ const ALL_FEATURES = [
   "ingest-and-attribution",
   "redaction-export-and-deletion",
   "fail-open-node-sdk",
+  "http-and-db-evidence-contract",
+  "http-inspector",
+  "sqlite-inspector",
+  "postgres-inspector",
+  "dual-db-conversation-42",
 ];
+
+const EPHEMERAL_PG_PREFIX = "bdev_pg_test_";
 
 function startInstrumentedAppServer(client, { onItemsRequestEnter = null } = {}) {
   return new Promise((resolve, reject) => {
@@ -1811,11 +1827,1080 @@ async function driveFailOpenNodeSdk(statePath, state, evidenceDir) {
   }
 }
 
+function resolveBasePgConfig(env = process.env) {
+  if (typeof env.DATABASE_URL === "string" && env.DATABASE_URL.trim().length > 0) {
+    const parsed = new URL(env.DATABASE_URL.trim());
+    return {
+      host: parsed.hostname || "127.0.0.1",
+      port: parsed.port ? Number(parsed.port) : 5432,
+      user: parsed.username ? decodeURIComponent(parsed.username) : undefined,
+      password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
+      database: parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.slice(1) : "postgres",
+    };
+  }
+  return {
+    host: env.PGHOST || "127.0.0.1",
+    port: env.PGPORT ? Number(env.PGPORT) : 5432,
+    user: env.PGUSER || undefined,
+    password: env.PGPASSWORD || undefined,
+    database: env.PGDATABASE || "postgres",
+  };
+}
+
+async function probePostgres16() {
+  let pg;
+  try {
+    const requireFromNodePg = createRequire(
+      new URL("../../../../sdk/node-pg/package.json", import.meta.url),
+    );
+    pg = requireFromNodePg("pg");
+  } catch (err) {
+    return {
+      available: false,
+      reason: `sdk/node-pg dependency 'pg' could not be loaded: ${err.message}`,
+      missing_precondition: "Install pinned sdk/node-pg dependencies via `npm --prefix sdk/node-pg ci --ignore-scripts`",
+    };
+  }
+
+  const baseConfig = resolveBasePgConfig(process.env);
+  const client = new pg.Client({
+    ...baseConfig,
+    database: "postgres",
+    connectionTimeoutMillis: 3_000,
+  });
+  try {
+    await client.connect();
+    const verNumRes = await client.query("SHOW server_version_num");
+    const verNum = Number(verNumRes.rows[0]?.server_version_num ?? 0);
+    if (verNum < 160000) {
+      return {
+        available: false,
+        reason: `PostgreSQL version too old: server_version_num=${verNum} (expected >= 160000)`,
+        missing_precondition: "PostgreSQL 16+ reachable via PGHOST/PGPORT/PGUSER/PGPASSWORD/DATABASE_URL",
+      };
+    }
+    const verRes = await client.query("SHOW server_version");
+    return {
+      available: true,
+      pg,
+      baseConfig,
+      serverVersion: String(verRes.rows[0]?.server_version ?? ""),
+    };
+  } catch (err) {
+    return {
+      available: false,
+      reason: `Unable to reach PostgreSQL 16 at ${baseConfig.host}:${baseConfig.port}: ${err.message}`,
+      missing_precondition: "Running PostgreSQL 16 server reachable via PGHOST/PGPORT/PGUSER/PGPASSWORD/DATABASE_URL",
+    };
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+async function createEphemeralPgDb(pg, baseConfig) {
+  const dbName = `${EPHEMERAL_PG_PREFIX}${randomBytes(6).toString("hex")}`;
+  const admin = new pg.Client({ ...baseConfig, database: "postgres" });
+  await admin.connect();
+  try {
+    await admin.query(`CREATE DATABASE "${dbName}"`);
+  } finally {
+    await admin.end();
+  }
+  let dropped = false;
+  async function drop() {
+    if (dropped) return;
+    dropped = true;
+    if (!dbName.startsWith(EPHEMERAL_PG_PREFIX)) {
+      throw new Error(`Refusing to drop non-ephemeral database: ${dbName}`);
+    }
+    const cleaner = new pg.Client({ ...baseConfig, database: "postgres" });
+    await cleaner.connect();
+    try {
+      await cleaner.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+    } finally {
+      await cleaner.end();
+    }
+  }
+  return {
+    dbName,
+    dbConfig: { ...baseConfig, database: dbName },
+    drop,
+  };
+}
+
+function sqliteIntPkDigest(tableName, intVal) {
+  const bi = BigInt(intVal);
+  return computePrimaryKeyDigest(tableName, [{ type: "integer", value: bi, text: bi.toString() }]);
+}
+
+function sqliteTextPkDigest(tableName, textVal) {
+  const str = String(textVal);
+  return computePrimaryKeyDigest(tableName, [
+    { type: "text", value: str, byteLength: Buffer.byteLength(str, "utf8") },
+  ]);
+}
+
+async function driveHttpAndDbEvidenceContract(state, evidenceDir) {
+  const outDir = path.join(evidenceDir, "http-and-db-evidence-contract");
+  fs.mkdirSync(outDir, { recursive: true });
+  const tokens = checkTokenFiles(state.data_dir);
+
+  // 1. Run canonical JSON Schema and shared fixture validator.
+  const validatorRes = await execFileAsync(
+    process.execPath,
+    [path.join(REPO_ROOT, "scripts", "ci", "validate-contract.mjs")],
+    { cwd: REPO_ROOT, timeout: 60_000, maxBuffer: 8 * 1024 * 1024 },
+  );
+
+  // 2. Post real Phase 3 contract shapes into live collector and confirm acceptance and storage.
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const runId = "run_verify_p3_contract";
+  const traceId = "55555555555555555555555555555555";
+  const rootSpanId = "5555555555555551";
+  const txId = "tx_verify_p3_contract_01";
+  const connId = "conn_verify_p3_contract_01";
+  const pkDigest = `sha256:${"a".repeat(64)}`;
+  const rowDigest = `sha256:${"b".repeat(64)}`;
+
+  const phase3Batch = {
+    contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+    schema_version: EXPECTED_SCHEMA_VERSION,
+    batch_id: "batch_verify_p3_contract",
+    producer_id: "prod_verify_p3_contract",
+    sent_unix_ns: nowNs.toString(),
+    dropped_before_batch: "0",
+    events: [
+      {
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: EXPECTED_SCHEMA_VERSION,
+        event_id: "evt_verify_p3_http_null_status",
+        producer_id: "prod_verify_p3_contract",
+        producer_seq: "1",
+        kind: "http.request",
+        evidence_source: "localhost_request",
+        completeness: "partial",
+        time_unix_ns: (nowNs + 1n).toString(),
+        trace_id: traceId,
+        span_id: rootSpanId,
+        trace_flags: "01",
+        project_id: "proj_verify",
+        run_id: runId,
+        request_id: "req_verify_p3_contract_01",
+        payload: {
+          method: "POST",
+          route: "/api/phase3-contract-abort",
+          direction: "inbound",
+          status_code: null,
+          outcome: "client_aborted",
+          body_omitted: true,
+        },
+      },
+      {
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: EXPECTED_SCHEMA_VERSION,
+        event_id: "evt_verify_p3_db_tx",
+        producer_id: "prod_verify_p3_contract",
+        producer_seq: "2",
+        kind: "db.tx",
+        evidence_source: "tx_journal",
+        completeness: "complete",
+        durability: "committed",
+        time_unix_ns: (nowNs + 2n).toString(),
+        trace_id: traceId,
+        span_id: "5555555555555552",
+        parent_span_id: rootSpanId,
+        trace_flags: "01",
+        project_id: "proj_verify",
+        run_id: runId,
+        connection_id: connId,
+        tx_id: txId,
+        payload: {
+          engine: "postgres",
+          tx_id: txId,
+          connection_id: connId,
+          outcome: "committed",
+          autocommit: false,
+          statement_count: 3,
+          affected_row_count: 1,
+          savepoints: [
+            { name: "sp1", ordinal: 0, action: "savepoint", depth: 1 },
+            { name: "sp1", ordinal: 1, action: "release", depth: 0 },
+          ],
+          table_coverage: [
+            { table: "items", capture_mode: "tx_journal", completeness: "complete" },
+          ],
+        },
+      },
+      {
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: EXPECTED_SCHEMA_VERSION,
+        event_id: "evt_verify_p3_db_change",
+        producer_id: "prod_verify_p3_contract",
+        producer_seq: "3",
+        kind: "db.change",
+        evidence_source: "tx_journal",
+        completeness: "complete",
+        durability: "committed",
+        time_unix_ns: (nowNs + 3n).toString(),
+        trace_id: traceId,
+        span_id: "5555555555555553",
+        parent_span_id: rootSpanId,
+        trace_flags: "01",
+        project_id: "proj_verify",
+        run_id: runId,
+        connection_id: connId,
+        tx_id: txId,
+        payload: {
+          engine: "postgres",
+          table: "items",
+          operation: "update",
+          primary_key_digest: pkDigest,
+          primary_key_columns: ["id"],
+          values_omitted: true,
+          changed_columns: ["status"],
+          row_count: 1,
+          tx_id: txId,
+          capture_mode: "tx_journal",
+          is_net_change: false,
+        },
+      },
+      {
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: EXPECTED_SCHEMA_VERSION,
+        event_id: "evt_verify_p3_snapshot_diff",
+        producer_id: "prod_verify_p3_contract",
+        producer_seq: "4",
+        kind: "db.snapshot_diff",
+        evidence_source: "snapshot_diff",
+        completeness: "complete",
+        durability: "committed",
+        time_unix_ns: (nowNs + 4n).toString(),
+        project_id: "proj_verify",
+        run_id: runId,
+        payload: {
+          engine: "sqlite",
+          before_ref: "cp_p3_before",
+          after_ref: "cp_p3_after",
+          table: "items",
+          rows_added: 0,
+          rows_updated: 0,
+          rows_deleted: 0,
+          values_omitted: true,
+          causal_attribution_allowed: false,
+          unchanged_verified: true,
+        },
+      },
+      {
+        contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
+        schema_version: EXPECTED_SCHEMA_VERSION,
+        event_id: "evt_verify_p3_check_inv",
+        producer_id: "prod_verify_p3_contract",
+        producer_seq: "5",
+        kind: "check.invariant",
+        evidence_source: "explicit_check",
+        completeness: "complete",
+        time_unix_ns: (nowNs + 5n).toString(),
+        project_id: "proj_verify",
+        run_id: runId,
+        payload: {
+          check_name: "p3_contract_row_unchanged",
+          check_kind: "row_unchanged",
+          target_key: `items:${pkDigest}`,
+          outcome: "passed",
+          before_observed: true,
+          after_observed: true,
+          before_digest: rowDigest,
+          after_digest: rowDigest,
+          reason: "before and after digests match",
+        },
+      },
+    ],
+  };
+
+  const postRes = await httpRequest(`${state.url}/v1/bdev/events`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokens.producerToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(phase3Batch),
+  });
+  assert.equal(postRes.status, 200, `Phase 3 contract batch failed: ${postRes.body}`);
+  const ack = JSON.parse(postRes.body);
+  assert.equal(ack.accepted, 5);
+  assert.equal(ack.rejected, 0);
+
+  const evRes = await httpRequest(
+    `${state.url}/v1/admin/events?run_id=${encodeURIComponent(runId)}&limit=50`,
+    { headers: { authorization: `Bearer ${tokens.adminToken}` } },
+  );
+  assert.equal(evRes.status, 200);
+  const stored = JSON.parse(evRes.body).events.map((row) => row.record);
+  assert.equal(stored.length, 5);
+  const storedHttp = stored.find((e) => e.event_id === "evt_verify_p3_http_null_status");
+  assert.equal(storedHttp.payload.status_code, null);
+  assert.equal(storedHttp.payload.outcome, "client_aborted");
+
+  writeJsonArtifact(path.join(outDir, "contract-and-evidence.json"), {
+    feature: "http-and-db-evidence-contract",
+    ok: true,
+    validate_contract_exit_code: 0,
+    validate_contract_summary: validatorRes.stdout.trim().split(/\r?\n/).slice(-3),
+    ingested_events: ack.accepted,
+    rejected_events: ack.rejected,
+    stored_kinds: stored.map((e) => e.kind),
+    nullable_status_verified: storedHttp.payload.status_code === null,
+  });
+
+  return {
+    feature: "http-and-db-evidence-contract",
+    ok: true,
+    artifacts: ["http-and-db-evidence-contract/contract-and-evidence.json"],
+  };
+}
+
+async function driveHttpInspector(statePath, state, evidenceDir) {
+  const outDir = path.join(evidenceDir, "http-inspector");
+  fs.mkdirSync(outDir, { recursive: true });
+  const tokens = checkTokenFiles(state.data_dir);
+
+  const sdkClient = createDevToolsClient({
+    mode: "full",
+    collectorUrl: state.url,
+    producerToken: tokens.producerToken,
+    projectId: "proj_verify",
+    flushIntervalMs: 0,
+    maxBatchEvents: 50,
+    gzip: true,
+  });
+
+  let downstream = null;
+  let app = null;
+  let releaseOrderBarrier = null;
+
+  try {
+    downstream = await new Promise((resolve, reject) => {
+      const srv = http.createServer((req, res) => {
+        if (req.url === "/redirect-to-sse") {
+          res.writeHead(302, { location: `http://127.0.0.1:${srv.address().port}/sse-feed` });
+          res.end();
+          return;
+        }
+        if (req.url === "/sse-feed") {
+          res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+          res.write("event: tick\ndata: one\n\n");
+          res.write("event: tick\ndata: two\n\n");
+          res.end();
+          return;
+        }
+        if (req.url === "/slow-abort") {
+          setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200);
+              res.end("late");
+            }
+          }, 1_500).unref();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+      });
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        resolve({ server: srv, baseUrl: `http://127.0.0.1:${addr.port}` });
+      });
+      srv.on("error", reject);
+    });
+
+    let enteredOrders = 0;
+    let resolveBothOrders;
+    const bothOrdersActive = new Promise((r) => {
+      resolveBothOrders = r;
+    });
+    const orderBarrier = new Promise((r) => {
+      releaseOrderBarrier = r;
+    });
+
+    const wrappedHandler = wrapHttpHandler(sdkClient, async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/api/v1/orders") {
+        enteredOrders += 1;
+        if (enteredOrders === 2) {
+          resolveBothOrders();
+        }
+        await orderBarrier;
+        const tag = String(req.headers["x-bdev-request-id"] ?? "none");
+        if (tag === "req_verify_http_order_a") {
+          const sseRes = await instrumentedFetch(sdkClient, `${downstream.baseUrl}/redirect-to-sse`);
+          await sseRes.text();
+          sdkClient.recordDbQuery({
+            event_id: "evt_verify_http_non_http_db",
+            engine: "postgres",
+            operation: "select",
+            statement: "SELECT id FROM orders WHERE id = 1",
+            table: "orders",
+            row_count: 1,
+          });
+        }
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "set-cookie": "sid=CANARY_VERIFY_HTTP_SETCOOKIE_901; HttpOnly",
+        });
+        res.end(JSON.stringify({ ok: true, request_id: tag }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    app = await new Promise((resolve, reject) => {
+      const srv = http.createServer((req, res) => {
+        Promise.resolve(wrappedHandler(req, res)).catch((err) => {
+          if (!res.headersSent) res.writeHead(500);
+          res.end(err.message);
+        });
+      });
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        resolve({ server: srv, baseUrl: `http://127.0.0.1:${addr.port}` });
+      });
+      srv.on("error", reject);
+    });
+
+    const runId = "run_verify_http_insp";
+
+    // Two overlapping requests to the exact same route in the same run_id.
+    const reqs = Promise.all([
+      httpRequest(`${app.baseUrl}/api/v1/orders`, {
+        method: "GET",
+        headers: {
+          "x-bdev-run-id": runId,
+          "x-bdev-request-id": "req_verify_http_order_a",
+          "x-bdev-project-id": "proj_verify",
+          authorization: "Bearer CANARY_VERIFY_HTTP_AUTH_902",
+          cookie: "session=CANARY_VERIFY_HTTP_COOKIE_903",
+        },
+      }),
+      httpRequest(`${app.baseUrl}/api/v1/orders`, {
+        method: "GET",
+        headers: {
+          "x-bdev-run-id": runId,
+          "x-bdev-request-id": "req_verify_http_order_b",
+          "x-bdev-project-id": "proj_verify",
+        },
+      }),
+    ]);
+
+    await bothOrdersActive;
+    releaseOrderBarrier();
+    releaseOrderBarrier = null;
+
+    const [rA, rB] = await reqs;
+    assert.equal(rA.status, 200);
+    assert.equal(rB.status, 200);
+
+    // Outbound aborted request -> outcome: client_aborted, status_code: null.
+    const ac = new AbortController();
+    const abortPromise = sdkClient.withContext(
+      { run_id: runId, request_id: "req_verify_http_abort", project_id: "proj_verify" },
+      () => instrumentedFetch(sdkClient, `${downstream.baseUrl}/slow-abort`, { signal: ac.signal }),
+    );
+    setTimeout(() => ac.abort(new DOMException("cancelled by verify", "AbortError")), 25);
+    await assert.rejects(() => abortPromise);
+
+    await sdkClient.flush(5_000);
+    await sdkClient.shutdown(1_000);
+
+    // Negative auth / Host / Origin / 404 controls on /api/v1/runs/<id>/http and /api/v1/http/<id>.
+    const noAuth = await httpRequest(`${state.url}/api/v1/runs/${runId}/http`);
+    assert.equal(noAuth.status, 401);
+    assert.equal(noAuth.headers["www-authenticate"], "Bearer");
+
+    const prodRole = await httpRequest(`${state.url}/api/v1/runs/${runId}/http`, {
+      headers: { authorization: `Bearer ${tokens.producerToken}` },
+    });
+    assert.equal(prodRole.status, 403);
+
+    const badOrigin = await httpRequest(`${state.url}/api/v1/runs/${runId}/http`, {
+      headers: { authorization: `Bearer ${tokens.adminToken}`, origin: "https://evil.example" },
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const nonHttp404 = await httpRequest(`${state.url}/api/v1/http/evt_verify_http_non_http_db`, {
+      headers: { authorization: `Bearer ${tokens.adminToken}` },
+    });
+    assert.equal(nonHttp404.status, 404, "Non-HTTP db.query event ID must return 404 on /api/v1/http/<id>");
+
+    // Live API vs live CLI parity.
+    const liveApiListRes = await httpRequest(`${state.url}/api/v1/runs/${runId}/http`, {
+      headers: { authorization: `Bearer ${tokens.adminToken}` },
+    });
+    assert.equal(liveApiListRes.status, 200);
+    const liveApiListRaw = liveApiListRes.body.trim();
+    const liveCliListRes = await runCli(state.binary, [
+      "http",
+      "list",
+      "--run",
+      runId,
+      "--url",
+      state.url,
+      "--token-file",
+      state.admin_token_file,
+      "--json",
+    ]);
+    assert.equal(liveCliListRes.stdout.trim(), liveApiListRaw, "Live CLI http list must match live API byte-for-byte");
+
+    const parsedList = JSON.parse(liveApiListRaw);
+    assert.ok(parsedList.exchanges.length >= 4, `Expected >= 4 HTTP exchanges, got ${parsedList.exchanges.length}`);
+
+    const orderA = parsedList.exchanges.find((x) => x.request_id === "req_verify_http_order_a" && x.direction === "inbound");
+    const orderB = parsedList.exchanges.find((x) => x.request_id === "req_verify_http_order_b" && x.direction === "inbound");
+    const abortedEx = parsedList.exchanges.find((x) => x.request_id === "req_verify_http_abort");
+    const redirectedSse = parsedList.exchanges.find((x) => x.direction === "outbound" && x.redirect_hop_count >= 1);
+    assert.ok(orderA && orderB, "Missing overlapping same-route inbound exchanges");
+    assert.notEqual(orderA.span_id, orderB.span_id, "Overlapping same-route requests must have distinct span_ids");
+    assert.ok(abortedEx, "Missing aborted outbound exchange");
+    assert.equal(abortedEx.status_code, null);
+    assert.equal(abortedEx.outcome, "client_aborted");
+    assert.ok(redirectedSse, "Missing redirected SSE outbound exchange");
+    assert.equal(redirectedSse.streaming, true);
+
+    // Verify http show live API vs live CLI parity on redirected SSE + aborted exchange.
+    const showSnapshots = [];
+    for (const ex of [orderA, abortedEx, redirectedSse]) {
+      const apiShow = await httpRequest(`${state.url}/api/v1/http/${ex.event_id}`, {
+        headers: { authorization: `Bearer ${tokens.adminToken}` },
+      });
+      assert.equal(apiShow.status, 200);
+      const cliShow = await runCli(state.binary, [
+        "http",
+        "show",
+        ex.event_id,
+        "--url",
+        state.url,
+        "--token-file",
+        state.admin_token_file,
+        "--json",
+      ]);
+      assert.equal(cliShow.stdout.trim(), apiShow.body.trim(), `Live CLI http show mismatch for ${ex.event_id}`);
+      showSnapshots.push({ eventId: ex.event_id, liveRaw: apiShow.body.trim() });
+    }
+
+    const sseDetail = JSON.parse(showSnapshots[2].liveRaw).exchange;
+    assert.ok(sseDetail.redirect_hops.length >= 1, "Redirected SSE detail must record redirect_hops");
+    assert.ok(sseDetail.summary.stream_event_count >= 2, "Redirected SSE detail must record stream_event_count >= 2");
+    assert.ok(sseDetail.stream_events.length >= 2, "Redirected SSE detail must record stream_events");
+
+    // Stop collector cleanly, verify offline --data-dir CLI byte-for-byte parity, then restart!
+    const oldPid = state.pid;
+    const stopRes = await stopCollectorGracefully({
+      binPath: state.binary,
+      dataDir: state.data_dir,
+      url: state.url,
+      adminTokenFile: state.admin_token_file,
+      pid: oldPid,
+    });
+    assert.equal(stopRes.method, "graceful_shutdown");
+    assert.equal(isPidAlive(oldPid), false);
+
+    const offlineList = await runCli(state.binary, [
+      "http",
+      "list",
+      "--run",
+      runId,
+      "--data-dir",
+      state.data_dir,
+      "--json",
+    ]);
+    assert.equal(offlineList.stdout.trim(), liveApiListRaw, "Offline CLI http list must match live API byte-for-byte");
+
+    for (const snap of showSnapshots) {
+      const offlineShow = await runCli(state.binary, [
+        "http",
+        "show",
+        snap.eventId,
+        "--data-dir",
+        state.data_dir,
+        "--json",
+      ]);
+      assert.equal(offlineShow.stdout.trim(), snap.liveRaw, `Offline CLI http show mismatch for ${snap.eventId}`);
+    }
+
+    // Raw disk scan for HTTP credential canaries while collector is stopped.
+    for (const canary of [
+      "CANARY_VERIFY_HTTP_SETCOOKIE_901",
+      "CANARY_VERIFY_HTTP_AUTH_902",
+      "CANARY_VERIFY_HTTP_COOKIE_903",
+    ]) {
+      assert.deepEqual(scanDataDirForBytes(state.data_dir, canary), [], `HTTP canary ${canary} leaked to disk`);
+    }
+
+    const restarted = await restartCollectorAndUpdateState(statePath, state);
+
+    writeJsonArtifact(path.join(outDir, "http-inspector-proof.json"), {
+      feature: "http-inspector",
+      ok: true,
+      run_id: runId,
+      exchanges_count: parsedList.exchanges.length,
+      overlapping_same_route_isolated: orderA.span_id !== orderB.span_id,
+      aborted_status_code: abortedEx.status_code,
+      aborted_outcome: abortedEx.outcome,
+      redirect_hops_recorded: sseDetail.redirect_hops.length,
+      stream_events_recorded: sseDetail.summary.stream_event_count,
+      negative_controls: {
+        missing_token_status: noAuth.status,
+        producer_role_status: prodRole.status,
+        cross_origin_status: badOrigin.status,
+        non_http_event_status: nonHttp404.status,
+      },
+      live_cli_offline_parity: {
+        list_bytes: Buffer.byteLength(liveApiListRaw, "utf8"),
+        shows_checked: showSnapshots.length,
+        byte_identical: true,
+      },
+      zero_disk_canaries: true,
+      restarted_pid: restarted.pid,
+    });
+
+    return {
+      feature: "http-inspector",
+      ok: true,
+      artifacts: ["http-inspector/http-inspector-proof.json"],
+    };
+  } finally {
+    if (releaseOrderBarrier) releaseOrderBarrier();
+    await sdkClient.shutdown(500).catch(() => {});
+    await closeServer(app?.server);
+    await closeServer(downstream?.server);
+  }
+}
+
+async function driveSqliteInspector(state, evidenceDir) {
+  const outDir = path.join(evidenceDir, "sqlite-inspector");
+  fs.mkdirSync(outDir, { recursive: true });
+  const tokens = checkTokenFiles(state.data_dir);
+
+  const dbPath = path.join(state.scratch_dir, "sqlite-inspector-verify.sqlite");
+  const connA = new DatabaseSync(dbPath);
+  const connB = new DatabaseSync(dbPath);
+  const sdkClient = createDevToolsClient({
+    mode: "full",
+    collectorUrl: state.url,
+    producerToken: tokens.producerToken,
+    projectId: "proj_verify",
+    flushIntervalMs: 0,
+    maxBatchEvents: 50,
+    gzip: true,
+  });
+
+  try {
+    connA.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA recursive_triggers = OFF;");
+    connB.exec("PRAGMA busy_timeout = 5000;");
+    connA.exec(`
+      CREATE TABLE kv_verify (k TEXT PRIMARY KEY NOT NULL, val TEXT, password TEXT, raw_blob BLOB);
+      CREATE TABLE uniq_verify (id INTEGER PRIMARY KEY NOT NULL, code TEXT UNIQUE, label TEXT);
+      CREATE TABLE nopk_verify (note TEXT);
+      INSERT INTO kv_verify VALUES ('k_drv', 'v0', 'CANARY_VERIFY_SQ_PW_0', X'010203');
+      INSERT INTO uniq_verify VALUES (1, 'c1', 'initial');
+    `);
+
+    const runId = "run_verify_sqlite_insp";
+    const traceId = "66666666666666666666666666666666";
+    const spanId = "6666666666666661";
+
+    const insp = createSqliteInspector(connA, {
+      client: sdkClient,
+      mode: "dual",
+      beginMode: "IMMEDIATE",
+    });
+
+    let connBTxResult = null;
+    let disagreeTxResult = null;
+
+    await sdkClient.withContext({ run_id: runId, trace_id: traceId, span_id: spanId }, async () => {
+      // 1. Connection B overwrite isolation (D4).
+      connBTxResult = await insp.transaction(
+        (tx) => {
+          tx.prepare("UPDATE kv_verify SET val = ?, password = ?, raw_blob = ? WHERE k = ?").run(
+            "v1",
+            "CANARY_VERIFY_SQ_PW_1",
+            Buffer.from("CANARY_VERIFY_SQ_BLOB_1", "utf8"),
+            "k_drv",
+          );
+        },
+        {
+          commitExecutor(db, sql) {
+            db.exec(sql);
+            connB.exec("BEGIN IMMEDIATE");
+            connB
+              .prepare("UPDATE kv_verify SET val = ?, password = ? WHERE k = ?")
+              .run("v2", "CANARY_VERIFY_SQ_PW_2", "k_drv");
+            connB.exec("COMMIT");
+          },
+        },
+      );
+
+      // 2. Dual-source disagreement under recursive_triggers=0 (INSERT OR REPLACE).
+      disagreeTxResult = await insp.transaction((tx) => {
+        tx.prepare("INSERT OR REPLACE INTO uniq_verify VALUES (?, ?, ?)").run(2n, "c1", "replaced");
+      });
+
+      // 3. Rollback negative control -> durability: rolled_back, 0 db.change.
+      await assert.rejects(
+        () =>
+          insp.transaction((tx) => {
+            tx.prepare("INSERT INTO uniq_verify VALUES (?, ?, ?)").run(99n, "c99", "rolled_back");
+            throw new Error("INTENTIONAL_SQLITE_ROLLBACK");
+          }),
+        /INTENTIONAL_SQLITE_ROLLBACK/,
+      );
+
+      // 4. Noncausal snapshot_diff + row_unchanged invariant.
+      const snapBefore = insp.captureSnapshot({ refId: "cp_sq_drv_b", tables: ["uniq_verify"] });
+      const snapAfter = insp.captureSnapshot({ refId: "cp_sq_drv_a", tables: ["uniq_verify"] });
+      insp.diffSnapshots(snapBefore, snapAfter, { concurrentWritersPossible: true });
+      insp.verifyRowInvariant(snapBefore, snapAfter, {
+        table: "uniq_verify",
+        primaryKeyDigest: sqliteIntPkDigest("uniq_verify", 2n),
+        checkKind: "row_unchanged",
+        checkName: "verify_sqlite_row_2_unchanged",
+      });
+    });
+
+    assert.equal(connA.prepare("SELECT val FROM kv_verify WHERE k = 'k_drv'").get().val, "v2");
+    assert.equal(connBTxResult.sessionChanges.length, 1);
+    assert.equal(connBTxResult.sessionChanges[0].primary_key_digest, sqliteTextPkDigest("kv_verify", "k_drv"));
+    assert.equal(disagreeTxResult.journalVsSessionDisagreement, true);
+
+    const flushRes = await sdkClient.flush(5_000);
+    assert.equal(flushRes.ok, true);
+    await sdkClient.shutdown(1_000);
+
+    const evRes = await httpRequest(
+      `${state.url}/v1/admin/events?run_id=${encodeURIComponent(runId)}&limit=100`,
+      { headers: { authorization: `Bearer ${tokens.adminToken}` } },
+    );
+    assert.equal(evRes.status, 200);
+    const records = JSON.parse(evRes.body).events.map((row) => row.record);
+
+    const dbTxs = records.filter((r) => r.kind === "db.tx");
+    const dbChanges = records.filter((r) => r.kind === "db.change");
+    const dbSnaps = records.filter((r) => r.kind === "db.snapshot_diff");
+    const checks = records.filter((r) => r.kind === "check.invariant");
+
+    assert.equal(dbTxs.length, 3, `Expected 3 db.tx events (2 committed + 1 rolled_back), got ${dbTxs.length}`);
+    assert.ok(dbTxs.some((t) => t.durability === "rolled_back"), "Missing rolled_back SQLite db.tx");
+    assert.ok(
+      dbTxs.some((t) => t.payload.journal_vs_session_disagreement === true),
+      "Persisted SQLite db.tx must preserve dual-source disagreement",
+    );
+    assert.ok(
+      dbTxs.some((t) =>
+        (t.payload.table_coverage || []).some((c) => c.table === "nopk_verify" && c.completeness === "partial"),
+      ),
+      "Persisted SQLite db.tx must preserve rowid-only no-PK coverage gap",
+    );
+    assert.ok(dbChanges.some((c) => c.evidence_source === "sqlite_changeset"));
+    assert.ok(dbChanges.some((c) => c.evidence_source === "tx_journal" && c.completeness === "partial"));
+    assert.equal(dbSnaps.length, 1);
+    assert.equal(dbSnaps[0].payload.causal_attribution_allowed, false);
+    assert.equal(dbSnaps[0].payload.unchanged_verified, true);
+    assert.equal(checks.length, 1);
+    assert.equal(checks[0].payload.outcome, "passed");
+
+    for (const canary of [
+      "CANARY_VERIFY_SQ_PW_0",
+      "CANARY_VERIFY_SQ_PW_1",
+      "CANARY_VERIFY_SQ_PW_2",
+      "CANARY_VERIFY_SQ_BLOB_1",
+    ]) {
+      assert.equal(evRes.body.includes(canary), false, `SQLite API response leaked ${canary}`);
+      assert.deepEqual(scanDataDirForBytes(state.data_dir, canary), [], `SQLite disk/WAL leaked ${canary}`);
+    }
+
+    writeJsonArtifact(path.join(outDir, "sqlite-inspector-proof.json"), {
+      feature: "sqlite-inspector",
+      ok: true,
+      run_id: runId,
+      db_tx_count: dbTxs.length,
+      db_change_count: dbChanges.length,
+      connection_b_isolation_verified: true,
+      dual_source_disagreement_preserved: true,
+      nopk_coverage_gap_reported: true,
+      rolled_back_tx_recorded: true,
+      noncausal_snapshot_diff_verified: true,
+      row_unchanged_check_passed: true,
+      zero_disk_canaries: true,
+    });
+
+    return {
+      feature: "sqlite-inspector",
+      ok: true,
+      artifacts: ["sqlite-inspector/sqlite-inspector-proof.json"],
+    };
+  } finally {
+    await sdkClient.shutdown(500).catch(() => {});
+    try {
+      connA.close();
+    } catch {
+      // Ignore close error.
+    }
+    try {
+      connB.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
+}
+
+async function drivePostgresInspector(state, evidenceDir, { requirePg, explicitFeature }) {
+  const outDir = path.join(evidenceDir, "postgres-inspector");
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const probe = await probePostgres16();
+  if (!probe.available) {
+    const skipInfo = {
+      feature: "postgres-inspector",
+      ok: false,
+      skipped: true,
+      reason: probe.reason,
+      attempted_command: "drive.mjs --feature postgres-inspector",
+      missing_precondition: probe.missing_precondition,
+    };
+    if (requirePg || explicitFeature) {
+      throw new Error(
+        `postgres-inspector requires reachable PostgreSQL 16 (--require-pg or explicit feature): ${probe.reason} (${probe.missing_precondition})`,
+      );
+    }
+    writeJsonArtifact(path.join(outDir, "postgres-inspector-skipped.json"), skipInfo);
+    return {
+      ...skipInfo,
+      artifacts: ["postgres-inspector/postgres-inspector-skipped.json"],
+    };
+  }
+
+  const tokens = checkTokenFiles(state.data_dir);
+  const { createPostgresInspector, verifyPgRowInvariant, computePgPkDigest } = await import(
+    "../../../../sdk/node-pg/src/index.mjs"
+  );
+
+  const ephemeral = await createEphemeralPgDb(probe.pg, probe.baseConfig);
+  const pool = new probe.pg.Pool({ ...ephemeral.dbConfig, max: 2 });
+  const externalClient = new probe.pg.Client(ephemeral.dbConfig);
+  const sdkClient = createDevToolsClient({
+    mode: "full",
+    collectorUrl: state.url,
+    producerToken: tokens.producerToken,
+    projectId: "proj_verify",
+    processRunId: "proc_verify_pg_insp",
+    flushIntervalMs: 0,
+    maxBatchEvents: 50,
+    gzip: true,
+  });
+
+  try {
+    await externalClient.connect();
+    await pool.query(`
+      CREATE TABLE pg_verify_accounts (
+        id INTEGER PRIMARY KEY,
+        status TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        api_key TEXT NOT NULL
+      );
+      INSERT INTO pg_verify_accounts VALUES
+        (1, 'locked', 'CANARY_VERIFY_PG_SEED_PW', 'sk-CANARY_VERIFY_PG_SEED_KEY');
+    `);
+
+    const inspector = createPostgresInspector({ client: sdkClient, pool });
+    await inspector.install();
+    await inspector.trackTable({ table: "pg_verify_accounts" });
+    const startWatermark = await inspector.captureJournalWatermark();
+
+    const runId = "run_verify_pg_insp";
+    const traceId = "77777777777777777777777777777777";
+    const spanId = "7777777777777771";
+
+    await sdkClient.withContext(
+      { run_id: runId, request_id: "req_verify_pg_insp_01", trace_id: traceId, span_id: spanId },
+      async () => {
+        await verifyPgRowInvariant(
+          pool,
+          sdkClient,
+          {
+            checkName: "pg_verify_account_1_unchanged",
+            checkKind: "row_unchanged",
+            table: "pg_verify_accounts",
+            pkColumns: ["id"],
+            pkValues: [1],
+          },
+          async () => {
+            // Committed tx with savepoint rollback + surviving row + concurrent external write.
+            await inspector.withTransaction(async (conn) => {
+              await conn.query(
+                `INSERT INTO pg_verify_accounts VALUES (2, 'active', 'CANARY_VERIFY_PG_PW_2', 'sk-CANARY_VERIFY_PG_KEY_2')`,
+              );
+              await conn.query("SAVEPOINT sp_drop");
+              await conn.query(
+                `INSERT INTO pg_verify_accounts VALUES (3, 'temp', 'CANARY_VERIFY_PG_PW_3', 'sk-CANARY_VERIFY_PG_KEY_3')`,
+              );
+              await conn.query("ROLLBACK TO SAVEPOINT sp_drop");
+              await conn.query("RELEASE SAVEPOINT sp_drop");
+
+              await externalClient.query(
+                `INSERT INTO pg_verify_accounts VALUES (99, 'external', 'CANARY_VERIFY_PG_EXT_PW', 'sk-CANARY_VERIFY_PG_EXT_KEY')`,
+              );
+            });
+
+            // Full rollback negative control.
+            await assert.rejects(
+              () =>
+                inspector.withTransaction(async (conn) => {
+                  await conn.query(
+                    `INSERT INTO pg_verify_accounts VALUES (4, 'rolled_back', 'CANARY_VERIFY_PG_RB_PW', 'sk-CANARY_VERIFY_PG_RB_KEY')`,
+                  );
+                  throw new Error("INTENTIONAL_PG_ROLLBACK");
+                }),
+              /INTENTIONAL_PG_ROLLBACK/,
+            );
+          },
+        );
+      },
+    );
+
+    const extFlushed = await inspector.flushObservedExternalWrites(pool, { afterSeq: startWatermark });
+    assert.equal(extFlushed.count, 1, `Expected 1 external PG write, got ${extFlushed.count}`);
+
+    const flushRes = await sdkClient.flush(5_000);
+    assert.equal(flushRes.ok, true);
+    await sdkClient.shutdown(1_000);
+
+    // Inspect _bdev_audit.tx_journal directly for pre-journal credential exclusion.
+    const journalDump = JSON.stringify((await pool.query("SELECT * FROM _bdev_audit.tx_journal")).rows);
+    assert.equal(journalDump.includes("CANARY_VERIFY_PG_"), false, "PostgreSQL tx_journal leaked credential canary");
+
+    const runResp = await httpRequest(`${state.url}/v1/admin/runs/${encodeURIComponent(runId)}`, {
+      headers: { authorization: `Bearer ${tokens.adminToken}` },
+    });
+    assert.equal(runResp.status, 200);
+    const runView = JSON.parse(runResp.body);
+    assert.ok(
+      runView.observed_during_run.some((e) => e.kind === "db.change" && e.attribution === "observed_during_run"),
+      "External PG writer must land in observed_during_run",
+    );
+
+    const evResp = await httpRequest(
+      `${state.url}/v1/admin/events?run_id=${encodeURIComponent(runId)}&limit=100`,
+      { headers: { authorization: `Bearer ${tokens.adminToken}` } },
+    );
+    assert.equal(evResp.status, 200);
+    const records = JSON.parse(evResp.body).events.map((row) => row.record);
+    const dbTxs = records.filter((r) => r.kind === "db.tx");
+    const dbChanges = records.filter((r) => r.kind === "db.change");
+    const checks = records.filter((r) => r.kind === "check.invariant");
+
+    assert.equal(dbTxs.length, 2, "Expected 1 committed + 1 rolled_back PG db.tx");
+    assert.ok(dbTxs.some((t) => t.durability === "committed"));
+    assert.ok(dbTxs.some((t) => t.durability === "rolled_back"));
+    assert.equal(dbChanges.length, 1, "Savepoint-dropped row 3 and rolled-back row 4 must emit 0 db.change rows");
+    assert.equal(dbChanges[0].payload.primary_key_digest, computePgPkDigest("pg_verify_accounts", ["id"], ["2"]));
+    assert.equal(checks.length, 1);
+    assert.equal(checks[0].payload.outcome, "passed");
+
+    assert.equal(runResp.body.includes("CANARY_VERIFY_PG_"), false, "Run API leaked PG canary");
+    assert.equal(evResp.body.includes("CANARY_VERIFY_PG_"), false, "Events API leaked PG canary");
+    assert.deepEqual(
+      scanDataDirForBytes(state.data_dir, "CANARY_VERIFY_PG_"),
+      [],
+      "Collector SQLite/WAL on disk leaked PG canary",
+    );
+
+    writeJsonArtifact(path.join(outDir, "postgres-inspector-proof.json"), {
+      feature: "postgres-inspector",
+      ok: true,
+      postgres_version: probe.serverVersion,
+      run_id: runId,
+      committed_tx_count: dbTxs.filter((t) => t.durability === "committed").length,
+      rolled_back_tx_count: dbTxs.filter((t) => t.durability === "rolled_back").length,
+      committed_db_changes: dbChanges.length,
+      observed_during_run_external_changes: extFlushed.count,
+      row_unchanged_check_passed: true,
+      zero_tx_journal_canaries: true,
+      zero_disk_canaries: true,
+    });
+
+    return {
+      feature: "postgres-inspector",
+      ok: true,
+      artifacts: ["postgres-inspector/postgres-inspector-proof.json"],
+    };
+  } finally {
+    await sdkClient.shutdown(500).catch(() => {});
+    await externalClient.end().catch(() => {});
+    await pool.end().catch(() => {});
+    await ephemeral.drop().catch(() => {});
+  }
+}
+
+async function driveDualDbConversation42(state, evidenceDir, { requirePg, explicitFeature }) {
+  const outDir = path.join(evidenceDir, "dual-db-conversation-42");
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const probe = await probePostgres16();
+  if (!probe.available) {
+    const skipInfo = {
+      feature: "dual-db-conversation-42",
+      ok: false,
+      skipped: true,
+      reason: probe.reason,
+      attempted_command: "node scripts/e2e/phase3-dual-db-conversation42.mjs",
+      missing_precondition: probe.missing_precondition,
+    };
+    if (requirePg || explicitFeature) {
+      throw new Error(
+        `dual-db-conversation-42 requires reachable PostgreSQL 16 (--require-pg or explicit feature): ${probe.reason} (${probe.missing_precondition})`,
+      );
+    }
+    writeJsonArtifact(path.join(outDir, "conversation-42-skipped.json"), skipInfo);
+    return {
+      ...skipInfo,
+      artifacts: ["dual-db-conversation-42/conversation-42-skipped.json"],
+    };
+  }
+
+  const outJsonPath = path.join(outDir, "conversation-42-proof.json");
+  await execFileAsync(
+    process.execPath,
+    [
+      path.join(REPO_ROOT, "scripts", "e2e", "phase3-dual-db-conversation42.mjs"),
+      "--binary",
+      state.binary,
+      "--out-json",
+      outJsonPath,
+    ],
+    {
+      cwd: REPO_ROOT,
+      env: process.env,
+      timeout: 120_000,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+
+  assert.ok(fs.existsSync(outJsonPath), `Missing Conversation 42 proof artifact: ${outJsonPath}`);
+  const proof = JSON.parse(fs.readFileSync(outJsonPath, "utf8"));
+  assert.equal(proof.ok, true, "Dual-DB Conversation 42 proof reported ok != true");
+
+  return {
+    feature: "dual-db-conversation-42",
+    ok: true,
+    artifacts: ["dual-db-conversation-42/conversation-42-proof.json"],
+  };
+}
+
 async function main() {
   const { flags } = parseCliFlags(process.argv.slice(2));
   if (flags.help) {
     console.log(
-      "Usage: drive.mjs --state <scratch-dir>/instance.json --evidence-dir <dir> --feature <collector-lifecycle-and-auth|ingest-and-attribution|redaction-export-and-deletion|fail-open-node-sdk|all>",
+      `Usage: drive.mjs --state <scratch-dir>/instance.json --evidence-dir <dir> --feature <${ALL_FEATURES.join("|")}|all> [--require-pg]`,
     );
     return;
   }
@@ -1823,6 +2908,7 @@ async function main() {
   const statePath = path.resolve(requireStringFlag(flags, "state"));
   const evidenceDir = path.resolve(requireStringFlag(flags, "evidence-dir"));
   const featureArg = requireStringFlag(flags, "feature");
+  const requirePg = Boolean(flags["require-pg"]);
 
   const state = readState(statePath);
   assertSeparateDirectories(state.scratch_dir, evidenceDir);
@@ -1835,6 +2921,7 @@ async function main() {
   );
 
   const selected = featureArg === "all" ? ALL_FEATURES : [featureArg];
+  const explicitSingle = featureArg !== "all";
   for (const name of selected) {
     if (!ALL_FEATURES.includes(name)) {
       throw new Error(`Unknown --feature '${name}'. Expected one of: ${ALL_FEATURES.join(", ")}, all`);
@@ -1851,22 +2938,54 @@ async function main() {
       results.push(await driveRedactionExportAndDeletion(statePath, state, evidenceDir));
     } else if (name === "fail-open-node-sdk") {
       results.push(await driveFailOpenNodeSdk(statePath, state, evidenceDir));
+    } else if (name === "http-and-db-evidence-contract") {
+      results.push(await driveHttpAndDbEvidenceContract(state, evidenceDir));
+    } else if (name === "http-inspector") {
+      results.push(await driveHttpInspector(statePath, state, evidenceDir));
+    } else if (name === "sqlite-inspector") {
+      results.push(await driveSqliteInspector(state, evidenceDir));
+    } else if (name === "postgres-inspector") {
+      results.push(
+        await drivePostgresInspector(state, evidenceDir, {
+          requirePg,
+          explicitFeature: explicitSingle,
+        }),
+      );
+    } else if (name === "dual-db-conversation-42") {
+      results.push(
+        await driveDualDbConversation42(state, evidenceDir, {
+          requirePg,
+          explicitFeature: explicitSingle,
+        }),
+      );
     }
   }
 
+  const passedFeatures = results.filter((r) => r.ok && !r.skipped).map((r) => r.feature);
+  const skippedFeatures = results.filter((r) => r.skipped).map((r) => r.feature);
+  const allFeaturesPassed = skippedFeatures.length === 0 && passedFeatures.length === selected.length;
+
   const summaryPath = path.join(evidenceDir, "drive-summary.json");
   writeJsonArtifact(summaryPath, {
-    ok: true,
+    ok: allFeaturesPassed,
+    all_features_passed: allFeaturesPassed,
+    require_pg: requirePg,
     step: "drive",
     recorded_at: new Date().toISOString(),
     features_run: selected,
+    passed_features: passedFeatures,
+    skipped_features: skippedFeatures,
     results,
   });
 
   console.log(
     JSON.stringify({
-      ok: true,
+      ok: allFeaturesPassed,
+      all_features_passed: allFeaturesPassed,
+      require_pg: requirePg,
       features_run: selected,
+      passed_features: passedFeatures,
+      skipped_features: skippedFeatures,
       summary_file: summaryPath,
       active_pid: state.pid,
       active_url: state.url,
