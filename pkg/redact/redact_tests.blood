@@ -470,7 +470,7 @@ test "error text, Postgres DETAIL, and SQL literal sanitizers remove secrets and
     assert_no_canaries(stmt_red.text)
     assert stmt_red.text == "STATEMENT: [REDACTED]"
 
-    let inline_err = "conn=postgres://admin:$CANARY_URL_PASS@127.0.0.1:5432/app redis://:$CANARY_URL_PASS@127.0.0.1:6379/0\nAuthorization: Bearer $CANARY_BEARER\nCookie: sid=$CANARY_COOKIE; prefs=1\nKey (password)=($CANARY_NESTED_KEY)"
+    let inline_err = "conn=postgres://admin:$CANARY_URL_PASS@127.0.0.1:5432/app redis://:$CANARY_URL_PASS@127.0.0.1:6379/0\nAuthorization: Bearer $CANARY_BEARER\nCookie: sid=$CANARY_COOKIE; prefs=1\n\nKey (password)=($CANARY_NESTED_KEY)"
     let inline_red = redact_error_text(inline_err, policy)
     assert_no_canaries(inline_red.text)
     assert inline_red.text.contains("postgres://[REDACTED]@127.0.0.1:5432/app")
@@ -3101,4 +3101,270 @@ test "regression P1 (round 5): JSON header representations, Windows UNC home pat
         .PreDiagnosticLogging,
     )
     assert canon_r.text == "value \"[REDACTED]\" and body \"[OMITTED:http_body]\" at \"<local-path>\""
+}
+
+test "regression P1 (round 6a): RFC3986 authority sub-delims, marker prefixes, multiline auth, and deep/mixed paths" {
+    let policy = RedactionPolicy.default()
+    let synth = RedactionPolicy.for_local_test_target(
+        "proj_r6",
+        SyntheticOptIn.all_for_local_test_target(),
+    )
+    let policies: Vec<RedactionPolicy> = [policy.clone(), synth.clone()]
+    let boundaries: Vec<RedactionBoundary> = [
+        .PrePersistence,
+        .PreIndexing,
+        .PreDiagnosticLogging,
+        .PreExport,
+    ]
+
+    // 1. RFC 3986 userinfo containing `,` / `;` sub-delims across text, job, and AI exports.
+    let dsn = "postgres://user:a,ZXCANARY@db.local/app"
+    for p in policies {
+        for b in boundaries {
+            let er = redact_error_text_at(dsn, p, b)
+            assert !er.text.contains("ZXCANARY")
+            assert !er.text.contains("db.local")
+            assert er.text.contains("postgres://[REDACTED]@redacted-host.invalid/app")
+            let er2 = redact_error_text_at(er.text, p, b)
+            assert er2.text == er.text
+        }
+    }
+
+    let job_dsn_raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_r6_job_dsn\",\"producer_id\":\"prod_job\",\"producer_seq\":\"1\",\"kind\":\"job.execution\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"project_id\":\"proj_r6\",\"payload\":{\"queue\":\"postgres://user:a,ZXCANARY@db.local/app\",\"job_name\":\"redis://:p;ZXCANARY@cache.internal/0\",\"status\":\"started\",\"attempt_number\":1}}"
+    let ai_dsn_raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_r6_ai_dsn\",\"producer_id\":\"prod_ai\",\"producer_seq\":\"2\",\"kind\":\"ai.call\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"project_id\":\"proj_r6\",\"payload\":{\"provider\":\"postgres://user:a,ZXCANARY@db.local/app\",\"model\":\"postgres://user:x,y@z,ZXCANARY@db.local/app\",\"price_source\":\"unknown\",\"prompt_omitted\":false,\"output_omitted\":false}}"
+    let dsn_events: Vec<str> = [job_dsn_raw, ai_dsn_raw]
+    for raw_ev in dsn_events {
+        for p in policies {
+            let ev = bdev.contract.validate_ingest_event_json(raw_ev)?
+            let exp = sanitize_event_for_export(ev, p)
+            let encoded = encode_validated_event_json(exp.event)
+            assert !encoded.contains("ZXCANARY")
+            assert !encoded.contains("db.local")
+            assert !encoded.contains("cache.internal")
+            assert bdev.contract.validate_ingest_event_json(encoded).is_ok()
+        }
+    }
+
+    // 5. Inline marker prefix spoofing (`password=[REDACTED]ZXCANARY`) and multiline
+    //    unrecognized dotted/slashed auth schemes (`Authorization: Foo.Bar\nZXCANARY`).
+    let inline_cases: Vec<str> = [
+        "password=[REDACTED]ZXCANARY",
+        "api_key:[REDACTED]ZXCANARY",
+        "Bearer [REDACTED]ZXCANARY",
+        "Authorization: Foo.Bar\nZXCANARY",
+        "Authorization: Foo.Bar/1.0\r\nZXCANARY\nmore ZXCANARY",
+        "Proxy-Authorization: Custom.Scheme\nZXCANARY\nContent-Type: application/json",
+        "Cookie: a=1\nZXCANARY",
+        "Authorization: [REDACTED]\nZXCANARY",
+    ]
+    for ic in inline_cases {
+        for p in policies {
+            for b in boundaries {
+                let r = redact_error_text_at(ic, p, b)
+                assert !r.text.contains("ZXCANARY")
+                assert r.report.has_redactions()
+                let r2 = redact_error_text_at(r.text, p, b)
+                assert r2.text == r.text
+            }
+            let d = redact_diagnostic(.PreDiagnosticLogging, .ParseError, ic.len(), .None, .Some(ic.clone()))
+            assert !d.summary.contains("ZXCANARY")
+        }
+    }
+    // Safe header after multiline Authorization survives intact.
+    let auth_safe_hdr = redact_error_text_at(
+        "Authorization: Foo.Bar\nZXCANARY\nContent-Type: application/json",
+        policy,
+        .PreExport,
+    )
+    assert !auth_safe_hdr.text.contains("ZXCANARY")
+    assert auth_safe_hdr.text == "Authorization: [REDACTED]\nContent-Type: application/json"
+
+    // 6. Deep UNC shares, UNC shares with spaces, repeated POSIX slashes, and mixed
+    //    Windows + POSIX paths across text, JSON keys, and RedactionReport paths.
+    let path_texts: Vec<str> = [
+        "\\\\server\\Team Share\\Users\\alice\\doc",
+        "\\\\server\\share\\dept\\Users\\alice\\doc",
+        "//server/Team Share/Users/alice/doc",
+        "///Users///alice/doc",
+        "/home//alice/doc",
+        "///private///Users///Alice Smith/doc",
+        "C:\\Users\\bob\\file /Users/alice/secret",
+        "C:\\foo;/Users/alice/secret",
+        "C:\\Users\\bob /home/alice/x",
+        "C:\\Users\\Alice Smith\\My Docs\\file.ts /Users/O'Connor/secret",
+    ]
+    for pt in path_texts {
+        for p in policies {
+            let ex = sanitize_text_for_export(pt, p)
+            assert !ex.text.contains("alice")
+            assert !ex.text.contains("Alice")
+            assert !ex.text.contains("Smith")
+            assert !ex.text.contains("bob")
+            assert !ex.text.contains("Connor")
+            assert !ex.text.contains("Team Share")
+            assert ex.text.contains("<local-path>")
+        }
+        let rep = RedactionReport.new(pt.len())
+        rep.record_redacted(pt)
+        for rf in rep.redacted_fields {
+            assert !rf.contains("alice")
+            assert !rf.contains("Alice")
+            assert !rf.contains("Smith")
+            assert !rf.contains("bob")
+            assert !rf.contains("Connor")
+            assert !rf.contains("Team Share")
+        }
+    }
+
+    let mixed_key_json = r#"{"project_id":"proj_r6","\\\\server\\Team Share\\Users\\alice\\doc":"\\\\server\\Team Share\\Users\\alice\\doc","\\\\server\\share\\dept\\Users\\alice\\doc":"ok","///Users///alice/doc":"///Users///alice/doc","C:\\Users\\bob\\file /Users/alice/secret":"C:\\Users\\bob\\file /Users/alice/secret","C:\\Users\\bob /home/alice/x":"v"}"#
+    for p in policies {
+        let cap_k = redact_json_payload_at(mixed_key_json, p, .PrePersistence)
+        assert cap_k.valid_json
+        for rf in cap_k.report.redacted_fields {
+            assert !rf.contains("alice")
+            assert !rf.contains("bob")
+            assert !rf.contains("Team Share")
+        }
+        let exp_k = sanitize_for_export(mixed_key_json, p)
+        assert exp_k.valid_json
+        assert !exp_k.json.contains("alice")
+        assert !exp_k.json.contains("bob")
+        assert !exp_k.json.contains("Team Share")
+        for rf in exp_k.report.redacted_fields {
+            assert !rf.contains("alice")
+            assert !rf.contains("bob")
+            assert !rf.contains("Team Share")
+        }
+    }
+}
+
+test "regression P1/P2 (round 6b): canonical keys, camelCase/kebab/dot normalization, pre-peek reports, and header depth" {
+    let policy = RedactionPolicy.default()
+    let synth = RedactionPolicy.for_local_test_target(
+        "proj_r6",
+        SyntheticOptIn.all_for_local_test_target(),
+    )
+    let policies: Vec<RedactionPolicy> = [policy.clone(), synth.clone()]
+    let boundaries: Vec<RedactionBoundary> = [
+        .PrePersistence,
+        .PreIndexing,
+        .PreDiagnosticLogging,
+        .PreExport,
+    ]
+
+    // 2. Suffix-exempted key smuggling (`{"password=ZXCANARY_headers":{}}`) must scrub AND cap key.
+    let key_smuggle = r#"{"project_id":"proj_r6","password=ZXCANARY_headers":{}}"#
+    for p in policies {
+        let cap4 = p.with_caps(4096u64, 4u64)
+        for b in boundaries {
+            let r_def = redact_json_payload_at(key_smuggle, p, b)
+            assert r_def.valid_json
+            assert !r_def.json.contains("ZXCANARY")
+            for rf in r_def.report.redacted_fields {
+                assert !rf.contains("ZXCANARY")
+            }
+
+            let r_cap4 = redact_json_payload_at(key_smuggle, cap4, b)
+            assert r_cap4.valid_json
+            assert !r_cap4.json.contains("ZXCANARY")
+            assert !r_cap4.json.contains("_headers")
+            for rf in r_cap4.report.redacted_fields {
+                assert !rf.contains("ZXCANARY")
+            }
+        }
+    }
+
+    // 3. Central field-name canonicalization across camelCase, PascalCase, kebab-case, dot-case.
+    assert canonicalize_field_name("requestHeaders") == "request_headers"
+    assert canonicalize_field_name("RequestHeaders") == "request_headers"
+    assert canonicalize_field_name("request-headers") == "request_headers"
+    assert canonicalize_field_name("request.headers") == "request_headers"
+    assert canonicalize_field_name("HTTPHeaders") == "http_headers"
+    assert canonicalize_field_name("requestBody") == "request_body"
+    assert canonicalize_field_name("SQLParams") == "sql_params"
+    assert canonicalize_field_name("apiKey") == "api_key"
+    assert canonicalize_field_name("setCookie") == "set_cookie"
+
+    let camel_cases: Vec<str> = [
+        r#"{"requestHeaders":[["X-Custom","ZXCANARY"],["Content-Type","application/json"]]}"#,
+        r#"{"requestBody":"ZXCANARY"}"#,
+        r#"{"responseBody":{"secret":"ZXCANARY"}}"#,
+        r#"{"responseHeaders":[{"name":"X-Custom","value":"ZXCANARY"},{"name":"Content-Type","value":"application/json"}]}"#,
+        r#"{"RequestHeaders":["X-Custom","ZXCANARY","Content-Type","application/json"]}"#,
+        r#"{"sqlParams":["ZXCANARY"],"rowValues":{"a":"ZXCANARY"},"redisValue":"ZXCANARY","aiPrompt":"ZXCANARY","aiOutput":"ZXCANARY"}"#,
+        r#"{"request-headers":[["X-Custom","ZXCANARY"]],"request.body":"ZXCANARY"}"#,
+    ]
+    for raw in camel_cases {
+        for b in boundaries {
+            let r = redact_json_payload_at(raw, policy, b)
+            assert r.valid_json
+            assert_valid_json(r.json)
+            assert !r.json.contains("ZXCANARY")
+            for rf in r.report.redacted_fields {
+                assert !rf.contains("ZXCANARY")
+            }
+        }
+        // Export always denies even under synthetic opt-in.
+        let exp = sanitize_for_export(raw, synth)
+        assert exp.valid_json
+        assert !exp.json.contains("ZXCANARY")
+    }
+
+    // 4. Pre-decided allow/deny prevents nested object keys from leaking into RedactionReport.
+    let nested_hdr_cases: Vec<str> = [
+        r#"{"headers":[{"name":"Authorization","value":{"ZXCANARY":{"password":"x"}}}]}"#,
+        r#"{"headers":[{"value":{"ZXCANARY":{"password":"x"}},"name":"Authorization"}]}"#,
+        r#"{"standalone":{"name":"Authorization","value":{"ZXCANARY":{"password":"x"}}}}"#,
+        r#"{"standalone":{"value":{"ZXCANARY":{"password":"x"}},"name":"Authorization"}}"#,
+        r#"{"requestBody":{"ZXCANARY":{"password":"x"}}}"#,
+        r#"{"password":{"ZXCANARY":{"nested_secret":"x"}}}"#,
+    ]
+    for raw in nested_hdr_cases {
+        for b in boundaries {
+            let r = redact_json_payload_at(raw, policy, b)
+            assert r.valid_json
+            assert_valid_json(r.json)
+            assert !r.json.contains("ZXCANARY")
+            for rf in r.report.redacted_fields {
+                assert !rf.contains("ZXCANARY")
+            }
+            for of in r.report.omitted_fields {
+                assert !of.contains("ZXCANARY")
+            }
+            for tf in r.report.truncated_fields {
+                assert !tf.contains("ZXCANARY")
+            }
+        }
+    }
+
+    // 7. Enforce `max_json_depth` uniformly in header-container recursion.
+    let d1 = policy.with_max_json_depth(1u64)
+    let depth_hdr_cases: Vec<str> = [
+        r#"{"headers":{"content-type":"application/json"}}"#,
+        r#"{"headers":[["x-custom","ZXCANARY"]]}"#,
+        r#"{"headers":[{"name":"content-type","value":"application/json"}]}"#,
+        r#"{"requestHeaders":["x-custom","ZXCANARY"]}"#,
+    ]
+    for raw in depth_hdr_cases {
+        let r = redact_json_payload(raw, d1)
+        assert r.valid_json
+        assert_valid_json(r.json)
+        assert r.depth_exceeded
+        assert !r.json.contains("ZXCANARY")
+        assert r.json.contains("\"redacted_depth_exceeded\":true")
+    }
+
+    let d2 = policy.with_max_json_depth(2u64)
+    let nested_d2_cases: Vec<str> = [
+        r#"{"headers":[["x-custom","ZXCANARY"]]}"#,
+        r#"{"headers":[{"name":"content-type","value":"application/json"}]}"#,
+        r#"{"headers":{"content-type":{"nested":"ZXCANARY"}}}"#,
+    ]
+    for raw in nested_d2_cases {
+        let r = redact_json_payload(raw, d2)
+        assert r.valid_json
+        assert_valid_json(r.json)
+        assert r.depth_exceeded
+        assert !r.json.contains("ZXCANARY")
+    }
 }

@@ -246,21 +246,74 @@ priv fn is_sensitive_label_token(raw: str) -> bool {
     is_sensitive_key(key_leaf_segment(trimmed))
 }
 
-priv fn is_nv_name_key(key: str) -> bool {
-    eq_ascii_icase(key, "name")
-        || eq_ascii_icase(key, "key")
-        || eq_ascii_icase(key, "header")
-        || eq_ascii_icase(key, "header_name")
-        || eq_ascii_icase(key, "field")
-        || eq_ascii_icase(key, "field_name")
+priv fn is_nv_name_key_canon(c: str) -> bool {
+    c == "name"
+        || c == "key"
+        || c == "header"
+        || c == "header_name"
+        || c == "field"
+        || c == "field_name"
 }
 
-priv fn is_nv_value_key(key: str) -> bool {
-    eq_ascii_icase(key, "value")
-        || eq_ascii_icase(key, "val")
-        || eq_ascii_icase(key, "values")
-        || eq_ascii_icase(key, "data")
-        || eq_ascii_icase(key, "content")
+priv fn is_nv_value_key_canon(c: str) -> bool {
+    c == "value"
+        || c == "val"
+        || c == "values"
+        || c == "data"
+        || c == "content"
+}
+
+@derive(Copy)
+priv struct ObjectNvPeek {
+    pub has_header_name: bool,
+    pub has_unsafe_header_name: bool,
+    pub has_sensitive_name: bool,
+}
+
+/// Pure, non-recursing top-level peek over a raw JSON object slice to classify
+/// name/value header/credential objects BEFORE walking any child field values.
+/// Guarantees denied subtrees are skipped completely and nested keys never
+/// enter `RedactionReport.redacted_fields`.
+priv fn peek_object_nv_classification(raw_slice: [u8]) -> ObjectNvPeek fails { std.json.Bad } {
+    let pc = std.json.Cursor.new(raw_slice)
+    let k = pc.kind()?
+    if !(k is .Object) {
+        return ObjectNvPeek {
+            has_header_name: false,
+            has_unsafe_header_name: false,
+            has_sensitive_name: false,
+        }
+    }
+    let has_header_name = false
+    let has_unsafe_header_name = false
+    let has_sensitive_name = false
+    while true {
+        let .Some(f) = pc.next_field()? else { break }
+        let raw_key = f.key_str()?
+        if is_nv_name_key_canon(canonicalize_field_name(raw_key)) {
+            let vk = f.value.kind()?
+            if vk is .Str {
+                let raw_label = f.value.as_str()?
+                if is_sensitive_label_token(raw_label) {
+                    has_sensitive_name = true
+                }
+                has_header_name = true
+                if !is_safe_header(raw_label.trim()) {
+                    has_unsafe_header_name = true
+                }
+            } else {
+                has_unsafe_header_name = true
+                f.value.skip_value()?
+            }
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    ObjectNvPeek {
+        has_header_name,
+        has_unsafe_header_name,
+        has_sensitive_name,
+    }
 }
 
 /// Sanitizes an arbitrary JSON array outside explicit header containers.
@@ -339,12 +392,13 @@ priv fn sanitize_json_array(
 
 /// Sanitizes a single header tuple inside a header container (e.g.
 /// `["x-custom-secret", "CANARY"]`, `["authorization", "v1", "v2"]`, or
-/// `["content-type", "application/json"]`), enforcing the exact same
-/// default-deny `is_safe_header` allowlist as `headers.blood`.
+/// `["content-type", "application/json"]`), enforcing `is_safe_header` and
+/// `max_json_depth` uniformly.
 priv fn sanitize_json_header_tuple(
     mut c: std.json.Cursor,
     mut state: JsonWalkState,
     path: str,
+    depth: u64,
 ) -> str fails { std.json.Bad } {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
@@ -356,8 +410,16 @@ priv fn sanitize_json_header_tuple(
             out.push_byte(',')
         }
         let elem_path = join_array_path(path, idx)
+        let ek = elem.kind()?
+        if (ek is .Object | .Array) && depth >= state.max_depth {
+            elem.skip_value()?
+            state.depth_exceeded = true
+            state.report.record_redacted(elem_path)
+            out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
+            idx = idx + 1u64
+            continue
+        }
         if idx == 0u64 {
-            let ek = elem.kind()?
             if ek is .Str {
                 let raw_name = elem.as_str()?
                 let trimmed = raw_name.trim()
@@ -375,7 +437,6 @@ priv fn sanitize_json_header_tuple(
             continue
         }
         if allow_values {
-            let ek = elem.kind()?
             if ek is .Str {
                 let raw_v = elem.as_str()?
                 let cleaned = sanitize_plain_json_string(
@@ -403,7 +464,7 @@ priv fn sanitize_json_header_tuple(
 
 /// Sanitizes an array-form HTTP headers container (`headers`, `request_headers`,
 /// `response_headers`, `raw_headers`, etc.) supporting all three array shapes
-/// under the exact same default-deny `is_safe_header` allowlist:
+/// under the exact same default-deny `is_safe_header` allowlist and `max_json_depth`:
 /// 1. Tuple arrays (`[["name", "val"], ...]`, including multi-value tuples)
 /// 2. Name/value object arrays (`[{"name": "k", "value": "v"}, ...]`)
 /// 3. Flat alternating `rawHeaders` arrays (`["k1", "v1", "k2", "v2", ...]`)
@@ -411,7 +472,7 @@ priv fn sanitize_json_headers_array(
     mut c: std.json.Cursor,
     mut state: JsonWalkState,
     path: str,
-    next_depth: u64,
+    depth: u64,
 ) -> str fails { std.json.Bad } {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
@@ -424,10 +485,18 @@ priv fn sanitize_json_headers_array(
             out.push_byte(',')
         }
         let elem_path = join_array_path(path, idx)
+        let ek = elem.kind()?
         if flat_expect_val {
             flat_expect_val = false
+            if (ek is .Object | .Array) && depth >= state.max_depth {
+                elem.skip_value()?
+                state.depth_exceeded = true
+                state.report.record_redacted(elem_path)
+                out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
+                idx = idx + 1u64
+                continue
+            }
             if flat_allow_val {
-                let ek = elem.kind()?
                 if ek is .Str {
                     let raw_v = elem.as_str()?
                     let cleaned = sanitize_plain_json_string(
@@ -450,13 +519,26 @@ priv fn sanitize_json_headers_array(
             idx = idx + 1u64
             continue
         }
-        let ek = elem.kind()?
         if ek is .Array {
-            let tup = sanitize_json_header_tuple(mut elem, mut state, elem_path)?
-            out.push_str(tup)
+            if depth >= state.max_depth {
+                elem.skip_value()?
+                state.depth_exceeded = true
+                state.report.record_redacted(elem_path)
+                out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
+            } else {
+                let tup = sanitize_json_header_tuple(mut elem, mut state, elem_path, depth + 1u64)?
+                out.push_str(tup)
+            }
         } else if ek is .Object {
-            let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, next_depth, true)?
-            out.push_str(obj)
+            if depth >= state.max_depth {
+                elem.skip_value()?
+                state.depth_exceeded = true
+                state.report.record_redacted(elem_path)
+                out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
+            } else {
+                let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, depth + 1u64, true)?
+                out.push_str(obj)
+            }
         } else if ek is .Str {
             let raw_name = elem.as_str()?
             let trimmed = raw_name.trim()
@@ -527,18 +609,23 @@ priv fn sanitize_json_object_impl(
     next_depth: u64,
     in_header_context: bool,
 ) -> str fails { std.json.Bad } {
+    // Non-recursing top-level peek BEFORE walking any child field values so
+    // denied name/value objects skip value subtrees completely and nested keys
+    // never leak into `RedactionReport.redacted_fields`.
+    let raw_obj = c.raw()?
+    let nv_peek = peek_object_nv_classification(raw_obj)?
+    let deny_all_non_name = in_header_context
+        && (!nv_peek.has_header_name || nv_peek.has_unsafe_header_name)
+    let deny_nv_values = nv_peek.has_sensitive_name
+
     // Use keyed std.SecureMap to protect against HashDoS and duplicate-key smuggling.
     let entries = std.SecureMap.with_key<str, str>(state.policy.sip_key())
-    let obj_has_sensitive_name = false
-    let obj_has_header_name = false
-    let obj_has_unsafe_header_name = false
-    let nv_value_keys: Vec<str> = []
-    let non_name_keys: Vec<str> = []
 
     while true {
         let .Some(f) = c.next_field()? else { break }
         let raw_key = f.key_str()?
-        let preserve_canonical = is_canonical_preserved_json_key(raw_key)
+        let canon_key = canonicalize_field_name(raw_key)
+        let preserve_canonical = is_canonical_preserved_json_key_canon(raw_key, canon_key)
         let key_was_scrubbed = false
         let key_was_truncated = false
         let emitted_key: str = if preserve_canonical {
@@ -578,35 +665,35 @@ priv fn sanitize_json_object_impl(
 
         let val_cursor = f.value
 
-        if is_nv_value_key(raw_key) {
-            nv_value_keys.push(emitted_key.clone())
-        }
-        if !is_nv_name_key(raw_key) {
-            non_name_keys.push(emitted_key.clone())
+        // Rule 0 (Pre-decided name/value deny): skip denied value subtrees
+        // WITHOUT recursing so child keys never enter `redacted_fields`.
+        let key_is_nv_name = is_nv_name_key_canon(canon_key)
+        if (deny_all_non_name && !key_is_nv_name)
+            || (deny_nv_values && is_nv_value_key_canon(canon_key))
+        {
+            val_cursor.skip_value()?
+            state.report.record_redacted(field_path)
+            let marker = encode_json_string(REDACTED_MARKER)
+            entries.insert(move emitted_key, move marker)
+            continue
         }
 
-        // Track name/value credential or header entries (`{"name":"authorization","value":"..."}`,
-        // `{"key":"cookie","value":"..."}`, `{"header":"x-custom","val":"..."}`) regardless
-        // of field order inside the JSON object. When `raw_key` itself is sensitive (such as
-        // `"key"`), preserve the label ONLY when in header context or matching an exact safe
-        // header / exact canonical sensitive label name; otherwise fail closed to `[REDACTED]`
-        // so `{"key":"SECRET"}` can never leak.
-        if is_nv_name_key(raw_key) {
+        let key_is_sensitive = is_sensitive_key_canon(canon_key)
+
+        // Name/label fields inside name/value header or credential entries.
+        // When `raw_key` itself is sensitive (such as `"key"`), preserve the
+        // label ONLY when in header context or matching an exact safe header /
+        // exact canonical sensitive label name; otherwise fail closed to
+        // `[REDACTED]` so `{"key":"SECRET"}` can never leak.
+        if key_is_nv_name {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_label = val_cursor.as_str()?
                 let trimmed_label = raw_label.trim()
-                if is_sensitive_label_token(raw_label) {
-                    obj_has_sensitive_name = true
-                }
-                obj_has_header_name = true
-                if !is_safe_header(trimmed_label) {
-                    obj_has_unsafe_header_name = true
-                }
                 let cleaned_label = if in_header_context {
                     sanitize_header_name_str(trimmed_label, to_ascii_lower(trimmed_label), mut state, field_path)
-                } else if is_sensitive_key(raw_key) {
-                    if is_safe_header(trimmed_label) || is_exact_sensitive_key(trimmed_label) {
+                } else if key_is_sensitive {
+                    if is_safe_header(trimmed_label) || is_exact_sensitive_key_canon(canonicalize_field_name(trimmed_label)) {
                         to_ascii_lower(trimmed_label)
                     } else {
                         state.report.record_redacted(field_path)
@@ -622,14 +709,12 @@ priv fn sanitize_json_object_impl(
                 }
                 entries.insert(move emitted_key, encode_json_string(cleaned_label))
                 continue
-            } else if in_header_context {
-                obj_has_unsafe_header_name = true
             }
         }
 
         // Rule 1 (Hard credential invariant): classify on original `raw_key` BEFORE
         // truncation so short `max_field_bytes` caps can never weaken redaction.
-        if is_sensitive_key(raw_key) {
+        if key_is_sensitive {
             val_cursor.skip_value()?
             state.report.record_redacted(field_path)
             let marker = encode_json_string(REDACTED_MARKER)
@@ -638,23 +723,45 @@ priv fn sanitize_json_object_impl(
         }
 
         // Rule 2: HTTP header containers (object, tuple array, name/value array,
-        // or flat `rawHeaders` array) apply default-deny header policy.
-        if is_headers_object_key(raw_key) {
+        // or flat `rawHeaders` array) enforce both default-deny header policy
+        // and `max_json_depth` uniformly.
+        if is_header_container_key_canon(canon_key, key_is_sensitive) {
             let vk = val_cursor.kind()?
             if vk is .Object {
-                let hdr_json = sanitize_json_headers_object(mut val_cursor, mut state, field_path)?
+                let raw_hdr = val_cursor.raw()?
+                let preserved_opt = try_preserve_any_placeholder_marker(raw_hdr, mut state, field_path)
+                if preserved_opt is .Some(preserved) {
+                    val_cursor.skip_value()?
+                    entries.insert(move emitted_key, move preserved)
+                    continue
+                }
+                if next_depth >= state.max_depth {
+                    val_cursor.skip_value()?
+                    state.depth_exceeded = true
+                    state.report.record_redacted(field_path)
+                    entries.insert(move emitted_key, format_depth_exceeded_placeholder(state.max_depth, .None))
+                    continue
+                }
+                let hdr_json = sanitize_json_headers_object(mut val_cursor, mut state, field_path, next_depth + 1u64)?
                 entries.insert(move emitted_key, move hdr_json)
                 continue
             }
             if vk is .Array {
-                let hdr_arr_json = sanitize_json_headers_array(mut val_cursor, mut state, field_path, next_depth)?
+                if next_depth >= state.max_depth {
+                    val_cursor.skip_value()?
+                    state.depth_exceeded = true
+                    state.report.record_redacted(field_path)
+                    entries.insert(move emitted_key, format_depth_exceeded_placeholder(state.max_depth, .None))
+                    continue
+                }
+                let hdr_arr_json = sanitize_json_headers_array(mut val_cursor, mut state, field_path, next_depth + 1u64)?
                 entries.insert(move emitted_key, move hdr_arr_json)
                 continue
             }
         }
 
         // Rule 3a: URL / DSN string fields apply URL sanitizer (always strips userinfo).
-        if is_url_field_key(raw_key) {
+        if is_url_field_key_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_u = val_cursor.as_str()?
@@ -673,7 +780,7 @@ priv fn sanitize_json_object_impl(
 
         // Rule 3b: Route fields (`route`, `route_template`, `target_route`) align
         // with typed `HttpRequestPayload.route` and `ReplayExecutionPayload.target_route`.
-        if is_route_field_key(raw_key) {
+        if is_route_field_key_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_r = val_cursor.as_str()?
@@ -691,7 +798,7 @@ priv fn sanitize_json_object_impl(
         }
 
         // Rule 3c: Host fields (`target_host`) strip any bare userinfo@ prefix first.
-        if is_host_field_key(raw_key) {
+        if is_host_field_key_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_h = val_cursor.as_str()?
@@ -713,7 +820,7 @@ priv fn sanitize_json_object_impl(
 
         // Rule 3d: Redis key pattern fields (`key_pattern`, `redis_key`) normalize
         // raw session/token/numeric/UUID segments identically to typed sanitization.
-        if is_redis_key_field(raw_key) {
+        if is_redis_key_field_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_k = val_cursor.as_str()?
@@ -734,9 +841,16 @@ priv fn sanitize_json_object_impl(
         }
 
         // Rule 3e: `redacted_header_names` arrays normalize entries safely.
-        if eq_ascii_icase(raw_key, "redacted_header_names") {
+        if canon_key == "redacted_header_names" {
             let vk = val_cursor.kind()?
             if vk is .Array {
+                if next_depth >= state.max_depth {
+                    val_cursor.skip_value()?
+                    state.depth_exceeded = true
+                    state.report.record_redacted(field_path)
+                    entries.insert(move emitted_key, format_depth_exceeded_placeholder(state.max_depth, .None))
+                    continue
+                }
                 let arr_json = sanitize_redacted_header_names_array(mut val_cursor, mut state, field_path)?
                 entries.insert(move emitted_key, move arr_json)
                 continue
@@ -746,7 +860,7 @@ priv fn sanitize_json_object_impl(
         // Rule 3f: Fixed-format 71-byte SHA-256 digest fields (`before_digest`,
         // `after_digest`) are preserved intact without `max_field_bytes` truncation
         // when valid, and fail closed to `[REDACTED]` when invalid.
-        if is_sha256_digest_key(raw_key) {
+        if is_sha256_digest_key_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Null {
                 val_cursor.as_null()?
@@ -771,7 +885,7 @@ priv fn sanitize_json_object_impl(
 
         // Rule 3g: Preserve canonical `primary_key_digest` when it is a valid
         // 71-byte SHA-256 digest so small `max_field_bytes` caps never truncate it.
-        if eq_ascii_icase(raw_key, "primary_key_digest") {
+        if canon_key == "primary_key_digest" {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_pk = val_cursor.as_str()?
@@ -785,7 +899,7 @@ priv fn sanitize_json_object_impl(
 
         // Rule 4a: Policy-restricted payload categories (classified on `raw_key`
         // and gated on project-scoped synthetic opt-in).
-        let cat_opt = classify_policy_category(raw_key)
+        let cat_opt = classify_policy_category_canon(canon_key)
         if cat_opt is .Some(cat) {
             let raw_slice = val_cursor.raw()?
             let raw_val_len = raw_slice.len
@@ -821,8 +935,8 @@ priv fn sanitize_json_object_impl(
 
         // Rule 4b: Contract omission/opt-in boolean flags stay consistent with
         // project-scoped policy decisions identically to typed sanitization.
-        let flag_opt = try_enforce_contract_omission_flag(
-            raw_key,
+        let flag_opt = try_enforce_contract_omission_flag_canon(
+            canon_key,
             val_cursor,
             state.policy,
             state.event_project_id,
@@ -834,7 +948,7 @@ priv fn sanitize_json_object_impl(
 
         // Rule 5a: SQL fingerprint fields (`statement_fingerprint`, `sql_fingerprint`)
         // ALWAYS redact SQL literals unconditionally to match typed `DbQueryPayload`.
-        if is_sql_fingerprint_key(raw_key) {
+        if is_sql_fingerprint_key_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_sql = val_cursor.as_str()?
@@ -855,7 +969,7 @@ priv fn sanitize_json_object_impl(
         }
 
         // Rule 5b: Error / log / SQL string fields (classified on `raw_key`).
-        if is_error_text_key(raw_key) {
+        if is_error_text_key_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_err = val_cursor.as_str()?
@@ -872,7 +986,7 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        if is_sql_text_key(raw_key) {
+        if is_sql_text_key_canon(canon_key) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_sql = val_cursor.as_str()?
@@ -920,26 +1034,6 @@ priv fn sanitize_json_object_impl(
         entries.insert(move emitted_key, move child_json)
     }
 
-    // Post-loop enforcement (field-order independent):
-    // 1. Inside a header container array, any object missing an allowlisted
-    //    header name fails closed and redacts all non-name sibling fields.
-    // 2. Anywhere in JSON, any object whose `name`/`key`/`header`/`field` value
-    //    matches a sensitive credential name redacts its `value`/`val`/`values`/
-    //    `data`/`content` sibling fields unconditionally.
-    if in_header_context && (!obj_has_header_name || obj_has_unsafe_header_name) {
-        let marker = encode_json_string(REDACTED_MARKER)
-        for nk in non_name_keys {
-            state.report.record_redacted(join_field_path(path, nk))
-            entries.insert(nk.clone(), marker.clone())
-        }
-    } else if obj_has_sensitive_name {
-        let marker = encode_json_string(REDACTED_MARKER)
-        for vk in nv_value_keys {
-            state.report.record_redacted(join_field_path(path, vk))
-            entries.insert(vk.clone(), marker.clone())
-        }
-    }
-
     emit_secure_map_as_json_object(entries)
 }
 
@@ -947,6 +1041,7 @@ priv fn sanitize_json_headers_object(
     mut c: std.json.Cursor,
     mut state: JsonWalkState,
     path: str,
+    depth: u64,
 ) -> str fails { std.json.Bad } {
     let entries = std.SecureMap.with_key<str, str>(state.policy.sip_key())
 
@@ -990,6 +1085,15 @@ priv fn sanitize_json_headers_object(
             state.report.record_truncated(field_path)
         }
         let val_cursor = f.value
+        let vk = val_cursor.kind()?
+
+        if (vk is .Object | .Array) && depth >= state.max_depth {
+            val_cursor.skip_value()?
+            state.depth_exceeded = true
+            state.report.record_redacted(field_path)
+            entries.insert(move emitted_name, format_depth_exceeded_placeholder(state.max_depth, .None))
+            continue
+        }
 
         if !is_safe_header(lower_name) {
             val_cursor.skip_value()?
@@ -999,7 +1103,6 @@ priv fn sanitize_json_headers_object(
             continue
         }
 
-        let vk = val_cursor.kind()?
         if vk is .Str {
             let raw_v = val_cursor.as_str()?
             let cleaned = sanitize_plain_json_string(raw_v, mut state, field_path, state.policy.max_field_bytes)
@@ -1620,43 +1723,43 @@ priv fn sanitize_redacted_header_names_array(
     out.into_str_lossy()
 }
 
-priv fn try_enforce_contract_omission_flag(
-    raw_key: str,
+priv fn try_enforce_contract_omission_flag_canon(
+    ck: str,
     c: std.json.Cursor,
     policy: RedactionPolicy,
     event_project_id: Option<str>,
 ) -> Option<str> fails { std.json.Bad } {
-    if eq_ascii_icase(raw_key, "body_omitted") {
+    if ck == "body_omitted" {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.HttpBody, event_project_id) { v } else { true }
             return .Some(if enforced { "true" } else { "false" })
         }
-    } else if eq_ascii_icase(raw_key, "synthetic_payload_allowed") {
+    } else if ck == "synthetic_payload_allowed" {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.HttpBody, event_project_id) { v } else { false }
             return .Some(if enforced { "true" } else { "false" })
         }
-    } else if eq_ascii_icase(raw_key, "params_omitted") {
+    } else if ck == "params_omitted" {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.SqlParams, event_project_id) { v } else { true }
             return .Some(if enforced { "true" } else { "false" })
         }
-    } else if eq_ascii_icase(raw_key, "values_omitted") {
+    } else if ck == "values_omitted" {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.RowValues, event_project_id) { v } else { true }
             return .Some(if enforced { "true" } else { "false" })
         }
-    } else if eq_ascii_icase(raw_key, "value_omitted") {
+    } else if ck == "value_omitted" {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.RedisValue, event_project_id) { v } else { true }
             return .Some(if enforced { "true" } else { "false" })
         }
-    } else if eq_ascii_icase(raw_key, "prompt_omitted") || eq_ascii_icase(raw_key, "output_omitted") {
+    } else if ck == "prompt_omitted" || ck == "output_omitted" {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.AiContent, event_project_id) { v } else { true }
@@ -1666,159 +1769,197 @@ priv fn try_enforce_contract_omission_flag(
     .None
 }
 
-priv fn is_headers_object_key(key: str) -> bool {
-    eq_ascii_icase(key, "headers")
-        || eq_ascii_icase(key, "request_headers")
-        || eq_ascii_icase(key, "response_headers")
-        || eq_ascii_icase(key, "http_headers")
-        || eq_ascii_icase(key, "raw_headers")
-        || eq_ascii_icase(key, "rawheaders")
-        || eq_ascii_icase(key, "req_headers")
-        || eq_ascii_icase(key, "res_headers")
-        || eq_ascii_icase(key, "header_list")
-        || eq_ascii_icase(key, "headers_list")
-        || eq_ascii_icase(key, "header_entries")
-        || ends_with_ascii_icase(key, "_headers")
-        || ends_with_ascii_icase(key, "-headers")
+/// Exact canonical header container names (used for canonical key preservation).
+/// NEVER uses suffix or substring matching.
+priv fn is_exact_header_container_key_canon(c: str) -> bool {
+    c == "headers"
+        || c == "request_headers"
+        || c == "response_headers"
+        || c == "http_headers"
+        || c == "http_request_headers"
+        || c == "http_response_headers"
+        || c == "raw_headers"
+        || c == "req_headers"
+        || c == "res_headers"
+        || c == "header_list"
+        || c == "headers_list"
+        || c == "header_entries"
 }
 
-priv fn is_url_field_key(key: str) -> bool {
-    eq_ascii_icase(key, "url")
-        || eq_ascii_icase(key, "request_url")
-        || eq_ascii_icase(key, "target_url")
-        || eq_ascii_icase(key, "uri")
-        || eq_ascii_icase(key, "dsn")
-        || eq_ascii_icase(key, "connection_string")
-        || eq_ascii_icase(key, "database_url")
-        || eq_ascii_icase(key, "redis_url")
+/// Header container value-policy classification (decoupled from key preservation):
+/// applies header-container rules to exact canonical header keys AND any
+/// non-sensitive `*_headers` suffix key while STILL sanitizing/capping the key
+/// itself unless it is an exact canonical schema key.
+priv fn is_header_container_key_canon(c: str, key_is_sensitive: bool) -> bool {
+    if is_exact_header_container_key_canon(c) {
+        return true
+    }
+    !key_is_sensitive && ends_with_ascii_icase(c, "_headers")
 }
 
-priv fn is_route_field_key(key: str) -> bool {
-    eq_ascii_icase(key, "route")
-        || eq_ascii_icase(key, "route_template")
-        || eq_ascii_icase(key, "target_route")
+priv fn is_url_field_key_canon(c: str) -> bool {
+    c == "url"
+        || c == "request_url"
+        || c == "target_url"
+        || c == "uri"
+        || c == "dsn"
+        || c == "connection_string"
+        || c == "database_url"
+        || c == "redis_url"
 }
 
-priv fn is_host_field_key(key: str) -> bool {
-    eq_ascii_icase(key, "target_host")
-        || eq_ascii_icase(key, "host")
-        || eq_ascii_icase(key, "hostname")
-        || eq_ascii_icase(key, "remote_host")
-        || eq_ascii_icase(key, "upstream_host")
-        || eq_ascii_icase(key, "server_host")
+priv fn is_route_field_key_canon(c: str) -> bool {
+    c == "route"
+        || c == "route_template"
+        || c == "target_route"
+}
+
+priv fn is_host_field_key_canon(c: str) -> bool {
+    c == "target_host"
+        || c == "host"
+        || c == "hostname"
+        || c == "remote_host"
+        || c == "upstream_host"
+        || c == "server_host"
+}
+
+priv fn is_exact_sensitive_key_canon(c: str) -> bool {
+    c == "authorization"
+        || c == "proxy_authorization"
+        || c == "cookie"
+        || c == "set_cookie"
+        || c == "x_api_key"
+        || c == "x_auth_token"
+        || c == "x_csrf_token"
+        || c == "x_xsrf_token"
+        || c == "x_session_token"
+        || c == "www_authenticate"
+        || c == "proxy_authenticate"
+        || c == "password"
+        || c == "passwd"
+        || c == "passphrase"
+        || c == "secret"
+        || c == "token"
+        || c == "api_key"
+        || c == "apikey"
+        || c == "access_token"
+        || c == "refresh_token"
+        || c == "private_key"
+        || c == "session_id"
+        || c == "session_token"
+        || c == "client_secret"
+        || c == "auth_token"
 }
 
 priv fn is_exact_sensitive_key(key: str) -> bool {
-    eq_ascii_icase(key, "authorization")
-        || eq_ascii_icase(key, "proxy-authorization")
-        || eq_ascii_icase(key, "cookie")
-        || eq_ascii_icase(key, "set-cookie")
-        || eq_ascii_icase(key, "x-api-key")
-        || eq_ascii_icase(key, "x-auth-token")
-        || eq_ascii_icase(key, "x-csrf-token")
-        || eq_ascii_icase(key, "x-xsrf-token")
-        || eq_ascii_icase(key, "x-session-token")
-        || eq_ascii_icase(key, "www-authenticate")
-        || eq_ascii_icase(key, "proxy-authenticate")
-        || eq_ascii_icase(key, "password")
-        || eq_ascii_icase(key, "passwd")
-        || eq_ascii_icase(key, "passphrase")
-        || eq_ascii_icase(key, "secret")
-        || eq_ascii_icase(key, "token")
-        || eq_ascii_icase(key, "api_key")
-        || eq_ascii_icase(key, "apikey")
-        || eq_ascii_icase(key, "access_token")
-        || eq_ascii_icase(key, "refresh_token")
-        || eq_ascii_icase(key, "private_key")
-        || eq_ascii_icase(key, "session_id")
-        || eq_ascii_icase(key, "session_token")
-        || eq_ascii_icase(key, "client_secret")
-        || eq_ascii_icase(key, "auth_token")
+    is_exact_sensitive_key_canon(canonicalize_field_name(key))
 }
 
-priv fn is_contract_omission_flag_key(key: str) -> bool {
-    eq_ascii_icase(key, "body_omitted")
-        || eq_ascii_icase(key, "synthetic_payload_allowed")
-        || eq_ascii_icase(key, "params_omitted")
-        || eq_ascii_icase(key, "values_omitted")
-        || eq_ascii_icase(key, "value_omitted")
-        || eq_ascii_icase(key, "prompt_omitted")
-        || eq_ascii_icase(key, "output_omitted")
+priv fn is_contract_omission_flag_key_canon(c: str) -> bool {
+    c == "body_omitted"
+        || c == "synthetic_payload_allowed"
+        || c == "params_omitted"
+        || c == "values_omitted"
+        || c == "value_omitted"
+        || c == "prompt_omitted"
+        || c == "output_omitted"
 }
 
-priv fn is_reserved_marker_key(key: str) -> bool {
-    eq_ascii_icase(key, "omitted_by_policy")
-        || eq_ascii_icase(key, "byte_len")
-        || eq_ascii_icase(key, "category")
-        || eq_ascii_icase(key, "redacted")
-        || eq_ascii_icase(key, "reason")
-        || eq_ascii_icase(key, "redacted_malformed_json")
-        || eq_ascii_icase(key, "redacted_depth_exceeded")
-        || eq_ascii_icase(key, "redacted_invalid_contract_event")
-        || eq_ascii_icase(key, "original_byte_len")
-        || eq_ascii_icase(key, "max_depth")
-        || eq_ascii_icase(key, "truncated")
-        || eq_ascii_icase(key, "max_bytes")
-        || eq_ascii_icase(key, "error_code")
+priv fn is_reserved_marker_key_canon(c: str) -> bool {
+    c == "omitted_by_policy"
+        || c == "byte_len"
+        || c == "category"
+        || c == "redacted"
+        || c == "reason"
+        || c == "redacted_malformed_json"
+        || c == "redacted_depth_exceeded"
+        || c == "redacted_invalid_contract_event"
+        || c == "original_byte_len"
+        || c == "max_depth"
+        || c == "truncated"
+        || c == "max_bytes"
+        || c == "error_code"
 }
 
-/// Canonical fixed-length classified/restricted/contract/marker JSON keys that
-/// MUST NOT be truncated by `max_field_bytes` so subsequent stricter passes
-/// (`PreDiagnosticLogging` / `PreExport`) always recognize captured synthetic
-/// payloads, omission markers, contract flags, and sensitive/URL/SQL fields.
-priv fn is_canonical_preserved_json_key(key: str) -> bool {
-    classify_policy_category(key).is_some()
-        || is_exact_sensitive_key(key)
-        || is_headers_object_key(key)
-        || is_url_field_key(key)
-        || is_route_field_key(key)
-        || is_host_field_key(key)
-        || is_redis_key_field(key)
-        || is_sha256_digest_key(key)
-        || is_sql_fingerprint_key(key)
-        || is_sql_text_key(key)
-        || is_error_text_key(key)
-        || is_contract_omission_flag_key(key)
-        || is_safe_contract_meta_key(key)
-        || is_reserved_marker_key(key)
-        || eq_ascii_icase(key, "project_id")
+/// Strictly pure schema identifier syntax (`[A-Za-z0-9_-]{1,40}`).
+/// Guarantees no key containing `=`, `:`, `/`, `\`, spaces, or quotes can ever
+/// bypass key scrubbing and field-cap enforcement.
+priv fn is_pure_schema_key_ident(key: str) -> bool {
+    let n = key.len()
+    if n == 0u64 || n > 40u64 {
+        return false
+    }
+    for k in 0..n {
+        let b = key.byte(k)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
 }
 
-priv fn is_redis_key_field(key: str) -> bool {
-    eq_ascii_icase(key, "key_pattern")
-        || eq_ascii_icase(key, "redis_key")
+/// Exact closed-set canonical schema/policy/marker JSON keys that MUST NOT be
+/// truncated by `max_field_bytes` so subsequent stricter passes always recognize
+/// captured synthetic payloads, omission markers, contract flags, and
+/// sensitive/URL/SQL/header fields. NEVER uses suffix or substring matching.
+priv fn is_canonical_preserved_json_key_canon(raw_key: str, c: str) -> bool {
+    if !is_pure_schema_key_ident(raw_key) {
+        return false
+    }
+    classify_policy_category_canon(c).is_some()
+        || is_exact_sensitive_key_canon(c)
+        || is_exact_header_container_key_canon(c)
+        || is_url_field_key_canon(c)
+        || is_route_field_key_canon(c)
+        || is_host_field_key_canon(c)
+        || is_redis_key_field_canon(c)
+        || is_sha256_digest_key_canon(c)
+        || is_sql_fingerprint_key_canon(c)
+        || is_sql_text_key_canon(c)
+        || is_error_text_key_canon(c)
+        || is_contract_omission_flag_key_canon(c)
+        || is_safe_contract_meta_key_canon(c)
+        || is_reserved_marker_key_canon(c)
+        || c == "project_id"
 }
 
-priv fn is_sql_fingerprint_key(key: str) -> bool {
-    eq_ascii_icase(key, "statement_fingerprint")
-        || eq_ascii_icase(key, "sql_fingerprint")
+priv fn is_redis_key_field_canon(c: str) -> bool {
+    c == "key_pattern" || c == "redis_key"
 }
 
-priv fn is_sha256_digest_key(key: str) -> bool {
-    eq_ascii_icase(key, "before_digest")
-        || eq_ascii_icase(key, "after_digest")
+priv fn is_sql_fingerprint_key_canon(c: str) -> bool {
+    c == "statement_fingerprint" || c == "sql_fingerprint"
 }
 
-priv fn is_error_text_key(key: str) -> bool {
-    eq_ascii_icase(key, "error")
-        || eq_ascii_icase(key, "error_message")
-        || eq_ascii_icase(key, "message")
-        || eq_ascii_icase(key, "message_redacted")
-        || eq_ascii_icase(key, "stack")
-        || eq_ascii_icase(key, "stack_trace")
-        || eq_ascii_icase(key, "traceback")
-        || eq_ascii_icase(key, "top_frame")
-        || eq_ascii_icase(key, "log")
-        || eq_ascii_icase(key, "log_line")
-        || eq_ascii_icase(key, "stderr")
-        || eq_ascii_icase(key, "stdout")
+priv fn is_sha256_digest_key_canon(c: str) -> bool {
+    c == "before_digest" || c == "after_digest"
 }
 
-priv fn is_sql_text_key(key: str) -> bool {
-    eq_ascii_icase(key, "sql")
-        || eq_ascii_icase(key, "query")
-        || eq_ascii_icase(key, "statement")
-        || eq_ascii_icase(key, "raw_sql")
+priv fn is_error_text_key_canon(c: str) -> bool {
+    c == "error"
+        || c == "error_message"
+        || c == "message"
+        || c == "message_redacted"
+        || c == "stack"
+        || c == "stack_trace"
+        || c == "traceback"
+        || c == "top_frame"
+        || c == "log"
+        || c == "log_line"
+        || c == "stderr"
+        || c == "stdout"
+}
+
+priv fn is_sql_text_key_canon(c: str) -> bool {
+    c == "sql"
+        || c == "query"
+        || c == "statement"
+        || c == "raw_sql"
 }
 
 priv fn join_field_path(parent: str, key: str) -> str {
