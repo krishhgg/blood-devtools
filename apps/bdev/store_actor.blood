@@ -949,9 +949,13 @@ priv fn store_run_view_json_ro(
     fork_filter: bdev.linkage.ForkFilter,
     project_filter: bdev.linkage.ProjectFilter,
 ) -> str needs { std.sys.Fs } fails { bdev.store.Error } {
-    let detailed = bdev.store.query_run_view_detailed_ro(mut ro, run_id, fork_filter, project_filter)?
-    let snap = bdev.store.health_snapshot_ro(mut ro)?
-    encode_run_view_json(detailed, snap.loss_ledger)
+    let (detailed, ledger) = bdev.store.query_run_view_with_ledger_ro(
+        mut ro,
+        run_id,
+        fork_filter,
+        project_filter,
+    )?
+    encode_run_view_json(detailed, ledger)
 }
 
 pub fn store_query_events_json(
@@ -1074,31 +1078,38 @@ pub fn store_maintenance_after_write(
             .Err(e) => log_maintenance_error("post_write_size_cap", e, policy),
         }
     }
-    if cfg.max_age_ns > 0u64 {
-        match (try bdev.store.enforce_age_cap(mut store, now_ns)) {
-            .Ok(res) => {
-                if res is .EvictionApplied { evicted_unit_ids, .. } {
-                    if evicted_unit_ids.len() > 0u64 {
-                        did_evict = true
+    if cfg.max_age_ns > 0u64 && now_ns > cfg.max_age_ns {
+        let cutoff = now_ns - cfg.max_age_ns
+        let has_aged_live = match store.oldest_live_unix_ns() {
+            .Some(oldest) => oldest < cutoff,
+            .None => false,
+        }
+        if has_aged_live || store.has_aged_metadata(now_ns) {
+            match (try bdev.store.enforce_age_cap(mut store, now_ns)) {
+                .Ok(res) => {
+                    if res is .EvictionApplied { evicted_unit_ids, .. } {
+                        if evicted_unit_ids.len() > 0u64 {
+                            did_evict = true
+                        }
                     }
-                }
-            },
-            .Err(e) => log_maintenance_error("post_write_age_cap", e, policy),
+                },
+                .Err(e) => log_maintenance_error("post_write_age_cap", e, policy),
+            }
         }
     }
-    match (try bdev.store.expire_tombstones(mut store, now_ns)) {
-        .Ok(_) => (),
-        .Err(e) => log_maintenance_error("post_write_expire_tombstones", e, policy),
+    if store.has_expired_tombstones(now_ns) {
+        match (try bdev.store.expire_tombstones(mut store, now_ns)) {
+            .Ok(_) => (),
+            .Err(e) => log_maintenance_error("post_write_expire_tombstones", e, policy),
+        }
     }
 
     writes_since_ckpt = bdev.linkage.saturating_add_u64(writes_since_ckpt, 1u64)
     let wal_frames = bdev.store.measure_wal_frames_on_disk(store.db_path(), 4096u64)
-    if wal_frames >= cfg.wal_checkpoint_frames || writes_since_ckpt >= 32u64 {
-        if wal_frames > 0u64 {
-            match (try bdev.store.checkpoint_wal_truncate(mut store)) {
-                .Ok(_) => (),
-                .Err(e) => log_maintenance_error("post_write_wal_checkpoint", e, policy),
-            }
+    if wal_frames >= cfg.wal_checkpoint_frames && wal_frames > 0u64 {
+        match (try bdev.store.checkpoint_wal_truncate(mut store)) {
+            .Ok(_) => (),
+            .Err(e) => log_maintenance_error("post_write_wal_checkpoint", e, policy),
         }
         writes_since_ckpt = 0u64
     }
@@ -1265,51 +1276,72 @@ pub fn store_record_decode_rejections(
 
 // --- Concurrent WAL ReadGate & Shared Runtime Stats ---
 
-/// Weighted semaphore coordinating up to `READ_GATE_MAX_PERMITS` concurrent
-/// WAL `SqliteReadOnlyStore` snapshots against exclusive `POST /v1/admin/delete`
-/// copy-compaction swaps. Normal ingest writes never acquire this gate.
+/// Writer-preferring weighted semaphore coordinating up to
+/// `READ_GATE_MAX_PERMITS` concurrent WAL `SqliteReadOnlyStore` snapshots
+/// against exclusive `POST /v1/admin/delete` copy-compaction swaps.
+///
+/// Readers pass through `turnstile` briefly while taking 1 read slot; an
+/// exclusive deleter holds `turnstile` before draining all `READ_GATE_MAX_PERMITS`
+/// slots so heavy concurrent read traffic can never starve deletion or block
+/// `StoreActor`. Normal ingest writes never acquire this gate.
 pub struct ReadGate {
-    priv sem: std.sync.Shared<std.sync.Semaphore>,
+    priv turnstile: std.sync.Shared<std.sync.Semaphore>,
+    priv slots: std.sync.Shared<std.sync.Semaphore>,
 }
 
 pub fn ReadGate.new() -> ReadGate {
     ReadGate {
-        sem: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(READ_GATE_MAX_PERMITS)),
+        turnstile: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1u64)),
+        slots: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(READ_GATE_MAX_PERMITS)),
     }
 }
 
 pub fn ReadGate.share(g: ReadGate) -> ReadGate {
     ReadGate {
-        sem: std.sync.Shared.share<std.sync.Semaphore>(g.sem),
+        turnstile: std.sync.Shared.share<std.sync.Semaphore>(g.turnstile),
+        slots: std.sync.Shared.share<std.sync.Semaphore>(g.slots),
     }
 }
 
 pub fn ReadGate.release(move g: ReadGate) {
-    let ReadGate { sem } = move g
-    std.sync.Shared.release<std.sync.Semaphore>(move sem)
+    let ReadGate { turnstile, slots } = move g
+    std.sync.Shared.release<std.sync.Semaphore>(move turnstile)
+    std.sync.Shared.release<std.sync.Semaphore>(move slots)
 }
 
 pub fn ReadGate.acquire_read(g: ReadGate) {
-    std.sync.Shared.with(g.sem) { s =>
+    std.sync.Shared.with(g.turnstile) { t =>
+        t.acquire(1u64)
+    }
+    std.sync.Shared.with(g.slots) { s =>
         s.acquire(1u64)
+    }
+    std.sync.Shared.with(g.turnstile) { t =>
+        t.release(1u64)
     }
 }
 
 pub fn ReadGate.release_read(g: ReadGate) {
-    std.sync.Shared.with(g.sem) { s =>
+    std.sync.Shared.with(g.slots) { s =>
         s.release(1u64)
     }
 }
 
 pub fn ReadGate.acquire_exclusive_delete(g: ReadGate) {
-    std.sync.Shared.with(g.sem) { s =>
+    std.sync.Shared.with(g.turnstile) { t =>
+        t.acquire(1u64)
+    }
+    std.sync.Shared.with(g.slots) { s =>
         s.acquire(READ_GATE_MAX_PERMITS)
     }
 }
 
 pub fn ReadGate.release_exclusive_delete(g: ReadGate) {
-    std.sync.Shared.with(g.sem) { s =>
+    std.sync.Shared.with(g.slots) { s =>
         s.release(READ_GATE_MAX_PERMITS)
+    }
+    std.sync.Shared.with(g.turnstile) { t =>
+        t.release(1u64)
     }
 }
 
@@ -1397,24 +1429,95 @@ pub fn StoreReadConfig.clone_cfg(c: StoreReadConfig) -> StoreReadConfig {
     }
 }
 
+/// Bounded in-flight ingest queue budget shared across HTTP worker threads so
+/// concurrent workers decode, decompress, and submit group-committable batches
+/// without round-tripping through `StoreActor`'s single-writer channel.
+@derive(Copy, Eq, Show)
+priv struct QueueBudgetState {
+    pub queued_bytes: u64 = 0u64,
+    pub queued_events: u64 = 0u64,
+    pub max_bytes: u64,
+    pub max_events: u64,
+}
+
+pub struct QueueBudgetHandle {
+    priv inner: std.sync.Shared<std.sync.Mutex<QueueBudgetState>>,
+}
+
+pub fn QueueBudgetHandle.new(max_bytes: u64, max_events: u64) -> QueueBudgetHandle {
+    QueueBudgetHandle {
+        inner: std.sync.Shared.new_mutex<QueueBudgetState>(QueueBudgetState {
+            queued_bytes: 0u64,
+            queued_events: 0u64,
+            max_bytes,
+            max_events,
+        }),
+    }
+}
+
+pub fn QueueBudgetHandle.share(h: QueueBudgetHandle) -> QueueBudgetHandle {
+    QueueBudgetHandle {
+        inner: std.sync.Shared.share<std.sync.Mutex<QueueBudgetState>>(h.inner),
+    }
+}
+
+pub fn QueueBudgetHandle.release(move h: QueueBudgetHandle) {
+    let QueueBudgetHandle { inner } = move h
+    std.sync.Shared.release_with<std.sync.Mutex<QueueBudgetState>>(
+        move inner,
+        |move m: std.sync.Mutex<QueueBudgetState>| {
+            let _ = std.sync.Mutex.into_inner<QueueBudgetState>(move m)
+        },
+    )
+}
+
+pub fn QueueBudgetHandle.try_reserve(h: QueueBudgetHandle, bytes: u64, events: u64) -> bool {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let next_bytes = bdev.linkage.checked_add_u64(st.queued_bytes, bytes)
+        let next_events = bdev.linkage.checked_add_u64(st.queued_events, events)
+        match (next_bytes, next_events) {
+            (.Some(nb), .Some(ne)) => {
+                if nb > st.max_bytes || ne > st.max_events {
+                    false
+                } else {
+                    st.queued_bytes = nb
+                    st.queued_events = ne
+                    true
+                }
+            },
+            _ => false,
+        }
+    }
+}
+
+pub fn QueueBudgetHandle.release_budget(h: QueueBudgetHandle, bytes: u64, events: u64) {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.queued_bytes = bdev.linkage.saturating_sub_u64(st.queued_bytes, bytes)
+        st.queued_events = bdev.linkage.saturating_sub_u64(st.queued_events, events)
+    }
+}
+
 /// Synchronization bundle shared between `StoreActor` (writer) and `StoreClient`
 /// (HTTP workers).
 pub struct StoreActorSync {
     pub read_gate: ReadGate,
     pub stats: StoreStatsHandle,
+    pub budget: QueueBudgetHandle,
 }
 
 pub fn StoreActorSync.share(s: StoreActorSync) -> StoreActorSync {
     StoreActorSync {
         read_gate: s.read_gate.share(),
         stats: s.stats.share(),
+        budget: s.budget.share(),
     }
 }
 
 pub fn StoreActorSync.release(move s: StoreActorSync) {
-    let StoreActorSync { read_gate, stats } = move s
+    let StoreActorSync { read_gate, stats, budget } = move s
     read_gate.release()
     stats.release()
+    budget.release()
 }
 
 pub fn snapshot_runtime_stats_from_store(
@@ -1550,6 +1653,7 @@ pub struct StoreClient {
     priv sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>>,
     priv read_gate: ReadGate,
     priv stats: StoreStatsHandle,
+    priv budget: QueueBudgetHandle,
     priv read_cfg: StoreReadConfig,
 }
 
@@ -1558,11 +1662,12 @@ pub fn StoreClient.new(
     move sync: StoreActorSync,
     move read_cfg: StoreReadConfig,
 ) -> StoreClient {
-    let StoreActorSync { read_gate, stats } = move sync
+    let StoreActorSync { read_gate, stats, budget } = move sync
     StoreClient {
         sink: std.sync.Shared.new_mutex<Option<std.sync.Sink<StoreMsg>>>(.Some(move sink)),
         read_gate,
         stats,
+        budget,
         read_cfg: move read_cfg,
     }
 }
@@ -1572,12 +1677,13 @@ pub fn StoreClient.share(c: StoreClient) -> StoreClient {
         sink: std.sync.Shared.share<std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>>(c.sink),
         read_gate: c.read_gate.share(),
         stats: c.stats.share(),
+        budget: c.budget.share(),
         read_cfg: c.read_cfg.clone_cfg(),
     }
 }
 
 pub fn StoreClient.release(move c: StoreClient) {
-    let StoreClient { sink, read_gate, stats, .. } = move c
+    let StoreClient { sink, read_gate, stats, budget, .. } = move c
     std.sync.Shared.release_with<std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>>(
         move sink,
         |move m: std.sync.Mutex<Option<std.sync.Sink<StoreMsg>>>| {
@@ -1590,6 +1696,7 @@ pub fn StoreClient.release(move c: StoreClient) {
     )
     read_gate.release()
     stats.release()
+    budget.release()
 }
 
 priv fn StoreClient.send_msg(c: StoreClient, move msg: StoreMsg) -> bool {
@@ -1639,20 +1746,15 @@ priv fn StoreClient.enforce_age_if_expired(
 }
 
 pub fn StoreClient.try_reserve_budget(c: StoreClient, bytes: u64, events: u64) -> bool {
-    let ch = std.sync.Channel.new<StoreReply>(1u64)
-    let reply = ch.sink()
-    defer std.sync.Channel.release(move ch)
-    if !c.send_msg(.ReserveBudget { bytes, events, reply: move reply }) {
-        return false
-    }
-    match (try ch.recv()) {
-        .Ok(.Budget(ok)) => ok,
-        _ => false,
-    }
+    c.budget.try_reserve(bytes, events)
 }
 
 pub fn StoreClient.release_budget(c: StoreClient, bytes: u64, events: u64) {
-    let _ = c.send_msg(.ReleaseBudget { bytes, events })
+    c.budget.release_budget(bytes, events)
+}
+
+pub fn StoreClient.store_config(c: StoreClient) -> bdev.store_api.StoreConfig {
+    c.read_cfg.store_config.clone()
 }
 
 pub fn StoreClient.ingest_batch(
@@ -1948,7 +2050,8 @@ priv fn execute_ingest_group(
     let replies = Vec.new_linear<std.sync.Sink<StoreReply>>()
     for job in move jobs {
         let IngestJob { req, decode_rejected, pre_reserved_bytes, pre_reserved_events, reply } = move job
-        store.release_queue_budget(pre_reserved_bytes, pre_reserved_events)
+        let _ = pre_reserved_bytes
+        let _ = pre_reserved_events
         reqs.push(move req)
         decode_rejs.push(decode_rejected)
         replies.push_linear(move reply)
@@ -2008,11 +2111,11 @@ priv fn execute_single_store_msg(
     let policy = store.redaction_policy()
     match move msg {
         .ReserveBudget { bytes, events, reply } => {
-            let ok = store.try_reserve_queue_budget(bytes, events)
+            let ok = actor_sync.budget.try_reserve(bytes, events)
             send_reply(move reply, .Budget(ok))
         },
         .ReleaseBudget { bytes, events } => {
-            store.release_queue_budget(bytes, events)
+            actor_sync.budget.release_budget(bytes, events)
         },
         .Ingest(job) => {
             let jobs = Vec.new_linear<IngestJob>()
