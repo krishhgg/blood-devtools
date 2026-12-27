@@ -29,9 +29,22 @@ pub fn redact_url_at(
     let eff = policy.for_boundary(boundary)
     let report = RedactionReport.new(raw.len())
 
+    // Recognize canonical `[REDACTED_MALFORMED_URL]` (and its exact
+    // `max_field_bytes`-truncated prefix when `max_field_bytes < 24`) as an
+    // idempotent fixed point across repeated passes.
+    let malformed_capped = truncate_utf8_bytes(REDACTED_MALFORMED_URL, eff.max_field_bytes)
+    if raw == REDACTED_MALFORMED_URL
+        || (eff.max_field_bytes < REDACTED_MALFORMED_URL.len() && raw == malformed_capped.text)
+    {
+        if malformed_capped.truncated {
+            report.record_truncated("url")
+        }
+        return malformed_url_result(move report, eff.max_field_bytes)
+    }
+
     if raw.is_empty() || has_disallowed_url_bytes(raw) {
         report.record_redacted("url.malformed")
-        return malformed_url_result(move report)
+        return malformed_url_result(move report, eff.max_field_bytes)
     }
 
     let n = raw.len()
@@ -71,7 +84,7 @@ pub fn redact_url_at(
             let auth_res = parse_authority_and_path(raw, 2u64, before_query)
             if !auth_res.valid {
                 report.record_redacted("url.malformed")
-                return malformed_url_result(move report)
+                return malformed_url_result(move report, eff.max_field_bytes)
             }
             had_userinfo = auth_res.had_userinfo
             if had_userinfo {
@@ -96,13 +109,13 @@ pub fn redact_url_at(
     } else if scheme_end_opt is .Some(scheme_end) {
         if !is_valid_scheme(raw, scheme_end) {
             report.record_redacted("url.malformed")
-            return malformed_url_result(move report)
+            return malformed_url_result(move report, eff.max_field_bytes)
         }
         let auth_start = scheme_end + 3u64
         let auth_res = parse_authority_and_path(raw, auth_start, before_query)
         if !auth_res.valid {
             report.record_redacted("url.malformed")
-            return malformed_url_result(move report)
+            return malformed_url_result(move report, eff.max_field_bytes)
         }
         had_userinfo = auth_res.had_userinfo
         if had_userinfo {
@@ -122,7 +135,7 @@ pub fn redact_url_at(
     } else {
         // Neither origin-form nor valid scheme://authority -> treat as malformed.
         report.record_redacted("url.malformed")
-        return malformed_url_result(move report)
+        return malformed_url_result(move report, eff.max_field_bytes)
     }
 
     // Scrub inline secrets in scheme/host/path BEFORE optionally appending
@@ -179,9 +192,17 @@ pub fn redact_url_at(
         }
     }
 
-    let capped_url = truncate_utf8_bytes(final_url, eff.max_field_bytes)
-    if capped_url.truncated {
+    let capped_url_res = truncate_utf8_bytes(final_url, eff.max_field_bytes)
+    let out_final_url = if capped_url_res.truncated {
         report.record_truncated("url")
+        let cand = capped_url_res.text
+        if is_valid_capped_url_fixed_point(cand, final_url, eff, boundary) {
+            cand
+        } else {
+            truncate_utf8_bytes(REDACTED_MALFORMED_URL, eff.max_field_bytes).text
+        }
+    } else {
+        capped_url_res.text
     }
     let route_limit = if eff.max_field_bytes < 512u64 { eff.max_field_bytes } else { 512u64 }
     let capped_route = truncate_utf8_bytes(final_route, route_limit)
@@ -190,7 +211,7 @@ pub fn redact_url_at(
     }
 
     RedactedUrl {
-        url: capped_url.text,
+        url: out_final_url,
         route: capped_route.text,
         had_userinfo,
         had_query,
@@ -198,6 +219,89 @@ pub fn redact_url_at(
         malformed: false,
         report,
     }
+}
+
+/// Verifies that a byte-capped redacted URL remains a valid, marker-intact
+/// fixed point under `redact_url_at` so tight `max_field_bytes` caps (such as
+/// 3, 8, 12, 24) never drift across Pass 1 -> Pass 2 -> Pass 3.
+priv fn is_valid_capped_url_fixed_point(
+    cand: str,
+    full_url: str,
+    eff: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> bool {
+    if cand.is_empty() || has_disallowed_url_bytes(cand) {
+        return false
+    }
+    if would_slice_atomic_bracket_marker(full_url, eff.max_field_bytes) {
+        return false
+    }
+    let cn = cand.len()
+    if find_byte_in_range(cand, 0u64, cn, '#').is_some() {
+        return false
+    }
+    let q_opt = find_byte_in_range(cand, 0u64, cn, '?')
+    let before_q = match q_opt {
+        .Some(qpos) => {
+            if !eff.keep_query_param_names {
+                return false
+            }
+            let q_re = format_redacted_query_keys(cand, qpos + 1u64, cn)
+            if q_re.is_empty() {
+                return false
+            }
+            let q_actual_len = cn - (qpos + 1u64)
+            let q_buf = std.bytes.Bytes.with_capacity(q_actual_len)
+            q_buf.push_str_range(cand, qpos + 1u64, q_actual_len)
+            if q_buf.into_str_lossy() != q_re {
+                return false
+            }
+            qpos
+        },
+        .None => cn,
+    }
+    if before_q == 0u64 {
+        return false
+    }
+    if cand.byte(0u64) == '/' {
+        if before_q >= 2u64 && cand.byte(1u64) == '/' {
+            let auth = parse_authority_and_path(cand, 2u64, before_q)
+            if !auth.valid || auth.had_userinfo {
+                return false
+            }
+            if scrub_private_hosts(auth.host_port).redacted {
+                return false
+            }
+        }
+    } else {
+        let sep_opt = find_scheme_sep(cand, before_q)
+        let .Some(scheme_end) = sep_opt else { return false }
+        if !is_valid_scheme(cand, scheme_end) {
+            return false
+        }
+        let auth = parse_authority_and_path(cand, scheme_end + 3u64, before_q)
+        if !auth.valid || auth.had_userinfo {
+            return false
+        }
+        if scrub_private_hosts(auth.host_port).redacted {
+            return false
+        }
+    }
+    if scrub_private_hosts(cand).redacted {
+        return false
+    }
+    let base_buf = std.bytes.Bytes.with_capacity(before_q)
+    base_buf.push_str_range(cand, 0u64, before_q)
+    let base_str = base_buf.into_str_lossy()
+    if scrub_inline_secrets(base_str).redacted {
+        return false
+    }
+    if boundary is .PreExport | .PreDiagnosticLogging {
+        if scrub_local_paths(cand).redacted {
+            return false
+        }
+    }
+    true
 }
 
 priv struct AuthorityParse {
@@ -454,10 +558,19 @@ priv fn is_safe_query_key_token(k: str) -> bool {
     true
 }
 
-priv fn malformed_url_result(move report: RedactionReport) -> RedactedUrl {
+priv fn malformed_url_result(move report: RedactionReport, max_field_bytes: u64) -> RedactedUrl {
+    let capped_u = truncate_utf8_bytes(REDACTED_MALFORMED_URL, max_field_bytes)
+    if capped_u.truncated {
+        report.record_truncated("url")
+    }
+    let route_limit = if max_field_bytes < 512u64 { max_field_bytes } else { 512u64 }
+    let capped_r = truncate_utf8_bytes("/[REDACTED]", route_limit)
+    if capped_r.truncated {
+        report.record_truncated("url.route")
+    }
     RedactedUrl {
-        url: REDACTED_MALFORMED_URL,
-        route: "/[REDACTED]",
+        url: capped_u.text,
+        route: capped_r.text,
         had_userinfo: false,
         had_query: false,
         had_fragment: false,

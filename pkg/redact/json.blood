@@ -12,7 +12,8 @@ pub struct RedactedJson {
 priv struct JsonWalkState {
     pub policy: RedactionPolicy,
     pub boundary: RedactionBoundary,
-    pub event_project_id: Option<str>,
+    pub use_explicit_project_id: bool,
+    pub explicit_project_id: Option<str>,
     pub max_depth: u64,
     pub depth_exceeded: bool,
     pub preserved_root_placeholder: bool,
@@ -94,7 +95,8 @@ priv fn redact_json_payload_impl(
     let state = JsonWalkState {
         policy: eff,
         boundary,
-        event_project_id: resolved_project_id,
+        use_explicit_project_id: use_explicit,
+        explicit_project_id: explicit_project_id.clone(),
         max_depth,
         depth_exceeded: false,
         preserved_root_placeholder: false,
@@ -105,7 +107,19 @@ priv fn redact_json_payload_impl(
     let cursor = std.json.Cursor.new(bytes)
 
     let walked = try {
-        let out_val = sanitize_json_value(mut cursor, mut state, "", 0u64, .None, .None, false, false, false)?
+        let out_val = sanitize_json_value(
+            mut cursor,
+            mut state,
+            "",
+            0u64,
+            .None,
+            .None,
+            resolved_project_id,
+            false,
+            false,
+            false,
+            false,
+        )?
         // Reject trailing non-whitespace tokens after root value.
         let check_cursor = std.json.Cursor.new(bytes)
         check_cursor.skip_value()?
@@ -160,9 +174,11 @@ priv fn sanitize_json_value(
     depth: u64,
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
+    active_project_id: Option<str>,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
+    force_sql_cred: bool,
 ) -> str fails { std.json.Bad } {
     let k = c.kind()?
     match k {
@@ -200,9 +216,11 @@ priv fn sanitize_json_value(
                 depth + 1u64,
                 container_ctx,
                 emitted_ctx,
+                active_project_id,
                 is_direct_redis_cmd_obj,
                 ancestor_cred_ns,
                 force_redis_cred,
+                force_sql_cred,
             )?
         },
         .Object => {
@@ -229,9 +247,11 @@ priv fn sanitize_json_value(
                 depth + 1u64,
                 container_ctx,
                 emitted_ctx,
+                active_project_id,
                 is_direct_redis_cmd_obj,
                 ancestor_cred_ns,
                 force_redis_cred,
+                force_sql_cred,
             )?
         },
     }
@@ -288,48 +308,92 @@ priv fn is_nv_value_key_alnum(a: str) -> bool {
         || a == "content"
 }
 
-@derive(Copy)
-priv struct ObjectNvPeek {
+priv struct ObjectMetaPeek {
     pub has_header_name: bool,
     pub has_unsafe_header_name: bool,
     pub has_sensitive_name: bool,
     pub sibling_kind_ctx: ContainerContext,
     pub sibling_kind_preserved: bool,
+    pub discriminator_conflict: bool,
+    pub seen_project_id: bool,
+    pub project_id_valid: Option<str>,
+    pub project_id_bad: bool,
+    pub force_redis_cred: bool,
+    pub force_sql_cred: bool,
+    pub has_tabular_rows_sibling: bool,
+    pub has_columns_array: bool,
+    pub has_any_cred_col: bool,
+    pub col_list_invalid: bool,
+    pub cred_col_mask: Vec<bool>,
 }
 
-/// Pure, non-recursing top-level peek over a raw JSON object slice to classify
-/// name/value header/credential objects AND detect any sibling `"kind"` /
-/// `"event_kind"` domain discriminator (verifying BOTH key purity AND that the
-/// post-`max_field_bytes` truncated value still resolves to the exact same
-/// domain context) BEFORE walking any child field values.
-priv fn peek_object_nv_classification(
+/// Single-pass top-level peek over a raw JSON object slice consolidating:
+/// - name/value header/credential classification,
+/// - sibling `"kind"` / `"event_kind"` domain discriminator & conflict checks,
+/// - per-object `"project_id"` scoping,
+/// - credential-bearing Redis command/key detection (nested & flat),
+/// - credential-touching SQL statement detection, and
+/// - tabular `columns` + `rows` credential-column masking.
+priv fn peek_object_metadata(
     raw_slice: [u8],
     max_field_bytes: u64,
-) -> ObjectNvPeek fails { std.json.Bad } {
+    container_ctx: ContainerContext,
+    already_force_redis_cred: bool,
+    already_force_sql_cred: bool,
+) -> ObjectMetaPeek fails { std.json.Bad } {
     let pc = std.json.Cursor.new(raw_slice)
-    let k = pc.kind()?
-    if !(k is .Object) {
-        return ObjectNvPeek {
+    let mask: Vec<bool> = []
+    if !(pc.kind()? is .Object) {
+        return ObjectMetaPeek {
             has_header_name: false,
             has_unsafe_header_name: false,
             has_sensitive_name: false,
             sibling_kind_ctx: .None,
             sibling_kind_preserved: false,
+            discriminator_conflict: false,
+            seen_project_id: false,
+            project_id_valid: .None,
+            project_id_bad: false,
+            force_redis_cred: already_force_redis_cred,
+            force_sql_cred: already_force_sql_cred,
+            has_tabular_rows_sibling: false,
+            has_columns_array: false,
+            has_any_cred_col: false,
+            col_list_invalid: false,
+            cred_col_mask: move mask,
         }
     }
     let has_header_name = false
     let has_unsafe_header_name = false
     let has_sensitive_name = false
+    let seen_kind = false
     let sibling_kind_ctx: ContainerContext = .None
     let sibling_kind_preserved = false
+    let discriminator_conflict = false
+    let seen_project_id = false
+    let project_id_valid: Option<str> = .None
+    let project_id_bad = false
+    let force_redis_cred = already_force_redis_cred
+    let force_sql_cred = already_force_sql_cred
+    let has_rows = false
+    let has_cols = false
+    let has_any_cred_col = false
+    let col_list_invalid = false
+    let deferred_payload_check = false
+    let in_redis = container_ctx is .Redis
+    let in_sql = container_ctx is .Sql
+
     while true {
         let .Some(f) = pc.next_field()? else { break }
         let raw_key = f.key_str()?
         let ak = strip_alnum_lower(raw_key)
+        let vk = f.value.kind()?
+        let consumed = false
+
         if is_nv_name_key_alnum(ak) {
-            let vk = f.value.kind()?
             if vk is .Str {
                 let raw_label = f.value.as_str()?
+                consumed = true
                 if is_sensitive_label_token(raw_label) {
                     has_sensitive_name = true
                 }
@@ -337,51 +401,386 @@ priv fn peek_object_nv_classification(
                 if !is_safe_header(raw_label.trim()) {
                     has_unsafe_header_name = true
                 }
+                if !force_redis_cred && in_redis && ak == "key" && is_redis_credential_key_or_pattern(raw_label) {
+                    force_redis_cred = true
+                }
             } else {
                 has_unsafe_header_name = true
-                f.value.skip_value()?
             }
         } else if ak == "kind" || ak == "eventkind" {
-            let vk = f.value.kind()?
             if vk is .Str {
                 let kind_val = f.value.as_str()?
+                consumed = true
                 let kctx = container_context_for_event_kind(kind_val)
-                if !(kctx is .None) {
-                    let prev_different = !(sibling_kind_ctx is .None) && (sibling_kind_ctx != kctx)
+                if !seen_kind {
+                    seen_kind = true
                     sibling_kind_ctx = kctx
-                    let capped_val = truncate_utf8_bytes(kind_val, max_field_bytes).text
-                    sibling_kind_preserved = !prev_different
-                        && is_pure_schema_key_ident(raw_key)
-                        && (container_context_for_event_kind(capped_val) == kctx)
-                } else if !(sibling_kind_ctx is .None) {
-                    sibling_kind_preserved = false
+                    if !(kctx is .None) {
+                        let capped_val = truncate_utf8_bytes(kind_val, max_field_bytes).text
+                        sibling_kind_preserved = is_pure_schema_key_ident(raw_key)
+                            && (container_context_for_event_kind(capped_val) == kctx)
+                    }
+                } else {
+                    if (kctx is .None) || (sibling_kind_ctx is .None) || (kctx != sibling_kind_ctx) {
+                        discriminator_conflict = true
+                        sibling_kind_preserved = false
+                    } else {
+                        let capped_val = truncate_utf8_bytes(kind_val, max_field_bytes).text
+                        if !is_pure_schema_key_ident(raw_key)
+                            || (container_context_for_event_kind(capped_val) != kctx)
+                        {
+                            sibling_kind_preserved = false
+                        }
+                    }
                 }
             } else {
-                if !(sibling_kind_ctx is .None) {
-                    sibling_kind_preserved = false
+                if seen_kind {
+                    discriminator_conflict = true
                 }
+                seen_kind = true
+                sibling_kind_preserved = false
+            }
+        } else if ak == "projectid" {
+            if seen_project_id {
+                project_id_bad = true
+            }
+            seen_project_id = true
+            if vk is .Str {
+                let pid = f.value.as_str()?
+                consumed = true
+                if is_clean_valid_project_id(pid) {
+                    project_id_valid = .Some(pid)
+                } else {
+                    project_id_bad = true
+                }
+            } else {
+                project_id_bad = true
+            }
+        } else if !force_redis_cred
+            && (ak == "rediscommand"
+                || ak == "rediscmd"
+                || ak == "redisop"
+                || (in_redis && (ak == "command" || ak == "cmd" || ak == "op" || ak == "operation")))
+        {
+            if vk is .Str {
+                let cmd_s = f.value.as_str()?
+                consumed = true
+                if is_redis_credential_command(cmd_s) {
+                    force_redis_cred = true
+                }
+            }
+        } else if !force_redis_cred
+            && (ak == "rediskey"
+                || ak == "rediskeys"
+                || ak == "rediskeypattern"
+                || ak == "keypattern"
+                || (in_redis && (ak == "keys" || ak == "pattern")))
+        {
+            if vk is .Str {
+                let ks = f.value.as_str()?
+                consumed = true
+                if is_redis_credential_key_or_pattern(ks) {
+                    force_redis_cred = true
+                }
+            } else if vk is .Array {
+                consumed = true
+                while true {
+                    let .Some(el) = f.value.next_elem()? else { break }
+                    if el.kind()? is .Str {
+                        if is_redis_credential_key_or_pattern(el.as_str()?) {
+                            force_redis_cred = true
+                        }
+                    } else {
+                        el.skip_value()?
+                    }
+                }
+            }
+        } else if !force_redis_cred
+            && (ak == "redisargs"
+                || ak == "redisargv"
+                || (in_redis && (ak == "argv" || ak == "args" || ak == "arguments")))
+        {
+            if vk is .Array {
+                consumed = true
+                let idx: u64 = 0u64
+                while true {
+                    let .Some(el) = f.value.next_elem()? else { break }
+                    if el.kind()? is .Str {
+                        let s = el.as_str()?
+                        if (idx == 0u64 && is_redis_credential_command(s))
+                            || is_redis_credential_key_or_pattern(s)
+                        {
+                            force_redis_cred = true
+                        }
+                    } else {
+                        el.skip_value()?
+                    }
+                    idx = idx + 1u64
+                }
+            }
+        } else if ak == "payload" {
+            if !force_redis_cred {
+                if sibling_kind_ctx is .Redis {
+                    if vk is .Str {
+                        let ps = f.value.as_str()?
+                        consumed = true
+                        if is_redis_credential_command(ps) || is_redis_credential_key_or_pattern(ps) {
+                            force_redis_cred = true
+                        }
+                    } else if vk is .Array {
+                        consumed = true
+                        let idx: u64 = 0u64
+                        while true {
+                            let .Some(el) = f.value.next_elem()? else { break }
+                            if el.kind()? is .Str {
+                                let s = el.as_str()?
+                                if (idx == 0u64 && is_redis_credential_command(s))
+                                    || is_redis_credential_key_or_pattern(s)
+                                {
+                                    force_redis_cred = true
+                                }
+                            } else {
+                                el.skip_value()?
+                            }
+                            idx = idx + 1u64
+                        }
+                    } else if vk is .Object {
+                        let sub_raw = f.value.raw()?
+                        if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
+                            force_redis_cred = true
+                        }
+                    }
+                } else if !seen_kind {
+                    // `"payload"` appeared before `"kind"`; recheck only if `"kind"` turns out to be `.Redis`.
+                    deferred_payload_check = true
+                }
+            }
+        } else if !force_sql_cred
+            && (is_sql_text_key_alnum(ak)
+                || is_sql_fingerprint_key_alnum(ak)
+                || ak == "sqlstatement")
+        {
+            if vk is .Str {
+                let sql_s = f.value.as_str()?
+                consumed = true
+                if sql_statement_touches_credentials(sql_s) {
+                    force_sql_cred = true
+                }
+            }
+        } else if (in_redis || in_sql) && (ak == "request" || ak == "req") && (vk is .Object) {
+            let sub_raw = f.value.raw()?
+            if in_redis && !force_redis_cred {
+                if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
+                    force_redis_cred = true
+                }
+            }
+            if in_sql && !force_sql_cred {
+                if peek_object_sql_touches_credentials(sub_raw, 1u64)? {
+                    force_sql_cred = true
+                }
+            }
+        }
+
+        if ak == "rows" || ak == "values" || ak == "data" || ak == "records" || ak == "tuples" {
+            has_rows = true
+        } else if ak == "columns" || ak == "columnnames" || ak == "colnames" || ak == "fields" {
+            if vk is .Array && !consumed {
+                if has_cols {
+                    col_list_invalid = true
+                    has_any_cred_col = true
+                } else {
+                    has_cols = true
+                    consumed = true
+                    while true {
+                        let .Some(el) = f.value.next_elem()? else { break }
+                        if el.kind()? is .Str {
+                            let cname = el.as_str()?
+                            let sens = is_sensitive_key(cname)
+                            mask.push(sens)
+                            if sens {
+                                has_any_cred_col = true
+                            }
+                        } else {
+                            col_list_invalid = true
+                            has_any_cred_col = true
+                            mask.push(true)
+                            el.skip_value()?
+                        }
+                    }
+                }
+            }
+        }
+
+        if !consumed {
+            f.value.skip_value()?
+        }
+    }
+
+    if deferred_payload_check && !force_redis_cred && (sibling_kind_ctx is .Redis) {
+        if peek_object_redis_payload_only(raw_slice)? {
+            force_redis_cred = true
+        }
+    }
+
+    ObjectMetaPeek {
+        has_header_name,
+        has_unsafe_header_name,
+        has_sensitive_name,
+        sibling_kind_ctx,
+        sibling_kind_preserved,
+        discriminator_conflict,
+        seen_project_id,
+        project_id_valid,
+        project_id_bad,
+        force_redis_cred,
+        force_sql_cred,
+        has_tabular_rows_sibling: has_rows,
+        has_columns_array: has_cols,
+        has_any_cred_col,
+        col_list_invalid,
+        cred_col_mask: move mask,
+    }
+}
+
+priv fn peek_object_redis_payload_only(raw_slice: [u8]) -> bool fails { std.json.Bad } {
+    let pc = std.json.Cursor.new(raw_slice)
+    if !(pc.kind()? is .Object) {
+        return false
+    }
+    while true {
+        let .Some(f) = pc.next_field()? else { break }
+        let ak = strip_alnum_lower(f.key_str()?)
+        let vk = f.value.kind()?
+        if ak == "payload" {
+            if vk is .Str {
+                let ps = f.value.as_str()?
+                if is_redis_credential_command(ps) || is_redis_credential_key_or_pattern(ps) {
+                    return true
+                }
+            } else if vk is .Array {
+                let idx: u64 = 0u64
+                while true {
+                    let .Some(el) = f.value.next_elem()? else { break }
+                    if el.kind()? is .Str {
+                        let s = el.as_str()?
+                        if (idx == 0u64 && is_redis_credential_command(s))
+                            || is_redis_credential_key_or_pattern(s)
+                        {
+                            return true
+                        }
+                    } else {
+                        el.skip_value()?
+                    }
+                    idx = idx + 1u64
+                }
+            } else if vk is .Object {
+                let sub_raw = f.value.raw()?
+                if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
+                    return true
+                }
+                f.value.skip_value()?
+            } else {
                 f.value.skip_value()?
             }
         } else {
             f.value.skip_value()?
         }
     }
-    ObjectNvPeek {
-        has_header_name,
-        has_unsafe_header_name,
-        has_sensitive_name,
-        sibling_kind_ctx,
-        sibling_kind_preserved,
-    }
+    false
 }
 
-/// Bounded peek over a Redis JSON object (including a nested `request`/`req`
-/// sub-object up to depth 2) to detect credential-bearing Redis commands
-/// (`AUTH`, `ACL`, `HELLO`, `CONFIG`, `MIGRATE`, `RESTORE`) or credential-
-/// bearing keys/key patterns (`session:*`, `auth:...`, `token:...`, etc.).
-/// Guarantees synthetic `allow_redis_values` opt-in NEVER authorizes Redis
-/// credentials.
-priv fn peek_redis_object_is_credential_bearing(
+/// Bounded sub-object peek for nested `request`/`req`/`payload` inside Redis.
+priv fn peek_object_redis_credential_bearing(
+    raw_slice: [u8],
+    nest_depth: u64,
+    container_ctx: ContainerContext,
+) -> bool fails { std.json.Bad } {
+    if nest_depth > 2u64 {
+        return false
+    }
+    let pc = std.json.Cursor.new(raw_slice)
+    if !(pc.kind()? is .Object) {
+        return false
+    }
+    let in_redis = container_ctx is .Redis
+    while true {
+        let .Some(f) = pc.next_field()? else { break }
+        let ak = strip_alnum_lower(f.key_str()?)
+        let vk = f.value.kind()?
+        if ak == "rediscommand"
+            || ak == "rediscmd"
+            || ak == "redisop"
+            || (in_redis && (ak == "command" || ak == "cmd" || ak == "op" || ak == "operation"))
+        {
+            if vk is .Str {
+                if is_redis_credential_command(f.value.as_str()?) {
+                    return true
+                }
+            } else {
+                f.value.skip_value()?
+            }
+        } else if ak == "rediskey"
+            || ak == "rediskeys"
+            || ak == "rediskeypattern"
+            || ak == "keypattern"
+            || (in_redis && (ak == "key" || ak == "keys" || ak == "pattern"))
+        {
+            if vk is .Str {
+                if is_redis_credential_key_or_pattern(f.value.as_str()?) {
+                    return true
+                }
+            } else if vk is .Array {
+                while true {
+                    let .Some(el) = f.value.next_elem()? else { break }
+                    if el.kind()? is .Str {
+                        if is_redis_credential_key_or_pattern(el.as_str()?) {
+                            return true
+                        }
+                    } else {
+                        el.skip_value()?
+                    }
+                }
+            } else {
+                f.value.skip_value()?
+            }
+        } else if ak == "redisargs"
+            || ak == "redisargv"
+            || (in_redis && (ak == "argv" || ak == "args" || ak == "arguments"))
+        {
+            if vk is .Array {
+                let idx: u64 = 0u64
+                while true {
+                    let .Some(el) = f.value.next_elem()? else { break }
+                    if el.kind()? is .Str {
+                        let s = el.as_str()?
+                        if (idx == 0u64 && is_redis_credential_command(s))
+                            || is_redis_credential_key_or_pattern(s)
+                        {
+                            return true
+                        }
+                    } else {
+                        el.skip_value()?
+                    }
+                    idx = idx + 1u64
+                }
+            } else {
+                f.value.skip_value()?
+            }
+        } else if in_redis && (ak == "request" || ak == "req") && (vk is .Object) {
+            let sub_raw = f.value.raw()?
+            if peek_object_redis_credential_bearing(sub_raw, nest_depth + 1u64, .Redis)? {
+                return true
+            }
+            f.value.skip_value()?
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    false
+}
+
+/// Bounded sub-object peek for nested `request`/`req` inside `.Sql`.
+priv fn peek_object_sql_touches_credentials(
     raw_slice: [u8],
     nest_depth: u64,
 ) -> bool fails { std.json.Bad } {
@@ -396,60 +795,20 @@ priv fn peek_redis_object_is_credential_bearing(
         let .Some(f) = pc.next_field()? else { break }
         let ak = strip_alnum_lower(f.key_str()?)
         let vk = f.value.kind()?
-        if ak == "command" || ak == "cmd" || ak == "op" || ak == "operation" {
+        if is_sql_text_key_alnum(ak)
+            || is_sql_fingerprint_key_alnum(ak)
+            || ak == "sqlstatement"
+        {
             if vk is .Str {
-                let cmd_s = f.value.as_str()?
-                if is_redis_credential_command(cmd_s) {
+                if sql_statement_touches_credentials(f.value.as_str()?) {
                     return true
-                }
-            } else {
-                f.value.skip_value()?
-            }
-        } else if ak == "key" || ak == "keys" || ak == "keypattern" || ak == "pattern" || ak == "rediskey" {
-            if vk is .Str {
-                let ks = f.value.as_str()?
-                if is_redis_credential_key_or_pattern(ks) {
-                    return true
-                }
-            } else if vk is .Array {
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        let ks = el.as_str()?
-                        if is_redis_credential_key_or_pattern(ks) {
-                            return true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                }
-            } else {
-                f.value.skip_value()?
-            }
-        } else if ak == "argv" || ak == "args" || ak == "arguments" {
-            if vk is .Array {
-                let idx: u64 = 0u64
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        let s = el.as_str()?
-                        if idx == 0u64 && is_redis_credential_command(s) {
-                            return true
-                        }
-                        if is_redis_credential_key_or_pattern(s) {
-                            return true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                    idx = idx + 1u64
                 }
             } else {
                 f.value.skip_value()?
             }
         } else if (ak == "request" || ak == "req") && (vk is .Object) {
             let sub_raw = f.value.raw()?
-            if peek_redis_object_is_credential_bearing(sub_raw, nest_depth + 1u64)? {
+            if peek_object_sql_touches_credentials(sub_raw, nest_depth + 1u64)? {
                 return true
             }
             f.value.skip_value()?
@@ -458,6 +817,146 @@ priv fn peek_redis_object_is_credential_bearing(
         }
     }
     false
+}
+
+/// Sanitizes a tabular `rows`/`values`/`data` array alongside a `columns`
+/// header array under `allow_row_values`, redacting every cell in a
+/// credential-bearing column index (and failing closed on ragged extra cells).
+priv fn sanitize_tabular_rows_array(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+    next_depth: u64,
+    container_ctx: ContainerContext,
+    emitted_ctx: ContainerContext,
+    active_project_id: Option<str>,
+    ancestor_cred_ns: bool,
+    force_redis_cred: bool,
+    force_sql_cred: bool,
+    cred_col_mask: Vec<bool>,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let row_idx: u64 = 0u64
+    let mask_len = cred_col_mask.len()
+    while true {
+        let .Some(row_el) = c.next_elem()? else { break }
+        if row_idx > 0u64 {
+            out.push_byte(',')
+        }
+        let row_path = join_array_path(path, row_idx)
+        let rk = row_el.kind()?
+        if rk is .Array {
+            if next_depth >= state.max_depth {
+                row_el.skip_value()?
+                state.depth_exceeded = true
+                state.report.record_redacted(row_path)
+                out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
+            } else {
+                out.push_byte('[')
+                let col_idx: u64 = 0u64
+                while true {
+                    let .Some(cell) = row_el.next_elem()? else { break }
+                    if col_idx > 0u64 {
+                        out.push_byte(',')
+                    }
+                    let cell_path = join_array_path(row_path, col_idx)
+                    let is_cred_cell = col_idx >= mask_len || cred_col_mask[col_idx]
+                    if is_cred_cell {
+                        cell.skip_value()?
+                        state.report.record_redacted(cell_path)
+                        out.push_str(encode_json_string(REDACTED_MARKER))
+                    } else {
+                        let cj = sanitize_json_value(
+                            mut cell,
+                            mut state,
+                            cell_path,
+                            next_depth + 1u64,
+                            container_ctx,
+                            emitted_ctx,
+                            active_project_id,
+                            false,
+                            ancestor_cred_ns,
+                            force_redis_cred,
+                            force_sql_cred,
+                        )?
+                        out.push_str(cj)
+                    }
+                    col_idx = col_idx + 1u64
+                }
+                out.push_byte(']')
+            }
+        } else if rk is .Object {
+            let oj = sanitize_json_value(
+                mut row_el,
+                mut state,
+                row_path,
+                next_depth,
+                container_ctx,
+                emitted_ctx,
+                active_project_id,
+                false,
+                ancestor_cred_ns,
+                force_redis_cred,
+                force_sql_cred,
+            )?
+            out.push_str(oj)
+        } else {
+            let is_cred_cell = row_idx >= mask_len || cred_col_mask[row_idx]
+            if is_cred_cell {
+                row_el.skip_value()?
+                state.report.record_redacted(row_path)
+                out.push_str(encode_json_string(REDACTED_MARKER))
+            } else {
+                let sj = sanitize_json_value(
+                    mut row_el,
+                    mut state,
+                    row_path,
+                    next_depth,
+                    container_ctx,
+                    emitted_ctx,
+                    active_project_id,
+                    false,
+                    ancestor_cred_ns,
+                    force_redis_cred,
+                    force_sql_cred,
+                )?
+                out.push_str(sj)
+            }
+        }
+        row_idx = row_idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn sanitize_tabular_column_names_array(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let idx: u64 = 0u64
+    while true {
+        let .Some(el) = c.next_elem()? else { break }
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let elem_path = join_array_path(path, idx)
+        if el.kind()? is .Str {
+            let raw_c = el.as_str()?
+            let cleaned = sanitize_plain_json_string(raw_c, mut state, elem_path, state.policy.max_field_bytes)
+            out.push_str(encode_json_string(cleaned))
+        } else {
+            el.skip_value()?
+            state.report.record_redacted(elem_path)
+            out.push_str(encode_json_string(REDACTED_MARKER))
+        }
+        idx = idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
 }
 
 /// Sanitizes an arbitrary JSON array outside explicit header containers.
@@ -471,9 +970,11 @@ priv fn sanitize_json_array(
     next_depth: u64,
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
+    active_project_id: Option<str>,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
+    force_sql_cred: bool,
 ) -> str fails { std.json.Bad } {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
@@ -538,9 +1039,11 @@ priv fn sanitize_json_array(
             next_depth,
             container_ctx,
             emitted_ctx,
+            active_project_id,
             is_direct_redis_cmd_obj,
             ancestor_cred_ns,
             force_redis_cred,
+            force_sql_cred,
         )?
         out.push_str(elem_json)
         idx = idx + 1u64
@@ -908,7 +1411,7 @@ priv fn sanitize_json_headers_array(
                 state.report.record_redacted(elem_path)
                 out.push_str(format_depth_exceeded_placeholder(state.max_depth, .None))
             } else {
-                let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, depth + 1u64, true, .None, .None, false, false, false)?
+                let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, depth + 1u64, true, .None, .None, .None, false, false, false, false)?
                 out.push_str(obj)
             }
         } else if ek is .Str {
@@ -975,9 +1478,11 @@ priv fn sanitize_json_object(
     next_depth: u64,
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
+    active_project_id: Option<str>,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
+    force_sql_cred: bool,
 ) -> str fails { std.json.Bad } {
     sanitize_json_object_impl(
         mut c,
@@ -987,9 +1492,11 @@ priv fn sanitize_json_object(
         false,
         container_ctx,
         emitted_ctx,
+        active_project_id,
         is_direct_redis_cmd_obj,
         ancestor_cred_ns,
         force_redis_cred,
+        force_sql_cred,
     )?
 }
 
@@ -1015,23 +1522,49 @@ priv fn sanitize_json_object_impl(
     in_header_context: bool,
     container_ctx: ContainerContext,
     emitted_ctx: ContainerContext,
+    active_project_id: Option<str>,
     is_direct_redis_cmd_obj: bool,
     ancestor_cred_ns: bool,
     force_redis_cred: bool,
+    force_sql_cred: bool,
 ) -> str fails { std.json.Bad } {
-    // Non-recursing top-level peek BEFORE walking any child field values so
-    // denied name/value objects skip value subtrees completely, nested keys
-    // never leak into `RedactionReport.redacted_fields`, and sibling `kind`
-    // propagates domain context to `payload` at any nesting depth.
+    // Non-recursing top-level peeks BEFORE walking any child field values so:
+    // - denied name/value objects skip value subtrees completely,
+    // - sibling `kind`/`event_kind` discriminators propagate domain context
+    //   and fail closed on conflicts,
+    // - per-object `project_id` overrides scope strictly for this subtree,
+    // - credential-bearing Redis/SQL contexts promote child payloads to
+    //   `.Credential`, and
+    // - tabular `columns` + `rows` redact credential columns under opt-in.
     let raw_obj = c.raw()?
-    let nv_peek = peek_object_nv_classification(raw_obj, state.policy.max_field_bytes)?
-    let cur_force_redis_cred = if force_redis_cred {
-        true
-    } else if container_ctx is .Redis {
-        peek_redis_object_is_credential_bearing(raw_obj, 0u64)?
+    let nv_peek = peek_object_metadata(
+        raw_obj,
+        state.policy.max_field_bytes,
+        container_ctx,
+        force_redis_cred,
+        force_sql_cred,
+    )?
+    let cur_project_id: Option<str> = if nv_peek.seen_project_id {
+        if nv_peek.project_id_bad {
+            .None
+        } else if nv_peek.project_id_valid is .Some(inner_pid) {
+            if state.use_explicit_project_id {
+                match state.explicit_project_id {
+                    .Some(exp_pid) => if inner_pid == exp_pid { .Some(inner_pid.clone()) } else { .None },
+                    .None => .None,
+                }
+            } else {
+                .Some(inner_pid.clone())
+            }
+        } else {
+            .None
+        }
     } else {
-        false
+        active_project_id.clone()
     }
+    let cur_force_redis_cred = nv_peek.force_redis_cred
+    let cur_force_sql_cred = nv_peek.force_sql_cred
+
     let deny_all_non_name = in_header_context
         && (!nv_peek.has_header_name || nv_peek.has_unsafe_header_name)
     // Inside a direct Redis command object (`{"key":"session:...","value":...}`),
@@ -1046,7 +1579,9 @@ priv fn sanitize_json_object_impl(
         let raw_key = f.key_str()?
         let flat_key = normalize_field_name_flat(raw_key)
         let alnum_key = strip_alnum_lower(raw_key)
-        let preserve_canonical = is_canonical_preserved_json_key_alnum(raw_key, alnum_key, container_ctx)
+        // Use `emitted_ctx` (NOT `container_ctx`) for canonical key preservation
+        // so capping a discriminator on Pass 1 caps child keys identically to Pass 2.
+        let preserve_canonical = is_canonical_preserved_json_key_alnum(raw_key, alnum_key, emitted_ctx)
         let key_was_scrubbed = false
         let key_was_truncated = false
         let emitted_key: str = if preserve_canonical {
@@ -1114,11 +1649,10 @@ priv fn sanitize_json_object_impl(
         }
 
         // Name/label fields inside name/value header or credential entries.
-        // When `raw_key` itself is sensitive (such as `"key"`), preserve the
-        // label ONLY when in header context or matching an exact safe header /
-        // exact canonical sensitive label name; otherwise fail closed to
-        // `[REDACTED]` so `{"key":"SECRET"}` can never leak.
-        if key_is_nv_name && !is_redis_ctx_key {
+        // Only intercept when actually in header context or when the object /
+        // key is credential-bearing, so arbitrary `"name"`/`"field"` keys
+        // inside domain containers still fall through to the domain allowlist.
+        if key_is_nv_name && !is_redis_ctx_key && (in_header_context || nv_peek.has_sensitive_name || key_is_sensitive) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_label = val_cursor.as_str()?
@@ -1355,166 +1889,84 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Sibling `kind` awareness on EVERY JSON object (regardless of outer
-        // `container_ctx`) so nested envelopes like `http.request.body = {kind:
-        // "ai.call", payload: {input: ...}}` transition cleanly into the inner
-        // domain and cannot inherit outer opt-in permissions.
-        let use_sibling_kind = (alnum_key == "payload")
-            && !(nv_peek.sibling_kind_ctx is .None)
-        let child_ctx = if use_sibling_kind {
-            nv_peek.sibling_kind_ctx
-        } else {
-            next_container_context(container_ctx, alnum_key)
-        }
-        let emitted_alnum = if preserve_canonical {
-            alnum_key.clone()
-        } else {
-            strip_alnum_lower(emitted_key)
-        }
-        let child_emitted_ctx = if use_sibling_kind {
-            if nv_peek.sibling_kind_preserved && emitted_alnum == "payload" {
-                nv_peek.sibling_kind_ctx
-            } else {
-                ContainerContext.None
-            }
-        } else {
-            next_container_context(emitted_ctx, emitted_alnum)
-        }
-        let child_is_direct_redis = if use_sibling_kind {
-            nv_peek.sibling_kind_ctx is .Redis
-        } else if is_direct_redis_container_key_alnum(alnum_key) {
-            true
-        } else if is_direct_redis_cmd_obj && (alnum_key == "request" || alnum_key == "req") {
-            true
-        } else {
-            false
-        }
-        let child_ancestor_cred_ns = ancestor_cred_ns || is_cred_namespace_key_alnum(alnum_key)
-        let child_force_redis_cred = cur_force_redis_cred && (child_ctx is .Redis)
-
-        // Rule 4a: Policy-restricted payload categories (classified on `raw_key`
-        // + enclosing `container_ctx`, gated on project-scoped synthetic opt-in).
-        //
-        // Hard invariants:
-        // - Under sibling `kind`, ONLY structured `.Object` payloads recurse;
-        //   array and scalar `"payload"` values classify directly into that
-        //   domain's payload category.
-        // - Inside a credential-bearing Redis container (`AUTH`/`ACL`/`HELLO`/
-        //   `CONFIG`/`MIGRATE`/`RESTORE` or `session:`/`token:`/`auth:` keys),
-        //   all `.RedisValue` fields promote strictly to `.Credential` (always
-        //   denied even under `allow_redis_values`).
-        // - If `max_field_bytes` capping altered `emitted_key`, an enclosing
-        //   container key, or the sibling `"kind"` value so subsequent stricter
-        //   passes would lose classification, FAIL CLOSED and omit immediately!
-        let is_req_res_wrapper = alnum_key == "request"
-            || alnum_key == "response"
-            || alnum_key == "req"
-            || alnum_key == "res"
-        let is_wrapper_leaf = !use_sibling_kind
-            && !(container_ctx is .None)
-            && is_req_res_wrapper
-            && !(val_cursor.kind()? is .Object)
-        let base_cat_opt: Option<PayloadCategory> = if use_sibling_kind {
-            let vk_peek = val_cursor.kind()?
-            if vk_peek is .Object {
-                .None
-            } else {
-                default_payload_category_for_context(nv_peek.sibling_kind_ctx)
-            }
-        } else if is_wrapper_leaf {
-            default_payload_category_for_context(child_ctx)
-        } else {
-            classify_policy_category_in_context(alnum_key, container_ctx)
-        }
-        let promoted_to_redis_cred = match base_cat_opt {
-            .Some(.RedisValue) => cur_force_redis_cred || (is_direct_redis_cmd_obj && nv_peek.has_sensitive_name),
-            _ => false,
-        }
-        let cat_opt: Option<PayloadCategory> = if promoted_to_redis_cred {
-            .Some(.Credential)
-        } else {
-            base_cat_opt
-        }
-        if cat_opt is .Some(cat) {
-            let raw_slice = val_cursor.raw()?
-            let raw_val_len = raw_slice.len
-            let post_cap_preserved = if promoted_to_redis_cred {
-                false
-            } else if use_sibling_kind {
-                nv_peek.sibling_kind_preserved && emitted_alnum == "payload"
-            } else if is_wrapper_leaf {
-                let emitted_is_wrap = emitted_alnum == "request"
-                    || emitted_alnum == "response"
-                    || emitted_alnum == "req"
-                    || emitted_alnum == "res"
-                emitted_is_wrap && (child_emitted_ctx == child_ctx)
-            } else {
-                match classify_policy_category_in_context(emitted_alnum, emitted_ctx) {
-                    .Some(c2) => c2 == cat,
-                    .None => false,
-                }
-            }
-            if !state.policy.allows_category_for_project(cat, state.event_project_id)
-                || !post_cap_preserved
-            {
-                val_cursor.skip_value()?
-                state.report.record_omitted(field_path)
-                let marker = match try_preserve_omitted_category_marker(raw_slice, cat) {
-                    .Some(preserved) => preserved,
-                    .None => format_omitted_category_marker(raw_val_len, cat),
-                }
-                entries.insert(move emitted_key, move marker)
+        // Rule 3g2: Preserve clean, valid contract `project_id` opaque IDs
+        // without `max_field_bytes` truncation (matching `export.blood` so a
+        // `project_id` is never truncated into a colliding prefix across passes).
+        if alnum_key == "projectid" && !nv_peek.project_id_bad {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_pid = val_cursor.as_str()?
+                let encoded = encode_json_string(raw_pid)
+                entries.insert(move emitted_key, move encoded)
                 continue
             }
-            // Category permitted under scoped synthetic opt-in: still sanitize
-            // nested credentials and enforce max_body_bytes.
+        }
+
+        // Rule 3h: Redis command strings (`redis_command`/`redis_cmd` anywhere,
+        // or `command`/`cmd`/`op`/`operation` inside `.Redis`) scrub inline
+        // command arguments (`"AUTH R7XZQ"` -> `"AUTH [REDACTED]"`,
+        // `"SET k R7XZQ"` -> `"SET [REDACTED]"`) idempotently.
+        if alnum_key == "rediscommand"
+            || alnum_key == "rediscmd"
+            || ((container_ctx is .Redis)
+                && (alnum_key == "command"
+                    || alnum_key == "cmd"
+                    || alnum_key == "op"
+                    || alnum_key == "operation"))
+        {
             let vk = val_cursor.kind()?
-            let allowed_json = if vk is .Str {
-                let s = val_cursor.as_str()?
-                let cap = min_u64(state.policy.max_body_bytes, state.policy.max_field_bytes)
-                let cleaned = sanitize_plain_json_string(s, mut state, field_path, cap)
-                encode_json_string(cleaned)
-            } else {
-                let walked = sanitize_json_value(
-                    mut val_cursor,
+            if vk is .Str {
+                let raw_cmd = val_cursor.as_str()?
+                let cmd_scrub = scrub_redis_command_string(raw_cmd)
+                if cmd_scrub.redacted {
+                    state.report.record_redacted(field_path)
+                }
+                let cleaned = sanitize_plain_json_string(
+                    cmd_scrub.text,
                     mut state,
                     field_path,
-                    next_depth,
-                    child_ctx,
-                    child_emitted_ctx,
-                    false,
-                    child_ancestor_cred_ns,
-                    child_force_redis_cred,
-                )?
-                if state.policy.max_body_bytes > 0u64 && walked.len() > state.policy.max_body_bytes {
-                    state.report.record_truncated(field_path)
-                    format_truncated_payload_placeholder(raw_val_len, state.policy.max_body_bytes)
-                } else {
-                    walked
-                }
+                    state.policy.max_field_bytes,
+                )
+                let encoded = encode_json_string(cleaned)
+                entries.insert(move emitted_key, move encoded)
+                continue
             }
-            entries.insert(move emitted_key, move allowed_json)
-            continue
         }
 
-        // Rule 4b: Contract omission/opt-in boolean flags stay consistent with
-        // project-scoped policy decisions identically to typed sanitization.
-        let flag_opt = try_enforce_contract_omission_flag_alnum(
-            alnum_key,
-            emitted_key,
-            preserve_canonical,
-            val_cursor,
-            state.policy,
-            state.event_project_id,
-        )?
-        if flag_opt is .Some(flag_json) {
-            entries.insert(move emitted_key, move flag_json)
-            continue
+        // Rule 3i: Tabular column-header string arrays (`columns`/`column_names`/
+        // `colnames`/`fields`) paired with a sibling `rows`/`values`/`data`
+        // array stay preserved as schema metadata while credential cells in the
+        // sibling rows array are redacted column-by-column below.
+        if (alnum_key == "columns"
+            || alnum_key == "columnnames"
+            || alnum_key == "colnames"
+            || alnum_key == "fields")
+            && nv_peek.has_tabular_rows_sibling
+            && nv_peek.has_columns_array
+            && !nv_peek.col_list_invalid
+        {
+            let vk = val_cursor.kind()?
+            if vk is .Array {
+                if next_depth >= state.max_depth {
+                    val_cursor.skip_value()?
+                    state.depth_exceeded = true
+                    state.report.record_redacted(field_path)
+                    entries.insert(move emitted_key, format_depth_exceeded_placeholder(state.max_depth, .None))
+                    continue
+                }
+                let cols_json = sanitize_tabular_column_names_array(mut val_cursor, mut state, field_path)?
+                entries.insert(move emitted_key, move cols_json)
+                continue
+            }
         }
 
-        // Rule 5a: SQL fingerprint fields (`statement_fingerprint`, `sql_fingerprint`)
-        // ALWAYS redact SQL literals unconditionally to match typed `DbQueryPayload`.
-        if is_sql_fingerprint_key_alnum(alnum_key) {
+        // Rule 3j: SQL fingerprint fields (`statement_fingerprint`, `sql_fingerprint`)
+        // ALWAYS redact SQL literals unconditionally, and SQL text string fields
+        // (`sql`, `query`, `statement`, `raw_sql`) redact SQL literals when at
+        // root (`.None`) or inside `.Sql` (so `{"sql":"SELECT ..."}` redacts
+        // literals cleanly while `{"sql":{...}}` recurses as a `.Sql` wrapper
+        // and `{"sql":[...]}` fails closed into `.SqlParams`).
+        if is_sql_fingerprint_key_alnum(alnum_key) && (container_ctx is .None | .Sql) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_sql = val_cursor.as_str()?
@@ -1534,25 +1986,7 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 5b: Error / log / SQL string fields (classified on `raw_key`).
-        if is_error_text_key_alnum(alnum_key) {
-            let vk = val_cursor.kind()?
-            if vk is .Str {
-                let raw_err = val_cursor.as_str()?
-                let red_err = redact_error_text_at(raw_err, state.policy, state.boundary)
-                if red_err.report.has_redactions() {
-                    state.report.record_redacted(field_path)
-                }
-                if red_err.report.truncated {
-                    state.report.record_truncated(field_path)
-                }
-                let encoded = encode_json_string(red_err.text)
-                entries.insert(move emitted_key, move encoded)
-                continue
-            }
-        }
-
-        if is_sql_text_key_alnum(alnum_key) {
+        if is_sql_text_key_alnum(alnum_key) && (container_ctx is .None | .Sql) {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_sql = val_cursor.as_str()?
@@ -1561,7 +1995,7 @@ priv fn sanitize_json_object_impl(
                 } else {
                     is_sql_text_key_alnum(strip_alnum_lower(emitted_key))
                 }
-                let final_sql = if !state.policy.allows_category_for_project(.SqlParams, state.event_project_id)
+                let final_sql = if !state.policy.allows_category_for_project(.SqlParams, cur_project_id)
                     || !post_cap_sql_key
                 {
                     let red_sql = redact_sql_literal(raw_sql)
@@ -1602,7 +2036,243 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 6: Recurse on all other values, propagating container context.
+        // Sibling `kind` awareness on EVERY JSON object (regardless of outer
+        // `container_ctx`) so nested envelopes like `http.request.body = {kind:
+        // "ai.call", payload: {input: ...}}` transition cleanly into the inner
+        // domain and cannot inherit outer opt-in permissions.
+        let use_sibling_kind = (alnum_key == "payload")
+            && !nv_peek.discriminator_conflict
+            && !(nv_peek.sibling_kind_ctx is .None)
+        let child_ctx = if use_sibling_kind {
+            nv_peek.sibling_kind_ctx
+        } else {
+            next_container_context(container_ctx, alnum_key)
+        }
+        let emitted_alnum = if preserve_canonical {
+            alnum_key.clone()
+        } else {
+            strip_alnum_lower(emitted_key)
+        }
+        let child_emitted_ctx = if use_sibling_kind {
+            if nv_peek.sibling_kind_preserved && emitted_alnum == "payload" {
+                nv_peek.sibling_kind_ctx
+            } else {
+                ContainerContext.None
+            }
+        } else {
+            next_container_context(emitted_ctx, emitted_alnum)
+        }
+        let child_is_direct_redis = if use_sibling_kind {
+            nv_peek.sibling_kind_ctx is .Redis
+        } else if is_direct_redis_container_key_alnum(alnum_key) {
+            true
+        } else if is_direct_redis_cmd_obj && (alnum_key == "request" || alnum_key == "req") {
+            true
+        } else {
+            false
+        }
+        let child_ancestor_cred_ns = ancestor_cred_ns || is_cred_namespace_key_alnum(alnum_key)
+        let child_force_redis_cred = cur_force_redis_cred && (child_ctx is .Redis)
+        let child_force_sql_cred = cur_force_sql_cred && (child_ctx is .Sql | .DbRow)
+
+        // Rule 4a: Fail-closed policy-restricted payload categories.
+        //
+        // Hard invariants:
+        // - Conflicting discriminators (`kind` + `event_kind` disagree) fail
+        //   closed unconditionally on `"payload"` as `.Credential`.
+        // - Under sibling `kind` or a domain container wrapper (`http`,
+        //   `request`, `response`, `responses`, `http_request`, `redis`, `sql`,
+        //   `db`, `ai`, `job`, etc.), ONLY `.Object` values recurse; arrays and
+        //   scalars classify directly into `default_payload_category_for_context`.
+        // - Inside recognized domain containers, ONLY explicit safe structural
+        //   metadata keys are exempt; every unknown leaf fails closed.
+        // - Credential-bearing Redis or SQL contexts promote `.RedisValue` /
+        //   `.SqlParams` / `.RowValues` to `.Credential`.
+        // - Already-emitted canonical omission/placeholder markers pass through
+        //   atomically unchanged across passes even under tight `max_field_bytes`.
+        let is_payload_conflict = (alnum_key == "payload") && nv_peek.discriminator_conflict
+        let is_wrapper_key = !use_sibling_kind
+            && !is_payload_conflict
+            && is_container_wrapper_key_alnum(alnum_key, container_ctx)
+        let vk_peek = val_cursor.kind()?
+        let is_wrapper_obj = is_wrapper_key && (vk_peek is .Object)
+        let is_wrapper_leaf = is_wrapper_key && !(vk_peek is .Object)
+        let base_cat_opt: Option<PayloadCategory> = if is_payload_conflict {
+            .Some(.Credential)
+        } else if use_sibling_kind {
+            if vk_peek is .Object {
+                .None
+            } else {
+                default_payload_category_for_context(nv_peek.sibling_kind_ctx)
+            }
+        } else if is_wrapper_obj {
+            .None
+        } else if is_wrapper_leaf {
+            default_payload_category_for_context(child_ctx)
+        } else {
+            classify_policy_category_in_context(alnum_key, container_ctx)
+        }
+        let promoted_to_cred = match base_cat_opt {
+            .Some(.RedisValue) => cur_force_redis_cred || (is_direct_redis_cmd_obj && nv_peek.has_sensitive_name),
+            .Some(.SqlParams) => cur_force_sql_cred,
+            .Some(.RowValues) => cur_force_sql_cred,
+            _ => false,
+        }
+        let cat_opt: Option<PayloadCategory> = if promoted_to_cred {
+            .Some(.Credential)
+        } else {
+            base_cat_opt
+        }
+        if cat_opt is .Some(cat) {
+            let raw_slice = val_cursor.raw()?
+            // Preserve valid canonical omission/placeholder markers atomically
+            // across passes without losing category/byte_len under tight caps,
+            // while still rejecting spoofed mismatched categories on unambiguous
+            // fields under normal caps.
+            if vk_peek is .Object {
+                let preserved_opt = try_preserve_category_or_tight_cap_marker(
+                    raw_slice,
+                    cat,
+                    state.policy.max_field_bytes,
+                    mut state,
+                    field_path,
+                )
+                if preserved_opt is .Some(preserved) {
+                    val_cursor.skip_value()?
+                    entries.insert(move emitted_key, move preserved)
+                    continue
+                }
+            }
+            let raw_val_len = raw_slice.len
+            let post_cap_preserved = if promoted_to_cred || is_payload_conflict {
+                false
+            } else if use_sibling_kind {
+                nv_peek.sibling_kind_preserved && emitted_alnum == "payload"
+            } else if is_wrapper_leaf {
+                is_container_wrapper_key_alnum(emitted_alnum, emitted_ctx)
+                    && (child_emitted_ctx == child_ctx)
+            } else {
+                match classify_policy_category_in_context(emitted_alnum, emitted_ctx) {
+                    .Some(c2) => c2 == cat,
+                    .None => false,
+                }
+            }
+            if !state.policy.allows_category_for_project(cat, cur_project_id)
+                || !post_cap_preserved
+            {
+                val_cursor.skip_value()?
+                state.report.record_omitted(field_path)
+                let marker = format_omitted_category_marker(raw_val_len, cat)
+                entries.insert(move emitted_key, move marker)
+                continue
+            }
+            // Tabular `columns` + `rows`/`values`/`data` credential-column guard
+            // under `allow_row_values`: redact every credential column cell (or
+            // fail closed on invalid column lists / non-array values).
+            if (cat is .RowValues) && nv_peek.has_columns_array && nv_peek.has_any_cred_col {
+                if nv_peek.col_list_invalid || !(vk_peek is .Array) {
+                    val_cursor.skip_value()?
+                    state.report.record_omitted(field_path)
+                    let marker = format_omitted_category_marker(raw_val_len, .Credential)
+                    entries.insert(move emitted_key, move marker)
+                    continue
+                }
+                if next_depth >= state.max_depth {
+                    val_cursor.skip_value()?
+                    state.depth_exceeded = true
+                    state.report.record_redacted(field_path)
+                    entries.insert(move emitted_key, format_depth_exceeded_placeholder(state.max_depth, .None))
+                    continue
+                }
+                let tab_walked = sanitize_tabular_rows_array(
+                    mut val_cursor,
+                    mut state,
+                    field_path,
+                    next_depth + 1u64,
+                    child_ctx,
+                    child_emitted_ctx,
+                    cur_project_id,
+                    child_ancestor_cred_ns,
+                    child_force_redis_cred,
+                    child_force_sql_cred,
+                    nv_peek.cred_col_mask,
+                )?
+                let tab_final = if state.policy.max_body_bytes > 0u64 && tab_walked.len() > state.policy.max_body_bytes {
+                    state.report.record_truncated(field_path)
+                    format_truncated_payload_placeholder(raw_val_len, state.policy.max_body_bytes)
+                } else {
+                    tab_walked
+                }
+                entries.insert(move emitted_key, move tab_final)
+                continue
+            }
+            // Category permitted under scoped synthetic opt-in: still sanitize
+            // nested credentials and enforce max_body_bytes.
+            let allowed_json = if vk_peek is .Str {
+                let s = val_cursor.as_str()?
+                let cap = min_u64(state.policy.max_body_bytes, state.policy.max_field_bytes)
+                let cleaned = sanitize_plain_json_string(s, mut state, field_path, cap)
+                encode_json_string(cleaned)
+            } else {
+                let walked = sanitize_json_value(
+                    mut val_cursor,
+                    mut state,
+                    field_path,
+                    next_depth,
+                    child_ctx,
+                    child_emitted_ctx,
+                    cur_project_id,
+                    false,
+                    child_ancestor_cred_ns,
+                    child_force_redis_cred,
+                    child_force_sql_cred,
+                )?
+                if state.policy.max_body_bytes > 0u64 && walked.len() > state.policy.max_body_bytes {
+                    state.report.record_truncated(field_path)
+                    format_truncated_payload_placeholder(raw_val_len, state.policy.max_body_bytes)
+                } else {
+                    walked
+                }
+            }
+            entries.insert(move emitted_key, move allowed_json)
+            continue
+        }
+
+        // Rule 4b: Contract omission/opt-in boolean flags stay consistent with
+        // project-scoped policy decisions identically to typed sanitization.
+        let flag_opt = try_enforce_contract_omission_flag_alnum(
+            alnum_key,
+            emitted_key,
+            preserve_canonical,
+            val_cursor,
+            state.policy,
+            cur_project_id,
+        )?
+        if flag_opt is .Some(flag_json) {
+            entries.insert(move emitted_key, move flag_json)
+            continue
+        }
+
+        // Rule 5b: Error / log string fields (outside domain payload categories).
+        if is_error_text_key_alnum(alnum_key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_err = val_cursor.as_str()?
+                let red_err = redact_error_text_at(raw_err, state.policy, state.boundary)
+                if red_err.report.has_redactions() {
+                    state.report.record_redacted(field_path)
+                }
+                if red_err.report.truncated {
+                    state.report.record_truncated(field_path)
+                }
+                let encoded = encode_json_string(red_err.text)
+                entries.insert(move emitted_key, move encoded)
+                continue
+            }
+        }
+
+        // Rule 6: Recurse on all other values, propagating container context
+        // and per-object `cur_project_id`.
         let child_json = sanitize_json_value(
             mut val_cursor,
             mut state,
@@ -1610,9 +2280,11 @@ priv fn sanitize_json_object_impl(
             next_depth,
             child_ctx,
             child_emitted_ctx,
+            cur_project_id,
             child_is_direct_redis,
             child_ancestor_cred_ns,
             child_force_redis_cred,
+            child_force_sql_cred,
         )?
         entries.insert(move emitted_key, move child_json)
     }
@@ -1775,109 +2447,50 @@ priv fn encode_json_string(s: str) -> str {
     out.into_str_lossy()
 }
 
-/// Recognizes an already-sanitized `{"omitted_by_policy":true,"byte_len":N,...}`
-/// marker and re-emits it canonically to keep multi-pass redaction idempotent.
-///
-/// Rejects any object containing extra keys, duplicate keys, non-true
-/// `omitted_by_policy`, invalid `byte_len`, or a mismatched `category`, so
-/// callers cannot spoof an omission marker to smuggle private fields.
-priv fn try_preserve_omitted_category_marker(
+/// Preserves a valid canonical omission/placeholder marker inside Rule 4a:
+/// - Always preserves matching `expected_cat`, strictly un-allowable categories
+///   (`.Credential`, `.JobPayload`), `.RowValues` inside `.Sql` (when a
+///   discriminator like `db.change` was truncated to `db.`), non-category
+///   placeholders (depth/malformed/truncated), AND any valid canonical omission
+///   marker when `max_field_bytes < 20` (where sibling discriminators may have
+///   been capped).
+/// - Under normal caps (`>= 20`), rejects spoofed mismatched categories on
+///   unambiguous fields (e.g. `request_body` carrying `category: "sql_params"`).
+priv fn try_preserve_category_or_tight_cap_marker(
     raw_slice: [u8],
     expected_cat: PayloadCategory,
+    max_field_bytes: u64,
+    mut state: JsonWalkState,
+    path: str,
 ) -> Option<str> {
-    let parsed: Option<u64> = try {
-        parse_valid_omitted_marker_byte_len(raw_slice, expected_cat)?
+    let fld = if path.is_empty() { "$$root" } else { path }
+    let parsed: Option<PreservedMarker> = try {
+        parse_valid_any_placeholder_marker(raw_slice)?
     } catch {
         b => {
             let _ = b.at
             .None
         }
     }
-    if parsed is .Some(orig_len) {
-        return .Some(format_omitted_category_marker(orig_len, expected_cat))
-    }
-    // If a stricter `.Credential` omission marker was emitted on Pass 1 (e.g.,
-    // under a credential-bearing Redis key that was later capped), preserve it
-    // verbatim as `.Credential` for strict multi-pass idempotency.
-    if !(expected_cat is .Credential) {
-        let cred_parsed: Option<u64> = try {
-            parse_valid_omitted_marker_byte_len(raw_slice, .Credential)?
-        } catch {
-            b => {
-                let _ = b.at
-                .None
-            }
-        }
-        if cred_parsed is .Some(orig_len) {
-            return .Some(format_omitted_category_marker(orig_len, .Credential))
-        }
-    }
-    .None
-}
-
-priv fn parse_valid_omitted_marker_byte_len(
-    raw_slice: [u8],
-    expected_cat: PayloadCategory,
-) -> Option<u64> fails { std.json.Bad } {
-    let c = std.json.Cursor.new(raw_slice)
-    let k = c.kind()?
-    if !(k is .Object) {
+    let .Some(pm) = parsed else {
         return .None
     }
-    let seen_omitted = false
-    let seen_byte_len = false
-    let byte_len: u64 = 0
-    let seen_category = false
-
-    while true {
-        let .Some(f) = c.next_field()? else { break }
-        let key = f.key_str()?
-        if key == "omitted_by_policy" {
-            if seen_omitted {
-                return .None
-            }
-            let vk = f.value.kind()?
-            if !(vk is .Bool) {
-                return .None
-            }
-            if !f.value.as_bool()? {
-                return .None
-            }
-            seen_omitted = true
-        } else if key == "byte_len" {
-            if seen_byte_len {
-                return .None
-            }
-            let vk = f.value.kind()?
-            if !(vk is .Number) {
-                return .None
-            }
-            byte_len = f.value.as_u64()?
-            seen_byte_len = true
-        } else if key == "category" {
-            if seen_category {
-                return .None
-            }
-            let vk = f.value.kind()?
-            if !(vk is .Str) {
-                return .None
-            }
-            let cat_str = f.value.as_str()?
-            if cat_str != expected_cat.as_str() {
-                return .None
-            }
-            seen_category = true
-        } else {
-            // Any unexpected field invalidates the marker (fail closed).
-            return .None
-        }
+    let allow_preserve = match pm.category {
+        .None => true,
+        .Some(mcat) => mcat == expected_cat
+            || (mcat is .Credential | .JobPayload)
+            || ((expected_cat is .SqlParams) && (mcat is .RowValues))
+            || max_field_bytes < 20u64,
     }
-
-    if seen_omitted && seen_byte_len {
-        .Some(byte_len)
+    if !allow_preserve {
+        return .None
+    }
+    if pm.is_truncation {
+        state.report.record_truncated(fld)
     } else {
-        .None
+        state.report.record_omitted(fld)
     }
+    .Some(pm.json)
 }
 
 /// Recognizes any valid redaction omission or placeholder marker emitted by
@@ -1916,6 +2529,7 @@ priv fn try_preserve_any_placeholder_marker(
 priv struct PreservedMarker {
     pub json: str,
     pub is_truncation: bool,
+    pub category: Option<PayloadCategory>,
 }
 
 priv fn payload_category_from_str(s: str) -> Option<PayloadCategory> {
@@ -2082,6 +2696,7 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
                 return .Some(PreservedMarker {
                     json: format_omitted_category_marker(byte_len, cat),
                     is_truncation: false,
+                    category: .Some(cat),
                 })
             }
             let w = std.json.Writer.new()
@@ -2089,7 +2704,7 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
             w.field_bool("omitted_by_policy", true)
             w.field_u64("byte_len", byte_len)
             w.end_object()
-            return .Some(PreservedMarker { json: w.finish(), is_truncation: false })
+            return .Some(PreservedMarker { json: w.finish(), is_truncation: false, category: .None })
         }
     }
 
@@ -2098,6 +2713,7 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
         return .Some(PreservedMarker {
             json: format_malformed_json_placeholder(orig_len),
             is_truncation: false,
+            category: .None,
         })
     }
 
@@ -2109,6 +2725,7 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
             return .Some(PreservedMarker {
                 json: format_depth_exceeded_placeholder(max_depth, orig_opt),
                 is_truncation: false,
+                category: .None,
             })
         }
     }
@@ -2118,6 +2735,7 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
         return .Some(PreservedMarker {
             json: format_truncated_payload_placeholder(orig_len, max_bytes),
             is_truncation: true,
+            category: .None,
         })
     }
 
@@ -2130,7 +2748,7 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
         w.field_str("error_code", err_code)
         w.field_u64("original_byte_len", orig_len)
         w.end_object()
-        return .Some(PreservedMarker { json: w.finish(), is_truncation: false })
+        return .Some(PreservedMarker { json: w.finish(), is_truncation: false, category: .None })
     }
 
     .None
@@ -2208,6 +2826,35 @@ priv fn json_nesting_exceeds_parser_limit(raw: str, limit: u64) -> bool {
         }
     }
     false
+}
+
+priv fn has_project_id_special_byte(pid: str) -> bool {
+    let n = pid.len()
+    for i in 0..n {
+        let b = pid.byte(i)
+        if b == '.' || b == ':' || b == '/' || b == '\\' || b == '=' || b == '@' || b == '?' || b == '#' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_clean_valid_project_id(pid: str) -> bool {
+    if (try bdev.contract.validate_opaque_id(pid, "project_id")).is_err() {
+        return false
+    }
+    let has_special = has_project_id_special_byte(pid)
+    if has_special {
+        if scrub_private_hosts(pid).redacted || scrub_local_paths(pid).redacted {
+            return false
+        }
+    }
+    if has_special || pid.len() >= 16u64 {
+        if scrub_inline_secrets(pid).redacted {
+            return false
+        }
+    }
+    true
 }
 
 priv struct TopLevelProjectIdScan {
@@ -2498,13 +3145,14 @@ priv fn is_pure_schema_key_ident(key: str) -> bool {
 priv fn is_canonical_preserved_json_key_alnum(
     raw_key: str,
     alnum: str,
-    container_ctx: ContainerContext,
+    emitted_ctx: ContainerContext,
 ) -> bool {
     if !is_pure_schema_key_ident(raw_key) {
         return false
     }
     container_context_for_key_alnum(alnum).is_some()
-        || classify_policy_category_in_context(alnum, container_ctx).is_some()
+        || classify_policy_category_alnum(alnum).is_some()
+        || is_safe_domain_metadata_key_alnum(alnum, emitted_ctx)
         || is_cred_namespace_key_alnum(alnum)
         || is_exact_sensitive_key_alnum(alnum)
         || is_exact_header_container_key_alnum(alnum)
