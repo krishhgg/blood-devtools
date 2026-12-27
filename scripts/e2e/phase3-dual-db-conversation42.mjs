@@ -455,6 +455,8 @@ async function main() {
   let sdkDefaultDeny = null;
   let sqliteConnUser1 = null;
   let sqliteConnUser2 = null;
+  let releaseUser1Barrier = null;
+  let user1ConcurrentReq = null;
 
   const CREDENTIAL_CANARIES = [
     "CANARY_CONV42_SEED_PW_1",
@@ -943,11 +945,14 @@ async function main() {
     );
 
     // Concurrent User 1 + User 2 barrier server.
+    let user1Entered = false;
     let resolveUser1Entered;
     const user1EnteredPromise = new Promise((r) => {
-      resolveUser1Entered = r;
+      resolveUser1Entered = () => {
+        user1Entered = true;
+        r();
+      };
     });
-    let releaseUser1Barrier;
     const user1BarrierPromise = new Promise((r) => {
       releaseUser1Barrier = r;
     });
@@ -1105,7 +1110,7 @@ async function main() {
 
     // Scenario D: Concurrent User 2 isolation during User 1's active run on BOTH PG 16 and SQLite
     const pgWatermarkBeforeConcurrent = await pgInspectorConcurrent.captureJournalWatermark();
-    const user1ConcurrentReq = httpRequest(
+    user1ConcurrentReq = httpRequest(
       `${appServerConcurrent.baseUrl}/api/conversations/42/messages?mode=concurrent`,
       {
         method: "POST",
@@ -1125,7 +1130,23 @@ async function main() {
       },
     );
 
-    await user1EnteredPromise;
+    await Promise.race([
+      user1EnteredPromise,
+      user1ConcurrentReq.then(
+        (resp) => {
+          if (!user1Entered) {
+            throw new Error(
+              `User 1 concurrent handler finished before reaching barrier (HTTP ${resp.status}: ${resp.body})`,
+            );
+          }
+        },
+        (err) => {
+          if (!user1Entered) {
+            throw err;
+          }
+        },
+      ),
+    ]);
     assert.equal(
       sdkConcurrent.getContext(),
       null,
@@ -1157,8 +1178,12 @@ async function main() {
     });
     assert.equal(sqUser2Tx.sessionChanges.length, 2, "User 2 SQLite tx must produce 2 db.change rows");
 
-    releaseUser1Barrier();
+    if (releaseUser1Barrier) {
+      releaseUser1Barrier();
+      releaseUser1Barrier = null;
+    }
     const user1ConcurrentResp = await user1ConcurrentReq;
+    user1ConcurrentReq = null;
     assert.equal(
       user1ConcurrentResp.status,
       201,
@@ -1737,6 +1762,17 @@ async function main() {
 
     console.log(JSON.stringify(summary, null, 2));
   } finally {
+    if (releaseUser1Barrier) {
+      releaseUser1Barrier();
+      releaseUser1Barrier = null;
+    }
+    if (user1ConcurrentReq) {
+      await Promise.race([
+        user1ConcurrentReq.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 3_000).unref()),
+      ]);
+      user1ConcurrentReq = null;
+    }
     await sdkMain?.shutdown(1000).catch(() => {});
     await sdkConcurrent?.shutdown(1000).catch(() => {});
     await sdkDefaultDeny?.shutdown(1000).catch(() => {});

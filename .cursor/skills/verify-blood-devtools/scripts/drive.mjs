@@ -2177,6 +2177,7 @@ async function driveHttpInspector(statePath, state, evidenceDir) {
   let downstream = null;
   let app = null;
   let releaseOrderBarrier = null;
+  let orderReqs = null;
 
   try {
     downstream = await new Promise((resolve, reject) => {
@@ -2270,7 +2271,7 @@ async function driveHttpInspector(statePath, state, evidenceDir) {
     const runId = "run_verify_http_insp";
 
     // Two overlapping requests to the exact same route in the same run_id.
-    const reqs = Promise.all([
+    orderReqs = Promise.all([
       httpRequest(`${app.baseUrl}/api/v1/orders`, {
         method: "GET",
         headers: {
@@ -2295,7 +2296,8 @@ async function driveHttpInspector(statePath, state, evidenceDir) {
     releaseOrderBarrier();
     releaseOrderBarrier = null;
 
-    const [rA, rB] = await reqs;
+    const [rA, rB] = await orderReqs;
+    orderReqs = null;
     assert.equal(rA.status, 200);
     assert.equal(rB.status, 200);
 
@@ -2468,7 +2470,17 @@ async function driveHttpInspector(statePath, state, evidenceDir) {
       artifacts: ["http-inspector/http-inspector-proof.json"],
     };
   } finally {
-    if (releaseOrderBarrier) releaseOrderBarrier();
+    if (releaseOrderBarrier) {
+      releaseOrderBarrier();
+      releaseOrderBarrier = null;
+    }
+    if (orderReqs) {
+      await Promise.race([
+        orderReqs.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 3_000).unref()),
+      ]);
+      orderReqs = null;
+    }
     await sdkClient.shutdown(500).catch(() => {});
     await closeServer(app?.server);
     await closeServer(downstream?.server);
