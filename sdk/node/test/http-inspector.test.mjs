@@ -1258,3 +1258,292 @@ test("same-route shared-run concurrent isolation and live HTTP API / live CLI / 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("instrumentedFetch resolves immediately on open chunked streaming responses under synthetic opt-in and handles early cancel without deadlock", async () => {
+  const collector = await startMockCollector();
+  const synthClient = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    producerToken: "tok_stream_nonblock_01",
+    projectId: "proj_stream_nb",
+    flushIntervalMs: 0,
+    syntheticOptIn: {
+      projectId: "proj_stream_nb",
+      syntheticOptIn: true,
+      localTestTarget: true,
+      allowHttpBodies: true,
+    },
+  });
+
+  const releaseChunk2 = deferred();
+  const cancelResClosed = deferred();
+  const openResList = [];
+
+  const server = await startHttpServer((req, res) => {
+    if (req.url === "/chunked-open") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.write("first-chunk\n");
+      openResList.push(res);
+      releaseChunk2.promise.then(() => {
+        if (!res.writableEnded) {
+          res.write("second-chunk\n");
+          res.end();
+        }
+      });
+      return;
+    }
+    if (req.url === "/chunked-cancel") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.write("early-chunk\n");
+      openResList.push(res);
+      res.once("close", () => cancelResClosed.resolve(true));
+      return;
+    }
+    res.writeHead(200);
+    res.end("ok");
+  });
+
+  try {
+    // 1. Open chunked response MUST resolve immediately on headers before releaseChunk2 fires.
+    const t0 = Date.now();
+    const res = await synthClient.withContext(
+      { run_id: "run_nb_01", request_id: "req_nb_open", project_id: "proj_stream_nb" },
+      () => synthClient.instrumentedFetch(`${server.url}/chunked-open`),
+    );
+    const resolveMs = Date.now() - t0;
+    assert.equal(res.status, 200);
+    assert.ok(resolveMs < 1000, `instrumentedFetch blocked for ${resolveMs}ms waiting for open chunked body`);
+
+    const reader = res.body.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    assert.equal(Buffer.from(first.value).toString("utf8"), "first-chunk\n");
+
+    // Release second chunk and close stream.
+    releaseChunk2.resolve(true);
+    const restChunks = [];
+    while (true) {
+      const step = await reader.read();
+      if (step.done) {
+        break;
+      }
+      restChunks.push(Buffer.from(step.value).toString("utf8"));
+    }
+    assert.equal(restChunks.join(""), "second-chunk\n");
+
+    // 2. Cancelling an open chunked response early MUST resolve immediately and close server socket.
+    const resCancel = await synthClient.withContext(
+      { run_id: "run_nb_01", request_id: "req_nb_cancel", project_id: "proj_stream_nb" },
+      () => synthClient.instrumentedFetch(`${server.url}/chunked-cancel`),
+    );
+    const cReader = resCancel.body.getReader();
+    const cFirst = await cReader.read();
+    assert.equal(Buffer.from(cFirst.value).toString("utf8"), "early-chunk\n");
+    await cReader.cancel("caller-done-early");
+    await Promise.race([
+      cancelResClosed.promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("server socket did not close on cancel")), 2000)),
+    ]);
+
+    await synthClient.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const events = collector.allEvents();
+    const openEv = events.find((e) => e.request_id === "req_nb_open");
+    const cancelEv = events.find((e) => e.request_id === "req_nb_cancel");
+    assert.ok(openEv);
+    assert.equal(openEv.payload.outcome, "completed");
+    assert.equal(openEv.payload.response_body_preview, "first-chunk\nsecond-chunk\n");
+    assert.ok(cancelEv);
+    assert.equal(cancelEv.payload.outcome, "client_aborted");
+    assert.equal(cancelEv.completeness, "partial");
+  } finally {
+    releaseChunk2.resolve(true);
+    for (const r of openResList) {
+      try {
+        r.socket?.destroy();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    await server.close();
+    await synthClient.shutdown(500);
+    await collector.close();
+  }
+});
+
+test("SSE parser preserves multibyte UTF-8 characters split across network chunks on both inbound and outbound streams", async () => {
+  const collector = await startMockCollector();
+  const synthClient = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    producerToken: "tok_sse_utf8_01",
+    projectId: "proj_sse_utf8",
+    flushIntervalMs: 0,
+    syntheticOptIn: {
+      projectId: "proj_sse_utf8",
+      syntheticOptIn: true,
+      localTestTarget: true,
+      allowHttpBodies: true,
+    },
+  });
+
+  // `data: café\n\n` where `é` is UTF-8 bytes 0xC3 0xA9; split right between 0xC3 and 0xA9!
+  const fullEventBuf = Buffer.from("data: café\n\n", "utf8");
+  const splitIdx = fullEventBuf.indexOf(0xc3) + 1;
+  assert.ok(splitIdx > 0 && fullEventBuf[splitIdx] === 0xa9);
+  const part1 = fullEventBuf.subarray(0, splitIdx);
+  const part2 = fullEventBuf.subarray(splitIdx);
+
+  const server = await startHttpServer(
+    synthClient.wrapHttpHandler(async (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      res.write(part1);
+      await new Promise((r) => setTimeout(r, 25));
+      res.write(part2);
+      res.end();
+    }),
+  );
+
+  try {
+    const res = await synthClient.withContext(
+      { run_id: "run_utf8_01", request_id: "req_sse_utf8", project_id: "proj_sse_utf8" },
+      () => synthClient.instrumentedFetch(`${server.url}/sse-utf8`),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "data: café\n\n");
+
+    await new Promise((r) => setTimeout(r, 30));
+    await synthClient.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const events = collector.allEvents();
+    const inbound = events.find(
+      (e) => e.request_id === "req_sse_utf8" && e.payload.direction === "inbound",
+    );
+    const outbound = events.find(
+      (e) => e.request_id === "req_sse_utf8" && e.payload.direction === "outbound",
+    );
+    assert.ok(inbound && outbound);
+
+    for (const ev of [inbound, outbound]) {
+      assert.equal(ev.payload.stream_event_count, 1);
+      assert.equal(ev.payload.stream_events.length, 1);
+      assert.equal(ev.payload.stream_events[0].data_preview, "café");
+      assert.equal(ev.payload.stream_events[0].bytes, Buffer.byteLength("café", "utf8"));
+      assert.ok(!ev.payload.stream_events[0].data_preview.includes("\uFFFD"));
+    }
+  } finally {
+    await server.close();
+    await synthClient.shutdown(500);
+    await collector.close();
+  }
+});
+
+test("observed SSE, observeResponseBody, and synthetic responses preserve native url, type, and redirected metadata on both response and response.clone()", async () => {
+  const collector = await startMockCollector();
+  const synthClient = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    producerToken: "tok_meta_01",
+    projectId: "proj_meta",
+    flushIntervalMs: 0,
+    syntheticOptIn: {
+      projectId: "proj_meta",
+      syntheticOptIn: true,
+      localTestTarget: true,
+      allowHttpBodies: true,
+    },
+  });
+
+  const server = await startHttpServer((req, res) => {
+    if (req.url === "/sse-meta") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end("data: hello\n\n");
+      return;
+    }
+    if (req.url === "/redir-to-sse") {
+      res.writeHead(302, { location: `${server.url}/sse-meta` });
+      res.end();
+      return;
+    }
+    if (req.url === "/plain-meta") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("plain-body");
+      return;
+    }
+    res.writeHead(200);
+    res.end("ok");
+  });
+
+  try {
+    // 1. Direct SSE response + recursive clones.
+    const sseRes = await synthClient.instrumentedFetch(`${server.url}/sse-meta`);
+    const sseClone1 = sseRes.clone();
+    const sseClone2 = sseClone1.clone();
+    assert.equal(sseRes.url, `${server.url}/sse-meta`);
+    assert.equal(sseRes.type, "basic");
+    assert.equal(sseRes.redirected, false);
+    assert.equal(sseClone1.url, `${server.url}/sse-meta`);
+    assert.equal(sseClone1.type, "basic");
+    assert.equal(sseClone1.redirected, false);
+    assert.equal(sseClone2.url, `${server.url}/sse-meta`);
+    assert.equal(sseClone2.type, "basic");
+    assert.equal(new URL("./next", sseClone1.url).toString(), `${server.url}/next`);
+    assert.equal(await sseRes.text(), "data: hello\n\n");
+    assert.equal(await sseClone1.text(), "data: hello\n\n");
+    assert.equal(await sseClone2.text(), "data: hello\n\n");
+
+    // 2. Redirected SSE response + clone.
+    const redirSse = await synthClient.instrumentedFetch(`${server.url}/redir-to-sse`);
+    const redirClone = redirSse.clone();
+    assert.equal(redirSse.url, `${server.url}/sse-meta`);
+    assert.equal(redirSse.type, "basic");
+    assert.equal(redirSse.redirected, true);
+    assert.equal(redirClone.url, `${server.url}/sse-meta`);
+    assert.equal(redirClone.type, "basic");
+    assert.equal(redirClone.redirected, true);
+    await redirSse.text();
+    await redirClone.text();
+
+    // 3. observeResponseBody: true + clone.
+    const obsRes = await synthClient.instrumentedFetch(
+      `${server.url}/plain-meta`,
+      {},
+      { observeResponseBody: true },
+    );
+    const obsClone = obsRes.clone();
+    assert.equal(obsRes.url, `${server.url}/plain-meta`);
+    assert.equal(obsRes.type, "basic");
+    assert.equal(obsClone.url, `${server.url}/plain-meta`);
+    assert.equal(obsClone.type, "basic");
+    assert.equal(await obsRes.text(), "plain-body");
+    assert.equal(await obsClone.text(), "plain-body");
+
+    // 4. Synthetic non-SSE tee-captured response + clone.
+    const synRes = await synthClient.withContext(
+      { run_id: "run_meta_01", project_id: "proj_meta" },
+      () => synthClient.instrumentedFetch(`${server.url}/plain-meta`),
+    );
+    const synClone = synRes.clone();
+    assert.equal(synRes.url, `${server.url}/plain-meta`);
+    assert.equal(synRes.type, "basic");
+    assert.equal(synClone.url, `${server.url}/plain-meta`);
+    assert.equal(synClone.type, "basic");
+    assert.equal(await synRes.text(), "plain-body");
+    assert.equal(await synClone.text(), "plain-body");
+
+    await synthClient.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+  } finally {
+    await server.close();
+    await synthClient.shutdown(500);
+    await collector.close();
+  }
+});

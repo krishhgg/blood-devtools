@@ -498,3 +498,158 @@ test "HTTP inspector live collector API and offline read-only bsqlite mode produ
         assert (try offline_http_detail_json(dir.path(), "evt_missing_off", .None)).is_err()
     }
 }
+
+priv fn make_span_hex_16(idx: u64) -> str {
+    let raw = bdev.store.u64_to_dec(idx + 1u64)
+    let pad = 16u64 - raw.len()
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(raw)
+    out.into_str_lossy()
+}
+
+test "HTTP list exposes upstream causal-slice truncation and detail resolves explicit parents beyond 64 trace records" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-http-deep")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            port: 0u16,
+            max_age_seconds: 315_360_000u64,
+        }
+        {
+            let (store, policy) = open_collector_store(cfg)?
+            defer bdev.store.SqliteStore.close(move store)
+            let decode_opts = bdev.otlp.DecodeOptions {
+                limits: cfg.codec_limits(),
+                policy: policy.clone(),
+            }
+
+        let wide_trace = "7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d2c"
+        let deep_run = "run_deep_trace_67"
+
+        // Ingest 64 runless sibling spans on wide_trace (indices 0..64), then:
+        // - record 65: run-bearing grandparent (span 0000000000000065, run_id = deep_run)
+        // - record 66: intermediate parent (span 0000000000000066, parent = 65, NO raw run_id)
+        // - record 67: target HTTP child (span 0000000000000067, parent = 66, NO raw run_id)
+        let evs_buf = std.bytes.Bytes.with_capacity(16_384u64)
+        for i in 0..64u64 {
+            if i > 0u64 {
+                evs_buf.push_byte(',')
+            }
+            let seq = i + 1u64
+            let sid = make_span_hex_16(i)
+            let ts = 1_735_300_000_000_000_000u64 + seq * 1_000_000u64
+            evs_buf.push_str(
+                "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_sib_$seq\",\"producer_id\":\"prod_deep\",\"producer_seq\":\"$seq\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"$ts\",\"trace_id\":\"$wide_trace\",\"span_id\":\"$sid\",\"trace_flags\":\"01\",\"payload\":{\"method\":\"GET\",\"route\":\"/sib/$seq\",\"status_code\":200,\"body_omitted\":true}}",
+            )
+        }
+        let sid_gp = make_span_hex_16(64u64)
+        let sid_parent = make_span_hex_16(65u64)
+        let sid_child = make_span_hex_16(66u64)
+        evs_buf.push_str(
+            ",{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_gp_65\",\"producer_id\":\"prod_deep\",\"producer_seq\":\"65\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735300000065000000\",\"trace_id\":\"$wide_trace\",\"span_id\":\"$sid_gp\",\"trace_flags\":\"01\",\"run_id\":\"$deep_run\",\"payload\":{\"method\":\"POST\",\"route\":\"/deep/root\",\"status_code\":200,\"body_omitted\":true}}",
+        )
+        evs_buf.push_str(
+            ",{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_parent_66\",\"producer_id\":\"prod_deep\",\"producer_seq\":\"66\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735300000066000000\",\"trace_id\":\"$wide_trace\",\"span_id\":\"$sid_parent\",\"parent_span_id\":\"$sid_gp\",\"trace_flags\":\"01\",\"payload\":{\"method\":\"GET\",\"route\":\"/deep/mid\",\"status_code\":200,\"body_omitted\":true}}",
+        )
+        evs_buf.push_str(
+            ",{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_child_67\",\"producer_id\":\"prod_deep\",\"producer_seq\":\"67\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735300000067000000\",\"trace_id\":\"$wide_trace\",\"span_id\":\"$sid_child\",\"parent_span_id\":\"$sid_parent\",\"trace_flags\":\"01\",\"payload\":{\"method\":\"GET\",\"route\":\"/deep/leaf\",\"status_code\":200,\"body_omitted\":true}}",
+        )
+
+        let batch_js = http_inspect_batch_json("batch_deep_67", "prod_deep", evs_buf.into_str_lossy())
+        let dec = bdev.otlp.decode_native_events_http(
+            "application/json",
+            .None,
+            std.bytes.of_str(batch_js).view_of(),
+            decode_opts,
+        )
+        let write_req = bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("batch_deep_67"),
+            producer_id: .Some("prod_deep"),
+            sent_unix_ns: 1_735_300_000_070_000_000u64,
+            received_unix_ns: 1_735_300_000_070_000_000u64,
+            records: dec.telemetry_records(),
+        }
+        let write_res = bdev.store.write_batch(mut store, write_req)?
+        assert write_res.status == .Committed
+        assert write_res.member_outcomes.len() == 67u64
+
+        // 1. Detail lookup WITHOUT a run_id hint MUST walk explicit parents past record 64,
+        // find run_deep_trace_67 on record 65, and resolve link_state="resolved" + attribution="propagated".
+        let (db_path, store_cfg, ro_pol) = open_offline_readonly_config(dir.path())?
+        let sip_key = store_cfg.sip_key()
+        let probe_child = probe_http_event_by_id_ro(db_path, sip_key, "evt_child_67", .None)?
+        match probe_child {
+            .Some(p) => assert p.candidate_run_id == .Some(deep_run.clone()),
+            .None => assert false,
+        }
+        let d_child = offline_http_detail_json(dir.path(), "evt_child_67", .None)?
+        assert d_child.contains("\"link_state\":\"resolved\"")
+        assert d_child.contains("\"attribution\":\"propagated\"")
+        assert !d_child.contains("\"link_state\":\"parent_missing\"")
+
+        // 2. Causal-slice truncation propagation: slice limit 4 on a 67-record run MUST set both
+        // truncated_by_slice_limit=true and truncated_by_limit=true even with page limit 50 (no next_cursor).
+        let ro = bdev.store.SqliteReadOnlyStore.open_with_config(db_path, store_cfg, ro_pol)?
+        defer bdev.store.SqliteReadOnlyStore.close(move ro)
+
+        let sliced_json = store_http_list_json_with_slice_limit_ro(
+            mut ro,
+            sip_key,
+            deep_run,
+            bdev.inspect.HttpExchangeFilter.for_run(deep_run),
+            bdev.store_api.PageRequest { limit: 50u64 },
+            .Some(4u64),
+        )?
+        assert sliced_json.contains("\"truncated_by_slice_limit\":true")
+        assert sliced_json.contains("\"truncated_by_limit\":true")
+        assert sliced_json.contains("\"next_cursor\":null")
+
+        // Full (untruncated) slice reports truncated_by_slice_limit=false.
+        let full_json = store_http_list_json_ro(
+            mut ro,
+            sip_key,
+            deep_run,
+            bdev.inspect.HttpExchangeFilter.for_run(deep_run),
+            bdev.store_api.PageRequest { limit: 100u64 },
+        )?
+        assert full_json.contains("\"truncated_by_slice_limit\":false")
+        assert full_json.contains("\"truncated_by_limit\":false")
+        assert full_json.contains("\"count\":3")
+        assert full_json.contains("evt_gp_65")
+        assert full_json.contains("evt_parent_66")
+        assert full_json.contains("evt_child_67")
+
+            // 3. Ancestor late carrier conflict beyond record 64 MUST propagate into evt_child_67 detail!
+            let _ = bdev.store.record_late_carrier_conflict(
+                mut store,
+                "evt_gp_65",
+                .RunId,
+                [
+                    bdev.contract.CarrierClaim { carrier: "x-bdev-run-id", value: deep_run.clone() },
+                    bdev.contract.CarrierClaim { carrier: "late_audit", value: "run_deep_conflict_other" },
+                ],
+                1_735_300_000_080_000_000u64,
+            )?
+        }
+
+        let d_parent_after = offline_http_detail_json(dir.path(), "evt_parent_66", .None)?
+        assert d_parent_after.contains("\"attribution\":\"conflicting\"")
+        assert d_parent_after.contains("\"link_state\":\"invalid_parent\"")
+
+        let d_child_after = offline_http_detail_json(dir.path(), "evt_child_67", .None)?
+        assert d_child_after.contains("\"attribution\":\"conflicting\"")
+        assert d_child_after.contains("\"link_state\":\"resolved\"")
+    }
+}

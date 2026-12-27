@@ -1140,12 +1140,35 @@ priv fn store_http_list_json_ro(
     filter: bdev.inspect.HttpExchangeFilter,
     page: bdev.store_api.PageRequest,
 ) -> str needs { std.sys.Fs } fails { bdev.store.Error } {
-    let (rv_res, ledger) = bdev.store.query_run_view_with_ledger_ro(
-        mut ro,
-        run_id,
-        filter.list_filter.scope.fork_filter,
-        filter.list_filter.scope.project_filter,
-    )?
+    store_http_list_json_with_slice_limit_ro(mut ro, sip_key, run_id, filter, page, .None)?
+}
+
+priv fn store_http_list_json_with_slice_limit_ro(
+    mut ro: bdev.store.SqliteReadOnlyStore,
+    sip_key: std.crypto.SipKey,
+    run_id: str,
+    filter: bdev.inspect.HttpExchangeFilter,
+    page: bdev.store_api.PageRequest,
+    max_slice_records_opt: Option<u64>,
+) -> str needs { std.sys.Fs } fails { bdev.store.Error } {
+    let (rv_res, ledger) = match max_slice_records_opt {
+        .None => bdev.store.query_run_view_with_ledger_ro(
+            mut ro,
+            run_id,
+            filter.list_filter.scope.fork_filter,
+            filter.list_filter.scope.project_filter,
+        )?,
+        .Some(max_slice) => {
+            let res = bdev.store.query_run_view_with_limit_ro(
+                mut ro,
+                run_id,
+                filter.list_filter.scope.fork_filter,
+                filter.list_filter.scope.project_filter,
+                max_slice,
+            )?
+            (res, bdev.store_api.LossLedger {})
+        },
+    }
     let rv = rv_res.run_view
 
     let seen_eids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
@@ -1216,6 +1239,7 @@ priv fn store_http_list_json_ro(
             run_id: .Some(run_id.clone()),
             run_evicted: rv.run_evicted,
             run_already_scoped: true,
+            truncated_by_slice_limit: rv_res.truncated_by_slice_limit,
         },
     )
     encode_http_list_response_json(run_id, rv_res.db_generation, ledger, http_page)
@@ -1279,6 +1303,56 @@ priv struct HttpEventLookupProbe {
     pub fallback_derived: bdev.contract.DerivedAttribution,
 }
 
+priv const MAX_EXPLICIT_ANCESTOR_LOOKUPS: u64 = 128u64
+
+priv fn extract_event_candidate_run_id(ev: bdev.contract.ValidatedEvent) -> Option<str> {
+    if ev.ids.run_id is .Some(rid) {
+        return .Some(rid.clone())
+    }
+    for lk in ev.links {
+        if lk.run_id is .Some(lrid) {
+            return .Some(lrid.clone())
+        }
+    }
+    if ev.replay is .Some(rp) {
+        if rp.replay_of_run_id is .Some(rrid) {
+            return .Some(rrid.clone())
+        }
+    }
+    for cc in ev.carrier_conflicts {
+        if cc.field == .RunId && cc.claims.len() > 0u64 {
+            return .Some(cc.claims[0].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn enqueue_event_ancestors(
+    ev: bdev.contract.ValidatedEvent,
+    mut pending_parent_spans: Vec<(str, str)>,
+    mut seen_parent_spans: std.SecureMap<str, bool>,
+    mut pending_link_events: Vec<str>,
+    mut seen_link_events: std.SecureMap<str, bool>,
+) {
+    if ev.trace.trace_id is .Some(tid) {
+        if ev.trace.parent_span_id is .Some(psid) {
+            let key = "$tid:$psid"
+            if !seen_parent_spans.contains_str(key) {
+                seen_parent_spans.insert(key, true)
+                pending_parent_spans.push((tid.clone(), psid.clone()))
+            }
+        }
+    }
+    for lk in ev.links {
+        if lk.event_id is .Some(leid) {
+            if !seen_link_events.contains_str(leid) {
+                seen_link_events.insert(leid.clone(), true)
+                pending_link_events.push(leid.clone())
+            }
+        }
+    }
+}
+
 priv fn probe_http_event_by_id_ro(
     db_path: str,
     sip_key: std.crypto.SipKey,
@@ -1314,6 +1388,7 @@ priv fn probe_http_event_by_id_ro(
     }
 
     let db_gen = ro_read_meta_u64(mut r_db, "db_generation", 1u64)?
+    let last_ns = ro_read_meta_u64(mut r_db, "last_collector_unix_ns", 0u64)?
     let lstate = bdev.linkage.State.with_key(sip_key)
     let loaded_eids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
     let _ = bdev.linkage.ingest_event(mut lstate, ev)
@@ -1321,30 +1396,7 @@ priv fn probe_http_event_by_id_ro(
 
     let candidate_run_id: Option<str> = match run_id_hint {
         .Some(r) => .Some(r.clone()),
-        .None => ev.ids.run_id.clone(),
-    }
-    if candidate_run_id.is_none() {
-        for lk in ev.links {
-            if lk.run_id is .Some(lrid) {
-                candidate_run_id = .Some(lrid.clone())
-                break
-            }
-        }
-    }
-    if candidate_run_id.is_none() {
-        if ev.replay is .Some(rp) {
-            if rp.replay_of_run_id is .Some(rrid) {
-                candidate_run_id = .Some(rrid.clone())
-            }
-        }
-    }
-    if candidate_run_id.is_none() {
-        for cc in ev.carrier_conflicts {
-            if cc.field == .RunId && cc.claims.len() > 0u64 {
-                candidate_run_id = .Some(cc.claims[0].value.clone())
-                break
-            }
-        }
+        .None => extract_event_candidate_run_id(ev),
     }
 
     let late_run_claim = load_ro_late_conflicts_for_event(mut r_db, ev.event_id, mut lstate)?
@@ -1352,7 +1404,126 @@ priv fn probe_http_event_by_id_ro(
         candidate_run_id = late_run_claim
     }
 
-    // Load indexed trace siblings (for propagated run/parent resolution and parent links).
+    // Walk explicitly referenced parent_span_id and link event_id ancestor chains
+    // independently of the 64-record trace sibling cap so deep or wide traces
+    // resolve stored parents, run-bearing ancestors, tombstones, and conflicts.
+    let pending_parent_spans: Vec<(str, str)> = []
+    let seen_parent_spans: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let pending_link_events: Vec<str> = []
+    let seen_link_events: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    enqueue_event_ancestors(
+        ev,
+        mut pending_parent_spans,
+        mut seen_parent_spans,
+        mut pending_link_events,
+        mut seen_link_events,
+    )
+
+    let span_idx: u64 = 0u64
+    let link_idx: u64 = 0u64
+    let steps: u64 = 0u64
+    while steps < MAX_EXPLICIT_ANCESTOR_LOOKUPS
+        && (span_idx < pending_parent_spans.len() || link_idx < pending_link_events.len())
+    {
+        if span_idx < pending_parent_spans.len() {
+            let (cur_tid, cur_psid) = pending_parent_spans[span_idx]
+            span_idx = bdev.linkage.saturating_add_u64(span_idx, 1u64)
+            steps = bdev.linkage.saturating_add_u64(steps, 1u64)
+
+            let p_rs = try {
+                r_db.query_params(
+                    "SELECT record_kind, payload_json FROM telemetry_records WHERE trace_id = ? AND span_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 4",
+                    [ro_sql_text(cur_tid), ro_sql_text(cur_psid)],
+                )?
+            } catch {
+                e => fail bdev.store.Error.Sqlite(e)
+            }
+            if p_rs.is_empty() {
+                let stid = bdev.store_api.span_target_id(cur_tid, cur_psid)
+                let tomb_rs = try {
+                    r_db.query_params(
+                        "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ? AND expires_at_unix_ns > ? LIMIT 1",
+                        [ro_sql_text(stid), ro_sql_text(bdev.store.u64_to_ord_text(last_ns))],
+                    )?
+                } catch {
+                    e => fail bdev.store.Error.Sqlite(e)
+                }
+                if !tomb_rs.is_empty() {
+                    bdev.linkage.record_evicted_span(mut lstate, cur_tid, cur_psid)
+                }
+            } else {
+                for i in 0..p_rs.len() {
+                    let rk = ro_row_str(p_rs, i, 0u64, "telemetry_records.record_kind")?
+                    let pj = ro_row_str(p_rs, i, 1u64, "telemetry_records.payload_json")?
+                    let prec = bdev.store.decode_telemetry_record_json(rk, pj)?
+                    if prec is .ContractEvent(pev) {
+                        if !loaded_eids.contains_str(pev.event_id) {
+                            let _ = bdev.linkage.ingest_event(mut lstate, pev)
+                            loaded_eids.insert(pev.event_id.clone(), true)
+                            let p_late = load_ro_late_conflicts_for_event(mut r_db, pev.event_id, mut lstate)?
+                            if candidate_run_id.is_none() {
+                                candidate_run_id = extract_event_candidate_run_id(pev)
+                            }
+                            if candidate_run_id.is_none() && p_late.is_some() {
+                                candidate_run_id = p_late
+                            }
+                            enqueue_event_ancestors(
+                                pev,
+                                mut pending_parent_spans,
+                                mut seen_parent_spans,
+                                mut pending_link_events,
+                                mut seen_link_events,
+                            )
+                        }
+                    }
+                }
+            }
+        } else if link_idx < pending_link_events.len() {
+            let leid = pending_link_events[link_idx]
+            link_idx = bdev.linkage.saturating_add_u64(link_idx, 1u64)
+            if loaded_eids.contains_str(leid) {
+                continue
+            }
+            steps = bdev.linkage.saturating_add_u64(steps, 1u64)
+
+            let lk_rs = try {
+                r_db.query_params(
+                    "SELECT record_kind, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 1",
+                    [ro_sql_text(leid)],
+                )?
+            } catch {
+                e => fail bdev.store.Error.Sqlite(e)
+            }
+            if !lk_rs.is_empty() {
+                let rk = ro_row_str(lk_rs, 0u64, 0u64, "telemetry_records.record_kind")?
+                let pj = ro_row_str(lk_rs, 0u64, 1u64, "telemetry_records.payload_json")?
+                let lrec = bdev.store.decode_telemetry_record_json(rk, pj)?
+                if lrec is .ContractEvent(lev) {
+                    if !loaded_eids.contains_str(lev.event_id) {
+                        let _ = bdev.linkage.ingest_event(mut lstate, lev)
+                        loaded_eids.insert(lev.event_id.clone(), true)
+                        let l_late = load_ro_late_conflicts_for_event(mut r_db, lev.event_id, mut lstate)?
+                        if candidate_run_id.is_none() {
+                            candidate_run_id = extract_event_candidate_run_id(lev)
+                        }
+                        if candidate_run_id.is_none() && l_late.is_some() {
+                            candidate_run_id = l_late
+                        }
+                        enqueue_event_ancestors(
+                            lev,
+                            mut pending_parent_spans,
+                            mut seen_parent_spans,
+                            mut pending_link_events,
+                            mut seen_link_events,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Load bounded trace siblings plus any run-bearing trace anchor beyond the
+    // first 64 records so wide traces still resolve full run views cleanly.
     if ev.trace.trace_id is .Some(tid) {
         let tr_rs = try {
             r_db.query_params(
@@ -1370,7 +1541,10 @@ priv fn probe_http_event_by_id_ro(
                 if !loaded_eids.contains_str(tev.event_id) {
                     let _ = bdev.linkage.ingest_event(mut lstate, tev)
                     loaded_eids.insert(tev.event_id.clone(), true)
-                    let _ = load_ro_late_conflicts_for_event(mut r_db, tev.event_id, mut lstate)?
+                    let t_late = load_ro_late_conflicts_for_event(mut r_db, tev.event_id, mut lstate)?
+                    if candidate_run_id.is_none() && t_late.is_some() {
+                        candidate_run_id = t_late
+                    }
                 }
                 if candidate_run_id.is_none() && tev.ids.run_id.is_some() {
                     candidate_run_id = tev.ids.run_id.clone()
@@ -1378,47 +1552,27 @@ priv fn probe_http_event_by_id_ro(
             }
         }
 
-        // Check active parent-span eviction tombstone when parent_span_id is set.
-        if ev.trace.parent_span_id is .Some(psid) {
-            let last_ns = ro_read_meta_u64(mut r_db, "last_collector_unix_ns", 0u64)?
-            let stid = bdev.store_api.span_target_id(tid, psid)
-            let tomb_rs = try {
+        if candidate_run_id.is_none() {
+            let run_rs = try {
                 r_db.query_params(
-                    "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'span' AND target_id = ? AND expires_at_unix_ns > ? LIMIT 1",
-                    [ro_sql_text(stid), ro_sql_text(bdev.store.u64_to_ord_text(last_ns))],
+                    "SELECT record_kind, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' AND run_id IS NOT NULL ORDER BY ingest_seq ASC LIMIT 4",
+                    [ro_sql_text(tid)],
                 )?
             } catch {
                 e => fail bdev.store.Error.Sqlite(e)
             }
-            if !tomb_rs.is_empty() {
-                bdev.linkage.record_evicted_span(mut lstate, tid, psid)
-            }
-        }
-    }
-
-    // Load indexed linked events by event_id (for CausedBy / References attribution).
-    for lk in ev.links {
-        if lk.event_id is .Some(leid) {
-            if !loaded_eids.contains_str(leid) {
-                let lk_rs = try {
-                    r_db.query_params(
-                        "SELECT record_kind, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 1",
-                        [ro_sql_text(leid)],
-                    )?
-                } catch {
-                    e => fail bdev.store.Error.Sqlite(e)
-                }
-                if !lk_rs.is_empty() {
-                    let rk = ro_row_str(lk_rs, 0u64, 0u64, "telemetry_records.record_kind")?
-                    let pj = ro_row_str(lk_rs, 0u64, 1u64, "telemetry_records.payload_json")?
-                    let lrec = bdev.store.decode_telemetry_record_json(rk, pj)?
-                    if lrec is .ContractEvent(lev) {
-                        let _ = bdev.linkage.ingest_event(mut lstate, lev)
-                        loaded_eids.insert(lev.event_id.clone(), true)
-                        let _ = load_ro_late_conflicts_for_event(mut r_db, lev.event_id, mut lstate)?
-                        if candidate_run_id.is_none() && lev.ids.run_id.is_some() {
-                            candidate_run_id = lev.ids.run_id.clone()
-                        }
+            for i in 0..run_rs.len() {
+                let rk = ro_row_str(run_rs, i, 0u64, "telemetry_records.record_kind")?
+                let pj = ro_row_str(run_rs, i, 1u64, "telemetry_records.payload_json")?
+                let rrec = bdev.store.decode_telemetry_record_json(rk, pj)?
+                if rrec is .ContractEvent(rev) {
+                    if !loaded_eids.contains_str(rev.event_id) {
+                        let _ = bdev.linkage.ingest_event(mut lstate, rev)
+                        loaded_eids.insert(rev.event_id.clone(), true)
+                        let _ = load_ro_late_conflicts_for_event(mut r_db, rev.event_id, mut lstate)?
+                    }
+                    if candidate_run_id.is_none() && rev.ids.run_id.is_some() {
+                        candidate_run_id = rev.ids.run_id.clone()
                     }
                 }
             }
