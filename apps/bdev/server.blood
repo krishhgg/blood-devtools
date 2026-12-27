@@ -13,6 +13,8 @@ pub const ROUTE_ADMIN_CONFLICTS: u32 = 10u32
 pub const ROUTE_ADMIN_DELETE: u32 = 11u32
 pub const ROUTE_ADMIN_EXPORT: u32 = 12u32
 pub const ROUTE_ADMIN_SHUTDOWN: u32 = 13u32
+pub const ROUTE_API_RUN_HTTP_LIST: u32 = 14u32
+pub const ROUTE_API_HTTP_DETAIL: u32 = 15u32
 
 pub const MAX_ADMIN_POST_BYTES: u64 = 1_048_576u64
 
@@ -94,6 +96,8 @@ pub fn register_collector_routes(mut b: http.RouterBuilder) fails { http.RouteCo
     b.add_with_plan(.Post, "/v1/admin/delete", ROUTE_ADMIN_DELETE, .Worker {})?
     b.add_with_plan(.Post, "/v1/admin/export", ROUTE_ADMIN_EXPORT, .Worker {})?
     b.add_with_plan(.Post, "/v1/admin/shutdown", ROUTE_ADMIN_SHUTDOWN, .Worker {})?
+    b.add_with_plan(.Get, "/api/v1/runs/{run_id}/http", ROUTE_API_RUN_HTTP_LIST, .Worker {})?
+    b.add_with_plan(.Get, "/api/v1/http/{event_id}", ROUTE_API_HTTP_DETAIL, .Worker {})?
 }
 
 pub fn route_auth_role(route_id: u32) -> AuthRole {
@@ -210,6 +214,7 @@ pub fn map_store_read_error(err: StoreReadError) -> http.Response {
             "Retry-After: 1\r\n",
         ),
         .InvalidQuery { .. } => json_error_resp(400u16, "bad_request", "query_error", msg),
+        .NotFound { .. } => json_error_resp(404u16, "not_found", "http_event_not_found", msg),
         .Failed { .. } => json_error_resp(500u16, "internal_error", "store_error", msg),
     }
 }
@@ -395,6 +400,12 @@ pub fn dispatch_collector_request(
         let gen = store_client.db_generation()
         shutdown_trigger.trigger()
         return json_response(200u16, encode_shutdown_json(gen))
+    }
+    if req.route_id == ROUTE_API_RUN_HTTP_LIST {
+        return handle_api_run_http_list(store_client, req)
+    }
+    if req.route_id == ROUTE_API_HTTP_DETAIL {
+        return handle_api_http_detail(store_client, req)
     }
 
     json_error_resp(404u16, "not_found", "route_not_found", "endpoint not found")
@@ -980,6 +991,209 @@ priv fn handle_admin_delete(
     match store_client.delete_scope_json(input, now_ns) {
         .Ok(js) => json_response(200u16, js),
         .Err(msg) => json_error_resp(500u16, "internal_error", "store_error", msg),
+    }
+}
+
+priv fn parse_bool_query_param(raw: str, key: str) -> bool fails { AppError } {
+    let norm = bdev.redact.to_ascii_lower(raw.trim())
+    if norm == "1" || norm == "true" {
+        return true
+    }
+    if norm == "0" || norm == "false" {
+        return false
+    }
+    fail AppError.Usage { message: "$key query parameter must be true or false" }
+}
+
+priv fn parse_http_list_query(
+    raw_query: [u8],
+) -> (bdev.inspect.HttpExchangeFilter, bdev.store_api.PageRequest) fails { AppError } {
+    let params = parse_query_params(raw_query)?
+    let filter = bdev.inspect.HttpExchangeFilter {}
+    let page = bdev.store_api.PageRequest {}
+    let saw_status_exact = false
+    let saw_status_range = false
+
+    for (k, v) in move params {
+        if k == "project_id" {
+            if (try bdev.contract.validate_opaque_id(v, "project_id")).is_err() {
+                fail AppError.Usage { message: "invalid project_id query parameter" }
+            }
+            filter.list_filter.scope.project_filter = .OnlyProject(v)
+        } else if k == "projectless_only" {
+            if parse_bool_query_param(v, "projectless_only")? {
+                filter.list_filter.scope.project_filter = .ProjectlessOnly
+            }
+        } else if k == "fork_id" {
+            if (try bdev.contract.validate_opaque_id(v, "fork_id")).is_err() {
+                fail AppError.Usage { message: "invalid fork_id query parameter" }
+            }
+            filter.list_filter.scope.fork_filter = .OnlyFork(v)
+        } else if k == "forkless_only" {
+            if parse_bool_query_param(v, "forkless_only")? {
+                filter.list_filter.scope.fork_filter = .ForklessOnly
+            }
+        } else if k == "trace_id" {
+            if (try bdev.contract.validate_w3c_trace_id(v, "trace_id")).is_err() {
+                fail AppError.Usage { message: "invalid trace_id query parameter" }
+            }
+            filter.list_filter.scope.trace_id = .Some(v)
+        } else if k == "request_id" {
+            if (try bdev.contract.validate_opaque_id(v, "request_id")).is_err() {
+                fail AppError.Usage { message: "invalid request_id query parameter" }
+            }
+            filter.request_id = .Some(v)
+        } else if k == "span_id" {
+            if (try bdev.contract.validate_w3c_span_id(v, "span_id")).is_err() {
+                fail AppError.Usage { message: "invalid span_id query parameter" }
+            }
+            filter.span_id = .Some(v)
+        } else if k == "method" {
+            let .Some(m) = parse_http_method_value(v) else {
+                fail AppError.Usage { message: "invalid method query parameter" }
+            }
+            filter.list_filter.method = .Some(m)
+        } else if k == "route" || k == "route_prefix" {
+            if v.is_empty() || v.len() > 512u64 {
+                fail AppError.Usage { message: "route query parameter must be 1..512 bytes" }
+            }
+            filter.list_filter.route_prefix = .Some(v)
+        } else if k == "target_host" {
+            if v.is_empty() || v.len() > 255u64 {
+                fail AppError.Usage { message: "target_host query parameter must be 1..255 bytes" }
+            }
+            filter.list_filter.target_host = .Some(v)
+        } else if k == "status_code" {
+            let sc = parse_http_status_code_strict(v, "status_code")?
+            filter.list_filter.status_min = .Some(sc)
+            filter.list_filter.status_max = .Some(sc)
+            saw_status_exact = true
+        } else if k == "status_min" {
+            filter.list_filter.status_min = .Some(parse_http_status_code_strict(v, "status_min")?)
+            saw_status_range = true
+        } else if k == "status_max" {
+            filter.list_filter.status_max = .Some(parse_http_status_code_strict(v, "status_max")?)
+            saw_status_range = true
+        } else if k == "missing_status_only" {
+            filter.list_filter.missing_status_only = parse_bool_query_param(v, "missing_status_only")?
+        } else if k == "outcome" {
+            let norm = bdev.redact.to_ascii_lower(v.trim())
+            let .Some(oc) = bdev.contract.HttpOutcome.from_str(norm) else {
+                fail AppError.Usage { message: "invalid outcome query parameter" }
+            }
+            filter.list_filter.outcome = .Some(oc)
+        } else if k == "direction" {
+            let norm = bdev.redact.to_ascii_lower(v.trim())
+            let .Some(dir) = bdev.contract.HttpDirection.from_str(norm) else {
+                fail AppError.Usage { message: "invalid direction query parameter" }
+            }
+            filter.list_filter.direction = .Some(dir)
+        } else if k == "attribution" {
+            let norm = bdev.redact.to_ascii_lower(v.trim())
+            let .Some(attr) = bdev.contract.Attribution.from_str(norm) else {
+                fail AppError.Usage { message: "invalid attribution query parameter" }
+            }
+            filter.attribution = .Some(attr)
+        } else if k == "streaming_only" {
+            filter.list_filter.streaming_only = parse_bool_query_param(v, "streaming_only")?
+        } else if k == "has_redirects_only" {
+            filter.list_filter.has_redirects_only = parse_bool_query_param(v, "has_redirects_only")?
+        } else if k == "persistence_outcome" {
+            let norm = bdev.redact.to_ascii_lower(v.trim())
+            let .Some(po) = bdev.contract.HttpPersistenceOutcome.from_str(norm) else {
+                fail AppError.Usage { message: "invalid persistence_outcome query parameter" }
+            }
+            filter.list_filter.persistence_outcome = .Some(po)
+        } else if k == "min_duration_ns" {
+            filter.list_filter.min_duration_ns = .Some(parse_u64_strict(v, "min_duration_ns")?)
+        } else if k == "time_min_ns" {
+            filter.list_filter.scope.time_min_ns = .Some(parse_u64_strict(v, "time_min_ns")?)
+        } else if k == "time_max_ns" {
+            filter.list_filter.scope.time_max_ns = .Some(parse_u64_strict(v, "time_max_ns")?)
+        } else if k == "limit" {
+            page.limit = parse_u64_strict(v, "limit")?
+        } else if k == "cursor" {
+            if !v.is_empty() {
+                if bdev.inspect.decode_http_cursor(v).is_none() {
+                    fail AppError.Usage { message: "invalid cursor query parameter" }
+                }
+                page.cursor = .Some(v)
+            }
+        } else {
+            fail AppError.Usage { message: "unknown query parameter '$k'" }
+        }
+    }
+
+    if filter.list_filter.missing_status_only && (saw_status_exact || saw_status_range) {
+        fail AppError.Usage {
+            message: "missing_status_only cannot be combined with status_code, status_min, or status_max",
+        }
+    }
+    if !filter.has_valid_bounds() {
+        fail AppError.Usage { message: "invalid status or time bounds in HTTP list query" }
+    }
+    (filter, page)
+}
+
+priv fn handle_api_run_http_list(
+    store_client: StoreClient,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(raw_run_id) = req.param(0u64) else {
+        return json_error_resp(400u16, "bad_request", "missing_run_id", "missing run_id path parameter")
+    }
+    let run_id = match (try percent_decode_utf8(std.bytes.of_str(raw_run_id).view_of())) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    if (try bdev.contract.validate_opaque_id(run_id, "run_id")).is_err() {
+        return json_error_resp(400u16, "bad_request", "invalid_run_id", "run_id must be a valid opaque identifier")
+    }
+    let (filter, page) = match (try parse_http_list_query(req.query())) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    filter.list_filter.scope.run_id = .Some(run_id.clone())
+    match store_client.list_http_json(run_id, filter, page) {
+        .Ok(js) => json_response(200u16, js),
+        .Err(err) => map_store_read_error(err),
+    }
+}
+
+priv fn handle_api_http_detail(
+    store_client: StoreClient,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(raw_event_id) = req.param(0u64) else {
+        return json_error_resp(400u16, "bad_request", "missing_event_id", "missing event_id path parameter")
+    }
+    let event_id = match (try percent_decode_utf8(std.bytes.of_str(raw_event_id).view_of())) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    if (try bdev.contract.validate_opaque_id(event_id, "event_id")).is_err() {
+        return json_error_resp(400u16, "bad_request", "invalid_event_id", "event_id must be a valid opaque identifier")
+    }
+
+    let params = match (try parse_query_params(req.query())) {
+        .Ok(v) => v,
+        .Err(e) => return json_error_resp(400u16, "bad_request", e.code(), e.message()),
+    }
+    let run_id_hint: Option<str> = .None
+    for (k, v) in move params {
+        if k == "run_id" {
+            if (try bdev.contract.validate_opaque_id(v, "run_id")).is_err() {
+                return json_error_resp(400u16, "bad_request", "invalid_run_id", "run_id must be a valid opaque identifier")
+            }
+            run_id_hint = .Some(v)
+        } else {
+            return json_error_resp(400u16, "bad_request", "usage_error", "unknown query parameter '$k'")
+        }
+    }
+
+    match store_client.http_detail_json(event_id, run_id_hint) {
+        .Ok(js) => json_response(200u16, js),
+        .Err(err) => map_store_read_error(err),
     }
 }
 

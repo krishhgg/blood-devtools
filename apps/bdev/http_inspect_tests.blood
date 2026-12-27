@@ -1,0 +1,500 @@
+namespace bdev.app
+
+priv fn http_inspect_batch_json(batch_id: str, producer_id: str, events_inner: str) -> str {
+    "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"batch_id\":\"$batch_id\",\"producer_id\":\"$producer_id\",\"sent_unix_ns\":\"1735200000000000000\",\"events\":[$events_inner]}"
+}
+
+test "CLI parser validates http list and http show flags, token modes, and invalid combinations" {
+    let tok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    let cmd_live_list = parse_cli_args([
+        "http",
+        "list",
+        "--run",
+        "run_http_cli_01",
+        "--url",
+        "http://127.0.0.1:4318",
+        "--token",
+        tok.clone(),
+        "--method",
+        "post",
+        "--route",
+        "/api/v1/orders",
+        "--status-code",
+        "201",
+        "--outcome",
+        "redirected",
+        "--direction",
+        "outbound",
+        "--attribution",
+        "propagated",
+        "--streaming-only",
+        "--has-redirects-only",
+        "--limit",
+        "25",
+        "--json",
+    ])?
+    match cmd_live_list {
+        .HttpList { run_id, target, filter, limit, json, .. } => {
+            assert run_id == "run_http_cli_01"
+            assert target == .RemoteToken { url: "http://127.0.0.1:4318", token: tok.clone() }
+            assert filter.list_filter.method == .Some(.Post)
+            assert filter.list_filter.route_prefix == .Some("/api/v1/orders")
+            assert filter.list_filter.status_min == .Some(201u64)
+            assert filter.list_filter.status_max == .Some(201u64)
+            assert filter.list_filter.outcome == .Some(.Redirected)
+            assert filter.list_filter.direction == .Some(.Outbound)
+            assert filter.attribution == .Some(.Propagated)
+            assert filter.list_filter.streaming_only
+            assert filter.list_filter.has_redirects_only
+            assert limit == 25u64
+            assert json
+        },
+        _ => assert false,
+    }
+
+    let cmd_off_show = parse_cli_args([
+        "http",
+        "show",
+        "evt_http_show_01",
+        "--data-dir",
+        "/tmp/bdev-http-off",
+        "--json",
+    ])?
+    match cmd_off_show {
+        .HttpShow { event_id, target, json, .. } => {
+            assert event_id == "evt_http_show_01"
+            assert target == .Offline { data_dir: "/tmp/bdev-http-off" }
+            assert json
+        },
+        _ => assert false,
+    }
+
+    // Reject missing --run on http list, combining --token and --token-file,
+    // combining --url and --data-dir, and combining --missing-status-only with --status-code.
+    assert (try parse_cli_args(["http", "list", "--data-dir", "/tmp/bdev"])).is_err()
+    assert (try parse_cli_args([
+        "http",
+        "list",
+        "--run",
+        "run_1",
+        "--url",
+        "http://127.0.0.1:4318",
+        "--token",
+        tok.clone(),
+        "--token-file",
+        "/tmp/admin.token",
+    ])).is_err()
+    assert (try parse_cli_args([
+        "http",
+        "show",
+        "evt_1",
+        "--url",
+        "http://127.0.0.1:4318",
+        "--token",
+        tok.clone(),
+        "--data-dir",
+        "/tmp/bdev",
+    ])).is_err()
+    assert (try parse_cli_args([
+        "http",
+        "list",
+        "--run",
+        "run_1",
+        "--data-dir",
+        "/tmp/bdev",
+        "--missing-status-only",
+        "--status-code",
+        "200",
+    ])).is_err()
+}
+
+test "HTTP inspector live collector API and offline read-only bsqlite mode produce byte-identical JSON with auth, conflicts, null status, and same-route isolation" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bdev-http-insp")?
+        defer dir.close_quiet()
+
+        let cfg = ServeConfig {
+            data_dir: dir.path(),
+            port: 0u16,
+            max_age_seconds: 315_360_000u64,
+        }
+        let tokens = load_or_create_tokens(cfg.data_dir, .None, .None)?
+        let (store, policy) = open_collector_store(cfg)?
+        let (store_client, store_ch, actor_sync) = make_test_actor_wiring(mut store, policy, 64u64)
+        defer store_client.release()
+
+        let store_handoff = std.sync.Mutex.new<Option<StoreActorBoot>>(
+            .Some(StoreActorBoot { store: move store, ch: move store_ch, sync: actor_sync }),
+        )
+        defer cleanup_store_handoff(move store_handoff)
+
+        let (bound_server, server_handle) = bind_loopback_server(cfg)?
+        defer server_handle.release()
+
+        let bound_port = server_handle.port()
+        let rt_cfg = CollectorRuntimeConfig {
+            bound_port,
+            tokens: tokens.clone(),
+            codec_limits: cfg.codec_limits(),
+            redaction_policy: policy,
+            trusted_project_id: .None,
+        }
+
+        let shutdown_trigger = ShutdownTrigger.from_server_handle(server_handle.share())
+        defer shutdown_trigger.release()
+
+        let pool_res = try http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: .Some(1u64) },
+            workers: 2u64,
+        })
+        let pool = match move pool_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                bound_server.close()
+                fail AppError.Http { message: "worker pool failed: $e" }
+            },
+        }
+        defer pool.release()
+
+        let close_sink = store_client.share()
+        defer close_sink.release()
+
+        let base_url = "http://127.0.0.1:$bound_port"
+        let run_id = "run_http_parity_01"
+        let trace_main = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+        // Captured live HTTP API JSON responses to compare byte-for-byte after shutdown.
+        let live_bodies: Vec<str> = []
+
+        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            scope {
+                let t_store = fork {
+                    let boot_opt = std.sync.Mutex.with<Option<StoreActorBoot>, Option<StoreActorBoot>>(store_handoff) { mut slot =>
+                        std.mem.replace<Option<StoreActorBoot>>(mut slot, .None)
+                    }
+                    match move boot_opt {
+                        .Some(boot) => {
+                            let StoreActorBoot { store: s, ch: c, sync } = move boot
+                            run_store_actor(move s, move c, .None, move sync)
+                        },
+                        .None => (),
+                    }
+                }
+                let t_pool = fork {
+                    let wc = store_client.share()
+                    defer wc.release()
+                    let wt = shutdown_trigger.share()
+                    defer wt.release()
+                    let wcfg = rt_cfg.clone_cfg()
+                    provide { CollectorWorker(wcfg, wc, wt) } {
+                        pool.run()
+                    }
+                }
+                let t_client = fork {
+                    let h_client = server_handle.share()
+                    defer h_client.release()
+                    let prod_tok = tokens.producer.clone()
+                    let admin_tok = tokens.admin.clone()
+                    let _ = h_client.port()
+
+                    // 1. Auth, Host, and Origin enforcement on new /api/v1/runs/<id>/http and /api/v1/http/<id>.
+                    let unauth_list = raw_tcp_http_exchange(
+                        bound_port,
+                        "GET /api/v1/runs/$run_id/http HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert unauth_list.starts_with("HTTP/1.1 401")
+                    assert unauth_list.contains("WWW-Authenticate: Bearer")
+
+                    let prod_on_http = raw_tcp_http_exchange(
+                        bound_port,
+                        "GET /api/v1/http/evt_missing HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\nAuthorization: Bearer $prod_tok\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert prod_on_http.starts_with("HTTP/1.1 403")
+                    assert prod_on_http.contains("wrong_token_role")
+
+                    let bad_host = raw_tcp_http_exchange(
+                        bound_port,
+                        "GET /api/v1/runs/$run_id/http HTTP/1.1\r\nHost: evil.example:$bound_port\r\nAuthorization: Bearer $admin_tok\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert bad_host.starts_with("HTTP/1.1 403")
+                    assert bad_host.contains("invalid_host")
+
+                    let bad_orig = raw_tcp_http_exchange(
+                        bound_port,
+                        "GET /api/v1/http/evt_missing HTTP/1.1\r\nHost: 127.0.0.1:$bound_port\r\nOrigin: https://evil.example\r\nAuthorization: Bearer $admin_tok\r\nConnection: close\r\n\r\n",
+                    )?
+                    assert bad_orig.starts_with("HTTP/1.1 403")
+                    assert bad_orig.contains("invalid_origin")
+
+                    // 2. Ingest rich HTTP exchanges + non-HTTP DB event.
+                    let ev1 = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_p3a_in_01\",\"producer_id\":\"prod_http_e2e\",\"producer_seq\":\"1\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000001000000\",\"end_unix_ns\":\"1735200000021000000\",\"duration_ns\":\"20000000\",\"trace_id\":\"$trace_main\",\"span_id\":\"1111111111111111\",\"trace_flags\":\"01\",\"project_id\":\"proj_http_p3a\",\"run_id\":\"$run_id\",\"process_run_id\":\"proc_p3a_01\",\"request_id\":\"req_same_a\",\"payload\":{\"method\":\"POST\",\"route\":\"/api/v1/checkout\",\"status_code\":200,\"body_omitted\":true,\"target_host\":\"127.0.0.1:4000\",\"direction\":\"inbound\",\"outcome\":\"completed\",\"request_headers\":[{\"name\":\"content-type\",\"value_redacted\":\"application/json\",\"redacted\":false},{\"name\":\"authorization\",\"value_redacted\":null,\"redacted\":true}],\"response_headers\":[{\"name\":\"set-cookie\",\"value_redacted\":null,\"redacted\":true}],\"redacted_header_names\":[\"authorization\",\"set-cookie\"],\"request_body_omitted\":true,\"response_body_omitted\":true,\"request_body_truncated\":true,\"response_body_truncated\":false,\"request_body_bytes\":9000,\"response_body_bytes\":64,\"request_content_type\":\"application/json\",\"response_content_type\":\"application/json\"}}"
+
+                    // Same-route, same-run overlapping request B that aborts with status_code: null!
+                    let ev2 = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_p3a_abort_02\",\"producer_id\":\"prod_http_e2e\",\"producer_seq\":\"2\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"partial\",\"time_unix_ns\":\"1735200000005000000\",\"end_unix_ns\":\"1735200000010000000\",\"duration_ns\":\"5000000\",\"trace_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"span_id\":\"2222222222222222\",\"trace_flags\":\"01\",\"project_id\":\"proj_http_p3a\",\"run_id\":\"$run_id\",\"process_run_id\":\"proc_p3a_01\",\"request_id\":\"req_same_b\",\"payload\":{\"method\":\"POST\",\"route\":\"/api/v1/checkout\",\"status_code\":null,\"body_omitted\":true,\"direction\":\"inbound\",\"outcome\":\"client_aborted\",\"error_code\":\"CLIENT_ABORTED\",\"error_message_redacted\":\"client closed socket\",\"request_body_omitted\":true,\"response_body_omitted\":true,\"request_body_truncated\":false,\"response_body_truncated\":false}}"
+
+                    // Propagated child outbound SSE + redirect exchange (no raw run_id, inherits via trace_main!).
+                    let ev3 = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_p3a_stream_03\",\"producer_id\":\"prod_http_e2e\",\"producer_seq\":\"3\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"truncated\",\"time_unix_ns\":\"1735200000008000000\",\"end_unix_ns\":\"1735200000019000000\",\"duration_ns\":\"11000000\",\"trace_id\":\"$trace_main\",\"span_id\":\"3333333333333333\",\"parent_span_id\":\"1111111111111111\",\"trace_flags\":\"01\",\"project_id\":\"proj_http_p3a\",\"process_run_id\":\"proc_p3a_01\",\"request_id\":\"req_out_stream\",\"links\":[{\"kind\":\"caused_by\",\"event_id\":\"evt_p3a_in_01\",\"label\":\"checkout_stream\"}],\"payload\":{\"method\":\"GET\",\"route\":\"/api/v1/stream\",\"status_code\":200,\"body_omitted\":true,\"target_host\":\"127.0.0.1:4100\",\"direction\":\"outbound\",\"outcome\":\"redirected\",\"request_body_omitted\":true,\"response_body_omitted\":true,\"request_body_truncated\":false,\"response_body_truncated\":true,\"response_content_type\":\"text/event-stream\",\"response_content_encoding\":\"gzip\",\"streaming\":true,\"stream_protocol\":\"sse\",\"stream_event_count\":35,\"stream_bytes_captured\":512,\"stream_truncated\":true,\"stream_events\":[{\"index\":0,\"event_type\":\"delta\",\"bytes\":16,\"truncated\":false}],\"redirect_hops\":[{\"hop_index\":0,\"method\":\"GET\",\"url_redacted\":\"http://127.0.0.1:4100/old-stream\",\"target_host\":\"127.0.0.1:4100\",\"status_code\":307,\"duration_ns\":\"1500000\",\"provenance\":\"fetch_wrapper\"}],\"first_byte_ns\":\"2000000\",\"last_byte_ns\":\"10500000\"}}"
+
+                    // Unscoped concurrent HTTP exchange (observed_during_run).
+                    let ev4 = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_p3a_obs_04\",\"producer_id\":\"prod_http_e2e\",\"producer_seq\":\"4\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000012000000\",\"end_unix_ns\":\"1735200000014000000\",\"duration_ns\":\"2000000\",\"project_id\":\"proj_http_p3a\",\"process_run_id\":\"proc_p3a_01\",\"payload\":{\"method\":\"GET\",\"route\":\"/metrics/bg\",\"status_code\":200,\"body_omitted\":true,\"direction\":\"inbound\",\"outcome\":\"completed\"}}"
+
+                    // Non-HTTP db.query event (must return 404 on /api/v1/http/<id>).
+                    let ev5 = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_p3a_db_05\",\"producer_id\":\"prod_http_e2e\",\"producer_seq\":\"5\",\"kind\":\"db.query\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"durability\":\"committed\",\"time_unix_ns\":\"1735200000015000000\",\"trace_id\":\"$trace_main\",\"span_id\":\"5555555555555555\",\"parent_span_id\":\"1111111111111111\",\"project_id\":\"proj_http_p3a\",\"run_id\":\"$run_id\",\"payload\":{\"engine\":\"postgres\",\"operation\":\"select\",\"statement_fingerprint\":\"SELECT 1\",\"params_omitted\":true}}"
+
+                    // Separate HTTP event that will receive a late carrier conflict on run_id.
+                    let ev6 = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_p3a_conf_06\",\"producer_id\":\"prod_http_e2e\",\"producer_seq\":\"6\",\"kind\":\"http.request\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000016000000\",\"end_unix_ns\":\"1735200000018000000\",\"duration_ns\":\"2000000\",\"trace_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"span_id\":\"6666666666666666\",\"trace_flags\":\"01\",\"project_id\":\"proj_http_p3a\",\"run_id\":\"$run_id\",\"process_run_id\":\"proc_p3a_01\",\"request_id\":\"req_conf_c\",\"payload\":{\"method\":\"DELETE\",\"route\":\"/api/v1/session\",\"status_code\":204,\"body_omitted\":true,\"direction\":\"inbound\",\"outcome\":\"completed\"}}"
+
+                    let batch = http_inspect_batch_json(
+                        "batch_http_p3a_01",
+                        "prod_http_e2e",
+                        "$ev1,$ev2,$ev3,$ev4,$ev5,$ev6",
+                    )
+                    let (ing_st, ing_body) = cli_loopback_http(
+                        .Post,
+                        base_url,
+                        "/v1/bdev/events",
+                        .Some(prod_tok),
+                        .Some(batch),
+                    )?
+                    assert ing_st == 200u16
+                    assert ing_body.contains("\"accepted\":6")
+
+                    // Record a late carrier conflict on evt_p3a_conf_06 to verify conflicts surface
+                    // without tainting trace_main propagation on evt_p3a_in_01 -> evt_p3a_stream_03.
+                    let conflict_body = "{\"event_id\":\"evt_p3a_conf_06\",\"field\":\"run_id\",\"claims\":[{\"carrier\":\"x-bdev-run-id\",\"value\":\"$run_id\"},{\"carrier\":\"late_audit\",\"value\":\"run_other_conflict\"}]}"
+                    let (cf_st, _) = cli_loopback_http(
+                        .Post,
+                        base_url,
+                        "/v1/admin/conflicts",
+                        .Some(admin_tok.clone()),
+                        .Some(conflict_body),
+                    )?
+                    assert cf_st == 200u16
+
+                    // Non-HTTP event and missing event return 404 on /api/v1/http/<id>.
+                    let (st_db404, _) = cli_loopback_http(.Get, base_url, "/api/v1/http/evt_p3a_db_05", .Some(admin_tok.clone()), .None)?
+                    assert st_db404 == 404u16
+                    let (st_miss404, _) = cli_loopback_http(.Get, base_url, "/api/v1/http/evt_does_not_exist", .Some(admin_tok.clone()), .None)?
+                    assert st_miss404 == 404u16
+
+                    // Live list all HTTP exchanges for run_id.
+                    let (l_all_st, l_all_body) = cli_loopback_http(
+                        .Get,
+                        base_url,
+                        "/api/v1/runs/$run_id/http",
+                        .Some(admin_tok.clone()),
+                        .None,
+                    )?
+                    assert l_all_st == 200u16
+                    assert l_all_body.contains("\"count\":5")
+                    assert l_all_body.contains("evt_p3a_in_01")
+                    assert l_all_body.contains("evt_p3a_abort_02")
+                    assert l_all_body.contains("evt_p3a_stream_03")
+                    assert l_all_body.contains("evt_p3a_obs_04")
+                    assert l_all_body.contains("evt_p3a_conf_06")
+                    assert !l_all_body.contains("evt_p3a_db_05")
+
+                    // Filtered live list: missing_status_only=true&outcome=client_aborted.
+                    let (l_ab_st, l_ab_body) = cli_loopback_http(
+                        .Get,
+                        base_url,
+                        "/api/v1/runs/$run_id/http?missing_status_only=true&outcome=client_aborted",
+                        .Some(admin_tok.clone()),
+                        .None,
+                    )?
+                    assert l_ab_st == 200u16
+                    assert l_ab_body.contains("\"count\":1")
+                    assert l_ab_body.contains("\"status_code\":null")
+                    assert l_ab_body.contains("evt_p3a_abort_02")
+
+                    // Filtered live list: streaming_only=true&has_redirects_only=true&direction=outbound.
+                    let (l_str_st, l_str_body) = cli_loopback_http(
+                        .Get,
+                        base_url,
+                        "/api/v1/runs/$run_id/http?streaming_only=true&has_redirects_only=true&direction=outbound",
+                        .Some(admin_tok.clone()),
+                        .None,
+                    )?
+                    assert l_str_st == 200u16
+                    assert l_str_body.contains("\"count\":1")
+                    assert l_str_body.contains("evt_p3a_stream_03")
+                    assert l_str_body.contains("\"attribution\":\"propagated\"")
+
+                    // Same-route shared-run isolation via request_id.
+                    let (l_iso_st, l_iso_body) = cli_loopback_http(
+                        .Get,
+                        base_url,
+                        "/api/v1/runs/$run_id/http?route=%2Fapi%2Fv1%2Fcheckout&request_id=req_same_b",
+                        .Some(admin_tok.clone()),
+                        .None,
+                    )?
+                    assert l_iso_st == 200u16
+                    assert l_iso_body.contains("\"count\":1")
+                    assert l_iso_body.contains("evt_p3a_abort_02")
+                    assert !l_iso_body.contains("evt_p3a_in_01")
+
+                    // Detail views for direct, aborted (null status), streaming+redirect+links, observed_during_run, and conflicting.
+                    let (d1_st, d1_body) = cli_loopback_http(.Get, base_url, "/api/v1/http/evt_p3a_in_01", .Some(admin_tok.clone()), .None)?
+                    assert d1_st == 200u16
+                    assert d1_body.contains("\"attribution\":\"direct\"")
+                    assert d1_body.contains("\"request_body_truncated\":true")
+                    assert d1_body.contains("\"response_body_truncated\":false")
+
+                    let (d2_st, d2_body) = cli_loopback_http(.Get, base_url, "/api/v1/http/evt_p3a_abort_02", .Some(admin_tok.clone()), .None)?
+                    assert d2_st == 200u16
+                    assert d2_body.contains("\"status_code\":null")
+                    assert d2_body.contains("\"outcome\":\"client_aborted\"")
+                    assert d2_body.contains("\"error_code\":\"CLIENT_ABORTED\"")
+
+                    let (d3_st, d3_body) = cli_loopback_http(.Get, base_url, "/api/v1/http/evt_p3a_stream_03", .Some(admin_tok.clone()), .None)?
+                    assert d3_st == 200u16
+                    assert d3_body.contains("\"attribution\":\"propagated\"")
+                    assert d3_body.contains("\"redirect_hops\":[")
+                    assert d3_body.contains("\"stream_events\":[")
+                    assert d3_body.contains("\"stream_truncated\":true")
+                    assert d3_body.contains("\"links\":[")
+                    assert d3_body.contains("\"event_id\":\"evt_p3a_in_01\"")
+                    assert d3_body.contains("\"request_body_truncated\":false")
+                    assert d3_body.contains("\"response_body_truncated\":true")
+
+                    let (d4_st, d4_body) = cli_loopback_http(.Get, base_url, "/api/v1/http/evt_p3a_obs_04", .Some(admin_tok.clone()), .None)?
+                    assert d4_st == 200u16
+                    assert d4_body.contains("\"attribution\":\"observed_during_run\"")
+
+                    let (d6_st, d6_body) = cli_loopback_http(.Get, base_url, "/api/v1/http/evt_p3a_conf_06", .Some(admin_tok.clone()), .None)?
+                    assert d6_st == 200u16
+                    assert d6_body.contains("\"attribution\":\"conflicting\"")
+                    assert d6_body.contains("\"attribution_conflicts\":[")
+                    assert d6_body.contains("run_other_conflict")
+
+                    // Graceful shutdown so we can assert offline read-only bsqlite byte-identical parity!
+                    let (sh_st, _) = cli_loopback_http(.Post, base_url, "/v1/admin/shutdown", .Some(admin_tok), .None)?
+                    assert sh_st == 200u16
+
+                    let captured_bodies: Vec<str> = [
+                        l_all_body,
+                        l_ab_body,
+                        l_str_body,
+                        l_iso_body,
+                        d1_body,
+                        d2_body,
+                        d3_body,
+                        d4_body,
+                        d6_body,
+                    ]
+                    captured_bodies
+                }
+
+                let srv_err: Option<AppError> = provide {
+                    http.WorkerLane.FromPool(pool),
+                    CollectorExchange(rt_cfg, store_client, shutdown_trigger),
+                } {
+                    try {
+                        bound_server.run()?
+                        Option<AppError>.None
+                    } catch {
+                        std.sys.IoError { kind, .. } => Option<AppError>.Some(AppError.Http {
+                            message: "io_error:$kind",
+                        }),
+                        _ => Option<AppError>.Some(AppError.Http {
+                            message: "route_conflict",
+                        }),
+                    }
+                }
+
+                let cli_res = std.tasks.Task.join(move t_client)
+                pool.close()
+                let _ = std.tasks.Task.join(move t_pool)
+                close_store_client_sink(close_sink)
+                let _ = std.tasks.Task.join(move t_store)
+                assert srv_err.is_none()
+                match cli_res {
+                    .Ok(xs) => { live_bodies = xs },
+                    .Err(_) => assert false,
+                }
+            }
+        }
+
+        // Now collector is completely stopped: verify offline read-only bsqlite queries produce
+        // BYTE-IDENTICAL JSON to the live HTTP API responses!
+        assert live_bodies.len() == 9u64
+
+        let off_all = offline_http_list_json(
+            dir.path(),
+            run_id,
+            bdev.inspect.HttpExchangeFilter.for_run(run_id),
+            bdev.store_api.PageRequest {},
+        )?
+        assert off_all == live_bodies[0]
+
+        let off_aborted = offline_http_list_json(
+            dir.path(),
+            run_id,
+            bdev.inspect.HttpExchangeFilter {
+                list_filter: bdev.store_api.HttpListFilter {
+                    scope: bdev.store_api.QueryScope { run_id: .Some(run_id.clone()) },
+                    outcome: .Some(.ClientAborted),
+                    missing_status_only: true,
+                },
+            },
+            bdev.store_api.PageRequest {},
+        )?
+        assert off_aborted == live_bodies[1]
+
+        let off_stream = offline_http_list_json(
+            dir.path(),
+            run_id,
+            bdev.inspect.HttpExchangeFilter {
+                list_filter: bdev.store_api.HttpListFilter {
+                    scope: bdev.store_api.QueryScope { run_id: .Some(run_id.clone()) },
+                    direction: .Some(.Outbound),
+                    streaming_only: true,
+                    has_redirects_only: true,
+                },
+            },
+            bdev.store_api.PageRequest {},
+        )?
+        assert off_stream == live_bodies[2]
+
+        let off_iso = offline_http_list_json(
+            dir.path(),
+            run_id,
+            bdev.inspect.HttpExchangeFilter {
+                list_filter: bdev.store_api.HttpListFilter {
+                    scope: bdev.store_api.QueryScope { run_id: .Some(run_id.clone()) },
+                    route_prefix: .Some("/api/v1/checkout"),
+                },
+                request_id: .Some("req_same_b"),
+            },
+            bdev.store_api.PageRequest {},
+        )?
+        assert off_iso == live_bodies[3]
+
+        let off_d1 = offline_http_detail_json(dir.path(), "evt_p3a_in_01", .None)?
+        assert off_d1 == live_bodies[4]
+        let off_d2 = offline_http_detail_json(dir.path(), "evt_p3a_abort_02", .None)?
+        assert off_d2 == live_bodies[5]
+        let off_d3 = offline_http_detail_json(dir.path(), "evt_p3a_stream_03", .None)?
+        assert off_d3 == live_bodies[6]
+        let off_d4 = offline_http_detail_json(dir.path(), "evt_p3a_obs_04", .None)?
+        assert off_d4 == live_bodies[7]
+        let off_d6 = offline_http_detail_json(dir.path(), "evt_p3a_conf_06", .None)?
+        assert off_d6 == live_bodies[8]
+
+        // Offline non-HTTP and missing events fail cleanly with NotFound.
+        assert (try offline_http_detail_json(dir.path(), "evt_p3a_db_05", .None)).is_err()
+        assert (try offline_http_detail_json(dir.path(), "evt_missing_off", .None)).is_err()
+    }
+}
