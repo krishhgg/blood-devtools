@@ -1689,9 +1689,157 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
     }
 }
 
+priv fn is_unc_host_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == ':' || b == '[' || b == ']' || b == '%'
+}
+
+/// Scans a Windows/SMB UNC home-directory path starting at `start` (`\\host\...`
+/// or `//host/...`, NOT preceded by `:` from a URL scheme). Matches `\Users\`,
+/// `/Users/`, `\Documents and Settings\`, `/Documents and Settings/`, `\home\`,
+/// `/home/` either directly as the share or after up to 2 share/root segments
+/// (e.g. `\\fileserver\c$\Users\O'Connor\repo`, `\\10.0.0.5\Users\Doe, Jane\secret`,
+/// `//fileserver/Users/O'Connor/file`), consuming the entire UNC path (server +
+/// share + username with spaces/apostrophes/commas + trailing path segments) so
+/// the caller replaces the full UNC path with `LOCAL_PATH_PLACEHOLDER`.
+priv fn match_unc_home_path_end(input: str, start: u64) -> Option<u64> {
+    let n = input.len()
+    if start + 4u64 >= n {
+        return .None
+    }
+    let sep = input.byte(start)
+    if sep != '\\' && sep != '/' {
+        return .None
+    }
+    if input.byte(start + 1u64) != sep {
+        return .None
+    }
+    // Do not match URL schemes (`http://...`) or middle of repeated slashes.
+    if start > 0u64 {
+        let prev = input.byte(start - 1u64)
+        if prev == sep || (sep == '/' && prev == ':') {
+            return .None
+        }
+    }
+    let p = start + 2u64
+    // Handle optional doubled backslashes (`\\\\host\\Users\\...`) in escaped logs.
+    if sep == '\\' && p + 1u64 < n && input.byte(p) == '\\' && input.byte(p + 1u64) == '\\' {
+        p = p + 2u64
+    }
+    // Handle Windows extended-length UNC prefix `\\?\UNC\host\...` / `\\.\UNC\host\...`.
+    if p + 6u64 < n
+        && (input.byte(p) == '?' || input.byte(p) == '.')
+        && (input.byte(p + 1u64) == '\\' || input.byte(p + 1u64) == '/')
+        && matches_ascii_icase_at(input, p + 2u64, "unc")
+        && (input.byte(p + 5u64) == '\\' || input.byte(p + 5u64) == '/')
+    {
+        p = p + 6u64
+    }
+    let host_start = p
+    while p < n && is_unc_host_char(input.byte(p)) && (p - host_start) < 255u64 {
+        p = p + 1u64
+    }
+    if p <= host_start || p >= n {
+        return .None
+    }
+    if input.byte(p) != '\\' && input.byte(p) != '/' {
+        return .None
+    }
+    // Advance past separator after host (collapsing optional doubled `\\`).
+    let cur_sep = input.byte(p)
+    p = p + 1u64
+    if cur_sep == '\\' && p < n && input.byte(p) == '\\' {
+        p = p + 1u64
+    }
+
+    // Inspect up to 3 path segments after host to find `Users`, `home`, or
+    // `Documents and Settings` (allowing e.g. `\\host\Users\...`,
+    // `\\host\c$\Users\...`, `\\host\share\home\...`, `\\host\private\Users\...`).
+    let seg_attempt: u64 = 0u64
+    while seg_attempt < 3u64 && p < n {
+        let dir_len: u64 = 0u64
+        if matches_ascii_icase_at(input, p, "documents and settings") {
+            dir_len = 22u64
+        } else if matches_ascii_icase_at(input, p, "users") {
+            dir_len = 5u64
+        } else if matches_ascii_icase_at(input, p, "home") {
+            dir_len = 4u64
+        }
+        if dir_len > 0u64 {
+            let after_dir = p + dir_len
+            if after_dir < n && (input.byte(after_dir) == '\\' || input.byte(after_dir) == '/') {
+                let dsep = input.byte(after_dir)
+                let user_start = after_dir + 1u64
+                if dsep == '\\' && user_start < n && input.byte(user_start) == '\\' {
+                    user_start = user_start + 1u64
+                }
+                let user_end = user_start
+                while user_end < n && !is_home_username_hard_stop(input.byte(user_end)) {
+                    user_end = user_end + 1u64
+                }
+                if user_end > user_start {
+                    // Consume trailing path segments through end of this UNC path token.
+                    let tail = user_end
+                    let paren_depth: u64 = 0u64
+                    while tail < n && !is_win_trailing_stop(input.byte(tail)) {
+                        let pb = input.byte(tail)
+                        if pb == '(' {
+                            paren_depth = paren_depth + 1u64
+                            tail = tail + 1u64
+                            continue
+                        }
+                        if pb == ')' {
+                            if paren_depth == 0u64 {
+                                break
+                            }
+                            paren_depth = paren_depth - 1u64
+                            tail = tail + 1u64
+                            continue
+                        }
+                        if pb == ' ' {
+                            let look = tail + 1u64
+                            let has_more_slash = false
+                            while look < n && !is_win_trailing_stop(input.byte(look)) {
+                                if input.byte(look) == '\\' || input.byte(look) == '/' {
+                                    has_more_slash = true
+                                    break
+                                }
+                                look = look + 1u64
+                            }
+                            if !has_more_slash {
+                                break
+                            }
+                            tail = tail + 1u64
+                            continue
+                        }
+                        tail = tail + 1u64
+                    }
+                    return .Some(tail)
+                }
+                return .None
+            }
+        }
+        // Skip this share/root segment (e.g. `c$`, `share`, `private`) to inspect the next.
+        let seg_start = p
+        while p < n && !is_home_username_hard_stop(input.byte(p)) && input.byte(p) != ' ' {
+            p = p + 1u64
+        }
+        if p <= seg_start || p >= n || (input.byte(p) != '\\' && input.byte(p) != '/') {
+            return .None
+        }
+        let next_sep = input.byte(p)
+        p = p + 1u64
+        if next_sep == '\\' && p < n && input.byte(p) == '\\' {
+            p = p + 1u64
+        }
+        seg_attempt = seg_attempt + 1u64
+    }
+    .None
+}
+
 /// Scrubs local host home paths (`/Users/<name>/...`, `/private/Users/<name>/...`,
-/// `/home/<name>/...`, `C:\Users\<name>\...`, `C:/Users/<name>/...`) into
-/// `<local-path>/...`.
+/// `/home/<name>/...`, `C:\Users\<name>\...`, `C:/Users/<name>/...`, and Windows
+/// UNC home paths `\\host\Users\<name>\...`, `\\host\c$\Users\<name>\...`,
+/// `//host/Users/<name>/...`) into `<local-path>...`.
 pub fn scrub_local_paths(input: str) -> ScrubResult {
     let n = input.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -1701,6 +1849,18 @@ pub fn scrub_local_paths(input: str) -> ScrubResult {
     while i < n {
         let b = input.byte(i)
         let boundary_ok = i == 0 || !is_ascii_alnum(input.byte(i - 1u64))
+
+        // Windows / SMB UNC home paths (`\\host\Users\...`, `\\host\c$\Users\...`,
+        // `\\host\home\...`, `//host/Users/...`, `//host/home/...`).
+        if b == '\\' || b == '/' {
+            let unc_end = match_unc_home_path_end(input, i)
+            if unc_end is .Some(end_idx) {
+                out.push_str(LOCAL_PATH_PLACEHOLDER)
+                redacted = true
+                i = end_idx
+                continue
+            }
+        }
 
         if b == '/' {
             let prefix_len: u64 = 0

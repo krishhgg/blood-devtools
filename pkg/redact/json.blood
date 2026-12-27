@@ -220,6 +220,53 @@ priv fn is_header_name_list_path(path: str) -> bool {
         || ends_with_ascii_icase(path, "changed_columns")
 }
 
+/// Returns true iff `s` (already trimmed) has the token shape of a header or
+/// field key name (no whitespace or `=`/`"`/`'` delimiters) and matches a
+/// sensitive credential name.
+priv fn is_sensitive_label_token(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    for idx in 0..n {
+        let b = trimmed.byte(idx)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+            || b == '/'
+            || b == ':'
+        if !ok {
+            return false
+        }
+    }
+    is_sensitive_key(key_leaf_segment(trimmed))
+}
+
+priv fn is_nv_name_key(key: str) -> bool {
+    eq_ascii_icase(key, "name")
+        || eq_ascii_icase(key, "key")
+        || eq_ascii_icase(key, "header")
+        || eq_ascii_icase(key, "header_name")
+        || eq_ascii_icase(key, "field")
+        || eq_ascii_icase(key, "field_name")
+}
+
+priv fn is_nv_value_key(key: str) -> bool {
+    eq_ascii_icase(key, "value")
+        || eq_ascii_icase(key, "val")
+        || eq_ascii_icase(key, "values")
+        || eq_ascii_icase(key, "data")
+        || eq_ascii_icase(key, "content")
+}
+
+/// Sanitizes an arbitrary JSON array outside explicit header containers.
+/// Redacts the paired value element following any sensitive header/credential
+/// label string in both 2-tuples (`["authorization", "CANARY"]`) and flat
+/// alternating arrays (`["accept", "*/*", "authorization", "CANARY"]`).
 priv fn sanitize_json_array(
     mut c: std.json.Cursor,
     mut state: JsonWalkState,
@@ -229,7 +276,8 @@ priv fn sanitize_json_array(
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     let idx: u64 = 0
-    let sensitive_pair_array = false
+    let redact_next = false
+    let leading_sensitive_tuple = false
     let skip_pair_check = is_header_name_list_path(path)
     while true {
         let .Some(elem) = c.next_elem()? else { break }
@@ -237,12 +285,32 @@ priv fn sanitize_json_array(
             out.push_byte(',')
         }
         let elem_path = join_array_path(path, idx)
-        if idx == 0u64 && !skip_pair_check {
+        if redact_next {
+            elem.skip_value()?
+            state.report.record_redacted(elem_path)
+            out.push_str(encode_json_string(REDACTED_MARKER))
+            redact_next = false
+            idx = idx + 1u64
+            continue
+        }
+        if !skip_pair_check {
             let ek = elem.kind()?
             if ek is .Str {
                 let raw_s = elem.as_str()?
-                if is_sensitive_key(key_leaf_segment(raw_s)) {
-                    sensitive_pair_array = true
+                if is_sensitive_label_token(raw_s) {
+                    redact_next = true
+                    if idx == 0u64 {
+                        leading_sensitive_tuple = true
+                    }
+                } else if leading_sensitive_tuple && idx >= 2u64 {
+                    if is_safe_header(raw_s.trim()) {
+                        leading_sensitive_tuple = false
+                    } else {
+                        state.report.record_redacted(elem_path)
+                        out.push_str(encode_json_string(REDACTED_MARKER))
+                        idx = idx + 1u64
+                        continue
+                    }
                 }
                 let cleaned = sanitize_plain_json_string(
                     raw_s,
@@ -253,14 +321,13 @@ priv fn sanitize_json_array(
                 out.push_str(encode_json_string(cleaned))
                 idx = idx + 1u64
                 continue
+            } else if leading_sensitive_tuple && idx >= 2u64 {
+                elem.skip_value()?
+                state.report.record_redacted(elem_path)
+                out.push_str(encode_json_string(REDACTED_MARKER))
+                idx = idx + 1u64
+                continue
             }
-        }
-        if idx > 0u64 && sensitive_pair_array {
-            elem.skip_value()?
-            state.report.record_redacted(elem_path)
-            out.push_str(encode_json_string(REDACTED_MARKER))
-            idx = idx + 1u64
-            continue
         }
         let elem_json = sanitize_json_value(mut elem, mut state, elem_path, next_depth)?
         out.push_str(elem_json)
@@ -270,14 +337,203 @@ priv fn sanitize_json_array(
     out.into_str_lossy()
 }
 
+/// Sanitizes a single header tuple inside a header container (e.g.
+/// `["x-custom-secret", "CANARY"]`, `["authorization", "v1", "v2"]`, or
+/// `["content-type", "application/json"]`), enforcing the exact same
+/// default-deny `is_safe_header` allowlist as `headers.blood`.
+priv fn sanitize_json_header_tuple(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let idx: u64 = 0
+    let allow_values = false
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let elem_path = join_array_path(path, idx)
+        if idx == 0u64 {
+            let ek = elem.kind()?
+            if ek is .Str {
+                let raw_name = elem.as_str()?
+                let trimmed = raw_name.trim()
+                let lower = to_ascii_lower(trimmed)
+                allow_values = is_safe_header(lower)
+                let emitted_name = sanitize_header_name_str(trimmed, lower, mut state, elem_path)
+                out.push_str(encode_json_string(emitted_name))
+            } else {
+                allow_values = false
+                elem.skip_value()?
+                state.report.record_redacted(elem_path)
+                out.push_str(encode_json_string(REDACTED_MARKER))
+            }
+            idx = idx + 1u64
+            continue
+        }
+        if allow_values {
+            let ek = elem.kind()?
+            if ek is .Str {
+                let raw_v = elem.as_str()?
+                let cleaned = sanitize_plain_json_string(
+                    raw_v,
+                    mut state,
+                    elem_path,
+                    state.policy.max_field_bytes,
+                )
+                out.push_str(encode_json_string(cleaned))
+            } else {
+                elem.skip_value()?
+                state.report.record_redacted(elem_path)
+                out.push_str(encode_json_string(REDACTED_MARKER))
+            }
+        } else {
+            elem.skip_value()?
+            state.report.record_redacted(elem_path)
+            out.push_str(encode_json_string(REDACTED_MARKER))
+        }
+        idx = idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// Sanitizes an array-form HTTP headers container (`headers`, `request_headers`,
+/// `response_headers`, `raw_headers`, etc.) supporting all three array shapes
+/// under the exact same default-deny `is_safe_header` allowlist:
+/// 1. Tuple arrays (`[["name", "val"], ...]`, including multi-value tuples)
+/// 2. Name/value object arrays (`[{"name": "k", "value": "v"}, ...]`)
+/// 3. Flat alternating `rawHeaders` arrays (`["k1", "v1", "k2", "v2", ...]`)
+priv fn sanitize_json_headers_array(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+    next_depth: u64,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let idx: u64 = 0
+    let flat_expect_val = false
+    let flat_allow_val = false
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let elem_path = join_array_path(path, idx)
+        if flat_expect_val {
+            flat_expect_val = false
+            if flat_allow_val {
+                let ek = elem.kind()?
+                if ek is .Str {
+                    let raw_v = elem.as_str()?
+                    let cleaned = sanitize_plain_json_string(
+                        raw_v,
+                        mut state,
+                        elem_path,
+                        state.policy.max_field_bytes,
+                    )
+                    out.push_str(encode_json_string(cleaned))
+                } else {
+                    elem.skip_value()?
+                    state.report.record_redacted(elem_path)
+                    out.push_str(encode_json_string(REDACTED_MARKER))
+                }
+            } else {
+                elem.skip_value()?
+                state.report.record_redacted(elem_path)
+                out.push_str(encode_json_string(REDACTED_MARKER))
+            }
+            idx = idx + 1u64
+            continue
+        }
+        let ek = elem.kind()?
+        if ek is .Array {
+            let tup = sanitize_json_header_tuple(mut elem, mut state, elem_path)?
+            out.push_str(tup)
+        } else if ek is .Object {
+            let obj = sanitize_json_object_impl(mut elem, mut state, elem_path, next_depth, true)?
+            out.push_str(obj)
+        } else if ek is .Str {
+            let raw_name = elem.as_str()?
+            let trimmed = raw_name.trim()
+            let lower = to_ascii_lower(trimmed)
+            flat_allow_val = is_safe_header(lower)
+            flat_expect_val = true
+            let emitted_name = sanitize_header_name_str(trimmed, lower, mut state, elem_path)
+            out.push_str(encode_json_string(emitted_name))
+        } else {
+            elem.skip_value()?
+            state.report.record_redacted(elem_path)
+            out.push_str(encode_json_string(REDACTED_MARKER))
+            flat_allow_val = false
+            flat_expect_val = true
+        }
+        idx = idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn sanitize_header_name_str(
+    trimmed_name: str,
+    lower_name: str,
+    mut state: JsonWalkState,
+    field_path: str,
+) -> str {
+    let preserve_hdr = is_safe_header(lower_name) || is_exact_sensitive_key(lower_name)
+    if preserve_hdr {
+        return lower_name.clone()
+    }
+    let n1 = scrub_local_paths(trimmed_name)
+    let cur_n = n1.text
+    let scrubbed = n1.redacted
+    let n2 = scrub_inline_secrets(cur_n)
+    cur_n = n2.text
+    if n2.redacted {
+        scrubbed = true
+    }
+    let n3 = scrub_private_hosts(cur_n)
+    cur_n = n3.text
+    if n3.redacted {
+        scrubbed = true
+    }
+    let name_capped = truncate_utf8_bytes(to_ascii_lower(cur_n), state.policy.max_field_bytes)
+    if scrubbed {
+        state.report.record_redacted(field_path)
+    }
+    if name_capped.truncated {
+        state.report.record_truncated(field_path)
+    }
+    name_capped.text
+}
+
 priv fn sanitize_json_object(
     mut c: std.json.Cursor,
     mut state: JsonWalkState,
     path: str,
     next_depth: u64,
 ) -> str fails { std.json.Bad } {
+    sanitize_json_object_impl(mut c, mut state, path, next_depth, false)?
+}
+
+priv fn sanitize_json_object_impl(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+    next_depth: u64,
+    in_header_context: bool,
+) -> str fails { std.json.Bad } {
     // Use keyed std.SecureMap to protect against HashDoS and duplicate-key smuggling.
     let entries = std.SecureMap.with_key<str, str>(state.policy.sip_key())
+    let obj_has_sensitive_name = false
+    let obj_has_header_name = false
+    let obj_has_unsafe_header_name = false
+    let nv_value_keys: Vec<str> = []
+    let non_name_keys: Vec<str> = []
 
     while true {
         let .Some(f) = c.next_field()? else { break }
@@ -322,6 +578,55 @@ priv fn sanitize_json_object(
 
         let val_cursor = f.value
 
+        if is_nv_value_key(raw_key) {
+            nv_value_keys.push(emitted_key.clone())
+        }
+        if !is_nv_name_key(raw_key) {
+            non_name_keys.push(emitted_key.clone())
+        }
+
+        // Track name/value credential or header entries (`{"name":"authorization","value":"..."}`,
+        // `{"key":"cookie","value":"..."}`, `{"header":"x-custom","val":"..."}`) regardless
+        // of field order inside the JSON object. When `raw_key` itself is sensitive (such as
+        // `"key"`), preserve the label ONLY when in header context or matching an exact safe
+        // header / exact canonical sensitive label name; otherwise fail closed to `[REDACTED]`
+        // so `{"key":"SECRET"}` can never leak.
+        if is_nv_name_key(raw_key) {
+            let vk = val_cursor.kind()?
+            if vk is .Str {
+                let raw_label = val_cursor.as_str()?
+                let trimmed_label = raw_label.trim()
+                if is_sensitive_label_token(raw_label) {
+                    obj_has_sensitive_name = true
+                }
+                obj_has_header_name = true
+                if !is_safe_header(trimmed_label) {
+                    obj_has_unsafe_header_name = true
+                }
+                let cleaned_label = if in_header_context {
+                    sanitize_header_name_str(trimmed_label, to_ascii_lower(trimmed_label), mut state, field_path)
+                } else if is_sensitive_key(raw_key) {
+                    if is_safe_header(trimmed_label) || is_exact_sensitive_key(trimmed_label) {
+                        to_ascii_lower(trimmed_label)
+                    } else {
+                        state.report.record_redacted(field_path)
+                        REDACTED_MARKER
+                    }
+                } else {
+                    sanitize_plain_json_string(
+                        raw_label,
+                        mut state,
+                        field_path,
+                        state.policy.max_field_bytes,
+                    )
+                }
+                entries.insert(move emitted_key, encode_json_string(cleaned_label))
+                continue
+            } else if in_header_context {
+                obj_has_unsafe_header_name = true
+            }
+        }
+
         // Rule 1 (Hard credential invariant): classify on original `raw_key` BEFORE
         // truncation so short `max_field_bytes` caps can never weaken redaction.
         if is_sensitive_key(raw_key) {
@@ -332,12 +637,18 @@ priv fn sanitize_json_object(
             continue
         }
 
-        // Rule 2: HTTP header objects inside JSON apply default-deny header policy.
+        // Rule 2: HTTP header containers (object, tuple array, name/value array,
+        // or flat `rawHeaders` array) apply default-deny header policy.
         if is_headers_object_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Object {
                 let hdr_json = sanitize_json_headers_object(mut val_cursor, mut state, field_path)?
                 entries.insert(move emitted_key, move hdr_json)
+                continue
+            }
+            if vk is .Array {
+                let hdr_arr_json = sanitize_json_headers_array(mut val_cursor, mut state, field_path, next_depth)?
+                entries.insert(move emitted_key, move hdr_arr_json)
                 continue
             }
         }
@@ -607,6 +918,26 @@ priv fn sanitize_json_object(
         // Rule 6: Recurse on all other values.
         let child_json = sanitize_json_value(mut val_cursor, mut state, field_path, next_depth)?
         entries.insert(move emitted_key, move child_json)
+    }
+
+    // Post-loop enforcement (field-order independent):
+    // 1. Inside a header container array, any object missing an allowlisted
+    //    header name fails closed and redacts all non-name sibling fields.
+    // 2. Anywhere in JSON, any object whose `name`/`key`/`header`/`field` value
+    //    matches a sensitive credential name redacts its `value`/`val`/`values`/
+    //    `data`/`content` sibling fields unconditionally.
+    if in_header_context && (!obj_has_header_name || obj_has_unsafe_header_name) {
+        let marker = encode_json_string(REDACTED_MARKER)
+        for nk in non_name_keys {
+            state.report.record_redacted(join_field_path(path, nk))
+            entries.insert(nk.clone(), marker.clone())
+        }
+    } else if obj_has_sensitive_name {
+        let marker = encode_json_string(REDACTED_MARKER)
+        for vk in nv_value_keys {
+            state.report.record_redacted(join_field_path(path, vk))
+            entries.insert(vk.clone(), marker.clone())
+        }
     }
 
     emit_secure_map_as_json_object(entries)
@@ -1340,6 +1671,15 @@ priv fn is_headers_object_key(key: str) -> bool {
         || eq_ascii_icase(key, "request_headers")
         || eq_ascii_icase(key, "response_headers")
         || eq_ascii_icase(key, "http_headers")
+        || eq_ascii_icase(key, "raw_headers")
+        || eq_ascii_icase(key, "rawheaders")
+        || eq_ascii_icase(key, "req_headers")
+        || eq_ascii_icase(key, "res_headers")
+        || eq_ascii_icase(key, "header_list")
+        || eq_ascii_icase(key, "headers_list")
+        || eq_ascii_icase(key, "header_entries")
+        || ends_with_ascii_icase(key, "_headers")
+        || ends_with_ascii_icase(key, "-headers")
 }
 
 priv fn is_url_field_key(key: str) -> bool {
