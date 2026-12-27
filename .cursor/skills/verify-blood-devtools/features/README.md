@@ -42,9 +42,10 @@ Keep internal implementation details out of the map. Name user paths, stable CLI
 
 Update this index and the matching feature file in the same PR whenever you add, change, or remove a user-visible feature in Blood DevTools.
 
-| Feature | Phase 2 status | Scope covered |
+| Feature | Status | Scope covered |
 | --- | --- | --- |
 | [Collector lifecycle and auth](./collector-lifecycle-and-auth.md) | Covered | Ephemeral loopback launch, `0600` role-separated tokens, `/healthz`, `doctor`, `401`/`403`/`413` security gates, offline `--data-dir` queries, and restart persistence |
 | [Ingest and attribution](./ingest-and-attribution.md) | Covered | Concurrent same-route SDK isolation, durable `ingest_seq` parity, composite `(project_id, fork_id, run_id)` scopes, `observed_during_run`, late carrier conflicts, 12-case OTLP ingest (`10` deduplicated records), and OTLP-only `run_sdk_01` `generic_records` |
 | [Redaction, export, and deletion](./redaction-export-and-deletion.md) | Covered | Default-deny redaction (including PG embedded-quote diagnostics and free-text relative URLs), self-declared `project_id` opt-in rejection, `X-Bdev-Export-*` headers, sanitized JSON and JSONL export, physical deletion, live and post-restart deleted-run retransmission refusal, and raw SQLite/WAL byte scans |
 | [Fail-open Node SDK](./fail-open-node-sdk.md) | Covered | `BDEV_MODE=off`, invalid mode fallback, `BDEV_MODE=null_sink` zero-network pipeline, and `BDEV_MODE=full` collector-down `200 OK` fail-open |
+| [HTTP and DB evidence contract](./http-and-db-evidence-contract.md) | Covered | Nullable `status_code` on cancelled/failed HTTP requests, redirect hops, SSE streaming, `db.tx` context inheritance and savepoints, `db.change` and `db.snapshot_diff` extensions, structured JSON credential scrubbing under synthetic opt-in, and negative semantic controls |

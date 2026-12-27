@@ -251,11 +251,16 @@ priv fn sanitize_json_object(
             continue
         }
 
-        // Rule 2: HTTP header objects inside JSON apply default-deny header policy.
+        // Rule 2: HTTP header objects or Phase 3 header-entry arrays inside JSON apply default-deny header policy.
         if is_headers_object_key(raw_key) {
             let vk = val_cursor.kind()?
             if vk is .Object {
                 let hdr_json = sanitize_json_headers_object(mut val_cursor, mut state, field_path)?
+                entries.insert(move emitted_key, move hdr_json)
+                continue
+            }
+            if vk is .Array {
+                let hdr_json = sanitize_json_headers_array(mut val_cursor, mut state, field_path)?
                 entries.insert(move emitted_key, move hdr_json)
                 continue
             }
@@ -377,9 +382,12 @@ priv fn sanitize_json_object(
             continue
         }
 
-        // Rule 3g: Preserve canonical `primary_key_digest` when it is a valid
-        // 71-byte SHA-256 digest so small `max_field_bytes` caps never truncate it.
-        if eq_ascii_icase(raw_key, "primary_key_digest") {
+        // Rule 3g: Preserve canonical primary key digests when they are valid
+        // 71-byte SHA-256 digests so small `max_field_bytes` caps never truncate them.
+        if eq_ascii_icase(raw_key, "primary_key_digest")
+            || eq_ascii_icase(raw_key, "old_primary_key_digest")
+            || eq_ascii_icase(raw_key, "target_primary_key_digest")
+        {
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_pk = val_cursor.as_str()?
@@ -550,6 +558,80 @@ priv fn sanitize_json_headers_object(
     }
 
     emit_secure_map_as_json_object(entries)
+}
+
+priv fn sanitize_json_headers_array(
+    mut c: std.json.Cursor,
+    mut state: JsonWalkState,
+    path: str,
+) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let idx: u64 = 0
+    while true {
+        let .Some(elem) = c.next_elem()? else { break }
+        if idx >= bdev.contract.MAX_HTTP_HEADERS {
+            elem.skip_value()?
+            state.report.record_truncated(path)
+            continue
+        }
+        if idx > 0u64 {
+            out.push_byte(',')
+        }
+        let elem_path = join_array_path(path, idx)
+        let ek = elem.kind()?
+        if ek is .Object {
+            let raw_name: Option<str> = .None
+            let raw_val: Option<str> = .None
+            let raw_redacted = false
+            while true {
+                let .Some(f) = elem.next_field()? else { break }
+                let k = f.key_str()?
+                if k == "name" && (f.value.kind()? is .Str) {
+                    raw_name = .Some(f.value.as_str()?)
+                } else if k == "value_redacted" && (f.value.kind()? is .Str) {
+                    raw_val = .Some(f.value.as_str()?)
+                } else if k == "redacted" && (f.value.kind()? is .Bool) {
+                    raw_redacted = f.value.as_bool()?
+                } else {
+                    f.value.skip_value()?
+                }
+            }
+            let lower_name = normalize_contract_header_name(to_ascii_lower((raw_name ?? "").trim()))
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("name", lower_name)
+            if !is_safe_header(lower_name) {
+                state.report.record_redacted("$elem_path.$lower_name")
+                w.field_null("value_redacted")
+                w.field_bool("redacted", true)
+            } else {
+                match raw_val {
+                    .Some(rv) => {
+                        let before_red = state.report.redacted_fields.len()
+                        let cap = min_u64(state.policy.max_field_bytes, 512u64)
+                        let cleaned = sanitize_plain_json_string(rv, mut state, "$elem_path.$lower_name", cap)
+                        let changed = state.report.redacted_fields.len() > before_red || cleaned != rv
+                        w.field_str("value_redacted", cleaned)
+                        w.field_bool("redacted", raw_redacted || changed)
+                    },
+                    .None => {
+                        w.field_null("value_redacted")
+                        w.field_bool("redacted", raw_redacted)
+                    },
+                }
+            }
+            w.end_object()
+            out.push_str(w.finish())
+        } else {
+            elem.skip_value()?
+            state.report.record_redacted(elem_path)
+            out.push_str("{\"name\":\"invalid-header\",\"value_redacted\":null,\"redacted\":true}")
+        }
+        idx = idx + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
 }
 
 priv fn sanitize_plain_json_string(
@@ -890,7 +972,10 @@ priv fn try_enforce_contract_omission_flag(
     policy: RedactionPolicy,
     event_project_id: Option<str>,
 ) -> Option<str> fails { std.json.Bad } {
-    if eq_ascii_icase(raw_key, "body_omitted") {
+    if eq_ascii_icase(raw_key, "body_omitted")
+        || eq_ascii_icase(raw_key, "request_body_omitted")
+        || eq_ascii_icase(raw_key, "response_body_omitted")
+    {
         if c.kind()? is .Bool {
             let v = c.as_bool()?
             let enforced = if policy.allows_category_for_project(.HttpBody, event_project_id) { v } else { true }
@@ -939,6 +1024,7 @@ priv fn is_headers_object_key(key: str) -> bool {
 
 priv fn is_url_field_key(key: str) -> bool {
     eq_ascii_icase(key, "url")
+        || eq_ascii_icase(key, "url_redacted")
         || eq_ascii_icase(key, "request_url")
         || eq_ascii_icase(key, "target_url")
         || eq_ascii_icase(key, "uri")
@@ -976,6 +1062,8 @@ priv fn is_sha256_digest_key(key: str) -> bool {
 priv fn is_error_text_key(key: str) -> bool {
     eq_ascii_icase(key, "error")
         || eq_ascii_icase(key, "error_message")
+        || eq_ascii_icase(key, "error_message_redacted")
+        || eq_ascii_icase(key, "disagreement_summary")
         || eq_ascii_icase(key, "message")
         || eq_ascii_icase(key, "message_redacted")
         || eq_ascii_icase(key, "stack")
@@ -1013,4 +1101,269 @@ priv fn join_array_path(parent: str, idx: u64) -> str {
 
 priv fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
+}
+
+@derive(Eq, Show)
+pub struct StructuredPreviewResult {
+    pub text: Option<str>,
+    pub redacted: bool,
+    pub truncated: bool,
+    pub omitted: bool,
+    pub diagnostic: Option<SafeDiagnostic> = .None,
+}
+
+priv struct PreviewJsonState {
+    pub policy: RedactionPolicy,
+    pub boundary: RedactionBoundary,
+    pub max_bytes: u64,
+    pub max_depth: u64,
+    pub redacted: bool,
+    pub truncated: bool,
+    pub failed_closed: bool,
+}
+
+priv fn sanitize_preview_json_value(
+    mut c: std.json.Cursor,
+    mut state: PreviewJsonState,
+    depth: u64,
+) -> str fails { std.json.Bad } {
+    if depth > state.max_depth {
+        state.failed_closed = true
+        c.skip_value()?
+        return "null"
+    }
+    let k = c.kind()?
+    match k {
+        .Null => {
+            c.as_null()?
+            "null"
+        },
+        .Bool => {
+            let v = c.as_bool()?
+            if v { "true" } else { "false" }
+        },
+        .Number => {
+            let raw_num = c.raw()?
+            let buf = std.bytes.Bytes.with_capacity(raw_num.len)
+            buf.push_bytes(raw_num)
+            buf.into_str_lossy()
+        },
+        .Str => {
+            let s = c.as_str()?
+            let trimmed = s.trim()
+            if !trimmed.is_empty() && (trimmed.byte(0u64) == '{' || trimmed.byte(0u64) == '[') {
+                let nested = redact_structured_preview_at(
+                    s,
+                    state.max_bytes,
+                    true,
+                    state.policy,
+                    state.boundary,
+                )
+                if nested.omitted {
+                    state.redacted = true
+                    return encode_json_string(REDACTED_MARKER)
+                }
+                if nested.redacted {
+                    state.redacted = true
+                }
+                if nested.truncated {
+                    state.truncated = true
+                }
+                match nested.text {
+                    .Some(nt) => encode_json_string(nt),
+                    .None => {
+                        state.redacted = true
+                        encode_json_string(REDACTED_MARKER)
+                    },
+                }
+            } else {
+                let cap_pol = state.policy.with_caps(
+                    state.policy.max_body_bytes,
+                    min_u64(state.policy.max_field_bytes, state.max_bytes),
+                )
+                let red = redact_error_text_at(s, cap_pol, state.boundary)
+                if red.report.has_redactions() {
+                    state.redacted = true
+                }
+                if red.report.truncated {
+                    state.truncated = true
+                }
+                encode_json_string(red.text)
+            }
+        },
+        .Array => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('[')
+            let idx: u64 = 0u64
+            while true {
+                let .Some(elem) = c.next_elem()? else { break }
+                if idx > 0u64 {
+                    out.push_byte(',')
+                }
+                let ej = sanitize_preview_json_value(mut elem, mut state, depth + 1u64)?
+                if state.failed_closed {
+                    return "null"
+                }
+                out.push_str(ej)
+                idx = idx + 1u64
+            }
+            out.push_byte(']')
+            out.into_str_lossy()
+        },
+        .Object => {
+            let entries = std.SecureMap.with_key<str, str>(state.policy.sip_key())
+            while true {
+                let .Some(f) = c.next_field()? else { break }
+                let raw_key = f.key_str()?
+                let val_c = f.value
+                if is_strict_sensitive_key(raw_key) {
+                    val_c.skip_value()?
+                    state.redacted = true
+                    let marker = encode_json_string(REDACTED_MARKER)
+                    entries.insert(raw_key.clone(), move marker)
+                    continue
+                }
+                let vj = sanitize_preview_json_value(mut val_c, mut state, depth + 1u64)?
+                if state.failed_closed {
+                    return "null"
+                }
+                entries.insert(raw_key.clone(), move vj)
+            }
+            emit_secure_map_as_json_object(entries)
+        },
+    }
+}
+
+/// Sanitizes synthetic HTTP body, SSE data, and DB column previews with
+/// structure-aware JSON credential scrubbing. Sensitive key values (including
+/// arrays and nested objects) are replaced with `"[REDACTED]"`; malformed or
+/// excessively nested JSON fails closed with `omitted: true` and `text: .None`.
+pub fn redact_structured_preview_at(
+    raw: str,
+    max_bytes: u64,
+    force_json: bool,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> StructuredPreviewResult {
+    let trimmed = raw.trim()
+    let starts_json = !trimmed.is_empty() && (trimmed.byte(0u64) == '{' || trimmed.byte(0u64) == '[')
+    if force_json || starts_json {
+        let max_depth = min_u64(32u64, std.json.MAX_DEPTH)
+        if json_nesting_exceeds_parser_limit(raw, max_depth) {
+            return StructuredPreviewResult {
+                text: .None,
+                redacted: true,
+                truncated: false,
+                omitted: true,
+            }
+        }
+        let state = PreviewJsonState {
+            policy: policy.clone(),
+            boundary,
+            max_bytes,
+            max_depth,
+            redacted: false,
+            truncated: false,
+            failed_closed: false,
+        }
+        let bytes = std.bytes.of_str(raw)
+        let cursor = std.json.Cursor.new(bytes)
+        let walked = try {
+            let out_val = sanitize_preview_json_value(mut cursor, mut state, 0u64)?
+            let check_c = std.json.Cursor.new(bytes)
+            check_c.skip_value()?
+            if !check_c.at_end() {
+                fail std.json.Bad {
+                    at: check_c.offset(),
+                    field: .None,
+                    expected: "end of input",
+                    found: .Other,
+                }
+            }
+            out_val
+        } catch {
+            b => {
+                let diag = redact_json_diagnostic(boundary, raw, b)
+                return StructuredPreviewResult {
+                    text: .None,
+                    redacted: true,
+                    truncated: false,
+                    omitted: true,
+                    diagnostic: .Some(diag),
+                }
+            }
+        }
+        if state.failed_closed {
+            return StructuredPreviewResult {
+                text: .None,
+                redacted: true,
+                truncated: false,
+                omitted: true,
+            }
+        }
+        let capped = truncate_utf8_bytes(walked, max_bytes)
+        return StructuredPreviewResult {
+            text: .Some(capped.text),
+            redacted: state.redacted,
+            truncated: state.truncated || capped.truncated,
+            omitted: false,
+        }
+    }
+
+    // Check SSE `data: {...}` / `data: [...]` lines structurally.
+    if starts_with_ascii_icase(trimmed, "data:") {
+        let colon_pos: u64 = 0u64
+        while colon_pos < raw.len() && raw.byte(colon_pos) != ':' {
+            colon_pos = colon_pos + 1u64
+        }
+        let after_colon = colon_pos + 1u64
+        let val_start = after_colon
+        while val_start < raw.len() && (raw.byte(val_start) == ' ' || raw.byte(val_start) == '\t') {
+            val_start = val_start + 1u64
+        }
+        if val_start < raw.len() && (raw.byte(val_start) == '{' || raw.byte(val_start) == '[') {
+            let prefix_b = std.bytes.Bytes.with_capacity(val_start)
+            prefix_b.push_str_range(raw, 0u64, val_start)
+            let rest_b = std.bytes.Bytes.with_capacity(raw.len() - val_start)
+            rest_b.push_str_range(raw, val_start, raw.len() - val_start)
+            let inner = redact_structured_preview_at(
+                rest_b.into_str_lossy(),
+                max_bytes,
+                true,
+                policy,
+                boundary,
+            )
+            if inner.omitted {
+                return StructuredPreviewResult {
+                    text: .None,
+                    redacted: true,
+                    truncated: false,
+                    omitted: true,
+                }
+            }
+            if inner.text is .Some(it) {
+                prefix_b.push_str(it)
+                let capped = truncate_utf8_bytes(prefix_b.into_str_lossy(), max_bytes)
+                return StructuredPreviewResult {
+                    text: .Some(capped.text),
+                    redacted: inner.redacted,
+                    truncated: inner.truncated || capped.truncated,
+                    omitted: false,
+                }
+            }
+        }
+    }
+
+    let cap_pol = policy.with_caps(
+        policy.max_body_bytes,
+        min_u64(policy.max_field_bytes, max_bytes),
+    )
+    let red = redact_error_text_at(raw, cap_pol, boundary)
+    let capped = truncate_utf8_bytes(red.text, max_bytes)
+    StructuredPreviewResult {
+        text: .Some(capped.text),
+        redacted: red.report.has_redactions(),
+        truncated: red.report.truncated || capped.truncated,
+        omitted: false,
+    }
 }

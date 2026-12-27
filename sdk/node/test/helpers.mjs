@@ -139,6 +139,86 @@ export function assertValidEnvelope(envelope) {
     assertU64String(envelope.payload.self_time_ns, "payload.self_time_ns");
     assertU64String(envelope.payload.alloc_bytes, "payload.alloc_bytes");
   }
+  if (envelope.kind === "http.request") {
+    const p = envelope.payload;
+    const effOutcome = p.outcome ?? "completed";
+    if (effOutcome === "completed" || effOutcome === "redirected") {
+      assert.ok(
+        Number.isInteger(p.status_code) && p.status_code >= 100 && p.status_code <= 599,
+        "http_completed_missing_status_code",
+      );
+    }
+    assertU64String(p.first_byte_ns, "payload.first_byte_ns");
+    assertU64String(p.last_byte_ns, "payload.last_byte_ns");
+    assertU64String(p.handler_duration_ns, "payload.handler_duration_ns");
+    if (p.first_byte_ns && p.last_byte_ns) {
+      assert.ok(BigInt(p.last_byte_ns) >= BigInt(p.first_byte_ns), "end_before_start");
+    }
+    const synthOk = p.synthetic_payload_allowed === true;
+    if (p.request_body_preview !== undefined && p.request_body_preview !== null) {
+      assert.ok(
+        synthOk && !p.body_omitted && p.request_body_omitted !== true,
+        "http_unapproved_body_preview",
+      );
+    }
+    if (p.response_body_preview !== undefined && p.response_body_preview !== null) {
+      assert.ok(
+        synthOk && !p.body_omitted && p.response_body_omitted !== true,
+        "http_unapproved_body_preview",
+      );
+    }
+    if (Array.isArray(p.stream_events)) {
+      for (const sev of p.stream_events) {
+        if (sev.data_preview !== undefined && sev.data_preview !== null) {
+          assert.ok(
+            synthOk && !p.body_omitted && p.response_body_omitted !== true,
+            "http_unapproved_body_preview",
+          );
+        }
+      }
+    }
+  }
+  if (envelope.kind === "db.tx") {
+    const p = envelope.payload;
+    if (envelope.tx_id) {
+      assert.equal(p.tx_id, envelope.tx_id, "db_tx_id_mismatch");
+    }
+    if (envelope.connection_id) {
+      assert.equal(p.connection_id, envelope.connection_id, "db_connection_id_mismatch");
+    }
+    assertU64String(p.duration_ns, "payload.duration_ns");
+    if (p.outcome === "committed_journal_missing") {
+      assert.equal(envelope.durability, "committed", "db_tx_outcome_durability_mismatch");
+      assert.ok(
+        envelope.completeness === "partial" || envelope.completeness === "truncated",
+        "db_tx_outcome_durability_mismatch",
+      );
+    }
+  }
+  if (envelope.kind === "db.query") {
+    const p = envelope.payload;
+    assertU64String(p.duration_ns, "payload.duration_ns");
+    if (p.tx_id && envelope.tx_id) {
+      assert.equal(p.tx_id, envelope.tx_id, "db_tx_id_mismatch");
+    }
+    if (p.connection_id && envelope.connection_id) {
+      assert.equal(p.connection_id, envelope.connection_id, "db_connection_id_mismatch");
+    }
+  }
+  if (envelope.kind === "db.change") {
+    const p = envelope.payload;
+    if (p.tx_id && envelope.tx_id) {
+      assert.equal(p.tx_id, envelope.tx_id, "db_tx_id_mismatch");
+    }
+    if (p.values_omitted) {
+      assert.equal((p.before_values || []).length, 0, "db_values_present_when_omitted");
+      assert.equal((p.after_values || []).length, 0, "db_values_present_when_omitted");
+    }
+    const approved = new Set(p.approved_columns || []);
+    for (const cv of [...(p.before_values || []), ...(p.after_values || [])]) {
+      assert.ok(approved.has(cv.column), `db_unapproved_column_value: ${cv.column}`);
+    }
+  }
 }
 
 export function assertValidBatch(batch) {

@@ -1140,3 +1140,232 @@ test "regression P2: foreign log dedup scopes record indices to stable batch ide
     // Dispatcher propagates batch_identity cleanly for GenericLog records.
     assert telemetry_record_dedup_key(.GenericLog(log_x), batch_xy, 0u64) == key_x_in_xy
 }
+
+test "phase3 HttpListFilter, HttpSummaryView, and HttpDetailView handle streaming, redirects, and missing status" {
+    let base_ev = make_sample_contract_event("evt_p3_http_1", "prod_http", 1u64, .InstrumentedSpan)
+    let aborted_ev = bdev.contract.ValidatedEvent {
+        event_id: "evt_p3_http_aborted",
+        completeness: .Partial,
+        payload: .HttpRequest(bdev.contract.HttpRequestPayload {
+            method: .Post,
+            route: "/api/v1/checkout",
+            status_code: bdev.contract.HTTP_STATUS_NONE,
+            body_omitted: true,
+            target_host: .Some("api.local:4000"),
+            direction: .Some(.Outbound),
+            outcome: .Some(.Timeout),
+            error_code: .Some("ETIMEDOUT"),
+            streaming: .Some(true),
+            stream_protocol: .Some(.Sse),
+            stream_event_count: .Some(3u64),
+            redirect_hops: [
+                bdev.contract.HttpRedirectHop {
+                    hop_index: 0u64,
+                    method: .Post,
+                    url_redacted: "http://api.local:4000/v0/checkout",
+                    target_host: .Some("api.local:4000"),
+                    status_code: .Some(307u64),
+                    duration_ns: .Some(500_000u64),
+                    provenance: "fetch_wrapper",
+                },
+            ],
+            persistence_outcome: .Some(.Unknown),
+        }),
+        ..base_ev.clone()
+    }
+
+    let filter = HttpListFilter {
+        direction: .Some(.Outbound),
+        method: .Some(.Post),
+        route_prefix: .Some("/api/v1/"),
+        outcome: .Some(.Timeout),
+        missing_status_only: true,
+        streaming_only: true,
+        has_redirects_only: true,
+        persistence_outcome: .Some(.Unknown),
+    }
+    assert filter.has_valid_bounds()
+    assert filter.matches_event(aborted_ev.clone())
+    assert !filter.matches_event(base_ev)
+
+    let stored = bdev.contract.StoredEvent {
+        ingest_seq: 99u64,
+        event: aborted_ev,
+        derived: bdev.contract.DerivedAttribution {
+            attribution: .Direct,
+            link_state: .Root,
+            attribution_conflicts: [],
+        },
+    }
+    let .Some(sum) = HttpSummaryView.from_stored_event(stored.clone()) else {
+        std.test.fail_msg("expected HttpSummaryView")
+        return
+    }
+    assert sum.status_code.is_none()
+    assert sum.direction == .Outbound
+    assert sum.outcome == .Timeout
+    assert sum.streaming
+    assert sum.stream_event_count == 3u64
+    assert sum.redirect_hop_count == 1u64
+
+    let .Some(det) = HttpDetailView.from_stored_event(stored) else {
+        std.test.fail_msg("expected HttpDetailView")
+        return
+    }
+    assert det.stream_protocol == .Some(.Sse)
+    assert det.redirect_hops.len() == 1u64
+    assert det.request_body_omitted
+}
+
+test "phase3 DB inspector filters and views cover db.tx, db.change, db.snapshot_diff, and unchanged proofs" {
+    let base_ev = make_sample_contract_event("evt_p3_db_base", "prod_db", 1u64, .TxJournal)
+    let tx_ev = bdev.contract.ValidatedEvent {
+        event_id: "evt_p3_db_tx_1",
+        kind: .DbTx,
+        evidence_source: .TxJournal,
+        completeness: .Partial,
+        durability: .Some(.Committed),
+        ids: bdev.contract.CorrelationIds {
+            project_id: .Some("proj_alpha"),
+            run_id: .Some("run_100"),
+            connection_id: .Some("conn_pg_1"),
+            tx_id: .Some("tx_pg_1"),
+        },
+        payload: .DbTx(bdev.contract.DbTxPayload {
+            engine: .Postgres,
+            tx_id: "tx_pg_1",
+            connection_id: "conn_pg_1",
+            outcome: .CommittedJournalMissing,
+            autocommit: false,
+            schema_version_before: .Some(4u64),
+            schema_version_after: .Some(5u64),
+            savepoints: [
+                bdev.contract.DbSavepointEvent { name: "sp_a", ordinal: 0u64, action: .Savepoint, depth: 1u64 },
+                bdev.contract.DbSavepointEvent { name: "sp_a", ordinal: 1u64, action: .Release, depth: 0u64 },
+            ],
+            table_coverage: [
+                bdev.contract.DbTableCoverage {
+                    table: "ledger",
+                    capture_mode: .TxJournal,
+                    completeness: .Partial,
+                    reason: .Some("journal missing"),
+                },
+            ],
+            statement_count: 3u64,
+            affected_row_count: .Some(2u64),
+            duration_ns: .Some(7_500_000u64),
+            has_truncate: true,
+            journal_vs_session_disagreement: true,
+            disagreement_summary: .Some("count mismatch"),
+        }),
+        ..base_ev.clone()
+    }
+
+    let tx_filter = DbTxListFilter {
+        engine: .Some(.Postgres),
+        tx_id: .Some("tx_pg_1"),
+        connection_id: .Some("conn_pg_1"),
+        outcome: .Some(.CommittedJournalMissing),
+        durability: .Some(.Committed),
+        table: .Some("ledger"),
+        autocommit: .Some(false),
+        has_truncate_only: true,
+        disagreement_only: true,
+        schema_drift_only: true,
+        min_duration_ns: .Some(5_000_000u64),
+    }
+    assert tx_filter.matches_event(tx_ev.clone())
+
+    let stored_tx = bdev.contract.StoredEvent {
+        ingest_seq: 10u64,
+        event: tx_ev,
+        derived: bdev.contract.DerivedAttribution {
+            attribution: .Direct,
+            link_state: .Root,
+            attribution_conflicts: [],
+        },
+    }
+    let .Some(tx_view) = DbTxSummaryView.from_stored_event(stored_tx) else {
+        std.test.fail_msg("expected DbTxSummaryView")
+        return
+    }
+    assert tx_view.outcome == .CommittedJournalMissing
+    assert tx_view.durability == .Committed
+    assert tx_view.completeness == .Partial
+    assert tx_view.table_coverage.len() == 1u64
+    assert tx_view.table_coverage[0].table == "ledger"
+
+    let chg_ev = bdev.contract.ValidatedEvent {
+        event_id: "evt_p3_db_chg_1",
+        kind: .DbChange,
+        evidence_source: .SqliteChangeset,
+        durability: .Some(.Committed),
+        payload: .DbChange(bdev.contract.DbChangePayload {
+            engine: .Sqlite,
+            table: "items",
+            operation: .Update,
+            primary_key_digest: "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+            values_omitted: true,
+            tx_id: .Some("tx_sq_1"),
+            capture_mode: .Some(.SqliteChangeset),
+            is_net_change: .Some(true),
+            primary_key_columns: ["id"],
+            primary_key_changed: .Some(true),
+            old_primary_key_digest: .Some("sha256:d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35"),
+        }),
+        ..base_ev.clone()
+    }
+    let stored_chg = bdev.contract.StoredEvent {
+        ingest_seq: 11u64,
+        event: chg_ev,
+        derived: bdev.contract.DerivedAttribution {
+            attribution: .Direct,
+            link_state: .Root,
+            attribution_conflicts: [],
+        },
+    }
+    let .Some(chg_view) = DbRowChangeView.from_stored_event(stored_chg) else {
+        std.test.fail_msg("expected DbRowChangeView")
+        return
+    }
+    assert chg_view.is_net_change
+    assert chg_view.primary_key_changed
+    assert chg_view.tx_id == .Some("tx_sq_1")
+
+    let snap_ev = bdev.contract.ValidatedEvent {
+        event_id: "evt_p3_db_snap_1",
+        kind: .DbSnapshotDiff,
+        evidence_source: .SnapshotDiff,
+        durability: .Some(.Unknown),
+        payload: .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
+            engine: .Postgres,
+            before_ref: "cp_1",
+            after_ref: "cp_2",
+            table: "balances",
+            rows_added: 0u64,
+            rows_updated: 0u64,
+            rows_deleted: 0u64,
+            values_omitted: true,
+            causal_attribution_allowed: .Some(false),
+            unchanged_verified: .Some(true),
+            target_primary_key_digest: .Some("sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"),
+        }),
+        ..base_ev
+    }
+    let stored_snap = bdev.contract.StoredEvent {
+        ingest_seq: 12u64,
+        event: snap_ev,
+        derived: bdev.contract.DerivedAttribution {
+            attribution: .ObservedDuringRun,
+            link_state: .Root,
+            attribution_conflicts: [],
+        },
+    }
+    let .Some(ba_view) = DbBeforeAfterCheckView.from_stored_event(stored_snap) else {
+        std.test.fail_msg("expected DbBeforeAfterCheckView")
+        return
+    }
+    assert !ba_view.causal_attribution_allowed
+    assert ba_view.unchanged_verified
+    assert ba_view.target_key.starts_with("balances:sha256:")
+}

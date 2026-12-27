@@ -46,7 +46,9 @@ All 64-bit unsigned integers use canonical base-10 ASCII strings on the wire so 
 - Numeric range: `0` through `18446744073709551615` (`u64::MAX`).
 - Fields encoded as `DecimalU64`: `producer_seq`, `time_unix_ns`, `end_unix_ns`, `duration_ns`, `mono_ns`, `ingest_seq`, `cost_nano_usd`, `self_time_ns`, `alloc_bytes`, and `dropped_before_batch`.
 
-Unbounded JSON integer counters use `SafeUint` (`0` through `9007199254740991`, `2^53 - 1`) or `PositiveSafeUint` (`1` through `9007199254740991`) so JavaScript JSON decoders and Blood integer parsers agree without silent rounding. This cap applies to `DbQueryPayload.row_count`, `DbChangePayload.row_count`, `DbSnapshotDiffPayload.{rows_added, rows_updated, rows_deleted}`, `RedisCommandPayload.pipeline_length`, `JobExecutionPayload.{attempt_number, max_attempts}`, and `AiCallPayload.{input_tokens, output_tokens, cached_tokens}`.
+Unbounded JSON integer counters use `SafeUint` (`0` through `9007199254740991`, `2^53 - 1`) or `PositiveSafeUint` (`1` through `9007199254740991`) so JavaScript JSON decoders and Blood integer parsers agree without silent rounding. This cap applies to `DbQueryPayload.row_count`, `DbChangePayload.row_count`, `DbSnapshotDiffPayload.{rows_added, rows_updated, rows_deleted}`, `DbTxPayload.{schema_version_before, schema_version_after, statement_count, affected_row_count}`, `HttpRequestPayload.{request_body_bytes, response_body_bytes, stream_event_count, stream_bytes_captured}`, `RedisCommandPayload.pipeline_length`, `JobExecutionPayload.{attempt_number, max_attempts}`, and `AiCallPayload.{input_tokens, output_tokens, cached_tokens}`.
+
+For Phase 3 HTTP and database inspector extensions (`db.tx`, nullable `HttpRequestPayload.status_code`, headers, streaming, redirect hops, savepoints, table coverage, and shared inspector views), see [phase3-evidence-contract.md](phase3-evidence-contract.md).
 
 ### Digest encoding and HTTP authority
 
@@ -185,7 +187,7 @@ Reports whether the producer captured the full record within configured redactio
 
 ### 5. `durability` (producer-supplied for `db.*` events only)
 
-Applies only to `db.query`, `db.change`, and `db.snapshot_diff` events. Non-database events must not include `durability`. When a `db.*` event omits `durability`, the Blood validator defaults it to `unknown`:
+Applies only to `db.query`, `db.change`, `db.snapshot_diff`, and `db.tx` events. Non-database events must not include `durability`. When a `db.*` event omits `durability`, the Blood validator defaults it to `unknown`:
 
 - `committed`: the enclosing transaction committed.
 - `rolled_back`: the enclosing transaction rolled back.
@@ -256,6 +258,14 @@ Two independent validators enforce this contract:
    - `incomplete_row_invariant`: rejects a `check.invariant` event with `check_kind: "row_unchanged"` and `outcome: "passed"` when `before_observed` or `after_observed` is `false`.
    - `contradictory_row_invariant`: rejects a `check.invariant` event with `check_kind: "row_unchanged"` and `outcome: "passed"` when both `before_digest` and `after_digest` are present and differ.
    - `batch_producer_mismatch`: rejects an `IngestBatch` whose member event has `event.producer_id != batch.producer_id`.
+   - `http_completed_missing_status_code`: rejects a `completed` (or omitted outcome) or `redirected` `http.request` event whose `status_code` is `null` or omitted.
+   - `http_unapproved_body_preview`: rejects `request_body_preview`, `response_body_preview`, or `stream_events[].data_preview` when `body_omitted` is `true`, the matching side's `*_body_omitted` is `true`, or `synthetic_payload_allowed` is not `true`.
+   - `http_credential_header_leak`: rejects any credential header in `request_headers` or `response_headers` when `redacted` is `false` or `value_redacted` contains raw data.
+   - `db_tx_outcome_durability_mismatch`: rejects contradictions between `db.tx` `payload.outcome` and envelope `durability`/`completeness` (including requiring `durability: "committed"` and `completeness: "partial"` or `"truncated"` for `committed_journal_missing`).
+   - `db_tx_id_mismatch` and `db_connection_id_mismatch`: reject mismatches between envelope and payload `tx_id` or `connection_id`.
+   - `db_values_present_when_omitted`: rejects non-empty `before_values` or `after_values` on `db.change` when `values_omitted` is `true`.
+   - `db_unapproved_column_value`: rejects any `db.change` column value whose `column` is missing from `approved_columns`.
+   - `db_credential_column_leak`: rejects unredacted credential column values on `db.change`, even when listed in `approved_columns`.
    - `duplicate_key`: rejects duplicate JSON object keys on ingest envelopes, batches, and stored events.
    - Defaulting rule: a `db.*` event that omits `durability` resolves to `Durability.Unknown`.
 

@@ -324,6 +324,232 @@ pub fn sanitize_stored_event_at(
     }
 }
 
+priv fn sanitize_capped_text(
+    raw: str,
+    field: str,
+    max_chars: u64,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> str {
+    let eff_cap = if policy.max_field_bytes < max_chars { policy.max_field_bytes } else { max_chars }
+    let capped_policy = policy.with_caps(policy.max_body_bytes, eff_cap)
+    sanitize_text_field(raw, field, capped_policy, boundary, mut report)
+}
+
+priv fn sanitize_opt_capped_text(
+    opt: Option<str>,
+    field: str,
+    max_chars: u64,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> Option<str> {
+    if opt is .Some(s) {
+        .Some(sanitize_capped_text(s, field, max_chars, policy, boundary, mut report))
+    } else {
+        .None
+    }
+}
+
+priv fn sanitize_opt_nonempty_capped_text(
+    opt: Option<str>,
+    field: str,
+    max_chars: u64,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> Option<str> {
+    if opt is .Some(s) {
+        let clean = sanitize_capped_text(s, field, max_chars, policy, boundary, mut report)
+        if clean.is_empty() {
+            .None
+        } else {
+            .Some(clean)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sanitize_http_header_list(
+    raw: Vec<bdev.contract.HttpHeaderEntry>,
+    field: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut redacted_names: Vec<str>,
+    mut report: RedactionReport,
+) -> Vec<bdev.contract.HttpHeaderEntry> {
+    let out: Vec<bdev.contract.HttpHeaderEntry> = []
+    for entry in raw {
+        if out.len() >= bdev.contract.MAX_HTTP_HEADERS {
+            report.record_truncated(field)
+            break
+        }
+        let scrubbed_name = sanitize_capped_text(entry.name, "$field.name", 128u64, policy, boundary, mut report)
+        let norm_name = normalize_contract_header_name(to_ascii_lower(scrubbed_name.trim()))
+        if !is_safe_header(norm_name) {
+            record_unique_str(mut redacted_names, norm_name)
+            report.record_redacted("$field.$norm_name")
+            out.push(bdev.contract.HttpHeaderEntry {
+                name: norm_name,
+                value_redacted: .None,
+                redacted: true,
+            })
+            continue
+        }
+        match entry.value_redacted {
+            .Some(rv) => {
+                let red = redact_error_text_at(rv, policy.with_caps(policy.max_body_bytes, min_u64(policy.max_field_bytes, 512u64)), boundary)
+                let was_red = red.report.has_redactions()
+                if was_red {
+                    record_unique_str(mut redacted_names, norm_name)
+                    report.record_redacted("$field.$norm_name")
+                }
+                if red.report.truncated {
+                    report.record_truncated("$field.$norm_name")
+                }
+                out.push(bdev.contract.HttpHeaderEntry {
+                    name: norm_name,
+                    value_redacted: .Some(red.text),
+                    redacted: entry.redacted || was_red,
+                })
+            },
+            .None => {
+                out.push(bdev.contract.HttpHeaderEntry {
+                    name: norm_name,
+                    value_redacted: .None,
+                    redacted: entry.redacted,
+                })
+            },
+        }
+    }
+    out
+}
+
+priv fn sanitize_db_table_coverage_item(
+    tc: bdev.contract.DbTableCoverage,
+    field: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> bdev.contract.DbTableCoverage {
+    let clean_table = sanitize_capped_text(tc.table, "$field.table", 128u64, policy, boundary, mut report)
+    let clean_reason = sanitize_opt_capped_text(tc.reason, "$field.reason", 256u64, policy, boundary, mut report)
+    bdev.contract.DbTableCoverage {
+        table: if clean_table.is_empty() { "unknown" } else { clean_table },
+        capture_mode: tc.capture_mode,
+        completeness: tc.completeness,
+        reason: clean_reason,
+    }
+}
+
+priv fn str_vec_contains_exact(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn content_type_is_json(ct: Option<str>) -> bool {
+    match ct {
+        .Some(s) => contains_ascii_icase(s, "json"),
+        .None => false,
+    }
+}
+
+priv fn sanitize_db_column_value_list(
+    raw: Vec<bdev.contract.DbColumnValue>,
+    approved_columns: Vec<str>,
+    allow_values: bool,
+    field: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+    mut report: RedactionReport,
+) -> Vec<bdev.contract.DbColumnValue> {
+    if !allow_values {
+        if raw.len() > 0u64 {
+            report.record_omitted(field)
+        }
+        return []
+    }
+    let out: Vec<bdev.contract.DbColumnValue> = []
+    for cv in raw {
+        if out.len() >= bdev.contract.MAX_DB_COLUMN_VALUES {
+            report.record_truncated(field)
+            break
+        }
+        let clean_col = sanitize_capped_text(cv.column, "$field.column", 128u64, policy, boundary, mut report)
+        if clean_col.is_empty() || !str_vec_contains_exact(approved_columns, clean_col) {
+            report.record_omitted("$field.$clean_col")
+            continue
+        }
+        if is_strict_sensitive_key(clean_col) || bdev.contract.is_credential_column_name(clean_col) {
+            report.record_redacted("$field.$clean_col")
+            out.push(bdev.contract.DbColumnValue {
+                column: clean_col,
+                value_preview: .None,
+                value_type: cv.value_type,
+                redacted: true,
+            })
+            continue
+        }
+        match cv.value_preview {
+            .Some(vp) => {
+                if (cv.value_type is .BlobDigest) && is_valid_sha256_digest(vp) {
+                    out.push(bdev.contract.DbColumnValue {
+                        column: clean_col,
+                        value_preview: .Some(vp.clone()),
+                        value_type: cv.value_type,
+                        redacted: cv.redacted,
+                    })
+                } else {
+                    let prev_res = redact_structured_preview_at(
+                        vp,
+                        min_u64(policy.max_field_bytes, 512u64),
+                        cv.value_type is .Json,
+                        policy,
+                        boundary,
+                    )
+                    if prev_res.omitted {
+                        report.record_omitted("$field.$clean_col")
+                        out.push(bdev.contract.DbColumnValue {
+                            column: clean_col,
+                            value_preview: .None,
+                            value_type: cv.value_type,
+                            redacted: true,
+                        })
+                    } else {
+                        if prev_res.redacted {
+                            report.record_redacted("$field.$clean_col")
+                        }
+                        if prev_res.truncated {
+                            report.record_truncated("$field.$clean_col")
+                        }
+                        out.push(bdev.contract.DbColumnValue {
+                            column: clean_col,
+                            value_preview: prev_res.text,
+                            value_type: cv.value_type,
+                            redacted: cv.redacted || prev_res.redacted,
+                        })
+                    }
+                }
+            },
+            .None => {
+                out.push(bdev.contract.DbColumnValue {
+                    column: clean_col,
+                    value_preview: .None,
+                    value_type: cv.value_type,
+                    redacted: cv.redacted,
+                })
+            },
+        }
+    }
+    out
+}
+
 priv fn sanitize_event_payload(
     payload: bdev.contract.EventPayload,
     policy: RedactionPolicy,
@@ -340,27 +566,59 @@ priv fn sanitize_event_payload(
                 if stripped.redacted {
                     report.record_redacted("payload.target_host")
                 }
-                .Some(sanitize_text_field(
+                let cleaned = sanitize_capped_text(
                     stripped.text,
                     "payload.target_host",
-                    policy,
-                    boundary,
-                    mut report,
-                ))
-            } else {
-                .None
-            }
-            let clean_header_names: Vec<str> = []
-            for hname in h.redacted_header_names {
-                let scrubbed = sanitize_text_field(
-                    hname,
-                    "payload.redacted_header_names",
+                    255u64,
                     policy,
                     boundary,
                     mut report,
                 )
-                clean_header_names.push(normalize_contract_header_name(to_ascii_lower(scrubbed.trim())))
+                if cleaned.is_empty() { .None } else { .Some(cleaned) }
+            } else {
+                .None
             }
+            let collected_redacted_names: Vec<str> = []
+            for hname in h.redacted_header_names {
+                let scrubbed = sanitize_capped_text(
+                    hname,
+                    "payload.redacted_header_names",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                )
+                record_unique_str(
+                    mut collected_redacted_names,
+                    normalize_contract_header_name(to_ascii_lower(scrubbed.trim())),
+                )
+            }
+            let clean_req_hdrs = sanitize_http_header_list(
+                h.request_headers,
+                "payload.request_headers",
+                policy,
+                boundary,
+                mut collected_redacted_names,
+                mut report,
+            )
+            let clean_res_hdrs = sanitize_http_header_list(
+                h.response_headers,
+                "payload.response_headers",
+                policy,
+                boundary,
+                mut collected_redacted_names,
+                mut report,
+            )
+            collected_redacted_names.sort()
+            let clean_header_names: Vec<str> = []
+            for hn in collected_redacted_names {
+                if clean_header_names.len() >= bdev.contract.MAX_HTTP_HEADERS {
+                    report.record_truncated("payload.redacted_header_names")
+                    break
+                }
+                clean_header_names.push(hn.clone())
+            }
+
             let allow_body = policy.allows_category_for_project(.HttpBody, event_project_id)
             let body_omitted = if allow_body { h.body_omitted } else { true }
             let synth_flag: Option<bool> = if allow_body {
@@ -368,6 +626,195 @@ priv fn sanitize_event_payload(
             } else {
                 .Some(false)
             }
+            let req_body_omitted: Option<bool> = if allow_body {
+                h.request_body_omitted
+            } else if h.request_body_omitted.is_some() || h.request_body_preview.is_some() {
+                .Some(true)
+            } else {
+                .None
+            }
+            let res_body_omitted: Option<bool> = if allow_body {
+                h.response_body_omitted
+            } else if h.response_body_omitted.is_some() || h.response_body_preview.is_some() {
+                .Some(true)
+            } else {
+                .None
+            }
+            let permit_previews = allow_body && synth_flag == .Some(true) && !body_omitted
+            let req_body_trunc = h.request_body_truncated
+            let res_body_trunc = h.response_body_truncated
+            let clean_req_preview: Option<str> = if permit_previews
+                && req_body_omitted != .Some(true)
+                && h.request_is_binary != .Some(true)
+            {
+                match h.request_body_preview {
+                    .Some(raw_p) => {
+                        let res = redact_structured_preview_at(
+                            raw_p,
+                            min_u64(policy.max_field_bytes, bdev.contract.MAX_HTTP_BODY_PREVIEW_CHARS),
+                            content_type_is_json(h.request_content_type),
+                            policy,
+                            boundary,
+                        )
+                        if res.omitted {
+                            report.record_omitted("payload.request_body_preview")
+                            req_body_omitted = .Some(true)
+                            .None
+                        } else {
+                            if res.redacted {
+                                report.record_redacted("payload.request_body_preview")
+                            }
+                            if res.truncated {
+                                report.record_truncated("payload.request_body_preview")
+                                req_body_trunc = .Some(true)
+                            }
+                            res.text
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                if h.request_body_preview.is_some() {
+                    report.record_omitted("payload.request_body_preview")
+                }
+                .None
+            }
+            let clean_res_preview: Option<str> = if permit_previews
+                && res_body_omitted != .Some(true)
+                && h.response_is_binary != .Some(true)
+            {
+                match h.response_body_preview {
+                    .Some(raw_p) => {
+                        let res = redact_structured_preview_at(
+                            raw_p,
+                            min_u64(policy.max_field_bytes, bdev.contract.MAX_HTTP_BODY_PREVIEW_CHARS),
+                            content_type_is_json(h.response_content_type),
+                            policy,
+                            boundary,
+                        )
+                        if res.omitted {
+                            report.record_omitted("payload.response_body_preview")
+                            res_body_omitted = .Some(true)
+                            .None
+                        } else {
+                            if res.redacted {
+                                report.record_redacted("payload.response_body_preview")
+                            }
+                            if res.truncated {
+                                report.record_truncated("payload.response_body_preview")
+                                res_body_trunc = .Some(true)
+                            }
+                            res.text
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                if h.response_body_preview.is_some() {
+                    report.record_omitted("payload.response_body_preview")
+                }
+                .None
+            }
+
+            let clean_stream_events: Vec<bdev.contract.HttpStreamEvent> = []
+            let stream_trunc = h.stream_truncated
+            for sev in h.stream_events {
+                if clean_stream_events.len() >= bdev.contract.MAX_HTTP_STREAM_EVENTS {
+                    report.record_truncated("payload.stream_events")
+                    stream_trunc = .Some(true)
+                    break
+                }
+                let clean_et = sanitize_opt_nonempty_capped_text(
+                    sev.event_type,
+                    "payload.stream_events.event_type",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                )
+                let sev_trunc = sev.truncated
+                let clean_dp: Option<str> = if permit_previews && res_body_omitted != .Some(true) {
+                    match sev.data_preview {
+                        .Some(raw_dp) => {
+                            let res = redact_structured_preview_at(
+                                raw_dp,
+                                min_u64(policy.max_field_bytes, bdev.contract.MAX_HTTP_STREAM_PREVIEW_CHARS),
+                                false,
+                                policy,
+                                boundary,
+                            )
+                            if res.omitted {
+                                report.record_omitted("payload.stream_events.data_preview")
+                                .None
+                            } else {
+                                if res.redacted {
+                                    report.record_redacted("payload.stream_events.data_preview")
+                                }
+                                if res.truncated {
+                                    report.record_truncated("payload.stream_events.data_preview")
+                                    sev_trunc = true
+                                    stream_trunc = .Some(true)
+                                }
+                                res.text
+                            }
+                        },
+                        .None => .None,
+                    }
+                } else {
+                    if sev.data_preview.is_some() {
+                        report.record_omitted("payload.stream_events.data_preview")
+                    }
+                    .None
+                }
+                clean_stream_events.push(bdev.contract.HttpStreamEvent {
+                    index: sev.index,
+                    event_type: clean_et,
+                    bytes: sev.bytes,
+                    data_preview: clean_dp,
+                    truncated: sev_trunc,
+                })
+            }
+
+            let clean_hops: Vec<bdev.contract.HttpRedirectHop> = []
+            for hop in h.redirect_hops {
+                if clean_hops.len() >= bdev.contract.MAX_HTTP_REDIRECT_HOPS {
+                    report.record_truncated("payload.redirect_hops")
+                    break
+                }
+                let hop_u = redact_url_at(hop.url_redacted, policy, boundary)
+                report.merge(hop_u.report)
+                let capped_hop_url = truncate_utf8_bytes(hop_u.url, 512u64)
+                if capped_hop_url.truncated {
+                    report.record_truncated("payload.redirect_hops.url_redacted")
+                }
+                let clean_hop_host: Option<str> = if hop.target_host is .Some(raw_th) {
+                    let st = strip_host_userinfo(raw_th)
+                    if st.redacted {
+                        report.record_redacted("payload.redirect_hops.target_host")
+                    }
+                    let ch = sanitize_capped_text(
+                        st.text,
+                        "payload.redirect_hops.target_host",
+                        255u64,
+                        policy,
+                        boundary,
+                        mut report,
+                    )
+                    if ch.is_empty() { .None } else { .Some(ch) }
+                } else {
+                    .None
+                }
+                clean_hops.push(bdev.contract.HttpRedirectHop {
+                    hop_index: hop.hop_index,
+                    method: hop.method,
+                    url_redacted: if capped_hop_url.text.is_empty() { REDACTED_MALFORMED_URL } else { capped_hop_url.text },
+                    target_host: clean_hop_host,
+                    status_code: hop.status_code,
+                    duration_ns: hop.duration_ns,
+                    provenance: hop.provenance.clone(),
+                })
+            }
+
             .HttpRequest(bdev.contract.HttpRequestPayload {
                 method: h.method,
                 route: red_u.route,
@@ -376,21 +823,96 @@ priv fn sanitize_event_payload(
                 target_host: clean_host,
                 redacted_header_names: move clean_header_names,
                 synthetic_payload_allowed: synth_flag,
+                direction: h.direction,
+                outcome: h.outcome,
+                error_code: sanitize_opt_nonempty_capped_text(
+                    h.error_code,
+                    "payload.error_code",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                error_message_redacted: sanitize_opt_capped_text(
+                    h.error_message_redacted,
+                    "payload.error_message_redacted",
+                    512u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                request_headers: move clean_req_hdrs,
+                response_headers: move clean_res_hdrs,
+                request_body_omitted: req_body_omitted,
+                response_body_omitted: res_body_omitted,
+                request_body_truncated: req_body_trunc,
+                response_body_truncated: res_body_trunc,
+                request_body_bytes: h.request_body_bytes,
+                response_body_bytes: h.response_body_bytes,
+                request_content_type: sanitize_opt_nonempty_capped_text(
+                    h.request_content_type,
+                    "payload.request_content_type",
+                    256u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                response_content_type: sanitize_opt_nonempty_capped_text(
+                    h.response_content_type,
+                    "payload.response_content_type",
+                    256u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                request_content_encoding: sanitize_opt_nonempty_capped_text(
+                    h.request_content_encoding,
+                    "payload.request_content_encoding",
+                    64u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                response_content_encoding: sanitize_opt_nonempty_capped_text(
+                    h.response_content_encoding,
+                    "payload.response_content_encoding",
+                    64u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                request_is_binary: h.request_is_binary,
+                response_is_binary: h.response_is_binary,
+                request_body_preview: clean_req_preview,
+                response_body_preview: clean_res_preview,
+                streaming: h.streaming,
+                stream_protocol: h.stream_protocol,
+                stream_event_count: h.stream_event_count,
+                stream_bytes_captured: h.stream_bytes_captured,
+                stream_truncated: stream_trunc,
+                stream_events: move clean_stream_events,
+                redirect_hops: move clean_hops,
+                first_byte_ns: h.first_byte_ns,
+                last_byte_ns: h.last_byte_ns,
+                handler_duration_ns: h.handler_duration_ns,
+                persistence_outcome: h.persistence_outcome,
             })
         },
         .DbQuery(q) => {
             let red_sql = redact_sql_literal(q.statement_fingerprint)
             report.merge(red_sql.report)
-            let clean_fp = sanitize_text_field(
+            let clean_fp = sanitize_capped_text(
                 red_sql.text,
                 "payload.statement_fingerprint",
+                512u64,
                 policy,
                 boundary,
                 mut report,
             )
-            let clean_table = sanitize_opt_text(
+            let clean_table = sanitize_opt_nonempty_capped_text(
                 q.table,
                 "payload.table",
+                128u64,
                 policy,
                 boundary,
                 mut report,
@@ -407,14 +929,49 @@ priv fn sanitize_event_payload(
                 params_omitted,
                 table: clean_table,
                 row_count: q.row_count,
+                tx_id: q.tx_id.clone(),
+                connection_id: q.connection_id.clone(),
+                savepoint_name: sanitize_opt_nonempty_capped_text(
+                    q.savepoint_name,
+                    "payload.savepoint_name",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                duration_ns: q.duration_ns,
+                autocommit: q.autocommit,
+                statement_only: q.statement_only,
+                is_truncate: q.is_truncate,
+                error_code: sanitize_opt_nonempty_capped_text(
+                    q.error_code,
+                    "payload.error_code",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                error_message_redacted: sanitize_opt_capped_text(
+                    q.error_message_redacted,
+                    "payload.error_message_redacted",
+                    512u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
             })
         },
         .DbChange(c) => {
             let clean_cols: Vec<str> = []
             for col in c.changed_columns {
-                clean_cols.push(sanitize_text_field(
+                if clean_cols.len() >= 256u64 {
+                    report.record_truncated("payload.changed_columns")
+                    break
+                }
+                clean_cols.push(sanitize_capped_text(
                     col,
                     "payload.changed_columns",
+                    128u64,
                     policy,
                     boundary,
                     mut report,
@@ -423,36 +980,226 @@ priv fn sanitize_event_payload(
             let clean_pk = if is_valid_sha256_digest(c.primary_key_digest) {
                 c.primary_key_digest.clone()
             } else {
-                sanitize_text_field(
+                sanitize_capped_text(
                     c.primary_key_digest,
                     "payload.primary_key_digest",
+                    128u64,
                     policy,
                     boundary,
                     mut report,
                 )
             }
+            let clean_pk_cols: Vec<str> = []
+            for col in c.primary_key_columns {
+                if clean_pk_cols.len() >= bdev.contract.MAX_DB_PK_COLUMNS {
+                    report.record_truncated("payload.primary_key_columns")
+                    break
+                }
+                clean_pk_cols.push(sanitize_capped_text(
+                    col,
+                    "payload.primary_key_columns",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ))
+            }
+            let clean_old_pk: Option<str> = if c.old_primary_key_digest is .Some(od) {
+                if is_valid_sha256_digest(od) {
+                    .Some(od.clone())
+                } else {
+                    sanitize_opt_nonempty_capped_text(
+                        .Some(od.clone()),
+                        "payload.old_primary_key_digest",
+                        128u64,
+                        policy,
+                        boundary,
+                        mut report,
+                    )
+                }
+            } else {
+                .None
+            }
+            let clean_approved_cols: Vec<str> = []
+            for col in c.approved_columns {
+                if clean_approved_cols.len() >= bdev.contract.MAX_DB_APPROVED_COLUMNS {
+                    report.record_truncated("payload.approved_columns")
+                    break
+                }
+                let cc = sanitize_capped_text(
+                    col,
+                    "payload.approved_columns",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                )
+                if !cc.is_empty() {
+                    clean_approved_cols.push(cc)
+                }
+            }
             let allow_rows = policy.allows_category_for_project(.RowValues, event_project_id)
+            let final_values_omitted = if allow_rows { c.values_omitted } else { true }
+            let permit_values = allow_rows && !final_values_omitted
+            let clean_before = sanitize_db_column_value_list(
+                c.before_values,
+                clean_approved_cols,
+                permit_values,
+                "payload.before_values",
+                policy,
+                boundary,
+                mut report,
+            )
+            let clean_after = sanitize_db_column_value_list(
+                c.after_values,
+                clean_approved_cols,
+                permit_values,
+                "payload.after_values",
+                policy,
+                boundary,
+                mut report,
+            )
             .DbChange(bdev.contract.DbChangePayload {
                 engine: c.engine,
-                table: sanitize_text_field(c.table, "payload.table", policy, boundary, mut report),
+                table: sanitize_capped_text(c.table, "payload.table", 128u64, policy, boundary, mut report),
                 operation: c.operation,
                 primary_key_digest: clean_pk,
-                values_omitted: if allow_rows { c.values_omitted } else { true },
+                values_omitted: final_values_omitted,
                 changed_columns: move clean_cols,
                 row_count: c.row_count,
+                tx_id: c.tx_id.clone(),
+                savepoint_name: sanitize_opt_nonempty_capped_text(
+                    c.savepoint_name,
+                    "payload.savepoint_name",
+                    128u64,
+                    policy,
+                    boundary,
+                    mut report,
+                ),
+                capture_mode: c.capture_mode,
+                is_net_change: c.is_net_change,
+                primary_key_columns: move clean_pk_cols,
+                primary_key_changed: c.primary_key_changed,
+                old_primary_key_digest: clean_old_pk,
+                via_cascade_or_trigger: c.via_cascade_or_trigger,
+                approved_columns: move clean_approved_cols,
+                before_values: move clean_before,
+                after_values: move clean_after,
             })
         },
         .DbSnapshotDiff(d) => {
             let allow_rows = policy.allows_category_for_project(.RowValues, event_project_id)
+            let clean_notes: Vec<str> = []
+            for note in d.coverage_notes {
+                if clean_notes.len() >= bdev.contract.MAX_DB_COVERAGE_NOTES {
+                    report.record_truncated("payload.coverage_notes")
+                    break
+                }
+                let cn = sanitize_capped_text(note, "payload.coverage_notes", 256u64, policy, boundary, mut report)
+                if !cn.is_empty() {
+                    clean_notes.push(cn)
+                }
+            }
+            let clean_cov: Option<bdev.contract.DbTableCoverage> = match d.table_coverage {
+                .Some(tc) => .Some(sanitize_db_table_coverage_item(
+                    tc,
+                    "payload.table_coverage",
+                    policy,
+                    boundary,
+                    mut report,
+                )),
+                .None => .None,
+            }
+            let clean_target_pk: Option<str> = if d.target_primary_key_digest is .Some(tpk) {
+                if is_valid_sha256_digest(tpk) {
+                    .Some(tpk.clone())
+                } else {
+                    sanitize_opt_nonempty_capped_text(
+                        .Some(tpk.clone()),
+                        "payload.target_primary_key_digest",
+                        128u64,
+                        policy,
+                        boundary,
+                        mut report,
+                    )
+                }
+            } else {
+                .None
+            }
             .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
                 engine: d.engine,
                 before_ref: d.before_ref.clone(),
                 after_ref: d.after_ref.clone(),
-                table: sanitize_text_field(d.table, "payload.table", policy, boundary, mut report),
+                table: sanitize_capped_text(d.table, "payload.table", 128u64, policy, boundary, mut report),
                 rows_added: d.rows_added,
                 rows_updated: d.rows_updated,
                 rows_deleted: d.rows_deleted,
                 values_omitted: if allow_rows { d.values_omitted } else { true },
+                causal_attribution_allowed: d.causal_attribution_allowed,
+                coverage_notes: move clean_notes,
+                table_coverage: clean_cov,
+                unchanged_verified: d.unchanged_verified,
+                target_primary_key_digest: clean_target_pk,
+            })
+        },
+        .DbTx(tx) => {
+            let clean_sps: Vec<bdev.contract.DbSavepointEvent> = []
+            for sp in tx.savepoints {
+                if clean_sps.len() >= bdev.contract.MAX_DB_SAVEPOINTS {
+                    report.record_truncated("payload.savepoints")
+                    break
+                }
+                let clean_name = sanitize_capped_text(sp.name, "payload.savepoints.name", 128u64, policy, boundary, mut report)
+                clean_sps.push(bdev.contract.DbSavepointEvent {
+                    name: if clean_name.is_empty() { "sp" } else { clean_name },
+                    ordinal: sp.ordinal,
+                    action: sp.action,
+                    depth: sp.depth,
+                })
+            }
+            let clean_covs: Vec<bdev.contract.DbTableCoverage> = []
+            let trunc_cov = tx.truncated_table_coverage
+            for tc in tx.table_coverage {
+                if clean_covs.len() >= bdev.contract.MAX_DB_TABLE_COVERAGE {
+                    report.record_truncated("payload.table_coverage")
+                    trunc_cov = true
+                    break
+                }
+                clean_covs.push(sanitize_db_table_coverage_item(
+                    tc,
+                    "payload.table_coverage",
+                    policy,
+                    boundary,
+                    mut report,
+                ))
+            }
+            let clean_summary = sanitize_opt_capped_text(
+                tx.disagreement_summary,
+                "payload.disagreement_summary",
+                512u64,
+                policy,
+                boundary,
+                mut report,
+            )
+            .DbTx(bdev.contract.DbTxPayload {
+                engine: tx.engine,
+                tx_id: tx.tx_id.clone(),
+                connection_id: tx.connection_id.clone(),
+                outcome: tx.outcome,
+                autocommit: tx.autocommit,
+                deferred_constraint_failed: tx.deferred_constraint_failed,
+                pool_reused_connection: tx.pool_reused_connection,
+                schema_version_before: tx.schema_version_before,
+                schema_version_after: tx.schema_version_after,
+                savepoints: move clean_sps,
+                table_coverage: move clean_covs,
+                truncated_table_coverage: trunc_cov,
+                statement_count: tx.statement_count,
+                affected_row_count: tx.affected_row_count,
+                duration_ns: tx.duration_ns,
+                has_truncate: tx.has_truncate,
+                journal_vs_session_disagreement: tx.journal_vs_session_disagreement,
+                disagreement_summary: clean_summary,
             })
         },
         .RedisCommand(r) => {
@@ -723,25 +1470,165 @@ pub fn encode_validated_event_json(ev: bdev.contract.ValidatedEvent) -> str {
     w.finish()
 }
 
+priv fn encode_http_headers_json(mut w: std.json.Writer, key: str, hdrs: Vec<bdev.contract.HttpHeaderEntry>) {
+    if hdrs.len() == 0u64 {
+        return
+    }
+    w.key(key)
+    w.begin_array()
+    for h in hdrs {
+        w.begin_object()
+        w.field_str("name", h.name)
+        match h.value_redacted {
+            .Some(v) => w.field_str("value_redacted", v),
+            .None => w.field_null("value_redacted"),
+        }
+        w.field_bool("redacted", h.redacted)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn encode_db_table_coverage_obj(mut w: std.json.Writer, tc: bdev.contract.DbTableCoverage) {
+    w.begin_object()
+    w.field_str("table", tc.table)
+    w.field_str("capture_mode", tc.capture_mode.as_str())
+    w.field_str("completeness", tc.completeness.as_str())
+    write_opt_str(mut w, "reason", tc.reason)
+    w.end_object()
+}
+
+priv fn encode_db_column_values_json(mut w: std.json.Writer, key: str, vals: Vec<bdev.contract.DbColumnValue>) {
+    if vals.len() == 0u64 {
+        return
+    }
+    w.key(key)
+    w.begin_array()
+    for cv in vals {
+        w.begin_object()
+        w.field_str("column", cv.column)
+        match cv.value_preview {
+            .Some(v) => w.field_str("value_preview", v),
+            .None => w.field_null("value_preview"),
+        }
+        w.field_str("value_type", cv.value_type.as_str())
+        w.field_bool("redacted", cv.redacted)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_opt_bool(mut w: std.json.Writer, key: str, opt: Option<bool>) {
+    if opt is .Some(v) {
+        w.field_bool(key, v)
+    }
+}
+
+priv fn write_opt_u64_int(mut w: std.json.Writer, key: str, opt: Option<u64>) {
+    if opt is .Some(v) {
+        w.field_u64(key, v)
+    }
+}
+
+priv fn write_opt_decimal_u64(mut w: std.json.Writer, key: str, opt: Option<u64>) {
+    if opt is .Some(v) {
+        w.field_str(key, u64_to_decimal(v))
+    }
+}
+
+priv fn write_str_vec(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    if items.len() == 0u64 {
+        return
+    }
+    w.key(key)
+    w.begin_array()
+    for item in items {
+        w.str(item)
+    }
+    w.end_array()
+}
+
 priv fn encode_event_payload_json(mut w: std.json.Writer, payload: bdev.contract.EventPayload) {
     w.begin_object()
     match payload {
         .HttpRequest(h) => {
             w.field_str("method", http_method_str(h.method))
             w.field_str("route", h.route)
-            w.field_u64("status_code", h.status_code)
+            if h.status_code == bdev.contract.HTTP_STATUS_NONE {
+                w.field_null("status_code")
+            } else {
+                w.field_u64("status_code", h.status_code)
+            }
             w.field_bool("body_omitted", h.body_omitted)
             write_opt_str(mut w, "target_host", h.target_host)
-            if h.redacted_header_names.len() > 0u64 {
-                w.key("redacted_header_names")
+            write_str_vec(mut w, "redacted_header_names", h.redacted_header_names)
+            write_opt_bool(mut w, "synthetic_payload_allowed", h.synthetic_payload_allowed)
+            if h.direction is .Some(d) {
+                w.field_str("direction", d.as_str())
+            }
+            if h.outcome is .Some(o) {
+                w.field_str("outcome", o.as_str())
+            }
+            write_opt_str(mut w, "error_code", h.error_code)
+            write_opt_str(mut w, "error_message_redacted", h.error_message_redacted)
+            encode_http_headers_json(mut w, "request_headers", h.request_headers)
+            encode_http_headers_json(mut w, "response_headers", h.response_headers)
+            write_opt_bool(mut w, "request_body_omitted", h.request_body_omitted)
+            write_opt_bool(mut w, "response_body_omitted", h.response_body_omitted)
+            write_opt_bool(mut w, "request_body_truncated", h.request_body_truncated)
+            write_opt_bool(mut w, "response_body_truncated", h.response_body_truncated)
+            write_opt_u64_int(mut w, "request_body_bytes", h.request_body_bytes)
+            write_opt_u64_int(mut w, "response_body_bytes", h.response_body_bytes)
+            write_opt_str(mut w, "request_content_type", h.request_content_type)
+            write_opt_str(mut w, "response_content_type", h.response_content_type)
+            write_opt_str(mut w, "request_content_encoding", h.request_content_encoding)
+            write_opt_str(mut w, "response_content_encoding", h.response_content_encoding)
+            write_opt_bool(mut w, "request_is_binary", h.request_is_binary)
+            write_opt_bool(mut w, "response_is_binary", h.response_is_binary)
+            write_opt_str(mut w, "request_body_preview", h.request_body_preview)
+            write_opt_str(mut w, "response_body_preview", h.response_body_preview)
+            write_opt_bool(mut w, "streaming", h.streaming)
+            if h.stream_protocol is .Some(sp) {
+                w.field_str("stream_protocol", sp.as_str())
+            }
+            write_opt_u64_int(mut w, "stream_event_count", h.stream_event_count)
+            write_opt_u64_int(mut w, "stream_bytes_captured", h.stream_bytes_captured)
+            write_opt_bool(mut w, "stream_truncated", h.stream_truncated)
+            if h.stream_events.len() > 0u64 {
+                w.key("stream_events")
                 w.begin_array()
-                for name in h.redacted_header_names {
-                    w.str(name)
+                for sev in h.stream_events {
+                    w.begin_object()
+                    w.field_u64("index", sev.index)
+                    write_opt_str(mut w, "event_type", sev.event_type)
+                    w.field_u64("bytes", sev.bytes)
+                    write_opt_str(mut w, "data_preview", sev.data_preview)
+                    w.field_bool("truncated", sev.truncated)
+                    w.end_object()
                 }
                 w.end_array()
             }
-            if h.synthetic_payload_allowed is .Some(b) {
-                w.field_bool("synthetic_payload_allowed", b)
+            if h.redirect_hops.len() > 0u64 {
+                w.key("redirect_hops")
+                w.begin_array()
+                for hop in h.redirect_hops {
+                    w.begin_object()
+                    w.field_u64("hop_index", hop.hop_index)
+                    w.field_str("method", http_method_str(hop.method))
+                    w.field_str("url_redacted", hop.url_redacted)
+                    write_opt_str(mut w, "target_host", hop.target_host)
+                    write_opt_u64_int(mut w, "status_code", hop.status_code)
+                    write_opt_decimal_u64(mut w, "duration_ns", hop.duration_ns)
+                    w.field_str("provenance", hop.provenance)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            write_opt_decimal_u64(mut w, "first_byte_ns", h.first_byte_ns)
+            write_opt_decimal_u64(mut w, "last_byte_ns", h.last_byte_ns)
+            write_opt_decimal_u64(mut w, "handler_duration_ns", h.handler_duration_ns)
+            if h.persistence_outcome is .Some(po) {
+                w.field_str("persistence_outcome", po.as_str())
             }
         },
         .DbQuery(q) => {
@@ -750,9 +1637,16 @@ priv fn encode_event_payload_json(mut w: std.json.Writer, payload: bdev.contract
             w.field_str("statement_fingerprint", q.statement_fingerprint)
             w.field_bool("params_omitted", q.params_omitted)
             write_opt_str(mut w, "table", q.table)
-            if q.row_count is .Some(rc) {
-                w.field_u64("row_count", rc)
-            }
+            write_opt_u64_int(mut w, "row_count", q.row_count)
+            write_opt_str(mut w, "tx_id", q.tx_id)
+            write_opt_str(mut w, "connection_id", q.connection_id)
+            write_opt_str(mut w, "savepoint_name", q.savepoint_name)
+            write_opt_decimal_u64(mut w, "duration_ns", q.duration_ns)
+            write_opt_bool(mut w, "autocommit", q.autocommit)
+            write_opt_bool(mut w, "statement_only", q.statement_only)
+            write_opt_bool(mut w, "is_truncate", q.is_truncate)
+            write_opt_str(mut w, "error_code", q.error_code)
+            write_opt_str(mut w, "error_message_redacted", q.error_message_redacted)
         },
         .DbChange(c) => {
             w.field_str("engine", db_engine_str(c.engine))
@@ -760,17 +1654,21 @@ priv fn encode_event_payload_json(mut w: std.json.Writer, payload: bdev.contract
             w.field_str("operation", db_change_op_str(c.operation))
             w.field_str("primary_key_digest", c.primary_key_digest)
             w.field_bool("values_omitted", c.values_omitted)
-            if c.changed_columns.len() > 0u64 {
-                w.key("changed_columns")
-                w.begin_array()
-                for col in c.changed_columns {
-                    w.str(col)
-                }
-                w.end_array()
+            write_str_vec(mut w, "changed_columns", c.changed_columns)
+            write_opt_u64_int(mut w, "row_count", c.row_count)
+            write_opt_str(mut w, "tx_id", c.tx_id)
+            write_opt_str(mut w, "savepoint_name", c.savepoint_name)
+            if c.capture_mode is .Some(cm) {
+                w.field_str("capture_mode", cm.as_str())
             }
-            if c.row_count is .Some(rc) {
-                w.field_u64("row_count", rc)
-            }
+            write_opt_bool(mut w, "is_net_change", c.is_net_change)
+            write_str_vec(mut w, "primary_key_columns", c.primary_key_columns)
+            write_opt_bool(mut w, "primary_key_changed", c.primary_key_changed)
+            write_opt_str(mut w, "old_primary_key_digest", c.old_primary_key_digest)
+            write_opt_bool(mut w, "via_cascade_or_trigger", c.via_cascade_or_trigger)
+            write_str_vec(mut w, "approved_columns", c.approved_columns)
+            encode_db_column_values_json(mut w, "before_values", c.before_values)
+            encode_db_column_values_json(mut w, "after_values", c.after_values)
         },
         .DbSnapshotDiff(d) => {
             w.field_str("engine", db_engine_str(d.engine))
@@ -781,6 +1679,63 @@ priv fn encode_event_payload_json(mut w: std.json.Writer, payload: bdev.contract
             w.field_u64("rows_updated", d.rows_updated)
             w.field_u64("rows_deleted", d.rows_deleted)
             w.field_bool("values_omitted", d.values_omitted)
+            write_opt_bool(mut w, "causal_attribution_allowed", d.causal_attribution_allowed)
+            write_str_vec(mut w, "coverage_notes", d.coverage_notes)
+            if d.table_coverage is .Some(tc) {
+                w.key("table_coverage")
+                encode_db_table_coverage_obj(mut w, tc)
+            }
+            write_opt_bool(mut w, "unchanged_verified", d.unchanged_verified)
+            write_opt_str(mut w, "target_primary_key_digest", d.target_primary_key_digest)
+        },
+        .DbTx(tx) => {
+            w.field_str("engine", db_engine_str(tx.engine))
+            w.field_str("tx_id", tx.tx_id)
+            w.field_str("connection_id", tx.connection_id)
+            w.field_str("outcome", tx.outcome.as_str())
+            w.field_bool("autocommit", tx.autocommit)
+            if tx.deferred_constraint_failed {
+                w.field_bool("deferred_constraint_failed", true)
+            }
+            if tx.pool_reused_connection {
+                w.field_bool("pool_reused_connection", true)
+            }
+            write_opt_u64_int(mut w, "schema_version_before", tx.schema_version_before)
+            write_opt_u64_int(mut w, "schema_version_after", tx.schema_version_after)
+            if tx.savepoints.len() > 0u64 {
+                w.key("savepoints")
+                w.begin_array()
+                for sp in tx.savepoints {
+                    w.begin_object()
+                    w.field_str("name", sp.name)
+                    w.field_u64("ordinal", sp.ordinal)
+                    w.field_str("action", sp.action.as_str())
+                    w.field_u64("depth", sp.depth)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            if tx.table_coverage.len() > 0u64 {
+                w.key("table_coverage")
+                w.begin_array()
+                for tc in tx.table_coverage {
+                    encode_db_table_coverage_obj(mut w, tc)
+                }
+                w.end_array()
+            }
+            if tx.truncated_table_coverage {
+                w.field_bool("truncated_table_coverage", true)
+            }
+            w.field_u64("statement_count", tx.statement_count)
+            write_opt_u64_int(mut w, "affected_row_count", tx.affected_row_count)
+            write_opt_decimal_u64(mut w, "duration_ns", tx.duration_ns)
+            if tx.has_truncate {
+                w.field_bool("has_truncate", true)
+            }
+            if tx.journal_vs_session_disagreement {
+                w.field_bool("journal_vs_session_disagreement", true)
+            }
+            write_opt_str(mut w, "disagreement_summary", tx.disagreement_summary)
         },
         .RedisCommand(r) => {
             w.field_str("command", r.command)
