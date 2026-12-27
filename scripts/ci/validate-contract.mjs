@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +15,8 @@ const Ajv2020 = requireFromValidator("ajv/dist/2020");
 
 const schemaPath = path.join(repoRoot, "contracts/run-trace-linkage.schema.json");
 const fixturesRoot = path.join(repoRoot, "contracts/fixtures");
+const MAX_SAFE_INT_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const OVER_SAFE_INT_SENTINEL = Number.MAX_SAFE_INTEGER + 1;
 
 function listSortedJsonFiles(dirPath) {
   return fs
@@ -24,8 +26,62 @@ function listSortedJsonFiles(dirPath) {
     .sort();
 }
 
+export function normalizeExactJsonNumber(source) {
+  const m = /^(-)?(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(source);
+  if (!m) {
+    return Number.NaN;
+  }
+  const negative = Boolean(m[1]);
+  const intPart = m[2];
+  const fracPart = m[3] || "";
+  const expPart = m[4] || "0";
+
+  const digits = intPart + fracPart;
+  const firstNz = digits.search(/[1-9]/);
+  if (firstNz === -1) {
+    return 0;
+  }
+
+  let lastNz = digits.length - 1;
+  while (lastNz > firstNz && digits[lastNz] === "0") {
+    lastNz -= 1;
+  }
+
+  const sigDigits = digits.slice(firstNz, lastNz + 1);
+  const scale = BigInt(intPart.length - 1 - lastNz) + BigInt(expPart);
+  if (scale < 0n) {
+    // Preserve fractional status even when IEEE-754 rounds to an integer or underflows to 0.
+    return 0.5;
+  }
+
+  const totalIntegerDigits = BigInt(sigDigits.length) + scale;
+  if (totalIntegerDigits > 16n) {
+    return negative ? -OVER_SAFE_INT_SENTINEL : OVER_SAFE_INT_SENTINEL;
+  }
+
+  const exactBig = BigInt(sigDigits + "0".repeat(Number(scale)));
+  if (exactBig > MAX_SAFE_INT_BIGINT) {
+    return negative ? -OVER_SAFE_INT_SENTINEL : OVER_SAFE_INT_SENTINEL;
+  }
+
+  const exactNum = Number(exactBig);
+  return negative ? -exactNum : exactNum;
+}
+
+export function parseExactJson(text) {
+  return JSON.parse(text, (_key, value, context) => {
+    if (typeof value === "number") {
+      if (!context || typeof context.source !== "string") {
+        throw new Error("Node.js JSON.parse source context is required for exact numeric validation");
+      }
+      return normalizeExactJsonNumber(context.source);
+    }
+    return value;
+  });
+}
+
 function readJson(filePath) {
-  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  return parseExactJson(fs.readFileSync(filePath, "utf8"));
 }
 
 function formatErrors(errors) {
@@ -150,4 +206,6 @@ function main() {
   );
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main();
+}
