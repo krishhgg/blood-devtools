@@ -1,0 +1,1800 @@
+namespace bdev.dbdiff_pg
+
+pub const PG_PK_DIGEST_PREFIX: str = "bdev.pg.pk.v1"
+pub const PG_ROW_DIGEST_PREFIX: str = "bdev.pg.row.v1"
+
+@derive(Copy, Eq, Show)
+pub enum PgCommandTag {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    ReleaseSavepoint,
+    RollbackToSavepoint,
+    Insert,
+    Update,
+    Delete,
+    Truncate,
+    Ddl,
+    Select,
+    Other,
+}
+
+pub fn PgCommandTag.from_str(raw: str) -> PgCommandTag {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Other
+    }
+    if bdev.redact.eq_ascii_icase(trimmed, "begin")
+        || bdev.redact.eq_ascii_icase(trimmed, "start transaction")
+    {
+        return .Begin
+    }
+    if bdev.redact.eq_ascii_icase(trimmed, "commit") {
+        return .Commit
+    }
+    if bdev.redact.eq_ascii_icase(trimmed, "rollback") {
+        return .Rollback
+    }
+    if bdev.redact.starts_with_ascii_icase(trimmed, "rollback to") {
+        return .RollbackToSavepoint
+    }
+    if bdev.redact.eq_ascii_icase(trimmed, "savepoint") {
+        return .Savepoint
+    }
+    if bdev.redact.eq_ascii_icase(trimmed, "release")
+        || bdev.redact.eq_ascii_icase(trimmed, "release savepoint")
+    {
+        return .ReleaseSavepoint
+    }
+    if bdev.redact.starts_with_ascii_icase(trimmed, "insert") {
+        return .Insert
+    }
+    if bdev.redact.starts_with_ascii_icase(trimmed, "update") {
+        return .Update
+    }
+    if bdev.redact.starts_with_ascii_icase(trimmed, "delete") {
+        return .Delete
+    }
+    if bdev.redact.starts_with_ascii_icase(trimmed, "truncate") {
+        return .Truncate
+    }
+    if bdev.redact.starts_with_ascii_icase(trimmed, "select") {
+        return .Select
+    }
+    if bdev.redact.starts_with_ascii_icase(trimmed, "create")
+        || bdev.redact.starts_with_ascii_icase(trimmed, "alter")
+        || bdev.redact.starts_with_ascii_icase(trimmed, "drop")
+    {
+        return .Ddl
+    }
+    .Other
+}
+
+pub fn PgCommandTag.is_dml(tag: PgCommandTag) -> bool {
+    tag is .Insert | .Update | .Delete
+}
+
+/// Returns `true` strictly when PostgreSQL returned the `"COMMIT"` command tag.
+///
+/// PostgreSQL returns command tag `"ROLLBACK"` (with no error) when `COMMIT` is
+/// executed on an aborted transaction; callers MUST inspect the command tag
+/// instead of assuming `COMMIT` succeeded when no error was thrown.
+pub fn is_pg_commit_confirmed(commit_command_tag: str) -> bool {
+    PgCommandTag.from_str(commit_command_tag) is .Commit
+}
+
+/// Returns `true` when `col` is a credential column that must NEVER be recorded
+/// in the audit journal or emitted in `before_values` / `after_values`, even
+/// when project-scoped synthetic opt-in is enabled.
+pub fn is_pg_credential_column(col: str) -> bool {
+    bdev.contract.is_credential_column_name(col) || bdev.redact.is_strict_sensitive_key(col)
+}
+
+/// Drops PostgreSQL `DETAIL` unconditionally (preventing `Key (col)=(val)` row
+/// leaks) and scrubs inline credentials, URLs, and SQL literals from the error
+/// message.
+pub fn scrub_pg_error_message(
+    raw_message: str,
+    _raw_detail_dropped: Option<str>,
+    policy: bdev.redact.RedactionPolicy,
+) -> str {
+    let capped_policy = policy.with_caps(512u64, 512u64)
+    let red = bdev.redact.redact_error_text(raw_message, capped_policy)
+    red.text
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 {
+        '0' + v
+    } else {
+        'a' + (v - 10u8)
+    }
+}
+
+priv fn format_sha256_digest(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(71u64)
+    out.push_str("sha256:")
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_len_prefixed_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64(s.len())
+    buf.push_byte(':')
+    buf.push_str(s)
+}
+
+/// Computes the canonical `sha256:<64-hex>` primary-key digest shared across
+/// PostgreSQL 16 PL/pgSQL triggers, `sdk/node-pg`, and `bdev.dbdiff_pg`.
+pub fn compute_pg_pk_digest(
+    table: str,
+    pk_columns: Vec<str>,
+    pk_values: Vec<Option<str>>,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(PG_PK_DIGEST_PREFIX)
+    buf.push_byte('|')
+    push_len_prefixed_str(mut buf, table)
+    let count = pk_columns.len()
+    for i in 0..count {
+        buf.push_byte('|')
+        push_len_prefixed_str(mut buf, pk_columns[i])
+        buf.push_byte('=')
+        let val_opt: Option<str> = if i < pk_values.len() {
+            pk_values[i].clone()
+        } else {
+            .None
+        }
+        match val_opt {
+            .None => buf.push_byte('N'),
+            .Some(v) => {
+                buf.push_byte('V')
+                push_len_prefixed_str(mut buf, v)
+            },
+        }
+    }
+    let digest = std.crypto.sha256(buf.view_of())
+    format_sha256_digest(digest)
+}
+
+@derive(Eq, Show)
+pub struct PgRowColumnSnapshot {
+    pub column: str,
+    pub value_type: bdev.contract.DbValueType,
+    pub value: Option<str> = .None,
+}
+
+/// Computes a deterministic `sha256:<64-hex>` snapshot digest over a row's
+/// columns (sorted lexicographically by column name) for explicit before/after
+/// row invariant proofs (`row_unchanged`, `row_changed`).
+pub fn compute_pg_row_digest(
+    table: str,
+    pk_digest: str,
+    columns: Vec<PgRowColumnSnapshot>,
+) -> str {
+    let sorted = columns.clone()
+    sorted.sort_by { (a: PgRowColumnSnapshot, b: PgRowColumnSnapshot) -> Ordering =>
+        std.text.cmp(a.column, b.column)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(PG_ROW_DIGEST_PREFIX)
+    buf.push_byte('|')
+    push_len_prefixed_str(mut buf, table)
+    buf.push_byte('|')
+    push_len_prefixed_str(mut buf, pk_digest)
+    for col in sorted {
+        buf.push_byte('|')
+        push_len_prefixed_str(mut buf, col.column)
+        buf.push_byte(':')
+        push_len_prefixed_str(mut buf, col.value_type.as_str())
+        buf.push_byte('=')
+        match col.value {
+            .None => buf.push_byte('N'),
+            .Some(v) => {
+                buf.push_byte('V')
+                push_len_prefixed_str(mut buf, v)
+            },
+        }
+    }
+    let digest = std.crypto.sha256(buf.view_of())
+    format_sha256_digest(digest)
+}
+
+@derive(Eq, Show)
+pub struct PgFilteredColumnValues {
+    pub values_omitted: bool,
+    pub approved_columns: Vec<str>,
+    pub values: Vec<bdev.contract.DbColumnValue>,
+    pub dropped_unapproved_count: u64,
+    pub excluded_credential_count: u64,
+    pub truncated: bool,
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_str(mut items: Vec<str>, value: str, cap: u64) -> bool {
+    if vec_contains_str(items, value) {
+        return false
+    }
+    if items.len() >= cap {
+        return true
+    }
+    items.push(value.clone())
+    false
+}
+
+/// Enforces pre-journal / post-journal default-deny column filtering:
+/// - Credential columns are ALWAYS excluded even if listed in `approved_columns`
+///   and even under active project-scoped synthetic opt-in.
+/// - Non-approved columns are dropped.
+/// - When `allow_row_values` is false (default-deny), all values are omitted.
+pub fn filter_approved_pg_column_values(
+    raw_values: Vec<bdev.contract.DbColumnValue>,
+    raw_approved_columns: Vec<str>,
+    allow_row_values: bool,
+    policy: bdev.redact.RedactionPolicy,
+) -> PgFilteredColumnValues {
+    let safe_approved: Vec<str> = []
+    let excluded_cred: u64 = 0u64
+    let truncated = false
+
+    for col in raw_approved_columns {
+        let trimmed = col.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if is_pg_credential_column(trimmed) {
+            excluded_cred = bdev.linkage.saturating_add_u64(excluded_cred, 1u64)
+            continue
+        }
+        let capped_col = bdev.redact.truncate_utf8_bytes(trimmed, 128u64)
+        if capped_col.truncated {
+            truncated = true
+        }
+        if push_unique_str(mut safe_approved, capped_col.text, bdev.contract.MAX_DB_APPROVED_COLUMNS) {
+            truncated = true
+        }
+    }
+
+    if !allow_row_values {
+        return PgFilteredColumnValues {
+            values_omitted: true,
+            approved_columns: safe_approved,
+            values: [],
+            dropped_unapproved_count: raw_values.len(),
+            excluded_credential_count: excluded_cred,
+            truncated,
+        }
+    }
+
+    let kept: Vec<bdev.contract.DbColumnValue> = []
+    let dropped_unapproved: u64 = 0u64
+    let preview_policy = policy.with_caps(512u64, 512u64)
+
+    for cv in raw_values {
+        let col = cv.column.trim()
+        if col.is_empty() {
+            dropped_unapproved = bdev.linkage.saturating_add_u64(dropped_unapproved, 1u64)
+            continue
+        }
+        if is_pg_credential_column(col) {
+            excluded_cred = bdev.linkage.saturating_add_u64(excluded_cred, 1u64)
+            continue
+        }
+        if !vec_contains_str(safe_approved, col) {
+            dropped_unapproved = bdev.linkage.saturating_add_u64(dropped_unapproved, 1u64)
+            continue
+        }
+        if kept.len() >= bdev.contract.MAX_DB_COLUMN_VALUES {
+            truncated = true
+            break
+        }
+        let clean_preview: Option<str> = match cv.value_preview {
+            .None => .None,
+            .Some(raw_p) => {
+                if (cv.value_type is .BlobDigest) && bdev.redact.is_valid_sha256_digest(raw_p) {
+                    .Some(raw_p.clone())
+                } else {
+                    let scrubbed = bdev.redact.redact_error_text(raw_p, preview_policy)
+                    if scrubbed.report.truncated {
+                        truncated = true
+                    }
+                    .Some(scrubbed.text)
+                }
+            },
+        }
+        let was_redacted = cv.redacted || match (cv.value_preview, clean_preview) {
+            (.Some(orig), .Some(cleaned)) => orig != cleaned,
+            (.Some(_), .None) => true,
+            _ => false,
+        }
+        kept.push(bdev.contract.DbColumnValue {
+            column: col.clone(),
+            value_preview: clean_preview,
+            value_type: cv.value_type,
+            redacted: was_redacted,
+        })
+    }
+
+    PgFilteredColumnValues {
+        values_omitted: false,
+        approved_columns: safe_approved,
+        values: kept,
+        dropped_unapproved_count: dropped_unapproved,
+        excluded_credential_count: excluded_cred,
+        truncated,
+    }
+}
+
+@derive(Eq, Show)
+pub enum PgTableTrackingMode {
+    TrackedTxJournal,
+    Untracked { reason: Option<str> = .None },
+    Unsupported { reason: Option<str> = .None },
+}
+
+@derive(Eq, Show)
+pub struct PgJournalMutation {
+    pub journal_seq: u64,
+    pub table: str,
+    pub operation: bdev.contract.DbChangeOp,
+    pub primary_key_columns: Vec<str> = [],
+    pub primary_key_digest: str,
+    pub old_primary_key_digest: Option<str> = .None,
+    pub primary_key_changed: bool = false,
+    pub via_cascade_or_trigger: bool = false,
+    pub changed_columns: Vec<str> = [],
+    pub approved_columns: Vec<str> = [],
+    pub before_values: Vec<bdev.contract.DbColumnValue> = [],
+    pub after_values: Vec<bdev.contract.DbColumnValue> = [],
+    pub statement_id: Option<str> = .None,
+    pub time_unix_ns: u64 = 0,
+    pub guc_tx_id: Option<str> = .None,
+    pub guc_run_id: Option<str> = .None,
+    pub backend_pid: Option<u64> = .None,
+    pub pg_xid: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub enum PgTxStep {
+    Savepoint { name: str },
+    RollbackToSavepoint { name: str },
+    ReleaseSavepoint { name: str },
+    Mutation(PgJournalMutation),
+    TruncateTable {
+        table: str,
+        cascade_tables: Vec<str> = [],
+    },
+    DdlStatement {
+        table: Option<str> = .None,
+        summary: str,
+    },
+    UntrackedTableWrite {
+        table: str,
+        mode: PgTableTrackingMode,
+    },
+    StatementExecuted {
+        table: Option<str> = .None,
+        command_tag: str,
+        affected_rows: Option<u64> = .None,
+    },
+}
+
+@derive(Eq, Show)
+pub enum PgCommitObservation {
+    ConfirmedCommit {
+        commit_command_tag: str,
+        journal_fetched: bool,
+        journal_error: Option<str> = .None,
+    },
+    ExplicitRollback {
+        reason: Option<str> = .None,
+    },
+    DeferredConstraintFailure {
+        sqlstate: Option<str> = .None,
+        message: Option<str> = .None,
+    },
+    Aborted {
+        sqlstate: Option<str> = .None,
+        message: Option<str> = .None,
+    },
+    AmbiguousCommit {
+        reason: Option<str> = .None,
+    },
+    AutocommitComplete {
+        succeeded: bool,
+        journal_fetched: bool,
+        journal_error: Option<str> = .None,
+    },
+}
+
+@derive(Eq, Show)
+pub struct PgTxFoldInput {
+    pub tx_id: str,
+    pub connection_id: str,
+    pub producer_id: str,
+    pub base_producer_seq: u64 = 1,
+    pub event_id_prefix: str = "evt_pg",
+    pub start_unix_ns: u64,
+    pub end_unix_ns: u64,
+    pub trace: bdev.contract.TraceContext = bdev.contract.TraceContext {},
+    pub ids: bdev.contract.CorrelationIds = bdev.contract.CorrelationIds {},
+    pub autocommit: bool = false,
+    pub pool_reused_connection: bool = false,
+    pub statement_count: u64 = 0,
+    pub steps: Vec<PgTxStep> = [],
+    pub concurrent_external_mutations: Vec<PgJournalMutation> = [],
+    pub observation: PgCommitObservation,
+    pub policy: bdev.redact.RedactionPolicy = bdev.redact.RedactionPolicy.default(),
+    pub expected_tracked_tables: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct PgNetRowChange {
+    pub table: str,
+    pub operation: bdev.contract.DbChangeOp,
+    pub initial_primary_key_digest: str,
+    pub final_primary_key_digest: str,
+    pub primary_key_changed: bool,
+    pub primary_key_columns: Vec<str>,
+    pub changed_columns: Vec<str>,
+    pub via_cascade_or_trigger: bool,
+    pub mutation_count: u64,
+    pub collapsed_no_op: bool,
+}
+
+@derive(Eq, Show)
+pub struct PgTxFoldOutput {
+    pub outcome: bdev.contract.DbTxOutcome,
+    pub durability: bdev.contract.Durability,
+    pub completeness: bdev.contract.Completeness,
+    pub deferred_constraint_failed: bool,
+    pub has_truncate: bool,
+    pub has_coverage_gaps: bool,
+    pub journal_vs_session_disagreement: bool,
+    pub disagreement_summary: Option<str>,
+    pub savepoints: Vec<bdev.contract.DbSavepointEvent>,
+    pub table_coverage: Vec<bdev.contract.DbTableCoverage>,
+    pub truncated_table_coverage: bool,
+    pub tx_event: bdev.contract.ValidatedEvent,
+    pub change_events: Vec<bdev.contract.ValidatedEvent>,
+    pub net_changes: Vec<PgNetRowChange>,
+    pub observed_during_run_events: Vec<bdev.contract.StoredEvent>,
+    pub tx_summary_view: bdev.store_api.DbTxSummaryView,
+    pub row_change_views: Vec<bdev.store_api.DbRowChangeView>,
+}
+
+@derive(Eq, Show)
+pub enum PgConcurrentAttribution {
+    MatchesActiveRun,
+    BelongsToOtherRun(str),
+    ObservedDuringActiveRun,
+    Unattributed,
+    GucMismatchConflict {
+        expected: str,
+        observed: str,
+    },
+}
+
+/// Classifies attribution of a PostgreSQL journal entry strictly from explicit
+/// transaction-local GUCs (`bdev.run_id`, `bdev.tx_id`).
+///
+/// Timestamps and port numbers are NEVER used to infer attribution: an external
+/// concurrent writer with unset `bdev.run_id` while a run is active is classified
+/// as `ObservedDuringActiveRun`, never `MatchesActiveRun`.
+pub fn classify_pg_journal_attribution(
+    entry_run_id: Option<str>,
+    entry_tx_id: Option<str>,
+    active_run_id: Option<str>,
+    active_tx_id: Option<str>,
+    concurrent_run_active: bool,
+) -> PgConcurrentAttribution {
+    if entry_tx_id is .Some(etx) {
+        if active_tx_id is .Some(atx) {
+            if etx != atx {
+                return .GucMismatchConflict {
+                    expected: atx.clone(),
+                    observed: etx.clone(),
+                }
+            }
+        }
+    }
+    match (entry_run_id, active_run_id) {
+        (.Some(er), .Some(ar)) => {
+            if er == ar {
+                .MatchesActiveRun
+            } else {
+                .BelongsToOtherRun(er.clone())
+            }
+        },
+        (.Some(er), .None) => .BelongsToOtherRun(er.clone()),
+        (.None, .Some(_)) => .ObservedDuringActiveRun,
+        (.None, .None) => {
+            if concurrent_run_active {
+                .ObservedDuringActiveRun
+            } else {
+                .Unattributed
+            }
+        },
+    }
+}
+
+priv struct TaggedMutation {
+    pub mutation: PgJournalMutation,
+    pub savepoint_name: Option<str>,
+}
+
+priv struct ScopeCoverageNote {
+    pub table: str,
+    pub capture_mode: bdev.contract.DbTableCaptureMode,
+    pub completeness: bdev.contract.DbCoverageCompleteness,
+    pub reason: Option<str>,
+    pub is_truncate: bool,
+}
+
+priv struct SavepointFrame {
+    pub name: Option<str>,
+    pub mutations: Vec<TaggedMutation>,
+    pub coverage_notes: Vec<ScopeCoverageNote>,
+}
+
+priv fn new_frame(name: Option<str>) -> SavepointFrame {
+    SavepointFrame {
+        name: name.clone(),
+        mutations: [],
+        coverage_notes: [],
+    }
+}
+
+/// Normalizes a PostgreSQL savepoint identifier while preserving case-sensitive
+/// identity for double-quoted names (e.g. `"A"` vs `"a"`).
+pub fn normalize_pg_savepoint_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n >= 2u64 && trimmed.byte(0u64) == '"' && trimmed.byte(n - 1u64) == '"' {
+        let out = std.bytes.Bytes.with_capacity(n - 2u64)
+        let i: u64 = 1u64
+        while i + 1u64 < n {
+            let b = trimmed.byte(i)
+            if b == '"' && i + 2u64 < n && trimmed.byte(i + 1u64) == '"' {
+                out.push_byte('"')
+                i = i + 2u64
+                continue
+            }
+            out.push_byte(b)
+            i = i + 1u64
+        }
+        return out.into_str_lossy()
+    }
+    trimmed.clone()
+}
+
+priv fn find_innermost_savepoint(frames: Vec<SavepointFrame>, name: str) -> Option<u64> {
+    if frames.len() <= 1u64 {
+        return .None
+    }
+    let target = normalize_pg_savepoint_name(name)
+    let idx = frames.len() - 1u64
+    while idx >= 1u64 {
+        if frames[idx].name is .Some(sp_name) {
+            if sp_name == target {
+                return .Some(idx)
+            }
+        }
+        if idx == 1u64 {
+            break
+        }
+        idx = idx - 1u64
+    }
+    .None
+}
+
+priv fn push_savepoint_event(
+    mut savepoints: Vec<bdev.contract.DbSavepointEvent>,
+    ordinal: u64,
+    name: str,
+    action: bdev.contract.DbSavepointAction,
+    depth: u64,
+) -> u64 {
+    if savepoints.len() < bdev.contract.MAX_DB_SAVEPOINTS {
+        let safe_name = bdev.redact.truncate_utf8_bytes(name.trim(), 128u64).text
+        if !safe_name.is_empty() {
+            savepoints.push(bdev.contract.DbSavepointEvent {
+                name: safe_name,
+                ordinal,
+                action,
+                depth,
+            })
+        }
+    }
+    bdev.linkage.saturating_add_u64(ordinal, 1u64)
+}
+
+priv fn coverage_severity(c: bdev.contract.DbCoverageCompleteness) -> u64 {
+    match c {
+        .Complete => 0u64,
+        .Partial => 1u64,
+        .Unsupported => 2u64,
+    }
+}
+
+priv fn upsert_table_coverage(
+    mut list: Vec<bdev.contract.DbTableCoverage>,
+    truncated_flag: bool,
+    table: str,
+    capture_mode: bdev.contract.DbTableCaptureMode,
+    completeness: bdev.contract.DbCoverageCompleteness,
+    reason: Option<str>,
+    policy: bdev.redact.RedactionPolicy,
+) -> bool {
+    let clean_table = bdev.redact.truncate_utf8_bytes(table.trim(), 128u64).text
+    if clean_table.is_empty() {
+        return truncated_flag
+    }
+    let clean_reason: Option<str> = match reason {
+        .Some(r) => {
+            let scrub = scrub_pg_error_message(r, .None, policy)
+            let capped = bdev.redact.truncate_utf8_bytes(scrub, 256u64)
+            .Some(capped.text)
+        },
+        .None => .None,
+    }
+    for i in 0..list.len() {
+        if list[i].table == clean_table {
+            let cur = list[i]
+            if coverage_severity(completeness) >= coverage_severity(cur.completeness) {
+                let merged_reason: Option<str> = match clean_reason {
+                    .Some(r) => .Some(r),
+                    .None => cur.reason.clone(),
+                }
+                let merged_mode = if coverage_severity(completeness) > coverage_severity(cur.completeness) {
+                    capture_mode
+                } else if cur.capture_mode is .TxJournal {
+                    capture_mode
+                } else {
+                    cur.capture_mode
+                }
+                list[i] = bdev.contract.DbTableCoverage {
+                    table: clean_table,
+                    capture_mode: merged_mode,
+                    completeness,
+                    reason: merged_reason,
+                }
+            }
+            return truncated_flag
+        }
+    }
+    if list.len() >= bdev.contract.MAX_DB_TABLE_COVERAGE {
+        return true
+    }
+    list.push(bdev.contract.DbTableCoverage {
+        table: clean_table,
+        capture_mode,
+        completeness,
+        reason: clean_reason,
+    })
+    truncated_flag
+}
+
+priv fn append_disagreement(existing: Option<str>, extra: str) -> Option<str> {
+    match existing {
+        .None => .Some(extra.clone()),
+        .Some(prev) => {
+            let joined = "${prev}; ${extra}"
+            .Some(bdev.redact.truncate_utf8_bytes(joined, 512u64).text)
+        },
+    }
+}
+
+/// Folds a sequence of committed `PgJournalMutation` records into net per-row
+/// changes while preserving primary-key update continuity (`old_pk -> new_pk`)
+/// and separating live row identities from prior deletions on reused keys.
+pub fn fold_pg_net_row_changes(mutations: Vec<PgJournalMutation>) -> Vec<PgNetRowChange> {
+    let folded: Vec<PgNetRowChange> = []
+    let live_flags: Vec<bool> = []
+
+    for m in mutations {
+        let effective_old_pk = match m.old_primary_key_digest {
+            .Some(od) => od.clone(),
+            .None => m.primary_key_digest.clone(),
+        }
+        let lookup_pk = if (m.operation is .Update) && (m.primary_key_changed || effective_old_pk != m.primary_key_digest) {
+            effective_old_pk.clone()
+        } else {
+            m.primary_key_digest.clone()
+        }
+
+        // First match ONLY currently live rows at `lookup_pk` so reused keys
+        // follow the live row rather than an earlier deleted row identity.
+        let found_idx: Option<u64> = .None
+        for i in 0..folded.len() {
+            if live_flags[i]
+                && !folded[i].collapsed_no_op
+                && folded[i].table == m.table
+                && folded[i].final_primary_key_digest == lookup_pk
+            {
+                found_idx = .Some(i)
+                break
+            }
+        }
+
+        // For an INSERT onto a previously deleted unmodified key (`DELETE A` then `INSERT A`),
+        // allow coalescing with that same-key deletion when no live row exists at `lookup_pk`.
+        if found_idx.is_none() && (m.operation is .Insert) {
+            let idx_scan = folded.len()
+            while idx_scan > 0u64 {
+                idx_scan = idx_scan - 1u64
+                if !live_flags[idx_scan]
+                    && !folded[idx_scan].collapsed_no_op
+                    && (folded[idx_scan].operation is .Delete)
+                    && folded[idx_scan].table == m.table
+                    && folded[idx_scan].initial_primary_key_digest == lookup_pk
+                    && folded[idx_scan].final_primary_key_digest == lookup_pk
+                {
+                    found_idx = .Some(idx_scan)
+                    break
+                }
+            }
+        }
+
+        match found_idx {
+            .None => {
+                let pk_changed = (m.operation is .Update)
+                    && (m.primary_key_changed || effective_old_pk != m.primary_key_digest)
+                let initial_pk = if pk_changed {
+                    effective_old_pk
+                } else {
+                    m.primary_key_digest.clone()
+                }
+                folded.push(PgNetRowChange {
+                    table: m.table.clone(),
+                    operation: m.operation,
+                    initial_primary_key_digest: initial_pk,
+                    final_primary_key_digest: m.primary_key_digest.clone(),
+                    primary_key_changed: pk_changed,
+                    primary_key_columns: m.primary_key_columns.clone(),
+                    changed_columns: m.changed_columns.clone(),
+                    via_cascade_or_trigger: m.via_cascade_or_trigger,
+                    mutation_count: 1u64,
+                    collapsed_no_op: false,
+                })
+                live_flags.push(!(m.operation is .Delete))
+            },
+            .Some(idx) => {
+                let prev = folded[idx]
+                let merged_cols = prev.changed_columns.clone()
+                for c in m.changed_columns {
+                    let _ = push_unique_str(mut merged_cols, c, 256u64)
+                }
+                let next_count = bdev.linkage.saturating_add_u64(prev.mutation_count, 1u64)
+                let next_cascade = prev.via_cascade_or_trigger || m.via_cascade_or_trigger
+                let next_pk_cols = if prev.primary_key_columns.len() > 0u64 {
+                    prev.primary_key_columns.clone()
+                } else {
+                    m.primary_key_columns.clone()
+                }
+
+                match (prev.operation, m.operation) {
+                    (.Insert, .Update) => {
+                        folded[idx] = PgNetRowChange {
+                            table: prev.table.clone(),
+                            operation: .Insert,
+                            initial_primary_key_digest: prev.initial_primary_key_digest.clone(),
+                            final_primary_key_digest: m.primary_key_digest.clone(),
+                            primary_key_changed: prev.initial_primary_key_digest != m.primary_key_digest,
+                            primary_key_columns: next_pk_cols,
+                            changed_columns: merged_cols,
+                            via_cascade_or_trigger: next_cascade,
+                            mutation_count: next_count,
+                            collapsed_no_op: false,
+                        }
+                        live_flags[idx] = true
+                    },
+                    (.Insert, .Delete) => {
+                        folded[idx] = PgNetRowChange {
+                            table: prev.table.clone(),
+                            operation: .Delete,
+                            initial_primary_key_digest: prev.initial_primary_key_digest.clone(),
+                            final_primary_key_digest: m.primary_key_digest.clone(),
+                            primary_key_changed: prev.primary_key_changed,
+                            primary_key_columns: next_pk_cols,
+                            changed_columns: merged_cols,
+                            via_cascade_or_trigger: next_cascade,
+                            mutation_count: next_count,
+                            collapsed_no_op: true,
+                        }
+                        live_flags[idx] = false
+                    },
+                    (.Update, .Update) => {
+                        folded[idx] = PgNetRowChange {
+                            table: prev.table.clone(),
+                            operation: .Update,
+                            initial_primary_key_digest: prev.initial_primary_key_digest.clone(),
+                            final_primary_key_digest: m.primary_key_digest.clone(),
+                            primary_key_changed: prev.initial_primary_key_digest != m.primary_key_digest,
+                            primary_key_columns: next_pk_cols,
+                            changed_columns: merged_cols,
+                            via_cascade_or_trigger: next_cascade,
+                            mutation_count: next_count,
+                            collapsed_no_op: false,
+                        }
+                        live_flags[idx] = true
+                    },
+                    (.Update, .Delete) => {
+                        folded[idx] = PgNetRowChange {
+                            table: prev.table.clone(),
+                            operation: .Delete,
+                            initial_primary_key_digest: prev.initial_primary_key_digest.clone(),
+                            final_primary_key_digest: m.primary_key_digest.clone(),
+                            primary_key_changed: prev.primary_key_changed,
+                            primary_key_columns: next_pk_cols,
+                            changed_columns: merged_cols,
+                            via_cascade_or_trigger: next_cascade,
+                            mutation_count: next_count,
+                            collapsed_no_op: false,
+                        }
+                        live_flags[idx] = false
+                    },
+                    (.Delete, .Insert) => {
+                        folded[idx] = PgNetRowChange {
+                            table: prev.table.clone(),
+                            operation: .Update,
+                            initial_primary_key_digest: prev.initial_primary_key_digest.clone(),
+                            final_primary_key_digest: m.primary_key_digest.clone(),
+                            primary_key_changed: prev.initial_primary_key_digest != m.primary_key_digest,
+                            primary_key_columns: next_pk_cols,
+                            changed_columns: merged_cols,
+                            via_cascade_or_trigger: next_cascade,
+                            mutation_count: next_count,
+                            collapsed_no_op: false,
+                        }
+                        live_flags[idx] = true
+                    },
+                    _ => {
+                        folded.push(PgNetRowChange {
+                            table: m.table.clone(),
+                            operation: m.operation,
+                            initial_primary_key_digest: m.primary_key_digest.clone(),
+                            final_primary_key_digest: m.primary_key_digest.clone(),
+                            primary_key_changed: false,
+                            primary_key_columns: m.primary_key_columns.clone(),
+                            changed_columns: m.changed_columns.clone(),
+                            via_cascade_or_trigger: m.via_cascade_or_trigger,
+                            mutation_count: 1u64,
+                            collapsed_no_op: false,
+                        })
+                        live_flags.push(!(m.operation is .Delete))
+                    },
+                }
+            },
+        }
+    }
+
+    folded
+}
+
+priv fn sanitize_opaque_or_fallback(raw: str, fallback: str) -> str {
+    if (try bdev.contract.validate_opaque_id(raw, "id")).is_ok() {
+        raw.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn u64_to_decimal_str(v: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    b.into_str_lossy()
+}
+
+priv fn make_event_id(prefix: str, suffix: str, seq: u64) -> str {
+    let clean_prefix = sanitize_opaque_or_fallback(prefix, "evt_pg")
+    let raw = "${clean_prefix}_${suffix}_${u64_to_decimal_str(seq)}"
+    let capped = bdev.redact.truncate_utf8_bytes(raw, 128u64).text
+    sanitize_opaque_or_fallback(capped, "evt_pg_${u64_to_decimal_str(seq)}")
+}
+
+/// Folds a PostgreSQL 16 transaction trace (steps, savepoints, coverage gaps,
+/// journal mutations, commit observation, and concurrent external mutations)
+/// into contract-validated `db.tx` and `db.change` events plus `bdev.store_api`
+/// inspector views.
+pub fn fold_pg_transaction(
+    input: PgTxFoldInput,
+) -> Result<PgTxFoldOutput, bdev.contract.ValidationError> {
+    let frames: Vec<SavepointFrame> = [new_frame(.None)]
+    let savepoints: Vec<bdev.contract.DbSavepointEvent> = []
+    let sp_ordinal: u64 = 0u64
+
+    let counted_statements: u64 = 0u64
+    let observed_dml_statements: u64 = 0u64
+    let observed_dml_rows: u64 = 0u64
+    let session_tables: Vec<str> = []
+
+    for step in input.steps {
+        match step {
+            .Savepoint { name } => {
+                let norm = normalize_pg_savepoint_name(name)
+                frames.push(new_frame(.Some(norm.clone())))
+                let depth = frames.len() - 1u64
+                sp_ordinal = push_savepoint_event(mut savepoints, sp_ordinal, norm, .Savepoint, depth)
+                counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
+            },
+            .RollbackToSavepoint { name } => {
+                let norm = normalize_pg_savepoint_name(name)
+                counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
+                if find_innermost_savepoint(frames, norm) is .Some(target_idx) {
+                    // PostgreSQL ROLLBACK TO SAVEPOINT destroys every savepoint
+                    // created AFTER the target savepoint and discards all mutations
+                    // and transactional coverage notes inside the target frame and
+                    // deeper frames, while keeping the target savepoint itself alive.
+                    while frames.len() > target_idx + 1u64 {
+                        match try frames.pop() {
+                            .Ok(_) => (),
+                            .Err(_) => break,
+                        }
+                    }
+                    frames[target_idx].mutations = []
+                    frames[target_idx].coverage_notes = []
+                    sp_ordinal = push_savepoint_event(
+                        mut savepoints,
+                        sp_ordinal,
+                        norm,
+                        .RollbackTo,
+                        target_idx,
+                    )
+                }
+            },
+            .ReleaseSavepoint { name } => {
+                let norm = normalize_pg_savepoint_name(name)
+                counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
+                if find_innermost_savepoint(frames, norm) is .Some(target_idx) {
+                    // PostgreSQL RELEASE SAVEPOINT destroys the target savepoint and
+                    // all nested savepoints created after it, merging their surviving
+                    // mutations and coverage notes into the parent scope (`target_idx - 1`).
+                    let parent_idx = target_idx - 1u64
+                    let merged_muts: Vec<TaggedMutation> = []
+                    let merged_cov: Vec<ScopeCoverageNote> = []
+                    for i in target_idx..frames.len() {
+                        for tm in frames[i].mutations {
+                            merged_muts.push(tm.clone())
+                        }
+                        for cn in frames[i].coverage_notes {
+                            merged_cov.push(cn.clone())
+                        }
+                    }
+                    while frames.len() > target_idx {
+                        match try frames.pop() {
+                            .Ok(_) => (),
+                            .Err(_) => break,
+                        }
+                    }
+                    for tm in merged_muts {
+                        frames[parent_idx].mutations.push(tm.clone())
+                    }
+                    for cn in merged_cov {
+                        frames[parent_idx].coverage_notes.push(cn.clone())
+                    }
+                    let new_depth = frames.len() - 1u64
+                    sp_ordinal = push_savepoint_event(
+                        mut savepoints,
+                        sp_ordinal,
+                        norm,
+                        .Release,
+                        new_depth,
+                    )
+                }
+            },
+            .Mutation(m) => {
+                let top = frames.len() - 1u64
+                let active_sp = frames[top].name.clone()
+                frames[top].mutations.push(TaggedMutation {
+                    mutation: m.clone(),
+                    savepoint_name: active_sp,
+                })
+                let _ = push_unique_str(mut session_tables, m.table, bdev.contract.MAX_DB_TABLE_COVERAGE)
+            },
+            .TruncateTable { table, cascade_tables } => {
+                let top = frames.len() - 1u64
+                counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
+                frames[top].coverage_notes.push(ScopeCoverageNote {
+                    table: table.clone(),
+                    capture_mode: .StatementOnly,
+                    completeness: .Partial,
+                    reason: .Some("TRUNCATE bypasses row-level audit triggers"),
+                    is_truncate: true,
+                })
+                let _ = push_unique_str(mut session_tables, table, bdev.contract.MAX_DB_TABLE_COVERAGE)
+                for ct in cascade_tables {
+                    frames[top].coverage_notes.push(ScopeCoverageNote {
+                        table: ct.clone(),
+                        capture_mode: .StatementOnly,
+                        completeness: .Partial,
+                        reason: .Some("TRUNCATE CASCADE bypasses row-level audit triggers"),
+                        is_truncate: true,
+                    })
+                    let _ = push_unique_str(mut session_tables, ct, bdev.contract.MAX_DB_TABLE_COVERAGE)
+                }
+            },
+            .DdlStatement { table, summary } => {
+                let top = frames.len() - 1u64
+                counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
+                let tbl = table ?? "_schema_ddl"
+                frames[top].coverage_notes.push(ScopeCoverageNote {
+                    table: tbl.clone(),
+                    capture_mode: .StatementOnly,
+                    completeness: .Partial,
+                    reason: .Some("DDL statement altered schema: $summary"),
+                    is_truncate: false,
+                })
+                if table is .Some(t) {
+                    let _ = push_unique_str(mut session_tables, t, bdev.contract.MAX_DB_TABLE_COVERAGE)
+                }
+            },
+            .UntrackedTableWrite { table, mode } => {
+                let top = frames.len() - 1u64
+                let _ = push_unique_str(mut session_tables, table, bdev.contract.MAX_DB_TABLE_COVERAGE)
+                match mode {
+                    .TrackedTxJournal => {
+                        frames[top].coverage_notes.push(ScopeCoverageNote {
+                            table: table.clone(),
+                            capture_mode: .TxJournal,
+                            completeness: .Complete,
+                            reason: .None,
+                            is_truncate: false,
+                        })
+                    },
+                    .Untracked { reason } => {
+                        let msg = match reason {
+                            .Some(r) => r.clone(),
+                            .None => "table has no audit trigger installed",
+                        }
+                        frames[top].coverage_notes.push(ScopeCoverageNote {
+                            table: table.clone(),
+                            capture_mode: .StatementOnly,
+                            completeness: .Partial,
+                            reason: .Some(msg),
+                            is_truncate: false,
+                        })
+                    },
+                    .Unsupported { reason } => {
+                        let msg = match reason {
+                            .Some(r) => r.clone(),
+                            .None => "unsupported table for row-level audit triggers",
+                        }
+                        frames[top].coverage_notes.push(ScopeCoverageNote {
+                            table: table.clone(),
+                            capture_mode: .Unsupported,
+                            completeness: .Unsupported,
+                            reason: .Some(msg),
+                            is_truncate: false,
+                        })
+                    },
+                }
+            },
+            .StatementExecuted { table, command_tag, affected_rows } => {
+                counted_statements = bdev.linkage.saturating_add_u64(counted_statements, 1u64)
+                let parsed_tag = PgCommandTag.from_str(command_tag)
+                if parsed_tag.is_dml() {
+                    observed_dml_statements = bdev.linkage.saturating_add_u64(observed_dml_statements, 1u64)
+                    if affected_rows is .Some(ar) {
+                        observed_dml_rows = bdev.linkage.saturating_add_u64(observed_dml_rows, ar)
+                    }
+                }
+                if table is .Some(t) {
+                    let _ = push_unique_str(mut session_tables, t, bdev.contract.MAX_DB_TABLE_COVERAGE)
+                }
+            },
+        }
+    }
+
+    // Flatten all surviving frames (in PostgreSQL, unreleased savepoints survive on COMMIT).
+    let surviving_tagged: Vec<TaggedMutation> = []
+    let surviving_notes: Vec<ScopeCoverageNote> = []
+    for frame in frames {
+        for tm in frame.mutations {
+            surviving_tagged.push(tm.clone())
+        }
+        for cn in frame.coverage_notes {
+            surviving_notes.push(cn.clone())
+        }
+    }
+
+    // Determine transaction durability, outcome, and completeness from observation.
+    let outcome: bdev.contract.DbTxOutcome = .RolledBack
+    let durability: bdev.contract.Durability = .Unknown
+    let completeness: bdev.contract.Completeness = .Complete
+    let autocommit = input.autocommit
+    let deferred_constraint_failed = false
+    let journal_missing = false
+    let journal_disagreement = false
+    let disagreement_summary: Option<str> = .None
+    let commit_succeeded = false
+
+    match input.observation {
+        .ConfirmedCommit { commit_command_tag, journal_fetched, journal_error } => {
+            if !is_pg_commit_confirmed(commit_command_tag) {
+                // Postgres returned tag ROLLBACK on COMMIT (aborted tx or deferred failure):
+                // NEVER claim committed durability or emit committed row changes!
+                outcome = .RolledBack
+                durability = .RolledBack
+                completeness = .Complete
+                commit_succeeded = false
+            } else if journal_fetched {
+                outcome = .Committed
+                durability = .Committed
+                completeness = .Complete
+                commit_succeeded = true
+            } else {
+                outcome = .CommittedJournalMissing
+                durability = .Committed
+                completeness = .Partial
+                journal_missing = true
+                journal_disagreement = true
+                let err_reason = match journal_error {
+                    .Some(err) => scrub_pg_error_message(err, .None, input.policy),
+                    .None => "journal retrieval failed after confirmed commit",
+                }
+                disagreement_summary = append_disagreement(
+                    disagreement_summary,
+                    "committed transaction missing journal evidence: $err_reason",
+                )
+                commit_succeeded = true
+            }
+        },
+        .ExplicitRollback { reason: _ } => {
+            outcome = .RolledBack
+            durability = .RolledBack
+            completeness = .Complete
+            commit_succeeded = false
+        },
+        .DeferredConstraintFailure { sqlstate: _, message: _ } => {
+            outcome = .RolledBack
+            durability = .RolledBack
+            completeness = .Complete
+            deferred_constraint_failed = true
+            commit_succeeded = false
+        },
+        .Aborted { sqlstate: _, message: _ } => {
+            outcome = .Aborted
+            durability = .RolledBack
+            completeness = .Complete
+            commit_succeeded = false
+        },
+        .AmbiguousCommit { reason } => {
+            outcome = .AmbiguousCommit
+            durability = .Unknown
+            completeness = .Partial
+            commit_succeeded = false
+            if reason is .Some(r) {
+                let clean_r = scrub_pg_error_message(r, .None, input.policy)
+                disagreement_summary = append_disagreement(
+                    disagreement_summary,
+                    "ambiguous commit: $clean_r",
+                )
+            }
+        },
+        .AutocommitComplete { succeeded, journal_fetched, journal_error } => {
+            autocommit = true
+            if !succeeded {
+                outcome = .Aborted
+                durability = .RolledBack
+                completeness = .Complete
+                commit_succeeded = false
+            } else if journal_fetched {
+                outcome = .Committed
+                durability = .Committed
+                completeness = .Complete
+                commit_succeeded = true
+            } else {
+                outcome = .CommittedJournalMissing
+                durability = .Committed
+                completeness = .Partial
+                journal_missing = true
+                journal_disagreement = true
+                let err_reason = match journal_error {
+                    .Some(err) => scrub_pg_error_message(err, .None, input.policy),
+                    .None => "autocommit journal retrieval failed",
+                }
+                disagreement_summary = append_disagreement(
+                    disagreement_summary,
+                    "autocommit committed but journal missing: $err_reason",
+                )
+                commit_succeeded = true
+            }
+        },
+    }
+
+    // Build table coverage and enforce zero false committed changes on non-committed outcomes.
+    let table_coverage: Vec<bdev.contract.DbTableCoverage> = []
+    let truncated_table_coverage = false
+    let has_truncate = false
+    let has_coverage_gaps = journal_missing || (outcome is .AmbiguousCommit)
+
+    for t in input.expected_tracked_tables {
+        truncated_table_coverage = upsert_table_coverage(
+            mut table_coverage,
+            truncated_table_coverage,
+            t,
+            .TxJournal,
+            if journal_missing { .Partial } else { .Complete },
+            if journal_missing { .Some("journal retrieval failed after confirmed commit") } else { .None },
+            input.policy,
+        )
+    }
+
+    let committed_tagged: Vec<TaggedMutation> = []
+    let committed_mutations: Vec<PgJournalMutation> = []
+    let extra_external_mutations: Vec<PgJournalMutation> = []
+
+    if commit_succeeded && !journal_missing {
+        for tm in surviving_tagged {
+            // Verify transaction-local GUC correlation strictly: unattributed
+            // mutations must NEVER be falsely attributed to the active run or tx.
+            let attr = classify_pg_journal_attribution(
+                tm.mutation.guc_run_id,
+                tm.mutation.guc_tx_id,
+                input.ids.run_id,
+                .Some(input.tx_id.clone()),
+                input.ids.run_id.is_some(),
+            )
+            match attr {
+                .GucMismatchConflict { expected, observed } => {
+                    journal_disagreement = true
+                    disagreement_summary = append_disagreement(
+                        disagreement_summary,
+                        "journal GUC tx_id mismatch (expected $expected, observed $observed)",
+                    )
+                    has_coverage_gaps = true
+                },
+                .BelongsToOtherRun(other_run) => {
+                    journal_disagreement = true
+                    disagreement_summary = append_disagreement(
+                        disagreement_summary,
+                        "journal row carried foreign run_id $other_run; excluded from transaction",
+                    )
+                    has_coverage_gaps = true
+                },
+                .ObservedDuringActiveRun => {
+                    // Preserve missing run/trace attribution as observed_during_run;
+                    // never copy the active transaction's trace_id or run_id.
+                    extra_external_mutations.push(tm.mutation.clone())
+                },
+                .Unattributed => {
+                    if tm.mutation.guc_tx_id == .Some(input.tx_id.clone()) {
+                        committed_tagged.push(tm.clone())
+                        committed_mutations.push(tm.mutation.clone())
+                        truncated_table_coverage = upsert_table_coverage(
+                            mut table_coverage,
+                            truncated_table_coverage,
+                            tm.mutation.table,
+                            .TxJournal,
+                            .Complete,
+                            .None,
+                            input.policy,
+                        )
+                    } else {
+                        extra_external_mutations.push(tm.mutation.clone())
+                    }
+                },
+                .MatchesActiveRun => {
+                    committed_tagged.push(tm.clone())
+                    committed_mutations.push(tm.mutation.clone())
+                    truncated_table_coverage = upsert_table_coverage(
+                        mut table_coverage,
+                        truncated_table_coverage,
+                        tm.mutation.table,
+                        .TxJournal,
+                        .Complete,
+                        .None,
+                        input.policy,
+                    )
+                },
+            }
+        }
+    }
+
+    for cn in surviving_notes {
+        if cn.is_truncate && (commit_succeeded || (outcome is .AmbiguousCommit)) {
+            has_truncate = true
+        }
+        if commit_succeeded || (outcome is .AmbiguousCommit) {
+            if !(cn.completeness is .Complete) {
+                has_coverage_gaps = true
+            }
+            truncated_table_coverage = upsert_table_coverage(
+                mut table_coverage,
+                truncated_table_coverage,
+                cn.table,
+                cn.capture_mode,
+                cn.completeness,
+                cn.reason,
+                input.policy,
+            )
+        }
+    }
+
+    if journal_missing {
+        if session_tables.len() == 0u64 && table_coverage.len() == 0u64 {
+            truncated_table_coverage = upsert_table_coverage(
+                mut table_coverage,
+                truncated_table_coverage,
+                "_tx_journal",
+                .TxJournal,
+                .Partial,
+                .Some("journal retrieval failed after confirmed commit"),
+                input.policy,
+            )
+        } else {
+            for t in session_tables {
+                truncated_table_coverage = upsert_table_coverage(
+                    mut table_coverage,
+                    truncated_table_coverage,
+                    t,
+                    .TxJournal,
+                    .Partial,
+                    .Some("journal retrieval failed after confirmed commit"),
+                    input.policy,
+                )
+            }
+        }
+    }
+
+    // Check for journal-vs-session disagreement on confirmed commits when DML rows
+    // were reported on tracked tables yet zero journal entries were captured and
+    // no untracked/unsupported/truncate coverage note explains the gap.
+    if commit_succeeded && !journal_missing && observed_dml_rows > 0u64 && committed_mutations.len() == 0u64 && !has_coverage_gaps {
+        journal_disagreement = true
+        has_coverage_gaps = true
+        disagreement_summary = append_disagreement(
+            disagreement_summary,
+            "session reported ${u64_to_decimal_str(observed_dml_rows)} affected DML rows, but tx_journal returned 0 entries",
+        )
+    }
+
+    if has_coverage_gaps && (completeness is .Complete) {
+        completeness = .Partial
+    }
+    if truncated_table_coverage && (completeness is .Complete) {
+        completeness = .Truncated
+    }
+
+    let eff_end = if input.end_unix_ns < input.start_unix_ns {
+        input.start_unix_ns
+    } else {
+        input.end_unix_ns
+    }
+    let eff_dur = eff_end - input.start_unix_ns
+    let eff_stmt_count = if input.statement_count > counted_statements {
+        input.statement_count
+    } else {
+        counted_statements
+    }
+
+    let allow_row_values = input.policy.allows_category_for_project(
+        .RowValues,
+        input.ids.project_id,
+    )
+
+    let tx_ids = bdev.contract.CorrelationIds {
+        tx_id: .Some(input.tx_id.clone()),
+        connection_id: .Some(input.connection_id.clone()),
+        ..input.ids.clone()
+    }
+
+    let tx_payload = bdev.contract.DbTxPayload {
+        engine: .Postgres,
+        tx_id: input.tx_id.clone(),
+        connection_id: input.connection_id.clone(),
+        outcome,
+        autocommit,
+        deferred_constraint_failed,
+        pool_reused_connection: input.pool_reused_connection,
+        schema_version_before: .None,
+        schema_version_after: .None,
+        savepoints: savepoints.clone(),
+        table_coverage: table_coverage.clone(),
+        truncated_table_coverage,
+        statement_count: eff_stmt_count,
+        affected_row_count: if commit_succeeded && !journal_missing {
+            .Some(committed_mutations.len())
+        } else if observed_dml_statements > 0u64 && (journal_missing || !commit_succeeded) {
+            .Some(if commit_succeeded { observed_dml_rows } else { 0u64 })
+        } else {
+            .Some(0u64)
+        },
+        duration_ns: .Some(eff_dur),
+        has_truncate,
+        journal_vs_session_disagreement: journal_disagreement,
+        disagreement_summary: disagreement_summary.clone(),
+    }
+
+    let seq_cursor = input.base_producer_seq
+    let tx_env = bdev.contract.IngestEnvelope {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: make_event_id(input.event_id_prefix, "tx", seq_cursor),
+        producer_id: input.producer_id.clone(),
+        producer_seq: u64_to_decimal_str(seq_cursor),
+        kind: .DbTx,
+        evidence_source: .TxJournal,
+        completeness,
+        durability: .Some(durability),
+        time_unix_ns: u64_to_decimal_str(input.start_unix_ns),
+        end_unix_ns: .Some(u64_to_decimal_str(eff_end)),
+        duration_ns: .Some(u64_to_decimal_str(eff_dur)),
+        mono_ns: .None,
+        trace: input.trace.clone(),
+        ids: tx_ids.clone(),
+        replay: .None,
+        links: [],
+        carrier_conflicts: [],
+        payload: .DbTx(tx_payload),
+    }
+    let tx_event = bdev.contract.validate_ingest_envelope(tx_env)?
+    seq_cursor = bdev.linkage.saturating_add_u64(seq_cursor, 1u64)
+
+    // Emit committed per-statement `db.change` events (ZERO emitted if rolled back,
+    // aborted, ambiguous, or journal missing).
+    let change_events: Vec<bdev.contract.ValidatedEvent> = []
+    let row_change_views: Vec<bdev.store_api.DbRowChangeView> = []
+    let synth_ingest_seq: u64 = 1u64
+
+    let tx_derived = bdev.contract.derive_attribution(
+        tx_event,
+        bdev.contract.AttributionContext {},
+    )
+    let tx_stored = bdev.contract.StoredEvent {
+        ingest_seq: synth_ingest_seq,
+        event: tx_event.clone(),
+        derived: tx_derived,
+    }
+    synth_ingest_seq = bdev.linkage.saturating_add_u64(synth_ingest_seq, 1u64)
+
+    let tx_summary_view = match bdev.store_api.DbTxSummaryView.from_stored_event(tx_stored) {
+        .Some(v) => v,
+        .None => return .Err(bdev.contract.ValidationError.new(.InvalidType, "payload", "failed to construct DbTxSummaryView")),
+    }
+
+    for tm in committed_tagged {
+        let m = tm.mutation
+        let filt_before = filter_approved_pg_column_values(
+            m.before_values,
+            m.approved_columns,
+            allow_row_values,
+            input.policy,
+        )
+        let filt_after = filter_approved_pg_column_values(
+            m.after_values,
+            m.approved_columns,
+            allow_row_values,
+            input.policy,
+        )
+        let values_omitted = !allow_row_values
+            || (filt_before.values.len() == 0u64 && filt_after.values.len() == 0u64)
+        let chg_comp: bdev.contract.Completeness = if filt_before.truncated || filt_after.truncated {
+            .Truncated
+        } else {
+            .Complete
+        }
+        let pk_changed = (m.operation is .Update)
+            && (m.primary_key_changed
+                || match m.old_primary_key_digest {
+                    .Some(od) => od != m.primary_key_digest,
+                    .None => false,
+                })
+        let chg_ids = bdev.contract.CorrelationIds {
+            statement_id: m.statement_id.clone(),
+            ..tx_ids.clone()
+        }
+        let ev_time = if m.time_unix_ns >= input.start_unix_ns {
+            m.time_unix_ns
+        } else {
+            input.start_unix_ns
+        }
+        let chg_payload = bdev.contract.DbChangePayload {
+            engine: .Postgres,
+            table: m.table.clone(),
+            operation: m.operation,
+            primary_key_digest: m.primary_key_digest.clone(),
+            values_omitted,
+            changed_columns: m.changed_columns.clone(),
+            row_count: .Some(1u64),
+            tx_id: .Some(input.tx_id.clone()),
+            savepoint_name: tm.savepoint_name.clone(),
+            capture_mode: .Some(.TxJournal),
+            is_net_change: .Some(false),
+            primary_key_columns: m.primary_key_columns.clone(),
+            primary_key_changed: .Some(pk_changed),
+            old_primary_key_digest: if pk_changed { m.old_primary_key_digest.clone() } else { .None },
+            via_cascade_or_trigger: .Some(m.via_cascade_or_trigger),
+            approved_columns: if values_omitted { [] } else { filt_after.approved_columns.clone() },
+            before_values: if values_omitted { [] } else { filt_before.values },
+            after_values: if values_omitted { [] } else { filt_after.values },
+        }
+        let chg_env = bdev.contract.IngestEnvelope {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: make_event_id(input.event_id_prefix, "chg", seq_cursor),
+            producer_id: input.producer_id.clone(),
+            producer_seq: u64_to_decimal_str(seq_cursor),
+            kind: .DbChange,
+            evidence_source: .TxJournal,
+            completeness: chg_comp,
+            durability: .Some(.Committed),
+            time_unix_ns: u64_to_decimal_str(ev_time),
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: input.trace.clone(),
+            ids: chg_ids,
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .DbChange(chg_payload),
+        }
+        let chg_ev = bdev.contract.validate_ingest_envelope(chg_env)?
+        let chg_stored = bdev.contract.StoredEvent {
+            ingest_seq: synth_ingest_seq,
+            event: chg_ev.clone(),
+            derived: bdev.contract.derive_attribution(chg_ev, bdev.contract.AttributionContext {}),
+        }
+        if bdev.store_api.DbRowChangeView.from_stored_event(chg_stored) is .Some(rv) {
+            row_change_views.push(rv)
+        }
+        change_events.push(chg_ev)
+        seq_cursor = bdev.linkage.saturating_add_u64(seq_cursor, 1u64)
+        synth_ingest_seq = bdev.linkage.saturating_add_u64(synth_ingest_seq, 1u64)
+    }
+
+    // Isolate concurrent external writer and unattributed journal mutations
+    // observed during the active run: NEVER attribute them to the active run or tx!
+    let all_external_mutations: Vec<PgJournalMutation> = []
+    for ext in input.concurrent_external_mutations {
+        all_external_mutations.push(ext.clone())
+    }
+    for ext in extra_external_mutations {
+        all_external_mutations.push(ext.clone())
+    }
+    let observed_during_run_events: Vec<bdev.contract.StoredEvent> = []
+    for ext in all_external_mutations {
+        let ext_tx_id = match ext.pg_xid {
+            .Some(xid) => sanitize_opaque_or_fallback("pgxid_$xid", "pgxid_ext_${u64_to_decimal_str(ext.journal_seq)}"),
+            .None => "pgxid_ext_${u64_to_decimal_str(ext.journal_seq)}",
+        }
+        let ext_conn_id = match ext.backend_pid {
+            .Some(pid) => "pgpid_${u64_to_decimal_str(pid)}",
+            .None => "pgpid_ext_${u64_to_decimal_str(ext.journal_seq)}",
+        }
+        let ext_time = if ext.time_unix_ns > 0u64 {
+            ext.time_unix_ns
+        } else {
+            input.start_unix_ns
+        }
+        let ext_pk_changed = (ext.operation is .Update)
+            && (ext.primary_key_changed
+                || match ext.old_primary_key_digest {
+                    .Some(od) => od != ext.primary_key_digest,
+                    .None => false,
+                })
+        // Concurrent external writers always stay default-deny on values and carry
+        // ZERO run_id / trace_id / request_id / span_id so attribution derives
+        // strictly to `observed_during_run`.
+        let ext_env = bdev.contract.IngestEnvelope {
+            contract_id: bdev.contract.CONTRACT_ID,
+            schema_version: bdev.contract.SCHEMA_VERSION,
+            event_id: make_event_id(input.event_id_prefix, "ext", seq_cursor),
+            producer_id: input.producer_id.clone(),
+            producer_seq: u64_to_decimal_str(seq_cursor),
+            kind: .DbChange,
+            evidence_source: .TxJournal,
+            completeness: .Complete,
+            durability: .Some(.Committed),
+            time_unix_ns: u64_to_decimal_str(ext_time),
+            end_unix_ns: .None,
+            duration_ns: .None,
+            mono_ns: .None,
+            trace: bdev.contract.TraceContext {},
+            ids: bdev.contract.CorrelationIds {
+                project_id: input.ids.project_id.clone(),
+                tx_id: .Some(ext_tx_id.clone()),
+                connection_id: .Some(ext_conn_id),
+            },
+            replay: .None,
+            links: [],
+            carrier_conflicts: [],
+            payload: .DbChange(bdev.contract.DbChangePayload {
+                engine: .Postgres,
+                table: ext.table.clone(),
+                operation: ext.operation,
+                primary_key_digest: ext.primary_key_digest.clone(),
+                values_omitted: true,
+                changed_columns: ext.changed_columns.clone(),
+                row_count: .Some(1u64),
+                tx_id: .Some(ext_tx_id),
+                capture_mode: .Some(.TxJournal),
+                is_net_change: .Some(false),
+                primary_key_columns: ext.primary_key_columns.clone(),
+                primary_key_changed: .Some(ext_pk_changed),
+                old_primary_key_digest: if ext_pk_changed { ext.old_primary_key_digest.clone() } else { .None },
+                via_cascade_or_trigger: .Some(ext.via_cascade_or_trigger),
+            }),
+        }
+        let ext_ev = bdev.contract.validate_ingest_envelope(ext_env)?
+        let ext_derived = bdev.contract.derive_attribution(
+            ext_ev,
+            bdev.contract.AttributionContext {
+                via_propagation: false,
+                parent_lookup: .Root,
+                observed_during_active_run: input.ids.run_id.is_some(),
+            },
+        )
+        observed_during_run_events.push(bdev.contract.StoredEvent {
+            ingest_seq: synth_ingest_seq,
+            event: ext_ev,
+            derived: ext_derived,
+        })
+        seq_cursor = bdev.linkage.saturating_add_u64(seq_cursor, 1u64)
+        synth_ingest_seq = bdev.linkage.saturating_add_u64(synth_ingest_seq, 1u64)
+    }
+
+    let net_changes = fold_pg_net_row_changes(committed_mutations)
+
+    .Ok(PgTxFoldOutput {
+        outcome,
+        durability,
+        completeness,
+        deferred_constraint_failed,
+        has_truncate,
+        has_coverage_gaps,
+        journal_vs_session_disagreement: journal_disagreement,
+        disagreement_summary,
+        savepoints,
+        table_coverage,
+        truncated_table_coverage,
+        tx_event,
+        change_events,
+        net_changes,
+        observed_during_run_events,
+        tx_summary_view,
+        row_change_views,
+    })
+}
+
+@derive(Eq, Show)
+pub struct PgRowInvariantInput {
+    pub check_name: str,
+    pub check_kind: bdev.contract.CheckKind,
+    pub table: str,
+    pub primary_key_digest: str,
+    pub before_observed: bool,
+    pub after_observed: bool,
+    pub before_digest: Option<str> = .None,
+    pub after_digest: Option<str> = .None,
+    pub reason: Option<str> = .None,
+}
+
+/// Evaluates a before/after PostgreSQL row invariant (`row_unchanged`,
+/// `row_changed`, or `generic`) without ever claiming `Passed` when either side
+/// was unobserved or when digests contradict the invariant.
+pub fn evaluate_pg_row_invariant(
+    input: PgRowInvariantInput,
+    policy: bdev.redact.RedactionPolicy,
+) -> bdev.contract.CheckInvariantPayload {
+    let target_key = bdev.redact.truncate_utf8_bytes(
+        "${input.table}:${input.primary_key_digest}",
+        256u64,
+    ).text
+
+    let valid_before: Option<str> = match input.before_digest {
+        .Some(d) => if bdev.redact.is_valid_sha256_digest(d) { .Some(d.clone()) } else { .None },
+        .None => .None,
+    }
+    let valid_after: Option<str> = match input.after_digest {
+        .Some(d) => if bdev.redact.is_valid_sha256_digest(d) { .Some(d.clone()) } else { .None },
+        .None => .None,
+    }
+
+    let outcome: bdev.contract.CheckOutcome = if !input.before_observed || !input.after_observed {
+        .Inconclusive
+    } else {
+        match input.check_kind {
+            .RowUnchanged => {
+                if valid_before == valid_after {
+                    .Passed
+                } else {
+                    .Failed
+                }
+            },
+            .RowChanged => {
+                if valid_before != valid_after {
+                    .Passed
+                } else {
+                    .Failed
+                }
+            },
+            .Generic => .Inconclusive,
+        }
+    }
+
+    let clean_reason: Option<str> = match input.reason {
+        .Some(r) => .Some(scrub_pg_error_message(r, .None, policy)),
+        .None => match outcome {
+            .Inconclusive => .Some("before and after observations are both required"),
+            .Passed => match input.check_kind {
+                .RowUnchanged => .Some("before and after row digests match"),
+                .RowChanged => .Some("before and after row digests differ"),
+                .Generic => .None,
+            },
+            .Failed => match input.check_kind {
+                .RowUnchanged => .Some("row changed between before and after observations"),
+                .RowChanged => .Some("row remained unchanged between before and after observations"),
+                .Generic => .None,
+            },
+            _ => .None,
+        },
+    }
+
+    bdev.contract.CheckInvariantPayload {
+        check_name: bdev.redact.truncate_utf8_bytes(input.check_name, 128u64).text,
+        check_kind: input.check_kind,
+        target_key,
+        outcome,
+        before_observed: input.before_observed,
+        after_observed: input.after_observed,
+        before_digest: valid_before,
+        after_digest: valid_after,
+        reason: clean_reason,
+    }
+}
+
+/// Builds and validates a `check.invariant` event for a PostgreSQL row check.
+pub fn build_pg_row_invariant_event(
+    event_id: str,
+    producer_id: str,
+    producer_seq: u64,
+    time_unix_ns: u64,
+    trace: bdev.contract.TraceContext,
+    ids: bdev.contract.CorrelationIds,
+    input: PgRowInvariantInput,
+    policy: bdev.redact.RedactionPolicy,
+) -> Result<bdev.contract.ValidatedEvent, bdev.contract.ValidationError> {
+    let payload = evaluate_pg_row_invariant(input, policy)
+    let env = bdev.contract.IngestEnvelope {
+        contract_id: bdev.contract.CONTRACT_ID,
+        schema_version: bdev.contract.SCHEMA_VERSION,
+        event_id: event_id.clone(),
+        producer_id: producer_id.clone(),
+        producer_seq: u64_to_decimal_str(producer_seq),
+        kind: .CheckInvariant,
+        evidence_source: .ExplicitCheck,
+        completeness: if payload.before_observed && payload.after_observed {
+            .Complete
+        } else {
+            .Partial
+        },
+        durability: .None,
+        time_unix_ns: u64_to_decimal_str(time_unix_ns),
+        end_unix_ns: .None,
+        duration_ns: .None,
+        mono_ns: .None,
+        trace: trace.clone(),
+        ids: ids.clone(),
+        replay: .None,
+        links: [],
+        carrier_conflicts: [],
+        payload: .CheckInvariant(payload),
+    }
+    bdev.contract.validate_ingest_envelope(env)
+}
