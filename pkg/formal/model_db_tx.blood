@@ -1,0 +1,2232 @@
+namespace bdev.formal
+
+// ============================================================================
+// Phase 3 PostgreSQL 16 Formal Verification Models
+//
+// Exhaustive `Proof.Proved` finite-state specifications conformed directly
+// against production `bdev.dbdiff_pg` (and `bdev.linkage` for cross-run pool
+// isolation and row-invariant proofs):
+//
+// 1. `PgSavepointTxModel`: BEGIN, nested & repeated same-name SAVEPOINT,
+//    ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT, transactional TRUNCATE
+//    rollback/survival, outer ROLLBACK, COMMIT, COMMIT returning ROLLBACK tag,
+//    deferred constraint failure at COMMIT, ambiguous commit, confirmed commit
+//    with missing journal, and net row folding.
+// 2. `PgPoolReuseModel`: 1-connection pool reuse, dangling-tx cleanup success
+//    and failure, broken connection discard + fresh connection replacement,
+//    stale GUC mismatch rejection, concurrent external writer isolation
+//    (`observed_during_run`), and zero cross-request run/tx leakage.
+// 3. `PgCoverageModel`: per-table coverage gaps (TRUNCATE + CASCADE, untracked,
+//    unsupported no-PK, DDL, unexplained DML without journal entries) never
+//    falsely reporting `Complete`.
+// 4. `PgRowInvariantModel`: before/after row invariant checks (`row_unchanged`,
+//    `row_changed`, `generic`) conformed through `bdev.dbdiff_pg` AND
+//    `bdev.linkage.query_row_invariant_proof_scoped`.
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DbOutcomeOpt {
+    Pending,
+    Committed,
+    RolledBack,
+    Aborted,
+    AmbiguousCommit,
+    CommittedJournalMissing,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DbDurabilityOpt {
+    Pending,
+    Committed,
+    RolledBack,
+    Unknown,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DbCompletenessOpt {
+    Absent,
+    Complete,
+    Partial,
+    Truncated,
+    Unknown,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DbCovCompOpt {
+    Absent,
+    Complete,
+    Partial,
+    Unsupported,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CheckOutcomeOpt {
+    Passed,
+    Failed,
+    Inconclusive,
+    Other,
+}
+
+pub fn db_outcome_opt_of(o: bdev.contract.DbTxOutcome) -> DbOutcomeOpt {
+    match o {
+        .Committed => .Committed,
+        .RolledBack => .RolledBack,
+        .Aborted => .Aborted,
+        .AmbiguousCommit => .AmbiguousCommit,
+        .CommittedJournalMissing => .CommittedJournalMissing,
+    }
+}
+
+pub fn db_durability_opt_of(d: bdev.contract.Durability) -> DbDurabilityOpt {
+    match d {
+        .Committed => .Committed,
+        .RolledBack => .RolledBack,
+        .Unknown => .Unknown,
+    }
+}
+
+pub fn db_completeness_opt_of(c: bdev.contract.Completeness) -> DbCompletenessOpt {
+    match c {
+        .Complete => .Complete,
+        .Partial => .Partial,
+        .Truncated => .Truncated,
+        .Unknown => .Unknown,
+    }
+}
+
+pub fn db_cov_comp_opt_of(c: bdev.contract.DbCoverageCompleteness) -> DbCovCompOpt {
+    match c {
+        .Complete => .Complete,
+        .Partial => .Partial,
+        .Unsupported => .Unsupported,
+    }
+}
+
+pub fn check_outcome_opt_of(o: bdev.contract.CheckOutcome) -> CheckOutcomeOpt {
+    match o {
+        .Passed => .Passed,
+        .Failed => .Failed,
+        .Inconclusive => .Inconclusive,
+        _ => .Other,
+    }
+}
+
+pub fn find_pg_table_cov(
+    covs: Vec<bdev.contract.DbTableCoverage>,
+    table: str,
+) -> DbCovCompOpt {
+    for c in covs {
+        if c.table == table {
+            return db_cov_comp_opt_of(c.completeness)
+        }
+    }
+    .Absent
+}
+
+priv fn pg_formal_trace(trace_id: str, span_id: str) -> bdev.contract.TraceContext {
+    bdev.contract.TraceContext {
+        trace_id: .Some(trace_id.clone()),
+        span_id: .Some(span_id.clone()),
+        trace_flags: .Some("01"),
+    }
+}
+
+priv fn pg_formal_ids(run_id: str, req_id: str) -> bdev.contract.CorrelationIds {
+    bdev.contract.CorrelationIds {
+        project_id: .Some(PROJ_1),
+        fork_id: .Some(FORK_1),
+        run_id: .Some(run_id.clone()),
+        request_id: .Some(req_id.clone()),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Model 1: PgSavepointTxModel
+// ----------------------------------------------------------------------------
+
+pub const PG_TX_ID: str = "tx_pg_formal_01"
+pub const PG_CONN_ID: str = "conn_pg_formal_01"
+pub const PG_PROD_ID: str = "prod_pg_formal"
+pub const PG_RUN_ID: str = "run_pg_formal"
+
+pub const PG_MUT_M0: u8 = 1u8
+pub const PG_MUT_M1: u8 = 2u8
+pub const PG_MUT_M2: u8 = 4u8
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PgTxTermKind {
+    Open,
+    ConfirmedCommit,
+    CommitTagRollback,
+    DeferredFail,
+    ExplicitRollback,
+    AmbiguousCommit,
+    CommitJournalMissing,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PgSpAct {
+    WriteOuterM0,
+    PushSpS1,
+    PushSpS2,
+    WriteInSp1M1,
+    WriteInSp2M2,
+    TruncateInActive,
+    RollbackToS1,
+    ReleaseS1,
+    ReleaseS2,
+    CommitConfirmed,
+    CommitReturnsRollbackTag,
+    CommitDeferredFailure,
+    ExplicitRollback,
+    AmbiguousCommit,
+    CommitJournalMissing,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PgSpMutant {
+    None,
+    /// Treat COMMIT returning ROLLBACK command tag as Committed.
+    CommitTagRollbackClaimsCommitted,
+    /// Emit committed changes even when deferred constraint fails at COMMIT.
+    DeferredFailEmitsCommittedChanges,
+    /// Treat ambiguous commit as Committed instead of durability Unknown.
+    AmbiguousClaimsCommitted,
+    /// Report Complete / disagreement=false when confirmed COMMIT misses journal.
+    MissingJournalClaimsComplete,
+    /// Roll back outermost instead of innermost repeated same-name SAVEPOINT s1.
+    RollbackToWrongSameNameSavepoint,
+    /// Fail to discard transactional TRUNCATE when its enclosing savepoint rolls back.
+    RolledBackTruncateLeaksGap,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PgSpTxState {
+    pub term: PgTxTermKind,
+    pub depth: u8,
+    pub sp2_kind: u8,
+    pub f0_mask: u8,
+    pub f1_mask: u8,
+    pub f2_mask: u8,
+    pub f0_trunc: bool,
+    pub f1_trunc: bool,
+    pub f2_trunc: bool,
+    pub sp1_used: bool,
+    pub sp2_used: bool,
+    pub rb_used: bool,
+    pub trunc_used: bool,
+    pub gt_surviving_mask: u8,
+    pub gt_surviving_trunc: bool,
+    pub outcome: DbOutcomeOpt,
+    pub durability: DbDurabilityOpt,
+    pub completeness: DbCompletenessOpt,
+    pub deferred_failed: bool,
+    pub has_truncate: bool,
+    pub has_coverage_gaps: bool,
+    pub disagreement: bool,
+    pub committed_mask: u8,
+    pub net_change_count: u8,
+}
+
+@derive(Copy)
+pub struct PgSavepointTxModel {
+    pub mutant: PgSpMutant,
+}
+
+priv fn pg_net_count_for_mask(mask: u8) -> u8 {
+    // M0 (INSERT orders#10) and M1 (UPDATE orders#10) fold into 1 net row change
+    // on `orders`; M2 (INSERT order_items#100) is an independent row change.
+    let has_orders = (mask & (PG_MUT_M0 | PG_MUT_M1)) != 0u8
+    let has_items = (mask & PG_MUT_M2) != 0u8
+    (if has_orders { 1u8 } else { 0u8 }) + (if has_items { 1u8 } else { 0u8 })
+}
+
+priv fn pg_sp_initial_state() -> PgSpTxState {
+    PgSpTxState {
+        term: .Open,
+        depth: 0u8,
+        sp2_kind: 0u8,
+        f0_mask: 0u8,
+        f1_mask: 0u8,
+        f2_mask: 0u8,
+        f0_trunc: false,
+        f1_trunc: false,
+        f2_trunc: false,
+        sp1_used: false,
+        sp2_used: false,
+        rb_used: false,
+        trunc_used: false,
+        gt_surviving_mask: 0u8,
+        gt_surviving_trunc: false,
+        outcome: .Pending,
+        durability: .Pending,
+        completeness: .Complete,
+        deferred_failed: false,
+        has_truncate: false,
+        has_coverage_gaps: false,
+        disagreement: false,
+        committed_mask: 0u8,
+        net_change_count: 0u8,
+    }
+}
+
+priv fn pg_sp_finalize(
+    mutant: PgSpMutant,
+    term: PgTxTermKind,
+    surv_mask: u8,
+    surv_trunc: bool,
+    gt_mask: u8,
+    gt_trunc: bool,
+) -> PgSpTxState {
+    let outcome = DbOutcomeOpt.RolledBack
+    let durability = DbDurabilityOpt.RolledBack
+    let completeness = DbCompletenessOpt.Complete
+    let deferred_failed = false
+    let has_truncate = false
+    let has_coverage_gaps = false
+    let disagreement = false
+    let committed_mask: u8 = 0u8
+
+    match term {
+        .Open => {
+            outcome = .Pending
+            durability = .Pending
+        },
+        .ConfirmedCommit => {
+            outcome = .Committed
+            durability = .Committed
+            has_truncate = surv_trunc
+            has_coverage_gaps = surv_trunc
+            completeness = if surv_trunc { .Partial } else { .Complete }
+            committed_mask = surv_mask
+        },
+        .CommitTagRollback => {
+            if mutant is .CommitTagRollbackClaimsCommitted {
+                outcome = .Committed
+                durability = .Committed
+                committed_mask = surv_mask
+            } else {
+                outcome = .RolledBack
+                durability = .RolledBack
+                completeness = .Complete
+                committed_mask = 0u8
+            }
+        },
+        .DeferredFail => {
+            outcome = .RolledBack
+            durability = .RolledBack
+            completeness = .Complete
+            deferred_failed = true
+            committed_mask = if mutant is .DeferredFailEmitsCommittedChanges {
+                surv_mask
+            } else {
+                0u8
+            }
+        },
+        .ExplicitRollback => {
+            outcome = .RolledBack
+            durability = .RolledBack
+            completeness = .Complete
+            committed_mask = 0u8
+        },
+        .AmbiguousCommit => {
+            if mutant is .AmbiguousClaimsCommitted {
+                outcome = .Committed
+                durability = .Committed
+                completeness = .Complete
+                committed_mask = surv_mask
+            } else {
+                outcome = .AmbiguousCommit
+                durability = .Unknown
+                completeness = .Partial
+                has_truncate = surv_trunc
+                has_coverage_gaps = true
+                committed_mask = 0u8
+            }
+        },
+        .CommitJournalMissing => {
+            if mutant is .MissingJournalClaimsComplete {
+                outcome = .Committed
+                durability = .Committed
+                completeness = .Complete
+                has_truncate = surv_trunc
+                has_coverage_gaps = surv_trunc
+                disagreement = false
+                committed_mask = 0u8
+            } else {
+                outcome = .CommittedJournalMissing
+                durability = .Committed
+                completeness = .Partial
+                has_truncate = surv_trunc
+                has_coverage_gaps = true
+                disagreement = true
+                committed_mask = 0u8
+            }
+        },
+    }
+
+    PgSpTxState {
+        term,
+        depth: 0u8,
+        sp2_kind: 0u8,
+        f0_mask: 0u8,
+        f1_mask: 0u8,
+        f2_mask: 0u8,
+        f0_trunc: false,
+        f1_trunc: false,
+        f2_trunc: false,
+        sp1_used: false,
+        sp2_used: false,
+        rb_used: false,
+        trunc_used: false,
+        gt_surviving_mask: gt_mask,
+        gt_surviving_trunc: gt_trunc,
+        outcome,
+        durability,
+        completeness,
+        deferred_failed,
+        has_truncate,
+        has_coverage_gaps,
+        disagreement,
+        committed_mask,
+        net_change_count: pg_net_count_for_mask(committed_mask),
+    }
+}
+
+impl verify.Named<PgSpAct> for PgSavepointTxModel {
+    fn action_name(_m: Self, a: PgSpAct) -> str {
+        match a {
+            .WriteOuterM0 => "pg_write_outer_m0",
+            .PushSpS1 => "pg_savepoint_s1",
+            .PushSpS2 => "pg_savepoint_s2",
+            .WriteInSp1M1 => "pg_write_sp1_m1",
+            .WriteInSp2M2 => "pg_write_sp2_m2",
+            .TruncateInActive => "pg_truncate_active",
+            .RollbackToS1 => "pg_rollback_to_s1",
+            .ReleaseS1 => "pg_release_s1",
+            .ReleaseS2 => "pg_release_s2",
+            .CommitConfirmed => "pg_commit_confirmed",
+            .CommitReturnsRollbackTag => "pg_commit_rollback_tag",
+            .CommitDeferredFailure => "pg_commit_deferred_fail",
+            .ExplicitRollback => "pg_explicit_rollback",
+            .AmbiguousCommit => "pg_ambiguous_commit",
+            .CommitJournalMissing => "pg_commit_journal_missing",
+        }
+    }
+}
+
+impl verify.Model<PgSpTxState, PgSpAct> for PgSavepointTxModel {
+    fn init(_m: Self, mut out: Vec<PgSpTxState>) {
+        out.push(pg_sp_initial_state())
+    }
+
+    fn actions(_m: Self, s: PgSpTxState, mut out: Vec<PgSpAct>) {
+        if !(s.term is .Open) {
+            return
+        }
+        if s.depth == 0u8 && !s.sp1_used && (s.f0_mask & PG_MUT_M0) == 0u8 {
+            out.push(.WriteOuterM0)
+        }
+        if s.depth == 0u8 && !s.sp1_used {
+            out.push(.PushSpS1)
+        }
+        if s.depth == 1u8 && !s.sp2_used {
+            out.push(.PushSpS1)
+            out.push(.PushSpS2)
+        }
+        if s.depth == 1u8 && (s.f1_mask & PG_MUT_M1) == 0u8 && !s.rb_used {
+            out.push(.WriteInSp1M1)
+        }
+        if s.depth == 2u8 && (s.f2_mask & PG_MUT_M2) == 0u8 && !s.rb_used {
+            out.push(.WriteInSp2M2)
+        }
+        if !s.trunc_used && (s.depth == 0u8 || s.depth == 2u8) {
+            out.push(.TruncateInActive)
+        }
+        if s.depth >= 1u8 && !s.rb_used {
+            out.push(.RollbackToS1)
+        }
+        if s.depth >= 1u8 {
+            out.push(.ReleaseS1)
+        }
+        if s.depth == 2u8 && s.sp2_kind == 2u8 {
+            out.push(.ReleaseS2)
+        }
+        out.push(.CommitConfirmed)
+        out.push(.CommitReturnsRollbackTag)
+        out.push(.CommitDeferredFailure)
+        out.push(.ExplicitRollback)
+        out.push(.AmbiguousCommit)
+        out.push(.CommitJournalMissing)
+    }
+
+    fn step(m: Self, s: PgSpTxState, a: PgSpAct) -> Option<PgSpTxState> {
+        if !(s.term is .Open) {
+            return .None
+        }
+        let depth = s.depth
+        let sp2_kind = s.sp2_kind
+        let f0 = s.f0_mask
+        let f1 = s.f1_mask
+        let f2 = s.f2_mask
+        let t0 = s.f0_trunc
+        let t1 = s.f1_trunc
+        let t2 = s.f2_trunc
+        let sp1_used = s.sp1_used
+        let sp2_used = s.sp2_used
+        let rb_used = s.rb_used
+        let trunc_used = s.trunc_used
+
+        // Maintain exact ground-truth surviving mask/truncate in parallel so
+        // savepoint-stack mutants are caught cleanly by `check`.
+        let gt_mask = s.gt_surviving_mask
+        let gt_trunc = s.gt_surviving_trunc
+
+        match a {
+            .WriteOuterM0 => {
+                if depth != 0u8 || sp1_used || (f0 & PG_MUT_M0) != 0u8 { return .None }
+                f0 = f0 | PG_MUT_M0
+                gt_mask = f0 | f1 | f2
+            },
+            .PushSpS1 => {
+                if depth == 0u8 && !sp1_used {
+                    depth = 1u8
+                    sp1_used = true
+                } else if depth == 1u8 && !sp2_used {
+                    depth = 2u8
+                    sp2_kind = 1u8
+                    sp2_used = true
+                } else {
+                    return .None
+                }
+            },
+            .PushSpS2 => {
+                if depth != 1u8 || sp2_used { return .None }
+                depth = 2u8
+                sp2_kind = 2u8
+                sp2_used = true
+            },
+            .WriteInSp1M1 => {
+                if depth != 1u8 || (f1 & PG_MUT_M1) != 0u8 || rb_used { return .None }
+                f1 = f1 | PG_MUT_M1
+                gt_mask = f0 | f1 | f2
+            },
+            .WriteInSp2M2 => {
+                if depth != 2u8 || (f2 & PG_MUT_M2) != 0u8 || rb_used { return .None }
+                f2 = f2 | PG_MUT_M2
+                gt_mask = f0 | f1 | f2
+            },
+            .TruncateInActive => {
+                if trunc_used || !(depth == 0u8 || depth == 2u8) { return .None }
+                trunc_used = true
+                if depth == 0u8 {
+                    t0 = true
+                } else {
+                    t2 = true
+                }
+                gt_trunc = t0 || t1 || t2
+            },
+            .RollbackToS1 => {
+                if depth == 0u8 || rb_used { return .None }
+                rb_used = true
+                // Compute exact PG ground truth BEFORE applying any mutant.
+                if depth == 2u8 && sp2_kind == 1u8 {
+                    // Innermost repeated `s1` rolled back; outer `s1` (f1, t1) preserved!
+                    gt_mask = f0 | f1
+                    gt_trunc = t0 || t1
+                } else {
+                    // Outer `s1` rolled back (destroying nested `s2` if present); only f0/t0 survive!
+                    gt_mask = f0
+                    gt_trunc = t0
+                }
+
+                let leak_trunc = m.mutant is .RolledBackTruncateLeaksGap
+                if (m.mutant is .RollbackToWrongSameNameSavepoint) && depth == 2u8 && sp2_kind == 1u8 {
+                    // Mutant bug: rolled back OUTERMOST s1 instead of INNERMOST s1!
+                    depth = 1u8
+                    sp2_kind = 0u8
+                    f1 = 0u8
+                    f2 = 0u8
+                    if !leak_trunc {
+                        t1 = false
+                        t2 = false
+                    }
+                } else if depth == 2u8 && sp2_kind == 1u8 {
+                    // Correct: roll back innermost repeated `s1` (frame 2), keep frame 1 intact.
+                    f2 = 0u8
+                    if !leak_trunc {
+                        t2 = false
+                    }
+                } else if depth == 2u8 && sp2_kind == 2u8 {
+                    // Correct: destroy nested `s2` (frame 2) and roll back `s1` (frame 1).
+                    depth = 1u8
+                    sp2_kind = 0u8
+                    f1 = 0u8
+                    f2 = 0u8
+                    if !leak_trunc {
+                        t1 = false
+                        t2 = false
+                    }
+                } else {
+                    // depth == 1: roll back `s1` (frame 1).
+                    f1 = 0u8
+                    if !leak_trunc {
+                        t1 = false
+                    }
+                }
+            },
+            .ReleaseS1 => {
+                if depth == 0u8 { return .None }
+                if depth == 2u8 && sp2_kind == 1u8 {
+                    // Release innermost repeated `s1`: merge frame 2 into frame 1.
+                    f1 = f1 | f2
+                    t1 = t1 || t2
+                    f2 = 0u8
+                    t2 = false
+                    depth = 1u8
+                    sp2_kind = 0u8
+                } else if depth == 2u8 && sp2_kind == 2u8 {
+                    // Release outer `s1`: destroys nested `s2` too, merges both into frame 0.
+                    f0 = f0 | f1 | f2
+                    t0 = t0 || t1 || t2
+                    f1 = 0u8
+                    f2 = 0u8
+                    t1 = false
+                    t2 = false
+                    depth = 0u8
+                    sp2_kind = 0u8
+                } else {
+                    // Release `s1` at depth 1: merge frame 1 into frame 0.
+                    f0 = f0 | f1
+                    t0 = t0 || t1
+                    f1 = 0u8
+                    t1 = false
+                    depth = 0u8
+                }
+                gt_mask = f0 | f1 | f2
+                gt_trunc = t0 || t1 || t2
+            },
+            .ReleaseS2 => {
+                if depth != 2u8 || sp2_kind != 2u8 { return .None }
+                f1 = f1 | f2
+                t1 = t1 || t2
+                f2 = 0u8
+                t2 = false
+                depth = 1u8
+                sp2_kind = 0u8
+                gt_mask = f0 | f1 | f2
+                gt_trunc = t0 || t1 || t2
+            },
+            .CommitConfirmed => {
+                return .Some(pg_sp_finalize(m.mutant, .ConfirmedCommit, f0 | f1 | f2, t0 || t1 || t2, gt_mask, gt_trunc))
+            },
+            .CommitReturnsRollbackTag => {
+                return .Some(pg_sp_finalize(m.mutant, .CommitTagRollback, f0 | f1 | f2, t0 || t1 || t2, gt_mask, gt_trunc))
+            },
+            .CommitDeferredFailure => {
+                return .Some(pg_sp_finalize(m.mutant, .DeferredFail, f0 | f1 | f2, t0 || t1 || t2, gt_mask, gt_trunc))
+            },
+            .ExplicitRollback => {
+                return .Some(pg_sp_finalize(m.mutant, .ExplicitRollback, f0 | f1 | f2, t0 || t1 || t2, gt_mask, gt_trunc))
+            },
+            .AmbiguousCommit => {
+                return .Some(pg_sp_finalize(m.mutant, .AmbiguousCommit, f0 | f1 | f2, t0 || t1 || t2, gt_mask, gt_trunc))
+            },
+            .CommitJournalMissing => {
+                return .Some(pg_sp_finalize(m.mutant, .CommitJournalMissing, f0 | f1 | f2, t0 || t1 || t2, gt_mask, gt_trunc))
+            },
+        }
+
+        let cur_surv = f0 | f1 | f2
+        let cur_trunc = t0 || t1 || t2
+        .Some(PgSpTxState {
+            term: .Open,
+            depth,
+            sp2_kind,
+            f0_mask: f0,
+            f1_mask: f1,
+            f2_mask: f2,
+            f0_trunc: t0,
+            f1_trunc: t1,
+            f2_trunc: t2,
+            sp1_used,
+            sp2_used,
+            rb_used,
+            trunc_used,
+            gt_surviving_mask: gt_mask,
+            gt_surviving_trunc: gt_trunc,
+            outcome: .Pending,
+            durability: .Pending,
+            completeness: if cur_trunc { .Partial } else { .Complete },
+            deferred_failed: false,
+            has_truncate: cur_trunc,
+            has_coverage_gaps: cur_trunc,
+            disagreement: false,
+            committed_mask: cur_surv,
+            net_change_count: pg_net_count_for_mask(cur_surv),
+        })
+    }
+
+    fn check(_m: Self, s: PgSpTxState, mut broken: Vec<verify.FailureId>) {
+        // 1. Savepoint stack soundness: surviving mutations and transactional TRUNCATE
+        //    notes must match exact PostgreSQL innermost-savepoint semantics.
+        if s.term is .Open {
+            if s.committed_mask != s.gt_surviving_mask {
+                broken.push(verify.FailureId.invariant(
+                    "pg_savepoint_stack",
+                    verify.FailureKind.Custom("wrong_same_name_savepoint_rolled_back"),
+                ))
+            }
+            if s.has_truncate != s.gt_surviving_trunc {
+                broken.push(verify.FailureId.invariant(
+                    "pg_savepoint_stack",
+                    verify.FailureKind.Custom("rolled_back_truncate_leaked_gap"),
+                ))
+            }
+            return
+        }
+
+        // 2. Exact durability, outcome, completeness, and zero-false-committed-changes rules.
+        match s.term {
+            .ConfirmedCommit => {
+                if s.outcome != .Committed || s.durability != .Committed {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_tx_durability",
+                        verify.FailureKind.Custom("confirmed_commit_wrong_durability"),
+                    ))
+                }
+                if s.committed_mask != s.gt_surviving_mask {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_savepoint_stack",
+                        verify.FailureKind.Custom("wrong_same_name_savepoint_rolled_back"),
+                    ))
+                }
+                if s.has_truncate != s.gt_surviving_trunc {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_savepoint_stack",
+                        verify.FailureKind.Custom("rolled_back_truncate_leaked_gap"),
+                    ))
+                }
+                if s.gt_surviving_trunc && s.completeness == .Complete {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_tx_journal",
+                        verify.FailureKind.Custom("truncate_claimed_complete"),
+                    ))
+                }
+            },
+            .CommitTagRollback => {
+                if s.outcome != .RolledBack || s.durability != .RolledBack || s.committed_mask != 0u8 {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_tx_durability",
+                        verify.FailureKind.Custom("commit_tag_rollback_claimed_committed"),
+                    ))
+                }
+            },
+            .DeferredFail => {
+                if s.outcome != .RolledBack
+                    || s.durability != .RolledBack
+                    || !s.deferred_failed
+                    || s.committed_mask != 0u8
+                {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_tx_durability",
+                        verify.FailureKind.Custom("deferred_fail_emitted_committed_changes"),
+                    ))
+                }
+            },
+            .ExplicitRollback => {
+                if s.outcome != .RolledBack || s.durability != .RolledBack || s.committed_mask != 0u8 {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_tx_durability",
+                        verify.FailureKind.Custom("explicit_rollback_emitted_changes"),
+                    ))
+                }
+            },
+            .AmbiguousCommit => {
+                if s.outcome != .AmbiguousCommit
+                    || s.durability != .Unknown
+                    || s.completeness != .Partial
+                    || s.committed_mask != 0u8
+                {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_tx_durability",
+                        verify.FailureKind.Custom("ambiguous_commit_claimed_committed"),
+                    ))
+                }
+            },
+            .CommitJournalMissing => {
+                if s.outcome != .CommittedJournalMissing
+                    || s.durability != .Committed
+                    || s.completeness != .Partial
+                    || !s.disagreement
+                    || s.committed_mask != 0u8
+                {
+                    broken.push(verify.FailureId.invariant(
+                        "pg_tx_journal",
+                        verify.FailureKind.Custom("missing_journal_claimed_complete"),
+                    ))
+                }
+            },
+            .Open => {},
+        }
+    }
+}
+
+priv fn pg_make_m0() -> bdev.dbdiff_pg.PgJournalMutation {
+    bdev.dbdiff_pg.PgJournalMutation {
+        journal_seq: 1u64,
+        table: "orders",
+        operation: .Insert,
+        primary_key_columns: ["id"],
+        primary_key_digest: bdev.dbdiff_pg.compute_pg_pk_digest("orders", ["id"], [.Some("10")]),
+        changed_columns: ["id", "status"],
+        time_unix_ns: SHARED_TS + 10u64,
+        guc_tx_id: .Some(PG_TX_ID),
+        guc_run_id: .Some(PG_RUN_ID),
+    }
+}
+
+priv fn pg_make_m1() -> bdev.dbdiff_pg.PgJournalMutation {
+    bdev.dbdiff_pg.PgJournalMutation {
+        journal_seq: 2u64,
+        table: "orders",
+        operation: .Update,
+        primary_key_columns: ["id"],
+        primary_key_digest: bdev.dbdiff_pg.compute_pg_pk_digest("orders", ["id"], [.Some("10")]),
+        changed_columns: ["status"],
+        time_unix_ns: SHARED_TS + 20u64,
+        guc_tx_id: .Some(PG_TX_ID),
+        guc_run_id: .Some(PG_RUN_ID),
+    }
+}
+
+priv fn pg_make_m2() -> bdev.dbdiff_pg.PgJournalMutation {
+    bdev.dbdiff_pg.PgJournalMutation {
+        journal_seq: 3u64,
+        table: "order_items",
+        operation: .Insert,
+        primary_key_columns: ["id"],
+        primary_key_digest: bdev.dbdiff_pg.compute_pg_pk_digest("order_items", ["id"], [.Some("100")]),
+        changed_columns: ["id", "order_id"],
+        time_unix_ns: SHARED_TS + 30u64,
+        guc_tx_id: .Some(PG_TX_ID),
+        guc_run_id: .Some(PG_RUN_ID),
+    }
+}
+
+priv fn pg_extract_committed_mask(views: Vec<bdev.store_api.DbRowChangeView>) -> u8 {
+    let pk_orders = bdev.dbdiff_pg.compute_pg_pk_digest("orders", ["id"], [.Some("10")])
+    let pk_items = bdev.dbdiff_pg.compute_pg_pk_digest("order_items", ["id"], [.Some("100")])
+    let mask: u8 = 0u8
+    for v in views {
+        if v.table == "orders" && v.primary_key_digest == pk_orders && (v.operation is .Insert) {
+            mask = mask | PG_MUT_M0
+        } else if v.table == "orders" && v.primary_key_digest == pk_orders && (v.operation is .Update) {
+            mask = mask | PG_MUT_M1
+        } else if v.table == "order_items" && v.primary_key_digest == pk_items && (v.operation is .Insert) {
+            mask = mask | PG_MUT_M2
+        }
+    }
+    mask
+}
+
+pub struct PgSavepointTxSut {
+    pub steps: Vec<bdev.dbdiff_pg.PgTxStep>,
+    pub shadow: PgSpTxState,
+    pub drift_bug: bool,
+}
+
+pub fn PgSavepointTxSut.new() -> PgSavepointTxSut {
+    PgSavepointTxSut {
+        steps: [],
+        shadow: pg_sp_initial_state(),
+        drift_bug: false,
+    }
+}
+
+pub fn PgSavepointTxSut.with_drift() -> PgSavepointTxSut {
+    PgSavepointTxSut {
+        steps: [],
+        shadow: pg_sp_initial_state(),
+        drift_bug: true,
+    }
+}
+
+impl verify.Sut<PgSpTxState, PgSpAct> for PgSavepointTxSut {
+    fn reset(mut sut: Self) {
+        sut.steps = []
+        sut.shadow = pg_sp_initial_state()
+    }
+
+    fn apply(mut sut: Self, a: PgSpAct) fails { verify.Refused } {
+        let model = PgSavepointTxModel { mutant: .None }
+        let .Some(next_shadow) = verify.Model.step(model, sut.shadow, a) else {
+            fail verify.Refused {}
+        }
+        match a {
+            .WriteOuterM0 => sut.steps.push(.Mutation(pg_make_m0())),
+            .PushSpS1 => sut.steps.push(.Savepoint { name: "s1" }),
+            .PushSpS2 => sut.steps.push(.Savepoint { name: "s2" }),
+            .WriteInSp1M1 => sut.steps.push(.Mutation(pg_make_m1())),
+            .WriteInSp2M2 => sut.steps.push(.Mutation(pg_make_m2())),
+            .TruncateInActive => sut.steps.push(.TruncateTable { table: "sessions" }),
+            .RollbackToS1 => sut.steps.push(.RollbackToSavepoint { name: "s1" }),
+            .ReleaseS1 => sut.steps.push(.ReleaseSavepoint { name: "s1" }),
+            .ReleaseS2 => sut.steps.push(.ReleaseSavepoint { name: "s2" }),
+            _ => {},
+        }
+        sut.shadow = next_shadow
+    }
+
+    fn observe(sut: Self) -> PgSpTxState {
+        let obs: bdev.dbdiff_pg.PgCommitObservation = match sut.shadow.term {
+            .Open => .ConfirmedCommit {
+                commit_command_tag: "COMMIT",
+                journal_fetched: true,
+            },
+            .ConfirmedCommit => .ConfirmedCommit {
+                commit_command_tag: "COMMIT",
+                journal_fetched: true,
+            },
+            .CommitTagRollback => .ConfirmedCommit {
+                commit_command_tag: if sut.drift_bug { "COMMIT" } else { "ROLLBACK" },
+                journal_fetched: true,
+            },
+            .DeferredFail => .DeferredConstraintFailure {
+                sqlstate: .Some("23505"),
+                message: .Some("duplicate key violates deferred unique constraint"),
+            },
+            .ExplicitRollback => .ExplicitRollback { reason: .Some("user rollback") },
+            .AmbiguousCommit => .AmbiguousCommit {
+                reason: .Some("connection reset mid-COMMIT"),
+            },
+            .CommitJournalMissing => .ConfirmedCommit {
+                commit_command_tag: "COMMIT",
+                journal_fetched: false,
+                journal_error: .Some("permission denied for table tx_journal"),
+            },
+        }
+
+        let fold_res = bdev.dbdiff_pg.fold_pg_transaction(bdev.dbdiff_pg.PgTxFoldInput {
+            tx_id: PG_TX_ID,
+            connection_id: PG_CONN_ID,
+            producer_id: PG_PROD_ID,
+            start_unix_ns: SHARED_TS,
+            end_unix_ns: SHARED_TS + 500u64,
+            trace: pg_formal_trace(TRACE_1, "00f067aa0ba902b1"),
+            ids: pg_formal_ids(PG_RUN_ID, "req_pg_formal"),
+            steps: sut.steps.clone(),
+            observation: obs,
+        })
+
+        let .Ok(out) = fold_res else {
+            return PgSpTxState {
+                outcome: .Aborted,
+                durability: .Unknown,
+                completeness: .Unknown,
+                committed_mask: 255u8,
+                ..sut.shadow
+            }
+        }
+
+        let prod_mask = pg_extract_committed_mask(out.row_change_views)
+        let prod_net = out.net_changes.len().to_u8()
+
+        if sut.shadow.term is .Open {
+            // Confirm production savepoint stack depth and live surviving rows/truncate
+            // match the abstract model on EVERY intermediate step!
+            let prod_depth: u8 = if out.savepoints.len() == 0u64 {
+                0u8
+            } else {
+                out.savepoints[out.savepoints.len() - 1u64].depth.to_u8()
+            }
+            return PgSpTxState {
+                depth: prod_depth,
+                completeness: db_completeness_opt_of(out.completeness),
+                has_truncate: out.has_truncate,
+                has_coverage_gaps: out.has_coverage_gaps,
+                disagreement: out.journal_vs_session_disagreement,
+                committed_mask: prod_mask,
+                net_change_count: prod_net,
+                ..sut.shadow
+            }
+        }
+
+        PgSpTxState {
+            outcome: db_outcome_opt_of(out.outcome),
+            durability: db_durability_opt_of(out.durability),
+            completeness: db_completeness_opt_of(out.completeness),
+            deferred_failed: out.deferred_constraint_failed,
+            has_truncate: out.has_truncate,
+            has_coverage_gaps: out.has_coverage_gaps,
+            disagreement: out.journal_vs_session_disagreement,
+            committed_mask: prod_mask,
+            net_change_count: prod_net,
+            ..sut.shadow
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Model 2: PgPoolReuseModel (1-connection pool reuse, cleanup, discard, zero leakage)
+// ----------------------------------------------------------------------------
+
+pub const POOL_RUN_A: str = "run_pool_a"
+pub const POOL_RUN_B: str = "run_pool_b"
+pub const POOL_TX_A: str = "tx_pool_a"
+pub const POOL_TX_B: str = "tx_pool_b"
+pub const POOL_CONN_1: str = "pgconn_1"
+pub const POOL_CONN_2: str = "pgconn_2"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PoolPhase {
+    Init,
+    ReqAEnded,
+    ReqBCheckedOut,
+    ReqBCommitted,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PoolReqAEnd {
+    None,
+    Committed,
+    RolledBack,
+    DanglingCleanupOk,
+    DanglingCleanupFailDiscard,
+    AmbiguousDiscard,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PgPoolAct {
+    ReqACommitClean,
+    ReqARollbackClean,
+    ReqADanglingCleanupOk,
+    ReqADanglingCleanupFailDiscard,
+    ReqAAmbiguousDiscard,
+    ReqBCheckout,
+    ReqBCommitClean,
+    ReqBCommitWithStaleGucProbe,
+    ReqBCommitWithExternalWriter,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PgPoolMutant {
+    None,
+    /// Reuse a broken connection after failed cleanup/ambiguous commit instead of discarding.
+    ReuseBrokenConnection,
+    /// Leak Request A's run/tx state into Request B across pool reuse.
+    LeakRunGucAcrossReuse,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PgPoolState {
+    pub phase: PoolPhase,
+    pub req_a_end: PoolReqAEnd,
+    pub conn_a_broken: bool,
+    pub conn_b_is_fresh: bool,
+    pub conn_b_pool_reused: bool,
+    pub req_a_durability: DbDurabilityOpt,
+    pub req_a_committed_rows: u8,
+    pub req_b_durability: DbDurabilityOpt,
+    pub req_b_committed_rows: u8,
+    pub req_b_stale_guc_probed: bool,
+    pub req_b_disagreement: bool,
+    pub req_b_ext_writer_present: bool,
+    pub req_b_ext_observed_only: bool,
+    pub run_a_leaks_b: bool,
+    pub run_b_leaks_a: bool,
+    pub tx_ids_distinct: bool,
+}
+
+@derive(Copy)
+pub struct PgPoolReuseModel {
+    pub mutant: PgPoolMutant,
+}
+
+priv fn pg_pool_initial_state() -> PgPoolState {
+    PgPoolState {
+        phase: .Init,
+        req_a_end: .None,
+        conn_a_broken: false,
+        conn_b_is_fresh: false,
+        conn_b_pool_reused: false,
+        req_a_durability: .Pending,
+        req_a_committed_rows: 0u8,
+        req_b_durability: .Pending,
+        req_b_committed_rows: 0u8,
+        req_b_stale_guc_probed: false,
+        req_b_disagreement: false,
+        req_b_ext_writer_present: false,
+        req_b_ext_observed_only: false,
+        run_a_leaks_b: false,
+        run_b_leaks_a: false,
+        tx_ids_distinct: true,
+    }
+}
+
+impl verify.Named<PgPoolAct> for PgPoolReuseModel {
+    fn action_name(_m: Self, a: PgPoolAct) -> str {
+        match a {
+            .ReqACommitClean => "pool_req_a_commit",
+            .ReqARollbackClean => "pool_req_a_rollback",
+            .ReqADanglingCleanupOk => "pool_req_a_dangling_cleanup_ok",
+            .ReqADanglingCleanupFailDiscard => "pool_req_a_dangling_cleanup_fail_discard",
+            .ReqAAmbiguousDiscard => "pool_req_a_ambiguous_discard",
+            .ReqBCheckout => "pool_req_b_checkout",
+            .ReqBCommitClean => "pool_req_b_commit_clean",
+            .ReqBCommitWithStaleGucProbe => "pool_req_b_commit_stale_guc_probe",
+            .ReqBCommitWithExternalWriter => "pool_req_b_commit_external_writer",
+        }
+    }
+}
+
+impl verify.Model<PgPoolState, PgPoolAct> for PgPoolReuseModel {
+    fn init(_m: Self, mut out: Vec<PgPoolState>) {
+        out.push(pg_pool_initial_state())
+    }
+
+    fn actions(_m: Self, s: PgPoolState, mut out: Vec<PgPoolAct>) {
+        match s.phase {
+            .Init => {
+                out.push(.ReqACommitClean)
+                out.push(.ReqARollbackClean)
+                out.push(.ReqADanglingCleanupOk)
+                out.push(.ReqADanglingCleanupFailDiscard)
+                out.push(.ReqAAmbiguousDiscard)
+            },
+            .ReqAEnded => {
+                out.push(.ReqBCheckout)
+            },
+            .ReqBCheckedOut => {
+                out.push(.ReqBCommitClean)
+                out.push(.ReqBCommitWithStaleGucProbe)
+                out.push(.ReqBCommitWithExternalWriter)
+            },
+            .ReqBCommitted => {},
+        }
+    }
+
+    fn step(m: Self, s: PgPoolState, a: PgPoolAct) -> Option<PgPoolState> {
+        match (s.phase, a) {
+            (.Init, .ReqACommitClean) => .Some(PgPoolState {
+                phase: .ReqAEnded,
+                req_a_end: .Committed,
+                conn_a_broken: false,
+                req_a_durability: .Committed,
+                req_a_committed_rows: 1u8,
+                ..s
+            }),
+            (.Init, .ReqARollbackClean) => .Some(PgPoolState {
+                phase: .ReqAEnded,
+                req_a_end: .RolledBack,
+                conn_a_broken: false,
+                req_a_durability: .RolledBack,
+                req_a_committed_rows: 0u8,
+                ..s
+            }),
+            (.Init, .ReqADanglingCleanupOk) => .Some(PgPoolState {
+                phase: .ReqAEnded,
+                req_a_end: .DanglingCleanupOk,
+                conn_a_broken: false,
+                req_a_durability: .RolledBack,
+                req_a_committed_rows: 0u8,
+                ..s
+            }),
+            (.Init, .ReqADanglingCleanupFailDiscard) => .Some(PgPoolState {
+                phase: .ReqAEnded,
+                req_a_end: .DanglingCleanupFailDiscard,
+                conn_a_broken: true,
+                req_a_durability: .RolledBack,
+                req_a_committed_rows: 0u8,
+                ..s
+            }),
+            (.Init, .ReqAAmbiguousDiscard) => .Some(PgPoolState {
+                phase: .ReqAEnded,
+                req_a_end: .AmbiguousDiscard,
+                conn_a_broken: true,
+                req_a_durability: .Unknown,
+                req_a_committed_rows: 0u8,
+                ..s
+            }),
+            (.ReqAEnded, .ReqBCheckout) => {
+                let reuse_bug = m.mutant is .ReuseBrokenConnection
+                let is_fresh = if reuse_bug { false } else { s.conn_a_broken }
+                .Some(PgPoolState {
+                    phase: .ReqBCheckedOut,
+                    conn_b_is_fresh: is_fresh,
+                    conn_b_pool_reused: !is_fresh,
+                    ..s
+                })
+            },
+            (.ReqBCheckedOut, .ReqBCommitClean) => {
+                let leak_bug = (m.mutant is .LeakRunGucAcrossReuse) && s.conn_b_pool_reused
+                .Some(PgPoolState {
+                    phase: .ReqBCommitted,
+                    req_b_durability: .Committed,
+                    req_b_committed_rows: 1u8,
+                    req_b_stale_guc_probed: false,
+                    req_b_disagreement: false,
+                    req_b_ext_writer_present: false,
+                    req_b_ext_observed_only: false,
+                    run_a_leaks_b: leak_bug,
+                    run_b_leaks_a: false,
+                    tx_ids_distinct: !leak_bug,
+                    ..s
+                })
+            },
+            (.ReqBCheckedOut, .ReqBCommitWithStaleGucProbe) => {
+                // Production `fold_pg_transaction` rejects a journal row carrying stale
+                // `guc_tx_id = POOL_TX_A` / `guc_run_id = POOL_RUN_A` with disagreement=true
+                // and emits ONLY Request B's authentic row (count == 1).
+                let leak_bug = m.mutant is .LeakRunGucAcrossReuse
+                .Some(PgPoolState {
+                    phase: .ReqBCommitted,
+                    req_b_durability: .Committed,
+                    req_b_committed_rows: if leak_bug { 2u8 } else { 1u8 },
+                    req_b_stale_guc_probed: true,
+                    req_b_disagreement: !leak_bug,
+                    req_b_ext_writer_present: false,
+                    req_b_ext_observed_only: false,
+                    run_a_leaks_b: false,
+                    run_b_leaks_a: leak_bug,
+                    tx_ids_distinct: true,
+                    ..s
+                })
+            },
+            (.ReqBCheckedOut, .ReqBCommitWithExternalWriter) => .Some(PgPoolState {
+                phase: .ReqBCommitted,
+                req_b_durability: .Committed,
+                req_b_committed_rows: 1u8,
+                req_b_stale_guc_probed: false,
+                req_b_disagreement: false,
+                req_b_ext_writer_present: true,
+                req_b_ext_observed_only: true,
+                run_a_leaks_b: false,
+                run_b_leaks_a: false,
+                tx_ids_distinct: true,
+                ..s
+            }),
+            _ => .None,
+        }
+    }
+
+    fn check(_m: Self, s: PgPoolState, mut broken: Vec<verify.FailureId>) {
+        // 1. A broken connection MUST NEVER be reused by Request B.
+        if (s.phase is .ReqBCheckedOut | .ReqBCommitted) && s.conn_a_broken {
+            if !s.conn_b_is_fresh || s.conn_b_pool_reused {
+                broken.push(verify.FailureId.invariant(
+                    "pg_pool_reuse",
+                    verify.FailureKind.Custom("broken_connection_reused"),
+                ))
+            }
+        }
+        // 2. A healthy connection in a 1-connection pool is cleanly reused with pool_reused=true.
+        if (s.phase is .ReqBCheckedOut | .ReqBCommitted) && !s.conn_a_broken {
+            if s.conn_b_is_fresh || !s.conn_b_pool_reused {
+                broken.push(verify.FailureId.invariant(
+                    "pg_pool_reuse",
+                    verify.FailureKind.Custom("healthy_pool_reuse_mismatch"),
+                ))
+            }
+        }
+        // 3. Zero cross-request run or tx leakage across sequential requests.
+        if s.run_a_leaks_b || s.run_b_leaks_a || !s.tx_ids_distinct {
+            broken.push(verify.FailureId.invariant(
+                "pg_pool_reuse",
+                verify.FailureKind.Custom("run_or_tx_leaked_across_reuse"),
+            ))
+        }
+        // 4. Stale GUC probe MUST trigger disagreement and never attribute foreign row to Request B.
+        if s.req_b_stale_guc_probed && (!s.req_b_disagreement || s.req_b_committed_rows != 1u8) {
+            broken.push(verify.FailureId.invariant(
+                "pg_pool_reuse",
+                verify.FailureKind.Custom("stale_guc_attributed_to_request_b"),
+            ))
+        }
+        // 5. Concurrent unattributed external writer MUST stay ObservedDuringRun only.
+        if s.req_b_ext_writer_present && (!s.req_b_ext_observed_only || s.req_b_committed_rows != 1u8) {
+            broken.push(verify.FailureId.invariant(
+                "pg_pool_reuse",
+                verify.FailureKind.Custom("external_writer_misattributed"),
+            ))
+        }
+        // 6. Non-committed Request A emits ZERO committed rows.
+        if !(s.req_a_end is .None | .Committed) && s.req_a_committed_rows != 0u8 {
+            broken.push(verify.FailureId.invariant(
+                "pg_pool_reuse",
+                verify.FailureKind.Custom("uncommitted_req_a_emitted_rows"),
+            ))
+        }
+    }
+}
+
+pub struct PgPoolReuseSut {
+    pub phase: PoolPhase,
+    pub req_a_end: PoolReqAEnd,
+    pub conn_a_broken: bool,
+    pub conn_b_is_fresh: bool,
+    pub conn_b_pool_reused: bool,
+    pub req_b_stale_guc_probed: bool,
+    pub req_b_ext_writer_present: bool,
+    pub link_state: bdev.linkage.State,
+    pub req_a_out: Option<bdev.dbdiff_pg.PgTxFoldOutput>,
+    pub req_b_out: Option<bdev.dbdiff_pg.PgTxFoldOutput>,
+    pub req_a_event_ids: Vec<str>,
+    pub req_b_event_ids: Vec<str>,
+}
+
+pub fn PgPoolReuseSut.new() -> PgPoolReuseSut {
+    PgPoolReuseSut {
+        phase: .Init,
+        req_a_end: .None,
+        conn_a_broken: false,
+        conn_b_is_fresh: false,
+        conn_b_pool_reused: false,
+        req_b_stale_guc_probed: false,
+        req_b_ext_writer_present: false,
+        link_state: bdev.linkage.State.new(),
+        req_a_out: .None,
+        req_b_out: .None,
+        req_a_event_ids: [],
+        req_b_event_ids: [],
+    }
+}
+
+priv fn pg_pool_run_req_a(
+    end_kind: PoolReqAEnd,
+) -> Result<bdev.dbdiff_pg.PgTxFoldOutput, bdev.contract.ValidationError> {
+    let mut_a = bdev.dbdiff_pg.PgJournalMutation {
+        journal_seq: 1u64,
+        table: "accounts",
+        operation: .Insert,
+        primary_key_columns: ["id"],
+        primary_key_digest: bdev.dbdiff_pg.compute_pg_pk_digest("accounts", ["id"], [.Some("1")]),
+        changed_columns: ["id", "balance"],
+        time_unix_ns: SHARED_TS + 10u64,
+        guc_tx_id: .Some(POOL_TX_A),
+        guc_run_id: .Some(POOL_RUN_A),
+    }
+    let obs: bdev.dbdiff_pg.PgCommitObservation = match end_kind {
+        .Committed => .ConfirmedCommit { commit_command_tag: "COMMIT", journal_fetched: true },
+        .RolledBack => .ExplicitRollback { reason: .Some("explicit rollback") },
+        .DanglingCleanupOk => .Aborted { message: .Some("connection released before tx completed") },
+        .DanglingCleanupFailDiscard => .Aborted { message: .Some("cleanup rollback failed; connection discarded") },
+        .AmbiguousDiscard => .AmbiguousCommit { reason: .Some("socket EOF during COMMIT") },
+        .None => .ExplicitRollback {},
+    }
+    bdev.dbdiff_pg.fold_pg_transaction(bdev.dbdiff_pg.PgTxFoldInput {
+        tx_id: POOL_TX_A,
+        connection_id: POOL_CONN_1,
+        producer_id: "prod_pool_pg",
+        base_producer_seq: 1u64,
+        event_id_prefix: "evt_pool_a",
+        start_unix_ns: SHARED_TS,
+        end_unix_ns: SHARED_TS + 100u64,
+        trace: pg_formal_trace(TRACE_1, "00f067aa0ba902a1"),
+        ids: pg_formal_ids(POOL_RUN_A, "req_pool_a"),
+        pool_reused_connection: false,
+        steps: [.Mutation(mut_a)],
+        observation: obs,
+    })
+}
+
+priv fn pg_pool_run_req_b(
+    conn_id: str,
+    reused: bool,
+    stale_probe: bool,
+    ext_writer: bool,
+) -> Result<bdev.dbdiff_pg.PgTxFoldOutput, bdev.contract.ValidationError> {
+    let mut_b = bdev.dbdiff_pg.PgJournalMutation {
+        journal_seq: 2u64,
+        table: "accounts",
+        operation: .Insert,
+        primary_key_columns: ["id"],
+        primary_key_digest: bdev.dbdiff_pg.compute_pg_pk_digest("accounts", ["id"], [.Some("2")]),
+        changed_columns: ["id", "balance"],
+        time_unix_ns: SHARED_TS + 210u64,
+        guc_tx_id: .Some(POOL_TX_B),
+        guc_run_id: .Some(POOL_RUN_B),
+    }
+    let steps: Vec<bdev.dbdiff_pg.PgTxStep> = [.Mutation(mut_b)]
+    if stale_probe {
+        let stale_mut = bdev.dbdiff_pg.PgJournalMutation {
+            journal_seq: 3u64,
+            table: "accounts",
+            operation: .Update,
+            primary_key_columns: ["id"],
+            primary_key_digest: bdev.dbdiff_pg.compute_pg_pk_digest("accounts", ["id"], [.Some("1")]),
+            changed_columns: ["balance"],
+            time_unix_ns: SHARED_TS + 220u64,
+            guc_tx_id: .Some(POOL_TX_A),
+            guc_run_id: .Some(POOL_RUN_A),
+        }
+        steps.push(.Mutation(stale_mut))
+    }
+    let ext_muts: Vec<bdev.dbdiff_pg.PgJournalMutation> = []
+    if ext_writer {
+        ext_muts.push(bdev.dbdiff_pg.PgJournalMutation {
+            journal_seq: 99u64,
+            table: "accounts",
+            operation: .Update,
+            primary_key_columns: ["id"],
+            primary_key_digest: bdev.dbdiff_pg.compute_pg_pk_digest("accounts", ["id"], [.Some("99")]),
+            changed_columns: ["balance"],
+            time_unix_ns: SHARED_TS + 230u64,
+            guc_tx_id: .None,
+            guc_run_id: .None,
+            backend_pid: .Some(4242u64),
+            pg_xid: .Some("9001"),
+        })
+    }
+    bdev.dbdiff_pg.fold_pg_transaction(bdev.dbdiff_pg.PgTxFoldInput {
+        tx_id: POOL_TX_B,
+        connection_id: conn_id.clone(),
+        producer_id: "prod_pool_pg",
+        base_producer_seq: 10u64,
+        event_id_prefix: "evt_pool_b",
+        start_unix_ns: SHARED_TS + 200u64,
+        end_unix_ns: SHARED_TS + 300u64,
+        trace: pg_formal_trace(TRACE_2, "00f067aa0ba902b2"),
+        ids: pg_formal_ids(POOL_RUN_B, "req_pool_b"),
+        pool_reused_connection: reused,
+        steps,
+        concurrent_external_mutations: ext_muts,
+        observation: .ConfirmedCommit {
+            commit_command_tag: "COMMIT",
+            journal_fetched: true,
+        },
+    })
+}
+
+priv fn ingest_pg_output_into_linkage(
+    mut st: bdev.linkage.State,
+    out: bdev.dbdiff_pg.PgTxFoldOutput,
+    mut ids_out: Vec<str>,
+) {
+        let _ = bdev.linkage.ingest_event(mut st, out.tx_event)
+    ids_out.push(out.tx_event.event_id.clone())
+    for ch in out.change_events {
+        let _ = bdev.linkage.ingest_event(mut st, ch)
+        ids_out.push(ch.event_id.clone())
+    }
+    for ext in out.observed_during_run_events {
+        let _ = bdev.linkage.ingest_event(mut st, ext.event)
+    }
+}
+
+impl verify.Sut<PgPoolState, PgPoolAct> for PgPoolReuseSut {
+    fn reset(mut sut: Self) {
+        sut.phase = .Init
+        sut.req_a_end = .None
+        sut.conn_a_broken = false
+        sut.conn_b_is_fresh = false
+        sut.conn_b_pool_reused = false
+        sut.req_b_stale_guc_probed = false
+        sut.req_b_ext_writer_present = false
+        sut.link_state = bdev.linkage.State.new()
+        sut.req_a_out = .None
+        sut.req_b_out = .None
+        sut.req_a_event_ids = []
+        sut.req_b_event_ids = []
+    }
+
+    fn apply(mut sut: Self, a: PgPoolAct) fails { verify.Refused } {
+        match (sut.phase, a) {
+            (.Init, .ReqACommitClean) => {
+                sut.phase = .ReqAEnded
+                sut.req_a_end = .Committed
+                sut.conn_a_broken = false
+                if pg_pool_run_req_a(.Committed) is .Ok(out_a) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_a.clone(), mut sut.req_a_event_ids)
+                    sut.req_a_out = .Some(out_a)
+                }
+            },
+            (.Init, .ReqARollbackClean) => {
+                sut.phase = .ReqAEnded
+                sut.req_a_end = .RolledBack
+                sut.conn_a_broken = false
+                if pg_pool_run_req_a(.RolledBack) is .Ok(out_a) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_a.clone(), mut sut.req_a_event_ids)
+                    sut.req_a_out = .Some(out_a)
+                }
+            },
+            (.Init, .ReqADanglingCleanupOk) => {
+                sut.phase = .ReqAEnded
+                sut.req_a_end = .DanglingCleanupOk
+                sut.conn_a_broken = false
+                if pg_pool_run_req_a(.DanglingCleanupOk) is .Ok(out_a) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_a.clone(), mut sut.req_a_event_ids)
+                    sut.req_a_out = .Some(out_a)
+                }
+            },
+            (.Init, .ReqADanglingCleanupFailDiscard) => {
+                sut.phase = .ReqAEnded
+                sut.req_a_end = .DanglingCleanupFailDiscard
+                sut.conn_a_broken = true
+                if pg_pool_run_req_a(.DanglingCleanupFailDiscard) is .Ok(out_a) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_a.clone(), mut sut.req_a_event_ids)
+                    sut.req_a_out = .Some(out_a)
+                }
+            },
+            (.Init, .ReqAAmbiguousDiscard) => {
+                sut.phase = .ReqAEnded
+                sut.req_a_end = .AmbiguousDiscard
+                sut.conn_a_broken = true
+                if pg_pool_run_req_a(.AmbiguousDiscard) is .Ok(out_a) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_a.clone(), mut sut.req_a_event_ids)
+                    sut.req_a_out = .Some(out_a)
+                }
+            },
+            (.ReqAEnded, .ReqBCheckout) => {
+                sut.phase = .ReqBCheckedOut
+                sut.conn_b_is_fresh = sut.conn_a_broken
+                sut.conn_b_pool_reused = !sut.conn_a_broken
+            },
+            (.ReqBCheckedOut, .ReqBCommitClean) => {
+                sut.phase = .ReqBCommitted
+                sut.req_b_stale_guc_probed = false
+                sut.req_b_ext_writer_present = false
+                let conn_b = if sut.conn_b_is_fresh { POOL_CONN_2 } else { POOL_CONN_1 }
+                if pg_pool_run_req_b(conn_b, sut.conn_b_pool_reused, false, false) is .Ok(out_b) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_b.clone(), mut sut.req_b_event_ids)
+                    sut.req_b_out = .Some(out_b)
+                }
+            },
+            (.ReqBCheckedOut, .ReqBCommitWithStaleGucProbe) => {
+                sut.phase = .ReqBCommitted
+                sut.req_b_stale_guc_probed = true
+                sut.req_b_ext_writer_present = false
+                let conn_b = if sut.conn_b_is_fresh { POOL_CONN_2 } else { POOL_CONN_1 }
+                if pg_pool_run_req_b(conn_b, sut.conn_b_pool_reused, true, false) is .Ok(out_b) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_b.clone(), mut sut.req_b_event_ids)
+                    sut.req_b_out = .Some(out_b)
+                }
+            },
+            (.ReqBCheckedOut, .ReqBCommitWithExternalWriter) => {
+                sut.phase = .ReqBCommitted
+                sut.req_b_stale_guc_probed = false
+                sut.req_b_ext_writer_present = true
+                let conn_b = if sut.conn_b_is_fresh { POOL_CONN_2 } else { POOL_CONN_1 }
+                if pg_pool_run_req_b(conn_b, sut.conn_b_pool_reused, false, true) is .Ok(out_b) {
+                    ingest_pg_output_into_linkage(mut sut.link_state, out_b.clone(), mut sut.req_b_event_ids)
+                    sut.req_b_out = .Some(out_b)
+                }
+            },
+            _ => fail verify.Refused {},
+        }
+    }
+
+    fn observe(sut: Self) -> PgPoolState {
+        let req_a_dur = DbDurabilityOpt.Pending
+        let req_a_rows: u8 = 0u8
+        let conn_a_id = POOL_CONN_1
+        let tx_a_id = POOL_TX_A
+        if sut.req_a_out is .Some(oa) {
+            req_a_dur = db_durability_opt_of(oa.durability)
+            req_a_rows = oa.change_events.len().to_u8()
+            conn_a_id = oa.tx_summary_view.connection_id.clone()
+            tx_a_id = oa.tx_summary_view.tx_id.clone()
+        }
+
+        let req_b_dur = DbDurabilityOpt.Pending
+        let req_b_rows: u8 = 0u8
+        let req_b_disagree = false
+        let conn_b_fresh = sut.conn_b_is_fresh
+        let conn_b_reused = sut.conn_b_pool_reused
+        let ext_obs_only = false
+        let tx_distinct = true
+
+        if sut.req_b_out is .Some(ob) {
+            req_b_dur = db_durability_opt_of(ob.durability)
+            req_b_rows = ob.change_events.len().to_u8()
+            req_b_disagree = ob.journal_vs_session_disagreement
+            conn_b_fresh = ob.tx_summary_view.connection_id != conn_a_id
+            conn_b_reused = ob.tx_summary_view.pool_reused_connection
+            tx_distinct = ob.tx_summary_view.tx_id != tx_a_id
+            if ob.observed_during_run_events.len() == 1u64 {
+                let ext_ev = ob.observed_during_run_events[0u64]
+                ext_obs_only = (ext_ev.derived.attribution is .ObservedDuringRun)
+                    && ext_ev.event.ids.run_id.is_none()
+                    && ext_ev.event.trace.trace_id.is_none()
+            }
+        }
+
+        let view_a = bdev.linkage.query_run(sut.link_state, POOL_RUN_A, .All)
+        let view_b = bdev.linkage.query_run(sut.link_state, POOL_RUN_B, .All)
+
+        let run_a_leaks_b = false
+        for eid in sut.req_b_event_ids {
+            if run_view_contains_event_anywhere(view_a, eid) {
+                run_a_leaks_b = true
+            }
+        }
+        let run_b_leaks_a = false
+        for eid in sut.req_a_event_ids {
+            if run_view_contains_event_anywhere(view_b, eid) {
+                run_b_leaks_a = true
+            }
+        }
+        if sut.req_b_out is .Some(ob) {
+            for ext in ob.observed_during_run_events {
+                if trees_contain_event(view_b.causal_trees, ext.event.event_id) {
+                    ext_obs_only = false
+                }
+            }
+        }
+
+        PgPoolState {
+            phase: sut.phase,
+            req_a_end: sut.req_a_end,
+            conn_a_broken: sut.conn_a_broken,
+            conn_b_is_fresh: conn_b_fresh,
+            conn_b_pool_reused: conn_b_reused,
+            req_a_durability: req_a_dur,
+            req_a_committed_rows: req_a_rows,
+            req_b_durability: req_b_dur,
+            req_b_committed_rows: req_b_rows,
+            req_b_stale_guc_probed: sut.req_b_stale_guc_probed,
+            req_b_disagreement: req_b_disagree,
+            req_b_ext_writer_present: sut.req_b_ext_writer_present,
+            req_b_ext_observed_only: ext_obs_only,
+            run_a_leaks_b,
+            run_b_leaks_a,
+            tx_ids_distinct: tx_distinct,
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Model 3: PgCoverageModel (per-table TRUNCATE / untracked / no-PK / DDL / DML gaps)
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PgCovAct {
+    AddTrackedWrite,
+    AddTruncateCascade,
+    AddUntrackedWrite,
+    AddUnsupportedNoPk,
+    AddDdlStatement,
+    AddUnexplainedDmlStmt,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PgCovMutant {
+    None,
+    /// Falsely claim `Complete` when TRUNCATE or untracked/no-PK coverage gap exists.
+    TruncateOrUntrackedClaimsComplete,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PgCovState {
+    pub has_tracked: bool,
+    pub has_truncate: bool,
+    pub has_untracked: bool,
+    pub has_nopk: bool,
+    pub has_ddl: bool,
+    pub has_dml_stmt: bool,
+    pub completeness: DbCompletenessOpt,
+    pub out_has_truncate: bool,
+    pub has_coverage_gaps: bool,
+    pub disagreement: bool,
+    pub cov_sessions: DbCovCompOpt,
+    pub cov_session_tokens: DbCovCompOpt,
+    pub cov_untracked: DbCovCompOpt,
+    pub cov_nopk: DbCovCompOpt,
+    pub cov_orders: DbCovCompOpt,
+}
+
+@derive(Copy)
+pub struct PgCoverageModel {
+    pub mutant: PgCovMutant,
+}
+
+priv fn compute_pg_cov_state(
+    mutant: PgCovMutant,
+    has_tracked: bool,
+    has_truncate: bool,
+    has_untracked: bool,
+    has_nopk: bool,
+    has_ddl: bool,
+    has_dml_stmt: bool,
+) -> PgCovState {
+    let base_gap = has_truncate || has_untracked || has_nopk || has_ddl
+    let unexplained_disagree = has_dml_stmt && !has_tracked && !base_gap
+    let has_gap = base_gap || unexplained_disagree
+    let comp: DbCompletenessOpt = if (mutant is .TruncateOrUntrackedClaimsComplete) && (has_truncate || has_untracked || has_nopk) {
+        .Complete
+    } else if has_gap {
+        .Partial
+    } else {
+        .Complete
+    }
+
+    let cov_orders: DbCovCompOpt = if has_ddl {
+        .Partial
+    } else if has_tracked {
+        .Complete
+    } else {
+        .Absent
+    }
+
+    PgCovState {
+        has_tracked,
+        has_truncate,
+        has_untracked,
+        has_nopk,
+        has_ddl,
+        has_dml_stmt,
+        completeness: comp,
+        out_has_truncate: has_truncate,
+        has_coverage_gaps: has_gap,
+        disagreement: unexplained_disagree,
+        cov_sessions: if has_truncate { .Partial } else { .Absent },
+        cov_session_tokens: if has_truncate { .Partial } else { .Absent },
+        cov_untracked: if has_untracked { .Partial } else { .Absent },
+        cov_nopk: if has_nopk { .Unsupported } else { .Absent },
+        cov_orders,
+    }
+}
+
+impl verify.Named<PgCovAct> for PgCoverageModel {
+    fn action_name(_m: Self, a: PgCovAct) -> str {
+        match a {
+            .AddTrackedWrite => "pg_cov_tracked_write",
+            .AddTruncateCascade => "pg_cov_truncate_cascade",
+            .AddUntrackedWrite => "pg_cov_untracked_write",
+            .AddUnsupportedNoPk => "pg_cov_unsupported_nopk",
+            .AddDdlStatement => "pg_cov_ddl_stmt",
+            .AddUnexplainedDmlStmt => "pg_cov_unexplained_dml",
+        }
+    }
+}
+
+impl verify.Model<PgCovState, PgCovAct> for PgCoverageModel {
+    fn init(m: Self, mut out: Vec<PgCovState>) {
+        out.push(compute_pg_cov_state(m.mutant, false, false, false, false, false, false))
+    }
+
+    fn actions(_m: Self, s: PgCovState, mut out: Vec<PgCovAct>) {
+        if !s.has_tracked { out.push(.AddTrackedWrite) }
+        if !s.has_truncate { out.push(.AddTruncateCascade) }
+        if !s.has_untracked { out.push(.AddUntrackedWrite) }
+        if !s.has_nopk { out.push(.AddUnsupportedNoPk) }
+        if !s.has_ddl { out.push(.AddDdlStatement) }
+        if !s.has_dml_stmt { out.push(.AddUnexplainedDmlStmt) }
+    }
+
+    fn step(m: Self, s: PgCovState, a: PgCovAct) -> Option<PgCovState> {
+        let tr = s.has_tracked
+        let tc = s.has_truncate
+        let ut = s.has_untracked
+        let np = s.has_nopk
+        let dd = s.has_ddl
+        let dm = s.has_dml_stmt
+        match a {
+            .AddTrackedWrite => { if tr { return .None }; tr = true },
+            .AddTruncateCascade => { if tc { return .None }; tc = true },
+            .AddUntrackedWrite => { if ut { return .None }; ut = true },
+            .AddUnsupportedNoPk => { if np { return .None }; np = true },
+            .AddDdlStatement => { if dd { return .None }; dd = true },
+            .AddUnexplainedDmlStmt => { if dm { return .None }; dm = true },
+        }
+        .Some(compute_pg_cov_state(m.mutant, tr, tc, ut, np, dd, dm))
+    }
+
+    fn check(_m: Self, s: PgCovState, mut broken: Vec<verify.FailureId>) {
+        let any_gap = s.has_truncate || s.has_untracked || s.has_nopk || s.has_ddl
+            || (s.has_dml_stmt && !s.has_tracked)
+        if any_gap && s.completeness == .Complete {
+            broken.push(verify.FailureId.invariant(
+                "pg_coverage",
+                verify.FailureKind.Custom("coverage_gap_falsely_claimed_complete"),
+            ))
+        }
+        if s.has_truncate && (!s.out_has_truncate || s.cov_sessions != .Partial || s.cov_session_tokens != .Partial) {
+            broken.push(verify.FailureId.invariant(
+                "pg_coverage",
+                verify.FailureKind.Custom("truncate_cascade_gap_missing"),
+            ))
+        }
+        if s.has_nopk && s.cov_nopk != .Unsupported {
+            broken.push(verify.FailureId.invariant(
+                "pg_coverage",
+                verify.FailureKind.Custom("nopk_table_not_unsupported"),
+            ))
+        }
+        if s.has_untracked && s.cov_untracked != .Partial {
+            broken.push(verify.FailureId.invariant(
+                "pg_coverage",
+                verify.FailureKind.Custom("untracked_table_not_partial"),
+            ))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct PgCoverageSut {
+    pub has_tracked: bool,
+    pub has_truncate: bool,
+    pub has_untracked: bool,
+    pub has_nopk: bool,
+    pub has_ddl: bool,
+    pub has_dml_stmt: bool,
+}
+
+pub fn PgCoverageSut.new() -> PgCoverageSut {
+    PgCoverageSut {
+        has_tracked: false,
+        has_truncate: false,
+        has_untracked: false,
+        has_nopk: false,
+        has_ddl: false,
+        has_dml_stmt: false,
+    }
+}
+
+impl verify.Sut<PgCovState, PgCovAct> for PgCoverageSut {
+    fn reset(mut sut: Self) {
+        sut.has_tracked = false
+        sut.has_truncate = false
+        sut.has_untracked = false
+        sut.has_nopk = false
+        sut.has_ddl = false
+        sut.has_dml_stmt = false
+    }
+
+    fn apply(mut sut: Self, a: PgCovAct) fails { verify.Refused } {
+        match a {
+            .AddTrackedWrite => { if sut.has_tracked { fail verify.Refused {} }; sut.has_tracked = true },
+            .AddTruncateCascade => { if sut.has_truncate { fail verify.Refused {} }; sut.has_truncate = true },
+            .AddUntrackedWrite => { if sut.has_untracked { fail verify.Refused {} }; sut.has_untracked = true },
+            .AddUnsupportedNoPk => { if sut.has_nopk { fail verify.Refused {} }; sut.has_nopk = true },
+            .AddDdlStatement => { if sut.has_ddl { fail verify.Refused {} }; sut.has_ddl = true },
+            .AddUnexplainedDmlStmt => { if sut.has_dml_stmt { fail verify.Refused {} }; sut.has_dml_stmt = true },
+        }
+    }
+
+    fn observe(sut: Self) -> PgCovState {
+        let steps: Vec<bdev.dbdiff_pg.PgTxStep> = []
+        if sut.has_tracked {
+            steps.push(.Mutation(pg_make_m0()))
+        }
+        if sut.has_truncate {
+            steps.push(.TruncateTable {
+                table: "sessions",
+                cascade_tables: ["session_tokens"],
+            })
+        }
+        if sut.has_untracked {
+            steps.push(.UntrackedTableWrite {
+                table: "audit_untracked",
+                mode: .Untracked { reason: .Some("no trigger installed") },
+            })
+        }
+        if sut.has_nopk {
+            steps.push(.UntrackedTableWrite {
+                table: "scratch_nopk",
+                mode: .Unsupported { reason: .Some("table lacks primary key") },
+            })
+        }
+        if sut.has_ddl {
+            steps.push(.DdlStatement {
+                table: .Some("orders"),
+                summary: "ALTER TABLE orders ADD COLUMN tag TEXT",
+            })
+        }
+        // Same-table DML statement on `orders` (`INSERT 0 1`) matching `pg_make_m0()`:
+        // when `has_tracked == false`, `orders` has 1 reported DML row with 0 tx_journal entries
+        // (unexplained disagreement); when `has_tracked == true`, `pg_make_m0()` captures that
+        // exact `orders` row so no unexplained gap remains.
+        if sut.has_dml_stmt {
+            steps.push(.StatementExecuted {
+                table: .Some("orders"),
+                command_tag: "INSERT 0 1",
+                affected_rows: .Some(1u64),
+            })
+        }
+
+        let .Ok(out) = bdev.dbdiff_pg.fold_pg_transaction(bdev.dbdiff_pg.PgTxFoldInput {
+            tx_id: PG_TX_ID,
+            connection_id: PG_CONN_ID,
+            producer_id: PG_PROD_ID,
+            start_unix_ns: SHARED_TS,
+            end_unix_ns: SHARED_TS + 200u64,
+            trace: pg_formal_trace(TRACE_1, "00f067aa0ba902c1"),
+            ids: pg_formal_ids(PG_RUN_ID, "req_pg_cov"),
+            steps,
+            observation: .ConfirmedCommit {
+                commit_command_tag: "COMMIT",
+                journal_fetched: true,
+            },
+        }) else {
+            // Unmistakable sentinel state that never matches any reachable model state.
+            return PgCovState {
+                has_tracked: sut.has_tracked,
+                has_truncate: sut.has_truncate,
+                has_untracked: sut.has_untracked,
+                has_nopk: sut.has_nopk,
+                has_ddl: sut.has_ddl,
+                has_dml_stmt: sut.has_dml_stmt,
+                completeness: .Unknown,
+                out_has_truncate: true,
+                has_coverage_gaps: true,
+                disagreement: true,
+                cov_sessions: .Unsupported,
+                cov_session_tokens: .Unsupported,
+                cov_untracked: .Unsupported,
+                cov_nopk: .Complete,
+                cov_orders: .Unsupported,
+            }
+        }
+
+        PgCovState {
+            has_tracked: sut.has_tracked,
+            has_truncate: sut.has_truncate,
+            has_untracked: sut.has_untracked,
+            has_nopk: sut.has_nopk,
+            has_ddl: sut.has_ddl,
+            has_dml_stmt: sut.has_dml_stmt,
+            completeness: db_completeness_opt_of(out.completeness),
+            out_has_truncate: out.has_truncate,
+            has_coverage_gaps: out.has_coverage_gaps,
+            disagreement: out.journal_vs_session_disagreement,
+            cov_sessions: find_pg_table_cov(out.table_coverage, "sessions"),
+            cov_session_tokens: find_pg_table_cov(out.table_coverage, "session_tokens"),
+            cov_untracked: find_pg_table_cov(out.table_coverage, "audit_untracked"),
+            cov_nopk: find_pg_table_cov(out.table_coverage, "scratch_nopk"),
+            cov_orders: find_pg_table_cov(out.table_coverage, "orders"),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Model 4: PgRowInvariantModel (before/after row_unchanged vs row_changed proofs)
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PgRowCheckKindOpt {
+    RowUnchanged,
+    RowChanged,
+    Generic,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PgRowDigestRel {
+    SameDigest,
+    DiffDigest,
+    DeletedAfter,
+    InsertedAfter,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PgRowInvAct {
+    NextKind,
+    ToggleBeforeObs,
+    ToggleAfterObs,
+    NextDigestRel,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PgRowInvMutant {
+    None,
+    /// Return Passed on incomplete observation, Generic, or contradicting digests.
+    FalsePassOnIncompleteOrMismatch,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PgRowInvState {
+    pub kind: PgRowCheckKindOpt,
+    pub before_obs: bool,
+    pub after_obs: bool,
+    pub rel: PgRowDigestRel,
+    pub outcome: CheckOutcomeOpt,
+    pub completeness: DbCompletenessOpt,
+    pub proof_status: RowProofOpt,
+}
+
+@derive(Copy)
+pub struct PgRowInvariantModel {
+    pub mutant: PgRowInvMutant,
+}
+
+priv fn compute_pg_row_inv_state(
+    mutant: PgRowInvMutant,
+    kind: PgRowCheckKindOpt,
+    before_obs: bool,
+    after_obs: bool,
+    rel: PgRowDigestRel,
+) -> PgRowInvState {
+    let both_obs = before_obs && after_obs
+    let comp: DbCompletenessOpt = if both_obs { .Complete } else { .Partial }
+
+    let outcome: CheckOutcomeOpt = if mutant is .FalsePassOnIncompleteOrMismatch {
+        match kind {
+            .RowUnchanged => .Passed,
+            .RowChanged => if !both_obs || rel != .SameDigest { .Passed } else { .Failed },
+            .Generic => .Passed,
+        }
+    } else if !both_obs {
+        .Inconclusive
+    } else {
+        match kind {
+            .RowUnchanged => if rel == .SameDigest { .Passed } else { .Failed },
+            .RowChanged => if rel != .SameDigest { .Passed } else { .Failed },
+            .Generic => .Inconclusive,
+        }
+    }
+
+    let proof_status: RowProofOpt = match (kind, outcome) {
+        (.RowUnchanged, .Passed) => {
+            if !both_obs {
+                .Inconclusive
+            } else if rel == .DiffDigest {
+                .Contradicted
+            } else {
+                .ProvenUnchanged
+            }
+        },
+        (.RowChanged, .Passed) => {
+            if !both_obs {
+                .Inconclusive
+            } else if rel == .SameDigest {
+                .Contradicted
+            } else {
+                .ProvenChanged
+            }
+        },
+        (.Generic, .Passed) => .UnprovenNoExplicitCheck,
+        (_, .Failed) => .ProvenViolated,
+        (_, .Inconclusive) => .Inconclusive,
+        _ => .Inconclusive,
+    }
+
+    PgRowInvState {
+        kind,
+        before_obs,
+        after_obs,
+        rel,
+        outcome,
+        completeness: comp,
+        proof_status,
+    }
+}
+
+impl verify.Named<PgRowInvAct> for PgRowInvariantModel {
+    fn action_name(_m: Self, a: PgRowInvAct) -> str {
+        match a {
+            .NextKind => "pg_row_inv_next_kind",
+            .ToggleBeforeObs => "pg_row_inv_toggle_before_obs",
+            .ToggleAfterObs => "pg_row_inv_toggle_after_obs",
+            .NextDigestRel => "pg_row_inv_next_digest_rel",
+        }
+    }
+}
+
+impl verify.Model<PgRowInvState, PgRowInvAct> for PgRowInvariantModel {
+    fn init(m: Self, mut out: Vec<PgRowInvState>) {
+        out.push(compute_pg_row_inv_state(m.mutant, .RowUnchanged, true, true, .SameDigest))
+    }
+
+    fn actions(_m: Self, _s: PgRowInvState, mut out: Vec<PgRowInvAct>) {
+        out.push(.NextKind)
+        out.push(.ToggleBeforeObs)
+        out.push(.ToggleAfterObs)
+        out.push(.NextDigestRel)
+    }
+
+    fn step(m: Self, s: PgRowInvState, a: PgRowInvAct) -> Option<PgRowInvState> {
+        let kind = s.kind
+        let bo = s.before_obs
+        let ao = s.after_obs
+        let rel = s.rel
+        match a {
+            .NextKind => {
+                kind = match kind {
+                    .RowUnchanged => .RowChanged,
+                    .RowChanged => .Generic,
+                    .Generic => .RowUnchanged,
+                }
+            },
+            .ToggleBeforeObs => { bo = !bo },
+            .ToggleAfterObs => { ao = !ao },
+            .NextDigestRel => {
+                rel = match rel {
+                    .SameDigest => .DiffDigest,
+                    .DiffDigest => .DeletedAfter,
+                    .DeletedAfter => .InsertedAfter,
+                    .InsertedAfter => .SameDigest,
+                }
+            },
+        }
+        .Some(compute_pg_row_inv_state(m.mutant, kind, bo, ao, rel))
+    }
+
+    fn check(_m: Self, s: PgRowInvState, mut broken: Vec<verify.FailureId>) {
+        let both_obs = s.before_obs && s.after_obs
+        // 1. Incomplete observation or Generic check MUST NEVER pass or prove unchanged.
+        if (!both_obs || s.kind == .Generic) && (s.outcome == .Passed || s.proof_status == .ProvenUnchanged) {
+            broken.push(verify.FailureId.invariant(
+                "pg_row_invariant",
+                verify.FailureKind.Custom("false_pass_on_incomplete_or_generic"),
+            ))
+        }
+        // 2. RowUnchanged MUST NOT pass when digests differ / row deleted / row inserted.
+        if s.kind == .RowUnchanged && s.rel != .SameDigest && (s.outcome == .Passed || s.proof_status == .ProvenUnchanged) {
+            broken.push(verify.FailureId.invariant(
+                "pg_row_invariant",
+                verify.FailureKind.Custom("row_unchanged_contradicts_digests"),
+            ))
+        }
+        // 3. RowChanged MUST NOT pass when digests are equal.
+        if s.kind == .RowChanged && s.rel == .SameDigest && (s.outcome == .Passed || s.proof_status == .ProvenChanged) {
+            broken.push(verify.FailureId.invariant(
+                "pg_row_invariant",
+                verify.FailureKind.Custom("row_changed_contradicts_digests"),
+            ))
+        }
+        // 4. Evaluated check MUST NEVER produce a digest contradiction in bdev.linkage.
+        if s.proof_status == .Contradicted {
+            broken.push(verify.FailureId.invariant(
+                "pg_row_invariant",
+                verify.FailureKind.Custom("evaluator_emitted_contradicting_check"),
+            ))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct PgRowInvariantSut {
+    pub kind: PgRowCheckKindOpt,
+    pub before_obs: bool,
+    pub after_obs: bool,
+    pub rel: PgRowDigestRel,
+}
+
+pub fn PgRowInvariantSut.new() -> PgRowInvariantSut {
+    PgRowInvariantSut {
+        kind: .RowUnchanged,
+        before_obs: true,
+        after_obs: true,
+        rel: .SameDigest,
+    }
+}
+
+impl verify.Sut<PgRowInvState, PgRowInvAct> for PgRowInvariantSut {
+    fn reset(mut sut: Self) {
+        sut.kind = .RowUnchanged
+        sut.before_obs = true
+        sut.after_obs = true
+        sut.rel = .SameDigest
+    }
+
+    fn apply(mut sut: Self, a: PgRowInvAct) fails { verify.Refused } {
+        match a {
+            .NextKind => {
+                sut.kind = match sut.kind {
+                    .RowUnchanged => .RowChanged,
+                    .RowChanged => .Generic,
+                    .Generic => .RowUnchanged,
+                }
+            },
+            .ToggleBeforeObs => { sut.before_obs = !sut.before_obs },
+            .ToggleAfterObs => { sut.after_obs = !sut.after_obs },
+            .NextDigestRel => {
+                sut.rel = match sut.rel {
+                    .SameDigest => .DiffDigest,
+                    .DiffDigest => .DeletedAfter,
+                    .DeletedAfter => .InsertedAfter,
+                    .InsertedAfter => .SameDigest,
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> PgRowInvState {
+        let pk = bdev.dbdiff_pg.compute_pg_pk_digest("accounts", ["id"], [.Some("42")])
+        let d_before_val = bdev.dbdiff_pg.compute_pg_row_digest("accounts", pk, [
+            bdev.dbdiff_pg.PgRowColumnSnapshot { column: "balance", value_type: .Int, value: .Some("500") },
+        ])
+        let d_after_diff = bdev.dbdiff_pg.compute_pg_row_digest("accounts", pk, [
+            bdev.dbdiff_pg.PgRowColumnSnapshot { column: "balance", value_type: .Int, value: .Some("450") },
+        ])
+
+        let bd: Option<str> = if !sut.before_obs {
+            .None
+        } else {
+            match sut.rel {
+                .SameDigest | .DiffDigest | .DeletedAfter => .Some(d_before_val.clone()),
+                .InsertedAfter => .None,
+            }
+        }
+        let ad: Option<str> = if !sut.after_obs {
+            .None
+        } else {
+            match sut.rel {
+                .SameDigest => .Some(d_before_val.clone()),
+                .DiffDigest | .InsertedAfter => .Some(d_after_diff.clone()),
+                .DeletedAfter => .None,
+            }
+        }
+
+        let ck: bdev.contract.CheckKind = match sut.kind {
+            .RowUnchanged => .RowUnchanged,
+            .RowChanged => .RowChanged,
+            .Generic => .Generic,
+        }
+
+        let .Ok(ev) = bdev.dbdiff_pg.build_pg_row_invariant_event(
+            "evt_pg_row_inv",
+            PG_PROD_ID,
+            1u64,
+            SHARED_TS + 50u64,
+            pg_formal_trace(TRACE_1, "00f067aa0ba902d1"),
+            pg_formal_ids(PG_RUN_ID, "req_pg_inv"),
+            bdev.dbdiff_pg.PgRowInvariantInput {
+                check_name: "pg_formal_row_check",
+                check_kind: ck,
+                table: "accounts",
+                primary_key_digest: pk.clone(),
+                before_observed: sut.before_obs,
+                after_observed: sut.after_obs,
+                before_digest: bd,
+                after_digest: ad,
+            },
+            bdev.redact.RedactionPolicy.default(),
+        ) else {
+            return PgRowInvState {
+                kind: sut.kind,
+                before_obs: sut.before_obs,
+                after_obs: sut.after_obs,
+                rel: sut.rel,
+                outcome: .Other,
+                completeness: .Unknown,
+                proof_status: .Contradicted,
+            }
+        }
+
+        let eval_outcome: CheckOutcomeOpt = match ev.payload {
+            .CheckInvariant(ci) => check_outcome_opt_of(ci.outcome),
+            _ => .Other,
+        }
+        let target_key = "accounts:$pk"
+        let link_st = bdev.linkage.State.new()
+        let _ = bdev.linkage.ingest_event(mut link_st, ev)
+        let proof = bdev.linkage.query_row_invariant_proof_scoped(
+            link_st,
+            PG_RUN_ID,
+            .OnlyFork(FORK_1),
+            .OnlyProject(PROJ_1),
+            target_key,
+        )
+
+        PgRowInvState {
+            kind: sut.kind,
+            before_obs: sut.before_obs,
+            after_obs: sut.after_obs,
+            rel: sut.rel,
+            outcome: eval_outcome,
+            completeness: db_completeness_opt_of(ev.completeness),
+            proof_status: row_proof_opt_of(proof.status),
+        }
+    }
+}
