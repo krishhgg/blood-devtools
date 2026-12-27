@@ -89,6 +89,7 @@ priv struct ScopeGlobalHints {
     pub event_conflict_fields: Vec<Vec<bdev.contract.CarrierField>>,
     pub event_snapshot_global_linked: Vec<bool>,
     pub event_global_replay_lineage: Vec<Option<ReplayLineageSummary>>,
+    pub event_global_effective_run: Vec<Option<str>>,
     pub tx_global_has_conflict: std.SecureMap<str, bool>,
     pub tx_global_durability_conflict: std.SecureMap<str, bool>,
 }
@@ -248,6 +249,7 @@ priv fn empty_scope_global_hints(sip_key: std.crypto.SipKey) -> ScopeGlobalHints
         event_conflict_fields: [],
         event_snapshot_global_linked: [],
         event_global_replay_lineage: [],
+        event_global_effective_run: [],
         tx_global_has_conflict: std.SecureMap.with_key(sip_key),
         tx_global_durability_conflict: std.SecureMap.with_key(sip_key),
     }
@@ -975,11 +977,33 @@ priv struct CausalLinkTuple {
     pub run_claim: Option<bdev.contract.DerivedConflictClaim>,
 }
 
+/// Scope-tagged run contradiction recorded during a multi-field join so subsequent fields
+/// eliminate foreign-scope contradictions without discarding unrelated valid local tuples,
+/// while preserving ALL surviving same-scope conflicting run claims (never capped at 2).
+priv struct ScopedRunMismatch {
+    pub proj: Option<str>,
+    pub fork: Option<str>,
+    pub exact_scope: bool,
+    pub claim_a: bdev.contract.DerivedConflictClaim,
+    pub claim_b: bdev.contract.DerivedConflictClaim,
+}
+
 priv struct TupleJoinResult {
     pub ok: bool,
     pub tuples: Vec<CausalLinkTuple>,
-    pub run_conflict: Option<bdev.contract.DerivedConflict>,
+    pub mismatches: Vec<ScopedRunMismatch>,
     pub scope_conflict: bool,
+}
+
+priv fn cmp_claim(
+    ca: bdev.contract.DerivedConflictClaim,
+    cb: bdev.contract.DerivedConflictClaim,
+) -> Ordering {
+    let c1 = std.text.cmp(ca.carrier, cb.carrier)
+    if !(c1 is .Equal) {
+        return c1
+    }
+    std.text.cmp(ca.value, cb.value)
 }
 
 priv fn cmp_opt_claim(
@@ -990,13 +1014,7 @@ priv fn cmp_opt_claim(
         (.None, .None) => .Equal,
         (.Some(_), .None) => .Less,
         (.None, .Some(_)) => .Greater,
-        (.Some(ca), .Some(cb)) => {
-            let c1 = std.text.cmp(ca.carrier, cb.carrier)
-            if !(c1 is .Equal) {
-                return c1
-            }
-            std.text.cmp(ca.value, cb.value)
-        },
+        (.Some(ca), .Some(cb)) => cmp_claim(ca, cb),
     }
 }
 
@@ -1014,6 +1032,22 @@ priv fn cmp_causal_link_tuple(a: CausalLinkTuple, b: CausalLinkTuple) -> Orderin
         return cr
     }
     cmp_opt_claim(a.run_claim, b.run_claim)
+}
+
+priv fn cmp_scoped_run_mismatch(a: ScopedRunMismatch, b: ScopedRunMismatch) -> Ordering {
+    let cp = cmp_opt_str(a.proj, b.proj)
+    if !(cp is .Equal) {
+        return cp
+    }
+    let cf = cmp_opt_str(a.fork, b.fork)
+    if !(cf is .Equal) {
+        return cf
+    }
+    let c1 = cmp_claim(a.claim_a, b.claim_a)
+    if !(c1 is .Equal) {
+        return c1
+    }
+    cmp_claim(a.claim_b, b.claim_b)
 }
 
 /// Sorts coherent tuples canonically by `(proj, fork, run, run_claim)` and deduplicates by
@@ -1042,109 +1076,106 @@ priv fn dedup_and_sort_causal_tuples(raw: Vec<CausalLinkTuple>) -> Vec<CausalLin
     out
 }
 
-/// Joins the accumulated coherent candidate tuple set `acc_tuples` pairwise against all eligible
-/// stored owners for one supplied identifier field (`stored_idxs`).
-/// Preserves correlated `(proj, fork, run, run_claim)` tuples throughout so:
-/// - incompatible `(proj, fork)` pairs never fabricate a cross-product scope;
-/// - discarded candidates never supply a run or run claim; and
-/// - unscoped/runless companions never mask concrete project, fork, or run contradictions.
-priv fn eval_link_field_join(
-    state: State,
-    src_idx: u64,
+priv fn dedup_and_sort_scoped_mismatches(raw: Vec<ScopedRunMismatch>) -> Vec<ScopedRunMismatch> {
+    if raw.len() == 0 {
+        return []
+    }
+    let sorted = raw.clone()
+    sorted.sort_by { (a: ScopedRunMismatch, b: ScopedRunMismatch) -> Ordering =>
+        cmp_scoped_run_mismatch(a, b)
+    }
+    let out: Vec<ScopedRunMismatch> = []
+    for m in sorted {
+        let dup = if out.len() > 0 {
+            let prev = out[out.len() - 1]
+            prev.proj == m.proj
+                && prev.fork == m.fork
+                && prev.exact_scope == m.exact_scope
+                && prev.claim_a == m.claim_a
+                && prev.claim_b == m.claim_b
+        } else {
+            false
+        }
+        if !dup {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// Joins coherent `(acc_tuples, acc_mismatches)` pairwise against a deduplicated `field_tuples`
+/// table for one field (stored or inline).
+/// - Rejects wildcard refinement on ANY axis (project, fork, or both) when a concrete mismatch
+///   occurs on that axis (never requiring the opposite axis to match!).
+/// - Tracks run contradictions strictly per scope (`ScopedRunMismatch`) so an unrelated foreign-scope
+///   contradiction never discards a valid concrete local tuple before later fields filter it out.
+/// - Preserves every surviving coherent tuple and every surviving conflicting run claim.
+priv fn join_tuple_tables(
     src_ev: bdev.contract.ValidatedEvent,
     src_proj: Option<str>,
     src_fork: Option<str>,
     link_fork: Option<str>,
     link_kind_str: str,
-    use_mask: bool,
-    allowed_mask: Vec<bool>,
-    disqualified: Vec<bool>,
-    require_grounded: bool,
-    grounded: Vec<bool>,
-    cand_proj: Vec<Option<str>>,
-    cand_fork: Vec<Option<str>>,
-    cand_run: Vec<Option<str>>,
-    stored_idxs: Vec<u64>,
     acc_tuples: Vec<CausalLinkTuple>,
+    acc_mismatches: Vec<ScopedRunMismatch>,
+    field_tuples: Vec<CausalLinkTuple>,
+    saw_foreign_scope_mismatch: bool,
 ) -> TupleJoinResult {
-    let raw_field_tuples: Vec<CausalLinkTuple> = []
-    let saw_foreign_scope_mismatch = false
-
-    for j in stored_idxs {
-        if j == src_idx {
-            continue
-        }
-        let d_proj = cand_proj[j].clone()
-        let d_fork = cand_fork[j].clone()
-        if !link_target_scope_allows_grounding(src_ev, src_proj, src_fork, d_proj, d_fork, link_fork) {
-            if !disqualified[j] {
-                saw_foreign_scope_mismatch = true
+    // Carry forward prior scope-tagged run mismatches ONLY when scope-compatible with `field_tuples`.
+    let next_mismatches: Vec<ScopedRunMismatch> = []
+    for m in acc_mismatches {
+        for b in field_tuples {
+            if opt_scope_compatible(m.proj, b.proj) && opt_scope_compatible(m.fork, b.fork) {
+                let rp = opt_or_str(m.proj, b.proj)
+                let rf = opt_or_str(m.fork, b.fork)
+                if link_target_scope_allows_grounding(src_ev, src_proj, src_fork, rp, rf, link_fork) {
+                    next_mismatches.push(ScopedRunMismatch {
+                        proj: rp,
+                        fork: rf,
+                        exact_scope: m.exact_scope
+                            && (m.proj.is_some() == b.proj.is_some())
+                            && (m.fork.is_some() == b.fork.is_some()),
+                        claim_a: m.claim_a.clone(),
+                        claim_b: m.claim_b.clone(),
+                    })
+                }
             }
-            continue
-        }
-        if (use_mask && !allowed_mask[j])
-            || disqualified[j]
-            || (require_grounded && !grounded[j])
-        {
-            continue
-        }
-        let d_run = cand_run[j].clone()
-        let claim: Option<bdev.contract.DerivedConflictClaim> = match d_run {
-            .Some(dr) => .Some(dclaim("link_target:${state.events[j].event.event_id}", dr)),
-            .None => .None,
-        }
-        raw_field_tuples.push(CausalLinkTuple {
-            proj: d_proj,
-            fork: d_fork,
-            run: d_run,
-            run_claim: claim,
-        })
-    }
-
-    if raw_field_tuples.len() == 0 {
-        return TupleJoinResult {
-            ok: false,
-            tuples: [],
-            run_conflict: .None,
-            scope_conflict: saw_foreign_scope_mismatch,
         }
     }
-
-    let field_tuples = dedup_and_sort_causal_tuples(raw_field_tuples)
 
     let joined_all: Vec<CausalLinkTuple> = []
     let joined_exact_proj: Vec<bool> = []
     let joined_exact_fork: Vec<bool> = []
+    let joined_exact_scope: Vec<bool> = []
     let joined_exact_run: Vec<bool> = []
+    let step_mismatches: Vec<ScopedRunMismatch> = []
 
     let saw_proj_mismatch = false
     let saw_exact_proj_match = false
     let saw_fork_mismatch = false
     let saw_exact_fork_match = false
     let saw_scope_mismatch = false
-    let saw_run_mismatch = false
-    let first_run_mismatch_a: Option<bdev.contract.DerivedConflictClaim> = .None
-    let first_run_mismatch_b: Option<bdev.contract.DerivedConflictClaim> = .None
 
     for a in acc_tuples {
         for b in field_tuples {
             let proj_compat = opt_scope_compatible(a.proj, b.proj)
             let fork_compat = opt_scope_compatible(a.fork, b.fork)
-            let exact_proj = a.proj.is_some() && b.proj.is_some() && proj_compat
-            let exact_fork = a.fork.is_some() && b.fork.is_some() && fork_compat
 
-            if !proj_compat && fork_compat {
+            // Record scope mismatches unconditionally on BOTH axes so a double scope mismatch
+            // (project AND fork both disagreeing) cannot bypass wildcard rejection.
+            if !proj_compat {
                 saw_proj_mismatch = true
             }
-            if !fork_compat && proj_compat {
+            if !fork_compat {
                 saw_fork_mismatch = true
             }
-
             if !proj_compat || !fork_compat {
                 saw_scope_mismatch = true
                 continue
             }
 
+            let exact_proj = a.proj.is_some() && b.proj.is_some()
+            let exact_fork = a.fork.is_some() && b.fork.is_some()
             if exact_proj {
                 saw_exact_proj_match = true
             }
@@ -1159,23 +1190,29 @@ priv fn eval_link_field_join(
                 continue
             }
 
+            let exact_scope = (a.proj.is_some() == b.proj.is_some())
+                && (a.fork.is_some() == b.fork.is_some())
             let run_compat = opt_scope_compatible(a.run, b.run)
             if !run_compat {
-                saw_run_mismatch = true
-                if first_run_mismatch_a.is_none() {
-                    let ar = a.run ?? ""
-                    let br = b.run ?? ""
-                    let ca = match a.run_claim {
-                        .Some(c) => if c.value == ar { c.clone() } else { dclaim("link:$link_kind_str", ar) },
-                        .None => dclaim("link:$link_kind_str", ar),
-                    }
-                    let cb = match b.run_claim {
-                        .Some(c) => if c.value == br { c.clone() } else { dclaim("link:$link_kind_str", br) },
-                        .None => dclaim("link:$link_kind_str", br),
-                    }
-                    first_run_mismatch_a = .Some(ca)
-                    first_run_mismatch_b = .Some(cb)
+                let ar = a.run ?? ""
+                let br = b.run ?? ""
+                let ca = match a.run_claim {
+                    .Some(c) => if c.value == ar { c.clone() } else { dclaim("link:$link_kind_str", ar) },
+                    .None => dclaim("link:$link_kind_str", ar),
                 }
+                let cb = match b.run_claim {
+                    .Some(c) => if c.value == br { c.clone() } else { dclaim("link:$link_kind_str", br) },
+                    .None => dclaim("link:$link_kind_str", br),
+                }
+                let sm = ScopedRunMismatch {
+                    proj: j_proj,
+                    fork: j_fork,
+                    exact_scope,
+                    claim_a: ca,
+                    claim_b: cb,
+                }
+                step_mismatches.push(sm.clone())
+                next_mismatches.push(move sm)
                 continue
             }
 
@@ -1218,47 +1255,94 @@ priv fn eval_link_field_join(
             })
             joined_exact_proj.push(exact_proj)
             joined_exact_fork.push(exact_fork)
+            joined_exact_scope.push(exact_scope)
             joined_exact_run.push(exact_run)
         }
     }
 
-    if (saw_proj_mismatch && !saw_exact_proj_match) || (saw_fork_mismatch && !saw_exact_fork_match) {
+    let dedup_mismatches = dedup_and_sort_scoped_mismatches(next_mismatches)
+
+    if acc_tuples.len() > 0
+        && ((saw_proj_mismatch && !saw_exact_proj_match)
+            || (saw_fork_mismatch && !saw_exact_fork_match))
+    {
         return TupleJoinResult {
             ok: false,
             tuples: [],
-            run_conflict: .None,
+            mismatches: [],
             scope_conflict: true,
         }
     }
 
-    // Filter out None-masked tuples whenever a concrete mismatch was observed on that axis.
-    let surviving: Vec<CausalLinkTuple> = []
+    // Step 1: Filter out scope-wildcard tuples whenever a concrete scope mismatch was observed.
+    let scope_surviving: Vec<CausalLinkTuple> = []
+    let scope_surviving_exact_scope: Vec<bool> = []
+    let scope_surviving_exact_run: Vec<bool> = []
     for k in 0..joined_all.len() {
         let proj_ok = !saw_proj_mismatch || joined_exact_proj[k]
         let fork_ok = !saw_fork_mismatch || joined_exact_fork[k]
-        let run_ok = !saw_run_mismatch || joined_exact_run[k]
-        if proj_ok && fork_ok && run_ok {
-            surviving.push(joined_all[k].clone())
+        if proj_ok && fork_ok {
+            scope_surviving.push(joined_all[k].clone())
+            scope_surviving_exact_scope.push(joined_exact_scope[k])
+            scope_surviving_exact_run.push(joined_exact_run[k])
         }
     }
 
-    if surviving.len() == 0 {
-        if saw_run_mismatch {
-            if first_run_mismatch_a is .Some(ca) {
-                if first_run_mismatch_b is .Some(cb) {
-                    return TupleJoinResult {
-                        ok: false,
-                        tuples: [],
-                        run_conflict: .Some(make_field_conflict(.RunId, ca, cb)),
-                        scope_conflict: false,
+    // Step 2: Per-scope run-mismatch filtering (never join-wide!):
+    // - An exact-run tuple always survives.
+    // - A non-exact-run (runless-refined) tuple at scope S is suppressed ONLY if:
+    //   (a) S itself had a compatible run contradiction with zero exact-run matches in S, OR
+    //   (b) S itself had BOTH an exact-scope run contradiction AND an exact-scope exact-run match
+    //       (preventing a discarded same-scope candidate from leaking via a runless mate, while
+    //       preserving competing runs whenever an exact-run match came only from a wildcard scope!).
+    let surviving: Vec<CausalLinkTuple> = []
+    for k in 0..scope_surviving.len() {
+        let t = scope_surviving[k]
+        if scope_surviving_exact_run[k] {
+            surviving.push(t.clone())
+            continue
+        }
+        let has_exact_scope_mismatch_here = false
+        let has_any_compat_mismatch_here = false
+        for m in step_mismatches {
+            if m.exact_scope && m.proj == t.proj && m.fork == t.fork {
+                has_exact_scope_mismatch_here = true
+            }
+            if opt_scope_compatible(m.proj, t.proj) && opt_scope_compatible(m.fork, t.fork) {
+                has_any_compat_mismatch_here = true
+            }
+        }
+        let has_exact_scope_exact_run_here = false
+        let has_any_exact_run_here = false
+        if has_any_compat_mismatch_here {
+            for q in 0..scope_surviving.len() {
+                if scope_surviving_exact_run[q] {
+                    if scope_surviving_exact_scope[q]
+                        && scope_surviving[q].proj == t.proj
+                        && scope_surviving[q].fork == t.fork
+                    {
+                        has_exact_scope_exact_run_here = true
+                    }
+                    if opt_scope_compatible(scope_surviving[q].proj, t.proj)
+                        && opt_scope_compatible(scope_surviving[q].fork, t.fork)
+                    {
+                        has_any_exact_run_here = true
                     }
                 }
             }
         }
+        let suppressed = (has_any_compat_mismatch_here && !has_any_exact_run_here)
+            || (has_exact_scope_mismatch_here && has_exact_scope_exact_run_here)
+        if !suppressed {
+            surviving.push(t.clone())
+        }
+    }
+
+    if surviving.len() == 0 && dedup_mismatches.len() == 0 {
         return TupleJoinResult {
             ok: false,
             tuples: [],
-            run_conflict: .None,
+            mismatches: [],
             scope_conflict: saw_scope_mismatch || saw_foreign_scope_mismatch,
         }
     }
@@ -1266,20 +1350,123 @@ priv fn eval_link_field_join(
     TupleJoinResult {
         ok: true,
         tuples: dedup_and_sort_causal_tuples(surviving),
-        run_conflict: .None,
+        mismatches: dedup_mismatches,
         scope_conflict: false,
     }
 }
 
+/// Builds the eligible coherent `field_tuples` for one supplied stored field (`stored_idxs`)
+/// — rejecting single-field wildcard masking when a concrete foreign owner exists — and joins
+/// them against `(acc_tuples, acc_mismatches)`.
+priv fn eval_link_field_join(
+    state: State,
+    src_idx: u64,
+    src_ev: bdev.contract.ValidatedEvent,
+    src_proj: Option<str>,
+    src_fork: Option<str>,
+    link_fork: Option<str>,
+    link_kind_str: str,
+    use_mask: bool,
+    allowed_mask: Vec<bool>,
+    disqualified: Vec<bool>,
+    require_grounded: bool,
+    grounded: Vec<bool>,
+    cand_proj: Vec<Option<str>>,
+    cand_fork: Vec<Option<str>>,
+    cand_run: Vec<Option<str>>,
+    stored_idxs: Vec<u64>,
+    acc_tuples: Vec<CausalLinkTuple>,
+    acc_mismatches: Vec<ScopedRunMismatch>,
+) -> TupleJoinResult {
+    let pre_field_tuples: Vec<CausalLinkTuple> = []
+    let saw_foreign_proj_mismatch = false
+    let saw_foreign_fork_mismatch = false
+    let saw_foreign_scope_mismatch = false
+
+    for j in stored_idxs {
+        if j == src_idx {
+            continue
+        }
+        let d_proj = cand_proj[j].clone()
+        let d_fork = cand_fork[j].clone()
+        if !disqualified[j] {
+            if !opt_scope_compatible(src_proj, d_proj) {
+                saw_foreign_proj_mismatch = true
+            }
+            if !opt_scope_compatible(src_fork, d_fork) || !opt_scope_compatible(link_fork, d_fork) {
+                saw_foreign_fork_mismatch = true
+            }
+        }
+        if !link_target_scope_allows_grounding(src_ev, src_proj, src_fork, d_proj, d_fork, link_fork) {
+            if !disqualified[j] {
+                saw_foreign_scope_mismatch = true
+            }
+            continue
+        }
+        if (use_mask && !allowed_mask[j])
+            || disqualified[j]
+            || (require_grounded && !grounded[j])
+        {
+            continue
+        }
+        let d_run = cand_run[j].clone()
+        let claim: Option<bdev.contract.DerivedConflictClaim> = match d_run {
+            .Some(dr) => .Some(dclaim("link_target:${state.events[j].event.event_id}", dr)),
+            .None => .None,
+        }
+        pre_field_tuples.push(CausalLinkTuple {
+            proj: d_proj,
+            fork: d_fork,
+            run: d_run,
+            run_claim: claim,
+        })
+    }
+
+    // Prevent an unscoped/forkless wildcard on the same field from masking a concrete foreign owner.
+    let raw_field_tuples: Vec<CausalLinkTuple> = []
+    for t in pre_field_tuples {
+        let proj_ok = !saw_foreign_proj_mismatch || t.proj.is_some()
+        let fork_ok = !saw_foreign_fork_mismatch || t.fork.is_some()
+        if proj_ok && fork_ok {
+            raw_field_tuples.push(t.clone())
+        }
+    }
+
+    if raw_field_tuples.len() == 0 {
+        return TupleJoinResult {
+            ok: false,
+            tuples: [],
+            mismatches: [],
+            scope_conflict: saw_foreign_scope_mismatch
+                || saw_foreign_proj_mismatch
+                || saw_foreign_fork_mismatch,
+        }
+    }
+
+    let field_tuples = dedup_and_sort_causal_tuples(raw_field_tuples)
+    join_tuple_tables(
+        src_ev,
+        src_proj,
+        src_fork,
+        link_fork,
+        link_kind_str,
+        acc_tuples,
+        acc_mismatches,
+        field_tuples,
+        saw_foreign_scope_mismatch || saw_foreign_proj_mismatch || saw_foreign_fork_mismatch,
+    )
+}
+
 /// Shared conjunctive coherent-tuple causal-link evaluator used across run propagation,
-/// well-founded writer grounding, AND snapshot solo-check promotion.
+/// well-founded writer grounding, snapshot solo-check promotion, and scoped `JobOrigin` queries.
 /// Joins EVERY supplied identifier field on `link` (`event_id`, `(trace_id, span_id)`,
-/// `trace_id`, `request_id`, `job_id`, `run_id`) pairwise over coherent `(proj, fork, run, claim)`
-/// tuples so:
+/// `trace_id`, `request_id`, `job_id`, `run_id`, plus inline `link.run_id` / `link.fork_id`)
+/// pairwise over scope-tagged coherent `(proj, fork, run, claim)` tuples so:
 /// - incompatible `(proj, fork)` pairs never fabricate a cross-product scope;
-/// - discarded candidates never supply `resolved_run` or `resolved_run_claim`;
-/// - multi-run surviving ambiguity emits a `RunId` conflict rather than picking the first tuple; and
-/// - mutual project, fork, and run consistency holds unconditionally regardless of `require_grounded`.
+/// - double or single scope mismatches reject wildcard masking;
+/// - unrelated foreign-scope contradictions never invalidate a valid multi-field local join;
+/// - discarded candidates never supply `resolved_run` or `resolved_run_claim`; and
+/// - ALL surviving conflicting run claims (3+, never capped at 2!) are preserved in `RunId` conflicts.
 priv fn evaluate_causal_link(
     state: State,
     sorted_all_idxs: Vec<u64>,
@@ -1317,18 +1504,15 @@ priv fn evaluate_causal_link(
     }
 
     let link_kind_str = link.kind.as_str()
-    let init_claim: Option<bdev.contract.DerivedConflictClaim> = match link.run_id {
-        .Some(lr) => .Some(dclaim("link:$link_kind_str", lr)),
-        .None => .None,
-    }
     let acc_tuples: Vec<CausalLinkTuple> = [
         CausalLinkTuple {
             proj: .None,
             fork: link.fork_id.clone(),
-            run: link.run_id.clone(),
-            run_claim: init_claim,
+            run: .None,
+            run_claim: .None,
         },
     ]
+    let acc_mismatches: Vec<ScopedRunMismatch> = []
 
     // Field 1: `event_id` (if supplied, MUST resolve to an eligible distinct stored event!).
     if link.event_id is .Some(leid) {
@@ -1353,17 +1537,16 @@ priv fn evaluate_causal_link(
             cand_run,
             [tidx],
             acc_tuples,
+            acc_mismatches,
         )
         if !grp.ok {
-            if grp.run_conflict is .Some(rc) {
-                return causal_link_run_conflict(rc)
-            }
             if grp.scope_conflict {
                 return causal_link_scope_conflict()
             }
             return causal_link_rejected()
         }
         acc_tuples = grp.tuples
+        acc_mismatches = grp.mismatches
     }
 
     // Field 2: `(trace_id, span_id)` (if both supplied and stored span events exist, must join
@@ -1392,17 +1575,16 @@ priv fn evaluate_causal_link(
                         cand_run,
                         sidxs,
                         acc_tuples,
+                        acc_mismatches,
                     )
                     if !grp.ok {
-                        if grp.run_conflict is .Some(rc) {
-                            return causal_link_run_conflict(rc)
-                        }
                         if grp.scope_conflict {
                             return causal_link_scope_conflict()
                         }
                         return causal_link_rejected()
                     }
                     acc_tuples = grp.tuples
+                    acc_mismatches = grp.mismatches
                 }
             }
         }
@@ -1435,17 +1617,16 @@ priv fn evaluate_causal_link(
                 cand_run,
                 tidxs,
                 acc_tuples,
+                acc_mismatches,
             )
             if !grp.ok {
-                if grp.run_conflict is .Some(rc) {
-                    return causal_link_run_conflict(rc)
-                }
                 if grp.scope_conflict {
                     return causal_link_scope_conflict()
                 }
                 return causal_link_rejected()
             }
             acc_tuples = grp.tuples
+            acc_mismatches = grp.mismatches
         }
     }
 
@@ -1476,17 +1657,16 @@ priv fn evaluate_causal_link(
                 cand_run,
                 ridxs,
                 acc_tuples,
+                acc_mismatches,
             )
             if !grp.ok {
-                if grp.run_conflict is .Some(rc) {
-                    return causal_link_run_conflict(rc)
-                }
                 if grp.scope_conflict {
                     return causal_link_scope_conflict()
                 }
                 return causal_link_rejected()
             }
             acc_tuples = grp.tuples
+            acc_mismatches = grp.mismatches
         }
     }
 
@@ -1517,17 +1697,16 @@ priv fn evaluate_causal_link(
                 cand_run,
                 jidxs,
                 acc_tuples,
+                acc_mismatches,
             )
             if !grp.ok {
-                if grp.run_conflict is .Some(rc) {
-                    return causal_link_run_conflict(rc)
-                }
                 if grp.scope_conflict {
                     return causal_link_scope_conflict()
                 }
                 return causal_link_rejected()
             }
             acc_tuples = grp.tuples
+            acc_mismatches = grp.mismatches
         }
     }
 
@@ -1564,25 +1743,68 @@ priv fn evaluate_causal_link(
                 cand_run,
                 run_idxs,
                 acc_tuples,
+                acc_mismatches,
             )
             if !grp.ok {
-                if grp.run_conflict is .Some(rc) {
-                    return causal_link_run_conflict(rc)
-                }
                 if grp.scope_conflict {
                     return causal_link_scope_conflict()
                 }
                 return causal_link_rejected()
             }
             acc_tuples = grp.tuples
+            acc_mismatches = grp.mismatches
         }
+
+        // Apply inline `link.run_id` constraint AFTER stored-field scope joins so cross-field
+        // scope contradictions are never masked by an early inline-run filter.
+        let inline_run_tuple: Vec<CausalLinkTuple> = [
+            CausalLinkTuple {
+                proj: .None,
+                fork: link.fork_id.clone(),
+                run: .Some(lrun.clone()),
+                run_claim: .Some(dclaim("link:$link_kind_str", lrun)),
+            },
+        ]
+        let grp_inline = join_tuple_tables(
+            src_ev,
+            src_proj,
+            src_fork,
+            link.fork_id,
+            link_kind_str,
+            acc_tuples,
+            acc_mismatches,
+            inline_run_tuple,
+            false,
+        )
+        if !grp_inline.ok {
+            if grp_inline.scope_conflict {
+                return causal_link_scope_conflict()
+            }
+            return causal_link_rejected()
+        }
+        acc_tuples = grp_inline.tuples
+        acc_mismatches = grp_inline.mismatches
     }
 
     if acc_tuples.len() == 0 {
+        if acc_mismatches.len() > 0 {
+            let all_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+            for m in acc_mismatches {
+                all_claims.push(m.claim_a.clone())
+                all_claims.push(m.claim_b.clone())
+            }
+            return causal_link_run_conflict(bdev.contract.DerivedConflict {
+                field: .RunId,
+                claims: sort_and_dedup_derived_claims(all_claims),
+                claims_truncated: .None,
+            })
+        }
         return causal_link_rejected()
     }
 
-    // Extract project, fork, run, and run_claim STRICTLY from the surviving coherent tuples.
+    // Extract project, fork, run, and run_claim STRICTLY from the surviving coherent tuples
+    // (plus scopes of any surviving `acc_mismatches` that matched ALL supplied fields so a
+    // foreign-scope run contradiction cannot make an otherwise cross-scope link falsely unique).
     let raw_projs: Vec<str> = []
     let raw_forks: Vec<str> = []
     let raw_runs: Vec<str> = []
@@ -1597,6 +1819,14 @@ priv fn evaluate_causal_link(
             raw_runs.push(r.clone())
         }
     }
+    for m in acc_mismatches {
+        if m.proj is .Some(p) {
+            raw_projs.push(p.clone())
+        }
+        if m.fork is .Some(f) {
+            raw_forks.push(f.clone())
+        }
+    }
     let surv_projs = sort_and_dedup_strings(raw_projs)
     let surv_forks = sort_and_dedup_strings(raw_forks)
     let surv_runs = sort_and_dedup_strings(raw_runs)
@@ -1606,37 +1836,31 @@ priv fn evaluate_causal_link(
         return causal_link_scope_conflict()
     }
 
-    // Surviving coherent tuples disagreeing on `run_id` are ambiguous/conflicting: never pick the first tuple.
+    // Surviving coherent tuples disagreeing on `run_id` are ambiguous/conflicting: retain ALL
+    // distinct surviving run claims (never truncate to 2!) in canonical order.
     if surv_runs.len() > 1 {
-        let r0 = surv_runs[0].clone()
-        let r1 = surv_runs[1].clone()
-        let c0: Option<bdev.contract.DerivedConflictClaim> = .None
-        let c1: Option<bdev.contract.DerivedConflictClaim> = .None
-        for t in acc_tuples {
-            if t.run == .Some(r0.clone()) {
-                if t.run_claim is .Some(tc) {
-                    if tc.value == r0 && cmp_opt_claim(.Some(tc.clone()), c0) is .Less {
-                        c0 = .Some(tc.clone())
+        let all_claims: Vec<bdev.contract.DerivedConflictClaim> = []
+        for r in surv_runs {
+            let best: Option<bdev.contract.DerivedConflictClaim> = .None
+            for t in acc_tuples {
+                if t.run == .Some(r.clone()) {
+                    if t.run_claim is .Some(tc) {
+                        if tc.value == r && cmp_opt_claim(.Some(tc.clone()), best) is .Less {
+                            best = .Some(tc.clone())
+                        }
                     }
                 }
             }
-            if t.run == .Some(r1.clone()) {
-                if t.run_claim is .Some(tc) {
-                    if tc.value == r1 && cmp_opt_claim(.Some(tc.clone()), c1) is .Less {
-                        c1 = .Some(tc.clone())
-                    }
-                }
+            match best {
+                .Some(bc) => all_claims.push(bc),
+                .None => all_claims.push(dclaim("link:$link_kind_str", r)),
             }
         }
-        let claim0 = match c0 {
-            .Some(c) => c,
-            .None => dclaim("link:$link_kind_str", r0),
-        }
-        let claim1 = match c1 {
-            .Some(c) => c,
-            .None => dclaim("link:$link_kind_str", r1),
-        }
-        return causal_link_run_conflict(make_field_conflict(.RunId, claim0, claim1))
+        return causal_link_run_conflict(bdev.contract.DerivedConflict {
+            field: .RunId,
+            claims: sort_and_dedup_derived_claims(all_claims),
+            claims_truncated: .None,
+        })
     }
 
     let resolved_proj: Option<str> = if surv_projs.len() == 1 {
@@ -3965,6 +4189,7 @@ priv fn resolve_store_core(
     let replay_conflicts_latch: Vec<Vec<bdev.contract.DerivedConflict>> = []
     let replay_is_child_latch: Vec<bool> = []
     let latched_event_conflicts: Vec<Vec<bdev.contract.DerivedConflict>> = []
+    let run_reassigned_latch: Vec<bool> = []
 
     let has_any_replay = false
     for i in 0..n {
@@ -3986,6 +4211,7 @@ priv fn resolve_store_core(
         replay_conflicts_latch.push([])
         replay_is_child_latch.push(hints.active && hints.event_replay_is_child[i])
         latched_event_conflicts.push([])
+        run_reassigned_latch.push(false)
 
         if (!use_mask || allowed_mask[i]) && is_replay_event(state.events[i].event) {
             has_any_replay = true
@@ -4433,9 +4659,31 @@ priv fn resolve_store_core(
                 }
             }
             for i in 0..n {
-                if (!use_mask || allowed_mask[i]) && hints.event_conflicted[i] && !disqualified[i] {
-                    disqualified[i] = true
-                    any_new_hint_disq = true
+                if !use_mask || allowed_mask[i] {
+                    if hints.event_conflicted[i] && !disqualified[i] {
+                        disqualified[i] = true
+                        any_new_hint_disq = true
+                    }
+                    // View-filter monotonicity invariant: scoped resolution is a view filter and
+                    // MUST NEVER silently reassign an event to a different run than global resolution
+                    // (nor fabricate a run that global resolution did not assign).
+                    let cur_r = cur_ctx[i].run_val
+                    let glob_r = hints.event_global_effective_run[i]
+                    let run_reassigned = match (glob_r, cur_r) {
+                        (.Some(gr), .Some(sr)) => sr != gr,
+                        (.None, .Some(_)) => true,
+                        _ => false,
+                    }
+                    if run_reassigned {
+                        if !run_reassigned_latch[i] {
+                            run_reassigned_latch[i] = true
+                            any_new_hint_disq = true
+                        }
+                        if !disqualified[i] {
+                            disqualified[i] = true
+                            any_new_hint_disq = true
+                        }
+                    }
                 }
             }
         }
@@ -4531,11 +4779,20 @@ priv fn resolve_store_core(
             all_conflicts.push(move c)
         }
 
-        // Preserve cross-scope conflict accuracy without disclosing any excluded event_id or value!
+        // Preserve cross-scope conflict accuracy without disclosing any excluded event_id or value,
+        // while keeping purely in-scope derived claims (e.g. an in-scope conflicting run claim)
+        // visible so scoped conflict views and snapshot isolation stay consistent!
         if hints.active {
             for cf in hints.event_conflict_fields[i] {
                 if !has_conflict_for_field(all_conflicts, cf) {
-                    let own_val = event_carrier_field_value(ev, cf) ?? "<unset>"
+                    let own_val = match cf {
+                        .RunId => opt_or_str(ev.ids.run_id, ctx.run_val) ?? "<unset>",
+                        .ProjectId => opt_or_str(ev.ids.project_id, ctx.proj_val) ?? "<unset>",
+                        .ForkId => opt_or_str(ev.ids.fork_id, .None) ?? "<unset>",
+                        .TraceId => opt_or_str(ev.trace.trace_id, trace_res.value) ?? "<unset>",
+                        .RequestId => opt_or_str(ev.ids.request_id, req_res.value) ?? "<unset>",
+                        _ => event_carrier_field_value(ev, cf) ?? "<unset>",
+                    }
                     all_conflicts.push(make_field_conflict(
                         cf,
                         dclaim("event:${ev.event_id}", own_val),
@@ -4580,7 +4837,10 @@ priv fn resolve_store_core(
         } else {
             ev.ids.fork_id.clone()
         }
-        let eff_run: Option<str> = if rv.replay_violates_isolation || has_conflict_for_field(norm, .RunId) {
+        let eff_run: Option<str> = if rv.replay_violates_isolation
+            || has_conflict_for_field(norm, .RunId)
+            || run_reassigned_latch[i]
+        {
             .None
         } else {
             ctx.run_val.clone()
@@ -4867,6 +5127,7 @@ priv fn resolve_store_scoped(
     let event_conflict_fields: Vec<Vec<bdev.contract.CarrierField>> = []
     let event_snapshot_global_linked: Vec<bool> = []
     let event_global_replay_lineage: Vec<Option<ReplayLineageSummary>> = []
+    let event_global_effective_run: Vec<Option<str>> = []
 
     for i in 0..n {
         let ev = state.events[i].event
@@ -4886,6 +5147,7 @@ priv fn resolve_store_scoped(
         event_conflict_fields.push(move cfields)
         event_snapshot_global_linked.push(gres.attribution == .Linked)
         event_global_replay_lineage.push(grv.lineage.clone())
+        event_global_effective_run.push(gres.effective_run_id.clone())
     }
 
     let tx_global_has_conflict: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
@@ -4909,6 +5171,7 @@ priv fn resolve_store_scoped(
         event_conflict_fields,
         event_snapshot_global_linked,
         event_global_replay_lineage,
+        event_global_effective_run,
         tx_global_has_conflict,
         tx_global_durability_conflict,
     }
@@ -5582,6 +5845,24 @@ pub fn query_run_scoped(
     let snapshot_diffs: Vec<SnapshotDiffSummary> = []
     let invariant_checks: Vec<InvariantCheckSummary> = []
 
+    let all_idxs_q: Vec<u64> = []
+    let q_disqualified: Vec<bool> = []
+    let q_empty_grounded: Vec<bool> = []
+    let q_cand_proj: Vec<Option<str>> = []
+    let q_cand_fork: Vec<Option<str>> = []
+    let q_cand_run: Vec<Option<str>> = []
+    for j in 0..state.events.len() {
+        all_idxs_q.push(j)
+        let evj = state.events[j].event
+        let resj = resolved_all[j]
+        q_disqualified.push(resj.attribution == .Conflicting || scoped_store.prov_scope_conflicted[j])
+        q_empty_grounded.push(false)
+        q_cand_proj.push(opt_or_str(resj.effective_project_id, evj.ids.project_id))
+        q_cand_fork.push(opt_or_str(resj.effective_fork_id, evj.ids.fork_id))
+        q_cand_run.push(opt_or_str(resj.effective_run_id, evj.ids.run_id))
+    }
+    let sorted_all_idxs_q = sort_indices_by_event_id(state, all_idxs_q)
+
     for i in 0..state.events.len() {
         let ev = state.events[i].event
         let res = resolved_all[i]
@@ -5591,16 +5872,85 @@ pub fn query_run_scoped(
         let in_run_raw = ev.ids.run_id == .Some(run_id.clone())
         let in_run_conflict_claim = conflict_claims_value(res.attribution_conflicts, .RunId, run_id)
         let in_run_activity = event_matches_activity_keys(ev, run_activity)
+        // Validate `JobOrigin` links through the shared scope-aware `evaluate_causal_link`
+        // evaluator so foreign-project or foreign-fork origins NEVER leak jobs into scoped views.
         let job_origin_matches_run = false
-        for link in ev.links {
-            if link.kind == .JobOrigin && link.run_id == .Some(run_id.clone()) {
-                job_origin_matches_run = true
+        if matches_scope && res.attribution != .Conflicting {
+            let src_proj = opt_or_str(res.effective_project_id, ev.ids.project_id)
+            let src_fork = opt_or_str(res.effective_fork_id, ev.ids.fork_id)
+            for link in ev.links {
+                if link.kind == .JobOrigin {
+                    let jeval = evaluate_causal_link(
+                        state,
+                        sorted_all_idxs_q,
+                        i,
+                        link,
+                        src_proj,
+                        src_fork,
+                        narrowed_scope,
+                        in_scope_mask,
+                        q_disqualified,
+                        false,
+                        q_empty_grounded,
+                        q_cand_proj,
+                        q_cand_fork,
+                        q_cand_run,
+                    )
+                    let jeval_fork_ok = match (fork_filter, jeval.resolved_fork) {
+                        (.OnlyFork(tf), .Some(rf)) => rf == tf,
+                        (.ForklessOnly, .Some(_)) => false,
+                        _ => true,
+                    }
+                    let jeval_proj_ok = match (project_filter, jeval.resolved_proj) {
+                        (.OnlyProject(tp), .Some(rp)) => rp == tp,
+                        (.ProjectlessOnly, .Some(_)) => false,
+                        _ => true,
+                    }
+                    if jeval.eligible && jeval_fork_ok && jeval_proj_ok && jeval.resolved_run == .Some(run_id.clone()) {
+                        job_origin_matches_run = true
+                        break
+                    }
+                }
             }
         }
         let replay_matches_run = match res.replay_lineage {
-            .Some(rl) => rl.isolated
-                && (rl.replay_run_id == .Some(run_id.clone())
-                    || rl.replay_of_run_id == .Some(run_id.clone())),
+            .Some(rl) => {
+                if !rl.isolated {
+                    false
+                } else if rl.replay_run_id == .Some(run_id.clone()) {
+                    true
+                } else if rl.replay_of_run_id == .Some(run_id.clone()) {
+                    // Allow same-project forkless-baseline-to-fork replays, while rejecting runs
+                    // whose stored direct owners belong exclusively to a conflicting project or fork.
+                    let any_owner = false
+                    let any_owner_ok = false
+                    for j in sorted_all_idxs_q {
+                        let jev = state.events[j].event
+                        if jev.ids.run_id == .Some(run_id.clone()) {
+                            any_owner = true
+                            let proj_ok = match project_filter {
+                                .All => opt_scope_compatible(
+                                    opt_or_str(res.effective_project_id, ev.ids.project_id),
+                                    jev.ids.project_id,
+                                ),
+                                .OnlyProject(tp) => opt_scope_compatible(.Some(tp.clone()), jev.ids.project_id),
+                                .ProjectlessOnly => jev.ids.project_id.is_none(),
+                            }
+                            let fork_ok = match fork_filter {
+                                .All => true,
+                                .OnlyFork(tf) => opt_scope_compatible(.Some(tf.clone()), jev.ids.fork_id),
+                                .ForklessOnly => jev.ids.fork_id.is_none(),
+                            }
+                            if proj_ok && fork_ok {
+                                any_owner_ok = true
+                            }
+                        }
+                    }
+                    !any_owner || any_owner_ok
+                } else {
+                    false
+                }
+            },
             .None => false,
         }
 
