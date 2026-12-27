@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants as zlibConstants, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import {
   buildOutboundPropagationHeaders,
+  cloneContextSnapshot,
   extractContextFromHeaders,
   generateOpaqueId,
   generateSpanId,
@@ -744,6 +745,13 @@ function classifyFetchError(err, signal) {
   };
 }
 
+function runWithExactSnapshot(client, snapshot, fn) {
+  if (typeof client.runWithExactContext === "function") {
+    return client.runWithExactContext(snapshot, fn);
+  }
+  return snapshot ? client.withContext(snapshot, fn) : fn();
+}
+
 export function wrapHttpHandler(client, handler, options = {}) {
   if (typeof handler !== "function") {
     throw new TypeError("wrapHttpHandler requires a request handler function");
@@ -817,6 +825,7 @@ export function wrapHttpHandler(client, handler, options = {}) {
       if (!conflicted.has("service_id") && !requestCtx.service_id && client.config.defaultServiceId) {
         requestCtx.service_id = client.config.defaultServiceId;
       }
+      requestCtx = cloneContextSnapshot(requestCtx);
 
       const eventProjectId = requestCtx.project_id ?? client.config.defaultProjectId ?? null;
       syntheticAllowed = allowsCategoryForProject(
@@ -1229,7 +1238,7 @@ export function wrapHttpHandler(client, handler, options = {}) {
             payload.error_message_redacted = errInfo.errorMessage;
           }
 
-          client.withContext(requestCtx, () => {
+          runWithExactSnapshot(client, requestCtx, () => {
             client.recordHttpRequest(payload);
           });
         } catch {
@@ -1262,7 +1271,7 @@ export function wrapHttpHandler(client, handler, options = {}) {
 
     let result;
     try {
-      result = client.withContext(requestCtx, () => handler.call(receiver, req, res));
+      result = runWithExactSnapshot(client, requestCtx, () => handler.call(receiver, req, res));
     } catch (syncErr) {
       handlerEndMonoNs = nowMonoNs();
       if (!finished && !recorded && recordOnce) {
@@ -1884,7 +1893,7 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
     Number.isInteger(options.maxRedirects) && options.maxRedirects >= 0
       ? options.maxRedirects
       : DEFAULT_MAX_REDIRECTS;
-  const parentCtx = client.getContext();
+  const parentCtx = cloneContextSnapshot(client.getContext());
 
   const eventProjectId = parentCtx?.project_id ?? client.config.defaultProjectId ?? null;
   const syntheticAllowed = allowsCategoryForProject(
@@ -2114,13 +2123,9 @@ export async function instrumentedFetch(client, input, init = {}, options = {}) 
         payload.error_message_redacted = errorMessage;
       }
 
-      if (parentCtx) {
-        client.withContext(parentCtx, () => {
-          client.recordHttpRequest(payload);
-        });
-      } else {
+      runWithExactSnapshot(client, parentCtx, () => {
         client.recordHttpRequest(payload);
-      }
+      });
     } catch {
       // Fail-open: never disturb outbound fetch result.
     }

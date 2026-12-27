@@ -1397,6 +1397,16 @@ export function createDevToolsClient(opts = {}, env = process.env) {
     return contextStore.run(merged, fn);
   }
 
+  function runWithExactContext(snapshot, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("runWithExactContext requires a callback function");
+    }
+    if (config.mode === "off") {
+      return fn();
+    }
+    return contextStore.runExact(snapshot, fn);
+  }
+
   function getContext() {
     if (config.mode === "off") {
       return null;
@@ -1948,6 +1958,7 @@ export function createDevToolsClient(opts = {}, env = process.env) {
       return instrumentedFetch(client, input, init, fetchOpts);
     },
     withContext,
+    runWithExactContext,
     getContext,
     stats,
     flush(timeoutMs) {

@@ -1547,3 +1547,355 @@ test("observed SSE, observeResponseBody, and synthetic responses preserve native
     await collector.close();
   }
 });
+
+test("deferred HTTP stream cancellation, completion, and wrapHttpHandler finish/abort preserve exact originating context snapshot with zero ambient bleed", async () => {
+  const collector = await startMockCollector();
+  // Enable synthetic opt-in ONLY for unrelated context B's project_id to also prove
+  // ambient project_id B cannot accidentally unlock synthetic_payload_allowed on A/unscoped!
+  const client = createDevToolsClient({
+    mode: "full",
+    collectorUrl: collector.url,
+    producerToken: "tok_ctx_iso_01",
+    flushIntervalMs: 0,
+    syntheticOptIn: {
+      projectId: "proj_unrelated_B",
+      syntheticOptIn: true,
+      localTestTarget: true,
+      allowHttpBodies: true,
+    },
+  });
+
+  const unrelatedCtxB = {
+    run_id: "run_unrelated_B",
+    request_id: "req_unrelated_B",
+    project_id: "proj_unrelated_B",
+    fork_id: "fork_unrelated_B",
+    trace_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    span_id: "bbbbbbbbbbbbbbbb",
+    tx_id: "tx_unrelated_B",
+    connection_id: "conn_unrelated_B",
+  };
+
+  const openResList = [];
+  const server = await startHttpServer((req, res) => {
+    if (req.url === "/sse-open") {
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      res.write("data: tick-1\n\n");
+      openResList.push(res);
+      return;
+    }
+    if (req.url === "/sse-complete") {
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      res.write("data: done-1\n\n");
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.write("data: done-2\n\n");
+          res.end();
+        }
+      }, 25);
+      return;
+    }
+    if (req.url === "/chunked-open-cancel") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.write("open-chunk-1\n");
+      openResList.push(res);
+      return;
+    }
+    if (req.url === "/chunked-complete") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.write("chunk-a\n");
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.end("chunk-b\n");
+        }
+      }, 25);
+      return;
+    }
+    res.writeHead(200);
+    res.end("ok");
+  });
+
+  const abortHit = deferred();
+  const inboundApp = await startHttpServer(
+    client.wrapHttpHandler(async (req, res) => {
+      if (req.url === "/inbound-finish-in-b") {
+        // Complete the response inside a nested unrelated context B.
+        await new Promise((r) => setTimeout(r, 15));
+        client.withContext(unrelatedCtxB, () => {
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.end("finished-in-b");
+        });
+        return;
+      }
+      if (req.url === "/inbound-abort-in-b") {
+        openResList.push(res);
+        client.withContext(unrelatedCtxB, () => {
+          req.once("close", () => abortHit.resolve(true));
+        });
+        return;
+      }
+      res.writeHead(200);
+      res.end("ok");
+    }),
+  );
+
+  try {
+    // 1a. Unscoped SSE instrumentedFetch cancelled inside unrelated context B.
+    assert.equal(client.getContext(), null);
+    const unscopedCancelRes = await client.instrumentedFetch(`${server.url}/sse-open`);
+    await client.withContext(unrelatedCtxB, async () => {
+      const reader = unscopedCancelRes.body.getReader();
+      await reader.read();
+      await reader.cancel("cancel-inside-B");
+    });
+
+    // 1b. Unscoped SSE instrumentedFetch fully consumed inside unrelated context B.
+    assert.equal(client.getContext(), null);
+    const unscopedDoneRes = await client.instrumentedFetch(`${server.url}/sse-complete`);
+    await client.withContext(unrelatedCtxB, async () => {
+      const body = await unscopedDoneRes.text();
+      assert.ok(body.includes("done-2"));
+    });
+
+    // 1c. Unscoped chunked observed response fully consumed inside unrelated context B.
+    assert.equal(client.getContext(), null);
+    const unscopedChunkRes = await client.instrumentedFetch(
+      `${server.url}/chunked-complete`,
+      {},
+      { observeResponseBody: true },
+    );
+    await client.withContext(unrelatedCtxB, async () => {
+      assert.equal(await unscopedChunkRes.text(), "chunk-a\nchunk-b\n");
+    });
+
+    // 2a. Partial-context (ONLY run_id: A) SSE instrumentedFetch cancelled inside unrelated context B.
+    const partialCancelRes = await client.withContext({ run_id: "run_partial_cancel_A" }, () =>
+      client.instrumentedFetch(`${server.url}/sse-open`),
+    );
+    await client.withContext(unrelatedCtxB, async () => {
+      const reader = partialCancelRes.body.getReader();
+      await reader.read();
+      await reader.cancel("cancel-partial-inside-B");
+    });
+
+    // 2b. Partial-context (ONLY run_id: A) SSE instrumentedFetch fully consumed inside unrelated context B.
+    const partialDoneRes = await client.withContext({ run_id: "run_partial_done_A" }, () =>
+      client.instrumentedFetch(`${server.url}/sse-complete`),
+    );
+    await client.withContext(unrelatedCtxB, async () => {
+      const body = await partialDoneRes.text();
+      assert.ok(body.includes("done-2"));
+    });
+
+    // 3a. wrapHttpHandler deferred response finish invoked inside nested unrelated context B.
+    const inFinResp = await fetch(`${inboundApp.url}/inbound-finish-in-b`, {
+      headers: {
+        "x-bdev-run-id": "run_inbound_A",
+        "x-bdev-request-id": "req_inbound_A",
+      },
+    });
+    assert.equal(inFinResp.status, 200);
+    assert.equal(await inFinResp.text(), "finished-in-b");
+
+    // 3b. wrapHttpHandler deferred abort while socket listener registered inside unrelated context B.
+    const inAbortCtrl = new AbortController();
+    const inAbortPromise = fetch(`${inboundApp.url}/inbound-abort-in-b`, {
+      headers: {
+        "x-bdev-run-id": "run_inbound_abort_A",
+        "x-bdev-request-id": "req_inbound_abort_A",
+      },
+      signal: inAbortCtrl.signal,
+    }).catch(() => {});
+    setTimeout(() => inAbortCtrl.abort(), 25);
+    await inAbortPromise;
+    await abortHit.promise;
+
+    // 3c. Direct wrapped handler invocation while outer ambient context B is active on ALS.
+    let seenInHandlerCtx = null;
+    const directWrapped = client.wrapHttpHandler((_req, res) => {
+      seenInHandlerCtx = client.getContext();
+      res.statusCode = 200;
+      res.emit("finish");
+    });
+    const listeners = new Map();
+    const fakeReq = {
+      method: "GET",
+      url: "/direct-ambient-b-check",
+      headers: {
+        host: "127.0.0.1:4000",
+        "x-bdev-run-id": "run_direct_A",
+        "x-bdev-request-id": "req_direct_A",
+      },
+      once() {},
+    };
+    const fakeRes = {
+      headersSent: true,
+      statusCode: 200,
+      getHeaders() {
+        return {};
+      },
+      once(evName, fn) {
+        listeners.set(evName, fn);
+      },
+      emit(evName) {
+        listeners.get(evName)?.();
+      },
+    };
+    client.withContext(unrelatedCtxB, () => {
+      directWrapped(fakeReq, fakeRes);
+    });
+    assert.equal(seenInHandlerCtx?.run_id, "run_direct_A");
+    assert.equal(seenInHandlerCtx?.fork_id, undefined, "outer ambient fork_id B must not bleed into wrapHttpHandler");
+    assert.equal(seenInHandlerCtx?.project_id, undefined, "outer ambient project_id B must not bleed into wrapHttpHandler");
+    assert.equal(seenInHandlerCtx?.tx_id, undefined, "outer ambient tx_id B must not bleed into wrapHttpHandler");
+
+    await new Promise((r) => setTimeout(r, 40));
+    await client.flush(2000);
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+
+    const events = collector.allEvents();
+    const assertNoBleedFromB = (ev, label) => {
+      assert.ok(ev, `missing event for ${label}`);
+      assert.notEqual(ev.run_id, unrelatedCtxB.run_id, `${label} leaked run_id B`);
+      assert.notEqual(ev.request_id, unrelatedCtxB.request_id, `${label} leaked request_id B`);
+      assert.notEqual(ev.project_id, unrelatedCtxB.project_id, `${label} leaked project_id B`);
+      assert.notEqual(ev.fork_id, unrelatedCtxB.fork_id, `${label} leaked fork_id B`);
+      assert.notEqual(ev.trace_id, unrelatedCtxB.trace_id, `${label} leaked trace_id B`);
+      assert.notEqual(ev.parent_span_id, unrelatedCtxB.span_id, `${label} leaked parent_span_id B`);
+      assert.notEqual(ev.tx_id, unrelatedCtxB.tx_id, `${label} leaked tx_id B`);
+      assert.notEqual(ev.connection_id, unrelatedCtxB.connection_id, `${label} leaked connection_id B`);
+      assert.equal(
+        ev.payload.synthetic_payload_allowed,
+        false,
+        `${label} must not unlock synthetic_payload_allowed from unrelated project_id B`,
+      );
+    };
+
+    const evUnscopedCancel = events.find(
+      (e) => e.payload.route === "/sse-open" && e.run_id === undefined,
+    );
+    const evUnscopedDone = events.find(
+      (e) => e.payload.route === "/sse-complete" && e.run_id === undefined,
+    );
+    const evUnscopedChunk = events.find((e) => e.payload.route === "/chunked-complete");
+    const evPartialCancel = events.find((e) => e.run_id === "run_partial_cancel_A");
+    const evPartialDone = events.find((e) => e.run_id === "run_partial_done_A");
+    const evInboundFin = events.find((e) => e.run_id === "run_inbound_A");
+    const evInboundAbort = events.find((e) => e.run_id === "run_inbound_abort_A");
+    const evDirectAmbient = events.find((e) => e.run_id === "run_direct_A");
+
+    // 1. Unscoped requests must remain completely unscoped.
+    for (const [ev, label] of [
+      [evUnscopedCancel, "unscoped SSE cancel"],
+      [evUnscopedDone, "unscoped SSE complete"],
+      [evUnscopedChunk, "unscoped chunked complete"],
+    ]) {
+      assertNoBleedFromB(ev, label);
+      assert.equal(ev.run_id, undefined, `${label} must keep run_id absent`);
+      assert.equal(ev.request_id, undefined, `${label} must keep request_id absent`);
+      assert.equal(ev.project_id, undefined, `${label} must keep project_id absent`);
+      assert.equal(ev.fork_id, undefined, `${label} must keep fork_id absent`);
+      assert.equal(ev.trace_id, undefined, `${label} must keep trace_id absent`);
+    }
+    assert.equal(evUnscopedCancel.payload.outcome, "client_aborted");
+    assert.equal(evUnscopedDone.payload.outcome, "completed");
+    assert.equal(evUnscopedChunk.payload.outcome, "completed");
+
+    // 2. Partial-context requests must keep ONLY run_id A and zero fields from B.
+    for (const [ev, expectedRun, expectedOutcome, label] of [
+      [evPartialCancel, "run_partial_cancel_A", "client_aborted", "partial SSE cancel"],
+      [evPartialDone, "run_partial_done_A", "completed", "partial SSE complete"],
+    ]) {
+      assertNoBleedFromB(ev, label);
+      assert.equal(ev.run_id, expectedRun);
+      assert.equal(ev.payload.outcome, expectedOutcome);
+      assert.equal(ev.request_id, undefined, `${label} must not inherit request_id from B`);
+      assert.equal(ev.project_id, undefined, `${label} must not inherit project_id from B`);
+      assert.equal(ev.fork_id, undefined, `${label} must not inherit fork_id from B`);
+      assert.equal(ev.trace_id, undefined, `${label} must not inherit trace_id from B`);
+    }
+
+    // 3. wrapHttpHandler events must keep ONLY their exact inbound context.
+    assertNoBleedFromB(evInboundFin, "wrapHttpHandler finish-in-B");
+    assert.equal(evInboundFin.request_id, "req_inbound_A");
+    assert.equal(evInboundFin.payload.outcome, "completed");
+
+    assertNoBleedFromB(evInboundAbort, "wrapHttpHandler abort-in-B");
+    assert.equal(evInboundAbort.request_id, "req_inbound_abort_A");
+    assert.equal(evInboundAbort.payload.outcome, "client_aborted");
+    assert.equal(evInboundAbort.payload.status_code, null);
+
+    assertNoBleedFromB(evDirectAmbient, "wrapHttpHandler direct ambient-B");
+    assert.equal(evDirectAmbient.request_id, "req_direct_A");
+    assert.equal(evDirectAmbient.fork_id, undefined);
+    assert.equal(evDirectAmbient.project_id, undefined);
+
+    // 4. Synthetic non-SSE tee preview branch cancelled & completed inside unrelated context B.
+    const teeClient = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_ctx_iso_tee_01",
+      flushIntervalMs: 0,
+      syntheticOptIn: {
+        projectId: "proj_tee_A",
+        syntheticOptIn: true,
+        localTestTarget: true,
+        allowHttpBodies: true,
+      },
+    });
+    try {
+      const teeDoneRes = await teeClient.withContext(
+        { run_id: "run_tee_done_A", project_id: "proj_tee_A" },
+        () => teeClient.instrumentedFetch(`${server.url}/chunked-complete`),
+      );
+      await teeClient.withContext(unrelatedCtxB, async () => {
+        assert.equal(await teeDoneRes.text(), "chunk-a\nchunk-b\n");
+      });
+
+      const teeCancelRes = await teeClient.withContext(
+        { run_id: "run_tee_cancel_A", project_id: "proj_tee_A" },
+        () => teeClient.instrumentedFetch(`${server.url}/chunked-open-cancel`),
+      );
+      await teeClient.withContext(unrelatedCtxB, async () => {
+        const r = teeCancelRes.body.getReader();
+        await r.read();
+        await r.cancel("tee-cancel-in-B");
+      });
+
+      await teeClient.flush(2000);
+      for (const batch of collector.batches) {
+        assertValidBatch(batch);
+      }
+      const allEvs = collector.allEvents();
+      const evTeeDone = allEvs.find((e) => e.run_id === "run_tee_done_A");
+      const evTeeCancel = allEvs.find((e) => e.run_id === "run_tee_cancel_A");
+      assert.ok(evTeeDone && evTeeCancel);
+      assert.equal(evTeeDone.project_id, "proj_tee_A");
+      assert.equal(evTeeDone.payload.response_body_preview, "chunk-a\nchunk-b\n");
+      assert.equal(evTeeDone.request_id, undefined, "tee synthetic preview must not inherit request_id B");
+      assert.equal(evTeeDone.fork_id, undefined, "tee synthetic preview must not inherit fork_id B");
+      assert.equal(evTeeDone.trace_id, undefined, "tee synthetic preview must not inherit trace_id B");
+      assert.equal(evTeeCancel.project_id, "proj_tee_A");
+      assert.equal(evTeeCancel.payload.outcome, "client_aborted");
+      assert.equal(evTeeCancel.request_id, undefined);
+      assert.equal(evTeeCancel.fork_id, undefined);
+      assert.equal(evTeeCancel.trace_id, undefined);
+    } finally {
+      await teeClient.shutdown(500);
+    }
+  } finally {
+    for (const r of openResList) {
+      try {
+        r.socket?.destroy();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    await inboundApp.close();
+    await server.close();
+    await client.shutdown(500);
+    await collector.close();
+  }
+});

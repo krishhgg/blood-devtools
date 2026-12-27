@@ -571,14 +571,44 @@ export function buildOutboundPropagationHeaders(ctx, targetUrl, options = {}) {
   return { allowed: true, headers, stripHeaders: [] };
 }
 
+export function cloneContextSnapshot(context) {
+  if (!context || typeof context !== "object") {
+    return null;
+  }
+  const snap = { ...context };
+  if (Array.isArray(context.carrier_conflicts)) {
+    snap.carrier_conflicts = context.carrier_conflicts.map((c) =>
+      c && typeof c === "object"
+        ? {
+            ...c,
+            claims: Array.isArray(c.claims)
+              ? c.claims.map((cl) => (cl && typeof cl === "object" ? { ...cl } : cl))
+              : c.claims,
+          }
+        : c,
+    );
+  }
+  return snap;
+}
+
 export function createContextStore() {
   const als = new AsyncLocalStorage();
   return {
     get() {
       return als.getStore() ?? null;
     },
+    snapshot() {
+      return cloneContextSnapshot(als.getStore());
+    },
     run(context, fn) {
       return als.run(context, fn);
+    },
+    runExact(snapshot, fn) {
+      if (!snapshot || typeof snapshot !== "object") {
+        return als.run(undefined, fn);
+      }
+      const exact = cloneContextSnapshot(snapshot);
+      return als.run(exact ?? undefined, fn);
     },
   };
 }
