@@ -1,0 +1,555 @@
+namespace bdev.dbdiff_sqlite
+
+/// Digest-only representation of a single row observed in a point-in-time
+/// table snapshot. Never stores raw unredacted column values.
+@derive(Eq, Show)
+pub struct SnapshotRowDigest {
+    pub primary_key_digest: str,
+    pub row_content_digest: str,
+}
+
+/// Point-in-time table snapshot consisting exclusively of primary-key and
+/// row-content digests.
+@derive(Eq, Show)
+pub struct TableSnapshot {
+    pub ref_id: str,
+    pub engine: bdev.contract.DbEngine = .Sqlite,
+    pub table: str,
+    pub rows: Vec<SnapshotRowDigest> = [],
+    pub complete: bool = true,
+    pub coverage_notes: Vec<str> = [],
+}
+
+/// Concurrency context describing whether other connections or writers may
+/// have mutated the database between `before` and `after` snapshots.
+///
+/// Default values are strictly conservative: concurrent writers are assumed
+/// possible and solo isolation is NOT proven.
+@derive(Copy, Eq, Show)
+pub struct SnapshotConcurrencyContext {
+    pub concurrent_writers_possible: bool = true,
+    pub solo_isolation_proven: bool = false,
+    pub active_writer_connections: u64 = 0,
+}
+
+pub fn SnapshotConcurrencyContext.concurrent_default() -> SnapshotConcurrencyContext {
+    SnapshotConcurrencyContext {}
+}
+
+pub fn SnapshotConcurrencyContext.proven_solo() -> SnapshotConcurrencyContext {
+    SnapshotConcurrencyContext {
+        concurrent_writers_possible: false,
+        solo_isolation_proven: true,
+        active_writer_connections: 1u64,
+    }
+}
+
+/// Returns `true` ONLY when solo isolation is explicitly proven AND no
+/// concurrent writers are possible (`active_writer_connections <= 1`).
+pub fn SnapshotConcurrencyContext.allows_causal_attribution(
+    ctx: SnapshotConcurrencyContext,
+) -> bool {
+    !ctx.concurrent_writers_possible
+        && ctx.solo_isolation_proven
+        && ctx.active_writer_connections <= 1u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotRowDeltaKind {
+    Added,
+    Updated,
+    Deleted,
+    Unchanged,
+}
+
+pub fn SnapshotRowDeltaKind.as_str(k: SnapshotRowDeltaKind) -> str {
+    match k {
+        .Added => "added",
+        .Updated => "updated",
+        .Deleted => "deleted",
+        .Unchanged => "unchanged",
+    }
+}
+
+@derive(Eq, Show)
+pub struct SnapshotRowDelta {
+    pub table: str,
+    pub primary_key_digest: str,
+    pub kind: SnapshotRowDeltaKind,
+    pub before_digest: Option<str> = .None,
+    pub after_digest: Option<str> = .None,
+}
+
+/// Output of comparing two `TableSnapshot`s into a contract-compliant
+/// `DbSnapshotDiffPayload` plus per-row digest deltas.
+@derive(Eq, Show)
+pub struct TableSnapshotDiffResult {
+    pub payload: bdev.contract.DbSnapshotDiffPayload,
+    pub deltas: Vec<SnapshotRowDelta>,
+    pub rows_added: u64,
+    pub rows_updated: u64,
+    pub rows_deleted: u64,
+    pub rows_unchanged: u64,
+    pub causal_writer_claimed: bool,
+    pub completeness: bdev.contract.Completeness,
+}
+
+/// Result of evaluating a `row_unchanged` or `row_changed` before/after
+/// invariant against two snapshots.
+@derive(Eq, Show)
+pub struct RowInvariantEvaluation {
+    pub payload: bdev.contract.CheckInvariantPayload,
+    pub proof_status: bdev.linkage.RowProofStatus,
+    pub causal_writer_claimed: bool,
+}
+
+/// Folded summary across stored `db.snapshot_diff` and `check.invariant` events.
+@derive(Eq, Show)
+pub struct SnapshotDiffFoldSummary {
+    pub views: Vec<bdev.store_api.DbBeforeAfterCheckView> = [],
+    pub total_rows_added: u64 = 0,
+    pub total_rows_updated: u64 = 0,
+    pub total_rows_deleted: u64 = 0,
+    pub unchanged_verified_count: u64 = 0,
+    pub invariant_passed_count: u64 = 0,
+    pub invariant_failed_count: u64 = 0,
+    pub invariant_inconclusive_count: u64 = 0,
+    pub causal_claims_rejected: u64 = 0,
+    pub effective_causal_attribution_allowed: bool = false,
+}
+
+priv fn sort_and_dedup_snapshot_rows(rows: Vec<SnapshotRowDigest>) -> Vec<SnapshotRowDigest> {
+    let sorted = rows.clone()
+    sorted.sort_by { (a: SnapshotRowDigest, b: SnapshotRowDigest) -> Ordering =>
+        std.text.cmp(a.primary_key_digest, b.primary_key_digest)
+    }
+    let out: Vec<SnapshotRowDigest> = []
+    for r in sorted {
+        if out.len() > 0u64 && out[out.len() - 1u64].primary_key_digest == r.primary_key_digest {
+            // Keep deterministic last entry for identical PK digest.
+            out[out.len() - 1u64] = r.clone()
+        } else {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv fn push_bounded_note(mut notes: Vec<str>, note: str) {
+    if notes.len() >= bdev.contract.MAX_DB_COVERAGE_NOTES {
+        return
+    }
+    for existing in notes {
+        if existing == note {
+            return
+        }
+    }
+    notes.push(note.clone())
+}
+
+/// Computes exact added/updated/deleted/unchanged row deltas between two
+/// digest-only `TableSnapshot`s.
+///
+/// Hard noncausal invariant: whenever `ctx.concurrent_writers_possible` is
+/// `true` or solo isolation is unproven, `causal_attribution_allowed` is
+/// unconditionally `.Some(false)` and `causal_writer_claimed` is `false`.
+pub fn diff_table_snapshots(
+    before: TableSnapshot,
+    after: TableSnapshot,
+    ctx: SnapshotConcurrencyContext,
+    table_cov: Option<bdev.contract.DbTableCoverage>,
+) -> TableSnapshotDiffResult {
+    let b_rows = sort_and_dedup_snapshot_rows(before.rows)
+    let a_rows = sort_and_dedup_snapshot_rows(after.rows)
+
+    let deltas: Vec<SnapshotRowDelta> = []
+    let added: u64 = 0u64
+    let updated: u64 = 0u64
+    let deleted: u64 = 0u64
+    let unchanged: u64 = 0u64
+
+    let bi: u64 = 0u64
+    let ai: u64 = 0u64
+    let bn = b_rows.len()
+    let an = a_rows.len()
+
+    while bi < bn && ai < an {
+        let br = b_rows[bi].clone()
+        let ar = a_rows[ai].clone()
+        match std.text.cmp(br.primary_key_digest, ar.primary_key_digest) {
+            .Less => {
+                deleted = bdev.linkage.saturating_add_u64(deleted, 1u64)
+                deltas.push(SnapshotRowDelta {
+                    table: after.table.clone(),
+                    primary_key_digest: br.primary_key_digest,
+                    kind: .Deleted,
+                    before_digest: .Some(br.row_content_digest),
+                    after_digest: .None,
+                })
+                bi = bi + 1u64
+            },
+            .Greater => {
+                added = bdev.linkage.saturating_add_u64(added, 1u64)
+                deltas.push(SnapshotRowDelta {
+                    table: after.table.clone(),
+                    primary_key_digest: ar.primary_key_digest,
+                    kind: .Added,
+                    before_digest: .None,
+                    after_digest: .Some(ar.row_content_digest),
+                })
+                ai = ai + 1u64
+            },
+            .Equal => {
+                if br.row_content_digest == ar.row_content_digest {
+                    unchanged = bdev.linkage.saturating_add_u64(unchanged, 1u64)
+                    deltas.push(SnapshotRowDelta {
+                        table: after.table.clone(),
+                        primary_key_digest: ar.primary_key_digest,
+                        kind: .Unchanged,
+                        before_digest: .Some(br.row_content_digest),
+                        after_digest: .Some(ar.row_content_digest),
+                    })
+                } else {
+                    updated = bdev.linkage.saturating_add_u64(updated, 1u64)
+                    deltas.push(SnapshotRowDelta {
+                        table: after.table.clone(),
+                        primary_key_digest: ar.primary_key_digest,
+                        kind: .Updated,
+                        before_digest: .Some(br.row_content_digest),
+                        after_digest: .Some(ar.row_content_digest),
+                    })
+                }
+                bi = bi + 1u64
+                ai = ai + 1u64
+            },
+        }
+    }
+
+    while bi < bn {
+        let br = b_rows[bi].clone()
+        deleted = bdev.linkage.saturating_add_u64(deleted, 1u64)
+        deltas.push(SnapshotRowDelta {
+            table: after.table.clone(),
+            primary_key_digest: br.primary_key_digest,
+            kind: .Deleted,
+            before_digest: .Some(br.row_content_digest),
+            after_digest: .None,
+        })
+        bi = bi + 1u64
+    }
+
+    while ai < an {
+        let ar = a_rows[ai].clone()
+        added = bdev.linkage.saturating_add_u64(added, 1u64)
+        deltas.push(SnapshotRowDelta {
+            table: after.table.clone(),
+            primary_key_digest: ar.primary_key_digest,
+            kind: .Added,
+            before_digest: .None,
+            after_digest: .Some(ar.row_content_digest),
+        })
+        ai = ai + 1u64
+    }
+
+    let both_complete = before.complete && after.complete
+    let zero_diffs = added == 0u64 && updated == 0u64 && deleted == 0u64
+    let unchanged_verified = both_complete && zero_diffs
+    let causal_allowed = ctx.allows_causal_attribution()
+
+    let notes: Vec<str> = []
+    for n in before.coverage_notes { push_bounded_note(mut notes, n) }
+    for n in after.coverage_notes { push_bounded_note(mut notes, n) }
+    if !causal_allowed {
+        push_bounded_note(
+            mut notes,
+            "noncausal snapshot_diff: concurrent writers possible; writer identity not attributed",
+        )
+    }
+    if !both_complete {
+        push_bounded_note(
+            mut notes,
+            "incomplete snapshot capture: unchanged_verified withheld",
+        )
+    }
+
+    let eff_cov: Option<bdev.contract.DbTableCoverage> = match table_cov {
+        .Some(c) => .Some(c.clone()),
+        .None => .Some(bdev.contract.DbTableCoverage {
+            table: after.table.clone(),
+            capture_mode: .SnapshotDiff,
+            completeness: if both_complete && causal_allowed { .Complete } else { .Partial },
+            reason: if causal_allowed {
+                .None
+            } else {
+                .Some("noncausal snapshot_diff fallback")
+            },
+        }),
+    }
+
+    let payload = bdev.contract.DbSnapshotDiffPayload {
+        engine: after.engine,
+        before_ref: before.ref_id.clone(),
+        after_ref: after.ref_id.clone(),
+        table: after.table.clone(),
+        rows_added: added,
+        rows_updated: updated,
+        rows_deleted: deleted,
+        values_omitted: true,
+        causal_attribution_allowed: .Some(causal_allowed),
+        coverage_notes: notes,
+        table_coverage: eff_cov,
+        unchanged_verified: .Some(unchanged_verified),
+        target_primary_key_digest: .None,
+    }
+
+    TableSnapshotDiffResult {
+        payload,
+        deltas,
+        rows_added: added,
+        rows_updated: updated,
+        rows_deleted: deleted,
+        rows_unchanged: unchanged,
+        causal_writer_claimed: false,
+        completeness: if both_complete { .Complete } else { .Partial },
+    }
+}
+
+priv fn find_row_digest(rows: Vec<SnapshotRowDigest>, target_pk: str) -> Option<str> {
+    for r in rows {
+        if r.primary_key_digest == target_pk {
+            return .Some(r.row_content_digest.clone())
+        }
+    }
+    .None
+}
+
+/// Evaluates a before/after `row_unchanged` or `row_changed` invariant against
+/// two snapshots, enforcing contract soundness:
+/// - `row_unchanged` passes ONLY when the target row was observed in BOTH
+///   snapshots with identical digests.
+/// - `row_changed` passes when digests differ OR row presence changed across
+///   complete snapshots.
+/// - Incomplete observations yield `.Inconclusive`, NEVER `.Passed`.
+/// - Never claims causal writer identity (`causal_writer_claimed: false`).
+pub fn evaluate_row_invariant(
+    before: TableSnapshot,
+    after: TableSnapshot,
+    target_primary_key_digest: str,
+    check_kind: bdev.contract.CheckKind,
+    check_name: str,
+) -> RowInvariantEvaluation {
+    let b_digest = find_row_digest(before.rows, target_primary_key_digest)
+    let a_digest = find_row_digest(after.rows, target_primary_key_digest)
+    let before_observed = b_digest.is_some()
+    let after_observed = a_digest.is_some()
+    let target_key = "${after.table}:${target_primary_key_digest}"
+
+    let outcome: bdev.contract.CheckOutcome = .Inconclusive
+    let proof_status: bdev.linkage.RowProofStatus = .Inconclusive
+    let reason: Option<str> = .None
+
+    match check_kind {
+        .RowUnchanged => {
+            if !before.complete || !after.complete {
+                if before_observed && after_observed {
+                    match (b_digest, a_digest) {
+                        (.Some(bd), .Some(ad)) => {
+                            if bd != ad {
+                                outcome = .Failed
+                                proof_status = .ProvenViolated
+                                reason = .Some("target row digest changed between before and after snapshots")
+                            } else {
+                                outcome = .Inconclusive
+                                proof_status = .Inconclusive
+                                reason = .Some("snapshot incomplete; unchanged invariant remains inconclusive")
+                            }
+                        },
+                        _ => {
+                            outcome = .Inconclusive
+                            proof_status = .Inconclusive
+                            reason = .Some("snapshot incomplete; unchanged invariant remains inconclusive")
+                        },
+                    }
+                } else {
+                    outcome = .Inconclusive
+                    proof_status = .Inconclusive
+                    reason = .Some("snapshot incomplete; target row observation missing")
+                }
+            } else if before_observed && after_observed {
+                match (b_digest, a_digest) {
+                    (.Some(bd), .Some(ad)) => {
+                        if bd == ad {
+                            outcome = .Passed
+                            proof_status = .ProvenUnchanged
+                            reason = .Some("target row observed in both snapshots with identical content digest")
+                        } else {
+                            outcome = .Failed
+                            proof_status = .ProvenViolated
+                            reason = .Some("target row content digest changed between snapshots")
+                        }
+                    },
+                    _ => {
+                        outcome = .Inconclusive
+                        proof_status = .Inconclusive
+                        reason = .Some("missing row digest")
+                    },
+                }
+            } else if before_observed != after_observed {
+                outcome = .Failed
+                proof_status = .ProvenViolated
+                reason = if before_observed {
+                    .Some("target row was deleted between before and after snapshots")
+                } else {
+                    .Some("target row was inserted between before and after snapshots")
+                }
+            } else {
+                outcome = .Inconclusive
+                proof_status = .Inconclusive
+                reason = .Some("target row absent in both before and after snapshots; before_observed and after_observed are false")
+            }
+        },
+        .RowChanged => {
+            if before_observed && after_observed {
+                match (b_digest, a_digest) {
+                    (.Some(bd), .Some(ad)) => {
+                        if bd != ad {
+                            outcome = .Passed
+                            proof_status = .ProvenChanged
+                            reason = .Some("target row content digest changed between snapshots (noncausal)")
+                        } else if before.complete && after.complete {
+                            outcome = .Failed
+                            proof_status = .ProvenViolated
+                            reason = .Some("target row remained unchanged between before and after snapshots")
+                        } else {
+                            outcome = .Inconclusive
+                            proof_status = .Inconclusive
+                            reason = .Some("snapshot incomplete; cannot prove unchanged violation")
+                        }
+                    },
+                    _ => {
+                        outcome = .Inconclusive
+                        proof_status = .Inconclusive
+                        reason = .Some("missing row digest")
+                    },
+                }
+            } else if before_observed != after_observed && before.complete && after.complete {
+                outcome = .Passed
+                proof_status = .ProvenChanged
+                reason = if before_observed {
+                    .Some("target row deleted between before and after snapshots (noncausal)")
+                } else {
+                    .Some("target row inserted between before and after snapshots (noncausal)")
+                }
+            } else {
+                outcome = .Inconclusive
+                proof_status = .Inconclusive
+                reason = .Some("insufficient snapshot observation to verify row change")
+            }
+        },
+        .Generic => {
+            outcome = .Inconclusive
+            proof_status = .Inconclusive
+            reason = .Some("generic check kind requires explicit evaluator")
+        },
+    }
+
+    let payload = bdev.contract.CheckInvariantPayload {
+        check_name: check_name.clone(),
+        check_kind,
+        target_key,
+        outcome,
+        before_observed,
+        after_observed,
+        before_digest: b_digest,
+        after_digest: a_digest,
+        reason,
+    }
+
+    RowInvariantEvaluation {
+        payload,
+        proof_status,
+        causal_writer_claimed: false,
+    }
+}
+
+/// Folds stored `db.snapshot_diff` and `check.invariant` events into an
+/// aggregate summary while enforcing noncausal safety under concurrent writers.
+pub fn fold_snapshot_diff_events(
+    events: Vec<bdev.contract.StoredEvent>,
+    ctx: SnapshotConcurrencyContext,
+) -> SnapshotDiffFoldSummary {
+    let allow_causal = ctx.allows_causal_attribution()
+    let views: Vec<bdev.store_api.DbBeforeAfterCheckView> = []
+    let total_added: u64 = 0u64
+    let total_updated: u64 = 0u64
+    let total_deleted: u64 = 0u64
+    let unchanged_count: u64 = 0u64
+    let passed_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    let inconclusive_count: u64 = 0u64
+    let causal_rejected: u64 = 0u64
+
+    for stored in events {
+        if bdev.store_api.DbBeforeAfterCheckView.from_stored_event(stored) is .Some(raw_view) {
+            let eff_causal = if allow_causal {
+                raw_view.causal_attribution_allowed
+            } else {
+                if raw_view.causal_attribution_allowed {
+                    causal_rejected = bdev.linkage.saturating_add_u64(causal_rejected, 1u64)
+                }
+                false
+            }
+
+            let notes = raw_view.coverage_notes.clone()
+            if !allow_causal && raw_view.causal_attribution_allowed {
+                push_bounded_note(
+                    mut notes,
+                    "causal attribution stripped: concurrent writers possible during snapshot_diff",
+                )
+            }
+
+            if raw_view.rows_added is .Some(a) {
+                total_added = bdev.linkage.saturating_add_u64(total_added, a)
+            }
+            if raw_view.rows_updated is .Some(u) {
+                total_updated = bdev.linkage.saturating_add_u64(total_updated, u)
+            }
+            if raw_view.rows_deleted is .Some(d) {
+                total_deleted = bdev.linkage.saturating_add_u64(total_deleted, d)
+            }
+            if raw_view.unchanged_verified {
+                unchanged_count = bdev.linkage.saturating_add_u64(unchanged_count, 1u64)
+            }
+            if raw_view.outcome is .Some(o) {
+                match o {
+                    .Passed => { passed_count = bdev.linkage.saturating_add_u64(passed_count, 1u64) },
+                    .Failed | .Regression | .ExistingFailure => {
+                        failed_count = bdev.linkage.saturating_add_u64(failed_count, 1u64)
+                    },
+                    .Inconclusive | .Unstable | .SetupFailed | .Obsolete => {
+                        inconclusive_count = bdev.linkage.saturating_add_u64(inconclusive_count, 1u64)
+                    },
+                }
+            }
+
+            views.push(bdev.store_api.DbBeforeAfterCheckView {
+                causal_attribution_allowed: eff_causal,
+                coverage_notes: notes,
+                ..raw_view
+            })
+        }
+    }
+
+    SnapshotDiffFoldSummary {
+        views,
+        total_rows_added: total_added,
+        total_rows_updated: total_updated,
+        total_rows_deleted: total_deleted,
+        unchanged_verified_count: unchanged_count,
+        invariant_passed_count: passed_count,
+        invariant_failed_count: failed_count,
+        invariant_inconclusive_count: inconclusive_count,
+        causal_claims_rejected: causal_rejected,
+        effective_causal_attribution_allowed: allow_causal,
+    }
+}
