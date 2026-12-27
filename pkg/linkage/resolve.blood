@@ -11,8 +11,14 @@ priv struct ParentWalkResult {
 priv struct ReplayRefSet {
     pub run_ids: Vec<str>,
     pub trace_ids: Vec<str>,
+    pub span_ids: Vec<str>,
     pub request_ids: Vec<str>,
     pub event_ids: Vec<str>,
+    pub job_ids: Vec<str>,
+    pub checkpoint_ids: Vec<str>,
+    pub fork_ids: Vec<str>,
+    pub verification_ids: Vec<str>,
+    pub scenario_ids: Vec<str>,
 }
 
 priv struct EventCausalCtx {
@@ -88,9 +94,11 @@ priv struct ResolvedJobOrigin {
 }
 
 /// Strictly non-disclosing global integrity hints passed into scoped `resolve_store_core` runs.
-/// Holds ONLY booleans, field enum tags, and global narrowing guards — never excluded event IDs or claim values.
+/// Holds ONLY booleans, field enum tags, scope filters, and global narrowing guards — never excluded event IDs or claim values.
 priv struct ScopeGlobalHints {
     pub active: bool,
+    pub fork_filter: ForkFilter,
+    pub project_filter: ProjectFilter,
     pub event_conflicted: Vec<bool>,
     pub event_prov_scope_conflicted: Vec<bool>,
     pub event_invalid_parent: Vec<bool>,
@@ -101,9 +109,7 @@ priv struct ScopeGlobalHints {
     pub event_global_replay_lineage: Vec<Option<ReplayLineageSummary>>,
     pub event_global_effective_run: Vec<Option<str>>,
     pub event_global_job_origins: Vec<Vec<ResolvedJobOrigin>>,
-    pub event_scoped_replay_run_ok: Vec<bool>,
-    pub event_scoped_replay_trace_ok: Vec<bool>,
-    pub event_scoped_replay_req_ok: Vec<bool>,
+    pub event_scoped_replay_targets_ok: Vec<bool>,
     pub tx_global_has_conflict: std.SecureMap<str, bool>,
     pub tx_global_durability_conflict: std.SecureMap<str, bool>,
 }
@@ -261,6 +267,8 @@ priv fn empty_tx_inheritance() -> EventTxInheritance {
 priv fn empty_scope_global_hints(sip_key: std.crypto.SipKey) -> ScopeGlobalHints {
     ScopeGlobalHints {
         active: false,
+        fork_filter: .All,
+        project_filter: .All,
         event_conflicted: [],
         event_prov_scope_conflicted: [],
         event_invalid_parent: [],
@@ -271,9 +279,7 @@ priv fn empty_scope_global_hints(sip_key: std.crypto.SipKey) -> ScopeGlobalHints
         event_global_replay_lineage: [],
         event_global_effective_run: [],
         event_global_job_origins: [],
-        event_scoped_replay_run_ok: [],
-        event_scoped_replay_trace_ok: [],
-        event_scoped_replay_req_ok: [],
+        event_scoped_replay_targets_ok: [],
         tx_global_has_conflict: std.SecureMap.with_key(sip_key),
         tx_global_durability_conflict: std.SecureMap.with_key(sip_key),
     }
@@ -325,7 +331,7 @@ priv fn resolve_field_across_sources(
             disagrees = true
         }
     }
-    if disagrees {
+    if disagrees || has_conflict_for_field(existing_conflicts, field) {
         return FieldResolution {
             value: .None,
             conflict: .Some(bdev.contract.DerivedConflict {
@@ -334,9 +340,6 @@ priv fn resolve_field_across_sources(
                 claims_truncated: .None,
             }),
         }
-    }
-    if has_conflict_for_field(existing_conflicts, field) {
-        return FieldResolution { value: .None, conflict: .None }
     }
     FieldResolution {
         value: .Some(first_val),
@@ -1533,6 +1536,7 @@ priv fn evaluate_causal_link(
     allowed_mask: Vec<bool>,
     disqualified: Vec<bool>,
     require_grounded: bool,
+    include_all_derived_run_owners: bool,
     grounded: Vec<bool>,
     cand_proj: Vec<Option<str>>,
     cand_fork: Vec<Option<str>>,
@@ -1604,8 +1608,7 @@ priv fn evaluate_causal_link(
         acc_mismatches = grp.mismatches
     }
 
-    // Field 2: `(trace_id, span_id)` (if both supplied and stored span events exist, must join
-    // coherently with all other supplied fields).
+    // Field 2: `(trace_id, span_id)` (or standalone `span_id` when `trace_id` is omitted).
     if link.span_id is .Some(lsid) {
         if link.trace_id is .Some(ltid) {
             let skey = make_span_key(ltid, lsid)
@@ -1641,6 +1644,43 @@ priv fn evaluate_causal_link(
                     acc_tuples = grp.tuples
                     acc_mismatches = grp.mismatches
                 }
+            }
+        } else {
+            let sidxs: Vec<u64> = []
+            for j in sorted_all_idxs {
+                if j != src_idx && state.events[j].event.trace.span_id == .Some(lsid.clone()) {
+                    sidxs.push(j)
+                }
+            }
+            if sidxs.len() > 0 {
+                let grp = eval_link_field_join(
+                    state,
+                    src_idx,
+                    src_ev,
+                    src_proj,
+                    src_fork,
+                    link.fork_id,
+                    link_kind_str,
+                    use_mask,
+                    allowed_mask,
+                    disqualified,
+                    require_grounded,
+                    grounded,
+                    cand_proj,
+                    cand_fork,
+                    cand_run,
+                    sidxs,
+                    acc_tuples,
+                    acc_mismatches,
+                )
+                if !grp.ok {
+                    if grp.scope_conflict {
+                        return causal_link_scope_conflict()
+                    }
+                    return causal_link_rejected()
+                }
+                acc_tuples = grp.tuples
+                acc_mismatches = grp.mismatches
             }
         }
     }
@@ -1765,17 +1805,42 @@ priv fn evaluate_causal_link(
         }
     }
 
-    // Field 6: `run_id` — inspect ONLY direct/raw stored `ids.run_id` evidence (never derived
-    // `effective_run_id`) so external run-only chains ground cleanly while disqualified or
-    // foreign-scope direct owners block both grounding and run propagation!
+    // Field 6: `run_id` — scan BOTH raw `ids.run_id` owners AND derived non-disqualified run owners
+    // (always skipping `j == src_idx` so standalone self-run `JobOrigin { run_id: R }` stays valid
+    // when no foreign/conflicting owner exists, and preserving an acyclic hierarchy in fixed-point
+    // loops so external run-only chains ground cleanly without oscillation!).
     if link.run_id is .Some(lrun) {
-        let is_snap_src = src_ev.kind == .DbSnapshotDiff || src_ev.evidence_source == .SnapshotDiff
+        let src_is_db_writer = is_db_writer_event(src_ev)
+        let src_is_unscoped = src_proj.is_none() && src_fork.is_none()
         let run_idxs: Vec<u64> = []
         for j in sorted_all_idxs {
-            if is_snap_src && j == src_idx {
+            if j == src_idx {
                 continue
             }
-            if state.events[j].event.ids.run_id == .Some(lrun.clone()) {
+            let evj = state.events[j].event
+            let is_raw_owner = evj.ids.run_id == .Some(lrun.clone())
+            let is_derived_owner = if !is_raw_owner && !disqualified[j] && cand_run[j] == .Some(lrun.clone()) {
+                if include_all_derived_run_owners {
+                    true
+                } else {
+                    let hierarchy_edge = (!is_db_writer_event(evj) && src_is_db_writer)
+                        || ((cand_proj[j].is_some() || cand_fork[j].is_some()) && src_is_unscoped)
+                    let foreign_grounded = require_grounded
+                        && grounded[j]
+                        && (!link_target_scope_allows_grounding(
+                            src_ev,
+                            src_proj,
+                            src_fork,
+                            cand_proj[j],
+                            cand_fork[j],
+                            link.fork_id,
+                        ) || (use_mask && !allowed_mask[j]))
+                    hierarchy_edge || foreign_grounded
+                }
+            } else {
+                false
+            }
+            if is_raw_owner || is_derived_owner {
                 run_idxs.push(j)
             }
         }
@@ -1839,6 +1904,127 @@ priv fn evaluate_causal_link(
         }
         acc_tuples = grp_inline.tuples
         acc_mismatches = grp_inline.mismatches
+    }
+
+    // Field 7: `verification_id` (validates auxiliary verification_id conjunctively so foreign
+    // verification IDs are rejected and never disclosed in scoped JobOrigin summaries).
+    if link.verification_id is .Some(lvid) {
+        let vidxs: Vec<u64> = []
+        for j in sorted_all_idxs {
+            if j != src_idx && state.events[j].event.ids.verification_id == .Some(lvid.clone()) {
+                vidxs.push(j)
+            }
+        }
+        if vidxs.len() > 0 {
+            let grp = eval_link_field_join(
+                state,
+                src_idx,
+                src_ev,
+                src_proj,
+                src_fork,
+                link.fork_id,
+                link_kind_str,
+                use_mask,
+                allowed_mask,
+                disqualified,
+                require_grounded,
+                grounded,
+                cand_proj,
+                cand_fork,
+                cand_run,
+                vidxs,
+                acc_tuples,
+                acc_mismatches,
+            )
+            if !grp.ok {
+                if grp.scope_conflict {
+                    return causal_link_scope_conflict()
+                }
+                return causal_link_rejected()
+            }
+            acc_tuples = grp.tuples
+            acc_mismatches = grp.mismatches
+        }
+    }
+
+    // Field 8: `scenario_id`.
+    if link.scenario_id is .Some(lscid) {
+        let scidxs: Vec<u64> = []
+        for j in sorted_all_idxs {
+            if j != src_idx && state.events[j].event.ids.scenario_id == .Some(lscid.clone()) {
+                scidxs.push(j)
+            }
+        }
+        if scidxs.len() > 0 {
+            let grp = eval_link_field_join(
+                state,
+                src_idx,
+                src_ev,
+                src_proj,
+                src_fork,
+                link.fork_id,
+                link_kind_str,
+                use_mask,
+                allowed_mask,
+                disqualified,
+                require_grounded,
+                grounded,
+                cand_proj,
+                cand_fork,
+                cand_run,
+                scidxs,
+                acc_tuples,
+                acc_mismatches,
+            )
+            if !grp.ok {
+                if grp.scope_conflict {
+                    return causal_link_scope_conflict()
+                }
+                return causal_link_rejected()
+            }
+            acc_tuples = grp.tuples
+            acc_mismatches = grp.mismatches
+        }
+    }
+
+    // Field 9: `checkpoint_id`.
+    if link.checkpoint_id is .Some(lckid) {
+        let ckidxs: Vec<u64> = []
+        for j in sorted_all_idxs {
+            if j != src_idx && state.events[j].event.ids.checkpoint_id == .Some(lckid.clone()) {
+                ckidxs.push(j)
+            }
+        }
+        if ckidxs.len() > 0 {
+            let grp = eval_link_field_join(
+                state,
+                src_idx,
+                src_ev,
+                src_proj,
+                src_fork,
+                link.fork_id,
+                link_kind_str,
+                use_mask,
+                allowed_mask,
+                disqualified,
+                require_grounded,
+                grounded,
+                cand_proj,
+                cand_fork,
+                cand_run,
+                ckidxs,
+                acc_tuples,
+                acc_mismatches,
+            )
+            if !grp.ok {
+                if grp.scope_conflict {
+                    return causal_link_scope_conflict()
+                }
+                return causal_link_rejected()
+            }
+            acc_tuples = grp.tuples
+            acc_mismatches = grp.mismatches
+        }
     }
 
     if acc_tuples.len() == 0 {
@@ -2117,6 +2303,7 @@ priv fn compute_writer_grounded(
                         allowed_mask,
                         writer_disqualified,
                         true,
+                        false,
                         grounded,
                         cand_proj,
                         cand_fork,
@@ -2193,8 +2380,14 @@ priv fn is_propagated_event(ev: bdev.contract.ValidatedEvent) -> bool {
 priv fn extract_replay_refs(ev: bdev.contract.ValidatedEvent) -> ReplayRefSet {
     let run_ids: Vec<str> = []
     let trace_ids: Vec<str> = []
+    let span_ids: Vec<str> = []
     let request_ids: Vec<str> = []
     let event_ids: Vec<str> = []
+    let job_ids: Vec<str> = []
+    let checkpoint_ids: Vec<str> = []
+    let fork_ids: Vec<str> = []
+    let verification_ids: Vec<str> = []
+    let scenario_ids: Vec<str> = []
 
     if ev.replay is .Some(r) {
         if r.replay_of_run_id is .Some(v) { run_ids.push(v.clone()) }
@@ -2206,16 +2399,28 @@ priv fn extract_replay_refs(ev: bdev.contract.ValidatedEvent) -> ReplayRefSet {
         if link.kind == .ReplayOf {
             if link.run_id is .Some(v) { run_ids.push(v.clone()) }
             if link.trace_id is .Some(v) { trace_ids.push(v.clone()) }
+            if link.span_id is .Some(v) { span_ids.push(v.clone()) }
             if link.request_id is .Some(v) { request_ids.push(v.clone()) }
             if link.event_id is .Some(v) { event_ids.push(v.clone()) }
+            if link.job_id is .Some(v) { job_ids.push(v.clone()) }
+            if link.checkpoint_id is .Some(v) { checkpoint_ids.push(v.clone()) }
+            if link.fork_id is .Some(v) { fork_ids.push(v.clone()) }
+            if link.verification_id is .Some(v) { verification_ids.push(v.clone()) }
+            if link.scenario_id is .Some(v) { scenario_ids.push(v.clone()) }
         }
     }
 
     ReplayRefSet {
         run_ids: sort_and_dedup_strings(run_ids),
         trace_ids: sort_and_dedup_strings(trace_ids),
+        span_ids: sort_and_dedup_strings(span_ids),
         request_ids: sort_and_dedup_strings(request_ids),
         event_ids: sort_and_dedup_strings(event_ids),
+        job_ids: sort_and_dedup_strings(job_ids),
+        checkpoint_ids: sort_and_dedup_strings(checkpoint_ids),
+        fork_ids: sort_and_dedup_strings(fork_ids),
+        verification_ids: sort_and_dedup_strings(verification_ids),
+        scenario_ids: sort_and_dedup_strings(scenario_ids),
     }
 }
 
@@ -2606,6 +2811,7 @@ priv fn run_causal_fixed_point(
                     use_mask,
                     allowed_mask,
                     source_disqualified,
+                    false,
                     false,
                     empty_grounded,
                     cand_proj,
@@ -3137,44 +3343,32 @@ priv fn validate_replay_isolation_at_idx(
     }
 
     // Derive ReplayLineageSummary strictly at the supplied reference granularity using ONLY
-    // in-scope original candidates and their finalized (post-disqualification) effective
-    // run/trace/request IDs — NEVER restoring raw or rejected ancestor attribution.
+    // non-conflicting, attributed in-scope original candidates and their finalized effective
+    // run/trace/request IDs — NEVER restoring raw, conflicting, or rejected ancestor attribution.
     let lineage_cand_idxs: Vec<u64> = []
     for oidx in sorted_orig_idxs {
         let oev = state.events[oidx].event
         let otxi = tx_inherited[oidx]
         let o_rep_viol = replay_violated_latch[oidx]
             || (hints.active && hints.event_replay_violated[oidx])
-        let o_run_conf = o_rep_viol
+        let o_is_conflicting = o_rep_viol
+            || l1_conflicts[oidx].len() > 0
+            || parent_walks[oidx].link_state == .InvalidParent
+            || parent_walks[oidx].conflicts.len() > 0
+            || causal_ctx[oidx].conflicts.len() > 0
             || causal_ctx[oidx].run_conflicted
-            || (hints.active && hints.event_conflict_fields[oidx].contains(.RunId))
-        let o_eff_run: Option<str> = if o_run_conf {
-            .None
-        } else {
-            causal_ctx[oidx].run_val.clone()
+            || causal_ctx[oidx].proj_conflicted
+            || causal_ctx[oidx].fork_conflicted
+            || latched_event_conflicts[oidx].len() > 0
+            || otxi.tx_has_conflict
+            || otxi.conflicts.len() > 0
+            || (hints.active && (hints.event_conflicted[oidx] || hints.event_invalid_parent[oidx]))
+        if o_is_conflicting {
+            continue
         }
-        let o_trace_conf = o_rep_viol
-            || has_conflict_for_field(l1_conflicts[oidx], .TraceId)
-            || has_conflict_for_field(parent_walks[oidx].conflicts, .TraceId)
-            || has_conflict_for_field(latched_event_conflicts[oidx], .TraceId)
-            || has_conflict_for_field(otxi.conflicts, .TraceId)
-            || (hints.active && hints.event_conflict_fields[oidx].contains(.TraceId))
-        let o_eff_trace: Option<str> = if o_trace_conf {
-            .None
-        } else {
-            opt_or_str(oev.trace.trace_id, otxi.inherited_trace_id)
-        }
-        let o_req_conf = o_rep_viol
-            || has_conflict_for_field(l1_conflicts[oidx], .RequestId)
-            || has_conflict_for_field(parent_walks[oidx].conflicts, .RequestId)
-            || has_conflict_for_field(latched_event_conflicts[oidx], .RequestId)
-            || has_conflict_for_field(otxi.conflicts, .RequestId)
-            || (hints.active && hints.event_conflict_fields[oidx].contains(.RequestId))
-        let o_eff_req: Option<str> = if o_req_conf {
-            .None
-        } else {
-            opt_or_str(oev.ids.request_id, otxi.inherited_request_id)
-        }
+        let o_eff_run: Option<str> = causal_ctx[oidx].run_val.clone()
+        let o_eff_trace: Option<str> = opt_or_str(oev.trace.trace_id, otxi.inherited_trace_id)
+        let o_eff_req: Option<str> = opt_or_str(oev.ids.request_id, otxi.inherited_request_id)
 
         let evt_ok = if refs.event_ids.len() > 0 {
             refs.event_ids.contains(oev.event_id)
@@ -3329,42 +3523,39 @@ priv fn validate_replay_isolation_at_idx(
         inferred_evt
     }
 
-    // In scoped mode, NEVER disclose explicit target IDs that resolve exclusively outside
-    // the active `ScopeFilter` (excluded foreign events, traces, requests, or foreign-only runs).
-    let resolved_of_run: Option<str> = if refs.run_ids.len() == 1 {
-        if hints.active && !hints.event_scoped_replay_run_ok[event_idx] {
-            .None
-        } else {
-            .Some(refs.run_ids[0].clone())
-        }
+    // In scoped mode, NEVER disclose explicit or inferred target IDs when the combined replay
+    // target fails coherent in-scope eligibility (preventing foreign/unrelated-owner disclosure!).
+    let scoped_targets_ok = !hints.active || hints.event_scoped_replay_targets_ok[event_idx]
+    let resolved_of_run: Option<str> = if !scoped_targets_ok {
+        .None
+    } else if refs.run_ids.len() == 1 {
+        .Some(refs.run_ids[0].clone())
     } else if refs.run_ids.len() == 0 {
         scoped_inferred_run
     } else {
         .None
     }
-    let resolved_of_trace: Option<str> = if refs.trace_ids.len() == 1 {
-        if hints.active && !hints.event_scoped_replay_trace_ok[event_idx] {
-            .None
-        } else {
-            .Some(refs.trace_ids[0].clone())
-        }
+    let resolved_of_trace: Option<str> = if !scoped_targets_ok {
+        .None
+    } else if refs.trace_ids.len() == 1 {
+        .Some(refs.trace_ids[0].clone())
     } else if refs.trace_ids.len() == 0 {
         scoped_inferred_trace
     } else {
         .None
     }
-    let resolved_of_req: Option<str> = if refs.request_ids.len() == 1 {
-        if hints.active && !hints.event_scoped_replay_req_ok[event_idx] {
-            .None
-        } else {
-            .Some(refs.request_ids[0].clone())
-        }
+    let resolved_of_req: Option<str> = if !scoped_targets_ok {
+        .None
+    } else if refs.request_ids.len() == 1 {
+        .Some(refs.request_ids[0].clone())
     } else if refs.request_ids.len() == 0 {
         scoped_inferred_req
     } else {
         .None
     }
-    let resolved_of_evt: Option<str> = if refs.event_ids.len() == 1 {
+    let resolved_of_evt: Option<str> = if !scoped_targets_ok {
+        .None
+    } else if refs.event_ids.len() == 1 {
         let explicit_eid = refs.event_ids[0]
         let excluded_stored = if hints.active {
             match state.event_index.get_cloned_str(explicit_eid) {
@@ -3856,6 +4047,7 @@ priv fn collect_valid_solo_check_targets(
                 allowed_mask,
                 writer_disqualified,
                 false,
+                true,
                 empty_grounded,
                 cand_proj,
                 cand_fork,
@@ -5234,8 +5426,10 @@ priv fn resolve_store_core(
     }
 
     // Stage 6: Evaluate every `JobOrigin` link using full resolved transitive provenance
-    // (`stage5_cand_proj`, `stage5_cand_fork`, `job_origin_cand_run`) and enforce global-to-scoped
-    // monotonicity so narrowing scope can NEVER manufacture a job association or disclose foreign origins.
+    // (`stage5_cand_proj`, `stage5_cand_fork`, `job_origin_cand_run`, scanning BOTH raw and derived
+    // run owners + ALL auxiliary link fields) and enforce global-to-scoped monotonicity + active
+    // scope filters so narrowing scope can NEVER manufacture a job association, disclose foreign
+    // origins, or disagree between `ResolvedAttribution.is_orphan_job` and `JobSummary.is_orphan`!
     let job_origins_all: Vec<Vec<ResolvedJobOrigin>> = []
     for i in 0..n {
         let ev = state.events[i].event
@@ -5262,6 +5456,7 @@ priv fn resolve_store_core(
                 allowed_mask,
                 job_origin_disqualified,
                 false,
+                true,
                 job_origin_empty_grounded,
                 stage5_cand_proj,
                 stage5_cand_fork,
@@ -5287,14 +5482,30 @@ priv fn resolve_store_core(
                     final_run = .None
                 }
             }
-            ev_origins.push(ResolvedJobOrigin {
+            let rjo = ResolvedJobOrigin {
                 link: link.clone(),
                 eligible: final_eligible,
                 resolved_run: final_run,
                 resolved_proj: final_proj,
                 resolved_fork: final_fork,
-            })
+            }
+            if hints.active && rjo.eligible {
+                if !job_origin_matches_scope_filters(rjo, hints.fork_filter, hints.project_filter) {
+                    rjo.eligible = false
+                    rjo.resolved_run = .None
+                }
+            }
+            ev_origins.push(move rjo)
             ord = saturating_add_u64(ord, 1)
+        }
+        if hints.active && ev.kind == .JobExecution {
+            let eligible_origin_count: u64 = 0
+            for jo in ev_origins {
+                if jo.eligible {
+                    eligible_origin_count = saturating_add_u64(eligible_origin_count, 1)
+                }
+            }
+            final_resolved[i].is_orphan_job = eligible_origin_count == 0 && ev.trace.parent_span_id.is_none()
         }
         job_origins_all.push(move ev_origins)
     }
@@ -5318,9 +5529,6 @@ priv fn resolve_store_core(
 @derive(Copy)
 priv struct ReplayScopeEligibility {
     pub all_targets_ok: bool,
-    pub run_targets_ok: bool,
-    pub trace_targets_ok: bool,
-    pub req_targets_ok: bool,
 }
 
 /// Checks whether a globally resolved event `j` satisfies the active project/fork scope for a replay,
@@ -5357,13 +5565,13 @@ priv fn owner_matches_replay_scope(
     proj_ok && fork_ok
 }
 
-/// Conjunctively validates EVERY explicit replay target (`event_ids`, `trace_ids`, `request_ids`,
-/// `run_ids`, plus optional `extra_target_run`) against globally resolved, non-conflicting owners
-/// (`attribution is .Direct | .Propagated | .Linked`):
-/// - Catches foreign owners whose run came via `CausedBy`/derived links (not just raw `run_id`).
-/// - Rejects replays whose explicit `event_id`/`trace_id`/`request_id` targets an excluded foreign event
-///   even if an unrelated local event happens to carry the same `run_id`.
-/// - Never treats a `Conflicting`/rejected replay's raw `run_id` as an authorized run owner!
+/// Conjunctively validates ALL supplied replay constraints (`event_ids`, `run_ids`, `trace_ids`,
+/// `span_ids`, `request_ids`, `job_ids`, `checkpoint_ids`, `fork_ids`, `verification_ids`,
+/// `scenario_ids`, plus optional `extra_target_run`) against a SINGLE coherent globally resolved,
+/// non-conflicting attributed owner (`attribution is .Direct | .Propagated | .Linked`):
+/// - Never combines unrelated owners `(R, other)` + `(S, Q)` to satisfy `(R, Q)` or `(R, S_ev)`.
+/// - Enforces explicit `fork_id`, `span_id`, `verification_id`, `scenario_id`, `checkpoint_id`, `job_id`.
+/// - Catches derived-run foreign owners and never lets a `Conflicting`/rejected replay authorize a replay!
 priv fn eval_replay_scope_eligibility(
     state: State,
     global: ResolvedStore,
@@ -5375,78 +5583,15 @@ priv fn eval_replay_scope_eligibility(
     narrowed_scope: bool,
     in_scope_mask: Vec<bool>,
 ) -> ReplayScopeEligibility {
-    let rep_ev = state.events[replay_idx].event
-    let rep_gres = global.resolved[replay_idx]
-    let replay_proj_opt = opt_or_str(
-        opt_or_str(rep_gres.effective_project_id, rep_ev.ids.project_id),
-        global.prov_proj[replay_idx],
-    )
-
-    let event_ok = true
-    for eid in refs.event_ids {
-        if state.event_index.get_cloned_str(eid) is .Some(tidx) {
-            if global.resolved[tidx].attribution == .Conflicting
-                || !owner_matches_replay_scope(state, global, tidx, replay_proj_opt, fork_filter, project_filter)
-                || (narrowed_scope && !in_scope_mask[tidx])
-            {
-                event_ok = false
-            }
+    // 1. Validate explicit `fork_id` constraints directly against `fork_filter`.
+    for rfk in refs.fork_ids {
+        let f_ok = match fork_filter {
+            .All => true,
+            .OnlyFork(tf) => rfk == tf,
+            .ForklessOnly => false,
         }
-    }
-
-    let trace_ok = true
-    for tid in refs.trace_ids {
-        let any_owner = false
-        let any_owner_ok = false
-        for j in 0..state.events.len() {
-            if j == replay_idx {
-                continue
-            }
-            let evj = state.events[j].event
-            let gresj = global.resolved[j]
-            if (gresj.attribution is .Direct | .Propagated | .Linked)
-                && gresj.effective_trace_id == .Some(tid.clone())
-            {
-                any_owner = true
-                if owner_matches_replay_scope(state, global, j, replay_proj_opt, fork_filter, project_filter)
-                    && (!narrowed_scope || in_scope_mask[j])
-                {
-                    any_owner_ok = true
-                }
-            } else if evj.trace.trace_id == .Some(tid.clone()) {
-                any_owner = true
-            }
-        }
-        if any_owner && !any_owner_ok {
-            trace_ok = false
-        }
-    }
-
-    let req_ok = true
-    for rq in refs.request_ids {
-        let any_owner = false
-        let any_owner_ok = false
-        for j in 0..state.events.len() {
-            if j == replay_idx {
-                continue
-            }
-            let evj = state.events[j].event
-            let gresj = global.resolved[j]
-            if (gresj.attribution is .Direct | .Propagated | .Linked)
-                && gresj.effective_request_id == .Some(rq.clone())
-            {
-                any_owner = true
-                if owner_matches_replay_scope(state, global, j, replay_proj_opt, fork_filter, project_filter)
-                    && (!narrowed_scope || in_scope_mask[j])
-                {
-                    any_owner_ok = true
-                }
-            } else if evj.ids.request_id == .Some(rq.clone()) {
-                any_owner = true
-            }
-        }
-        if any_owner && !any_owner_ok {
-            req_ok = false
+        if !f_ok {
+            return ReplayScopeEligibility { all_targets_ok: false }
         }
     }
 
@@ -5456,38 +5601,103 @@ priv fn eval_replay_scope_eligibility(
             check_runs.push(er.clone())
         }
     }
-    let run_ok = true
-    for rid in check_runs {
-        let any_owner = false
-        let any_owner_ok = false
-        for j in 0..state.events.len() {
-            if j == replay_idx {
-                continue
-            }
-            let evj = state.events[j].event
-            let gresj = global.resolved[j]
-            if (gresj.attribution is .Direct | .Propagated | .Linked)
-                && gresj.effective_run_id == .Some(rid.clone())
-            {
-                any_owner = true
-                if owner_matches_replay_scope(state, global, j, replay_proj_opt, fork_filter, project_filter) {
-                    any_owner_ok = true
-                }
-            } else if evj.ids.run_id == .Some(rid.clone()) {
-                any_owner = true
+
+    // Multiple distinct values on a single-valued identity dimension can never match one coherent owner.
+    if refs.event_ids.len() > 1
+        || check_runs.len() > 1
+        || refs.trace_ids.len() > 1
+        || refs.span_ids.len() > 1
+        || refs.request_ids.len() > 1
+        || refs.job_ids.len() > 1
+        || refs.checkpoint_ids.len() > 1
+        || refs.fork_ids.len() > 1
+        || refs.verification_ids.len() > 1
+        || refs.scenario_ids.len() > 1
+    {
+        return ReplayScopeEligibility { all_targets_ok: false }
+    }
+
+    let has_finer_target = refs.event_ids.len() > 0
+        || refs.trace_ids.len() > 0
+        || refs.span_ids.len() > 0
+        || refs.request_ids.len() > 0
+        || refs.job_ids.len() > 0
+        || refs.checkpoint_ids.len() > 0
+        || refs.fork_ids.len() > 0
+        || refs.verification_ids.len() > 0
+        || refs.scenario_ids.len() > 0
+
+    let rep_ev = state.events[replay_idx].event
+    let rep_gres = global.resolved[replay_idx]
+    let replay_proj_opt = opt_or_str(
+        opt_or_str(rep_gres.effective_project_id, rep_ev.ids.project_id),
+        global.prov_proj[replay_idx],
+    )
+
+    let any_stored_evidence = false
+    let any_coherent_ok = false
+
+    for j in 0..state.events.len() {
+        if j == replay_idx {
+            continue
+        }
+        let evj = state.events[j].event
+        let gresj = global.resolved[j]
+
+        // Detect whether ANY stored event matches ANY supplied field (including raw/conflicting).
+        if !any_stored_evidence {
+            let touches = (refs.event_ids.len() == 1 && evj.event_id == refs.event_ids[0])
+                || (check_runs.len() == 1
+                    && (evj.ids.run_id == .Some(check_runs[0].clone())
+                        || gresj.effective_run_id == .Some(check_runs[0].clone())))
+                || (refs.trace_ids.len() == 1
+                    && (evj.trace.trace_id == .Some(refs.trace_ids[0].clone())
+                        || gresj.effective_trace_id == .Some(refs.trace_ids[0].clone())))
+                || (refs.span_ids.len() == 1 && evj.trace.span_id == .Some(refs.span_ids[0].clone()))
+                || (refs.request_ids.len() == 1
+                    && (evj.ids.request_id == .Some(refs.request_ids[0].clone())
+                        || gresj.effective_request_id == .Some(refs.request_ids[0].clone())))
+                || (refs.job_ids.len() == 1 && evj.ids.job_id == .Some(refs.job_ids[0].clone()))
+                || (refs.checkpoint_ids.len() == 1 && evj.ids.checkpoint_id == .Some(refs.checkpoint_ids[0].clone()))
+                || (refs.verification_ids.len() == 1 && evj.ids.verification_id == .Some(refs.verification_ids[0].clone()))
+                || (refs.scenario_ids.len() == 1 && evj.ids.scenario_id == .Some(refs.scenario_ids[0].clone()))
+            if touches {
+                any_stored_evidence = true
             }
         }
-        if any_owner && !any_owner_ok {
-            run_ok = false
+
+        // Only non-conflicting attributed events can serve as an authorized coherent owner.
+        if !(gresj.attribution is .Direct | .Propagated | .Linked) {
+            continue
+        }
+        if !owner_matches_replay_scope(state, global, j, replay_proj_opt, fork_filter, project_filter) {
+            continue
+        }
+        if narrowed_scope && has_finer_target && !in_scope_mask[j] {
+            continue
+        }
+
+        let g_fork = opt_or_str(
+            opt_or_str(gresj.effective_fork_id, evj.ids.fork_id),
+            global.prov_fork[j],
+        )
+        let matches_all = (refs.event_ids.len() == 0 || evj.event_id == refs.event_ids[0])
+            && (check_runs.len() == 0 || gresj.effective_run_id == .Some(check_runs[0].clone()))
+            && (refs.trace_ids.len() == 0 || gresj.effective_trace_id == .Some(refs.trace_ids[0].clone()))
+            && (refs.span_ids.len() == 0 || evj.trace.span_id == .Some(refs.span_ids[0].clone()))
+            && (refs.request_ids.len() == 0 || gresj.effective_request_id == .Some(refs.request_ids[0].clone()))
+            && (refs.job_ids.len() == 0 || evj.ids.job_id == .Some(refs.job_ids[0].clone()))
+            && (refs.checkpoint_ids.len() == 0 || evj.ids.checkpoint_id == .Some(refs.checkpoint_ids[0].clone()))
+            && (refs.fork_ids.len() == 0 || g_fork == .Some(refs.fork_ids[0].clone()))
+            && (refs.verification_ids.len() == 0 || evj.ids.verification_id == .Some(refs.verification_ids[0].clone()))
+            && (refs.scenario_ids.len() == 0 || evj.ids.scenario_id == .Some(refs.scenario_ids[0].clone()))
+        if matches_all {
+            any_coherent_ok = true
         }
     }
 
-    let all_ok = event_ok && trace_ok && req_ok && run_ok
     ReplayScopeEligibility {
-        all_targets_ok: all_ok,
-        run_targets_ok: all_ok,
-        trace_targets_ok: trace_ok,
-        req_targets_ok: req_ok,
+        all_targets_ok: !any_stored_evidence || any_coherent_ok,
     }
 }
 
@@ -5540,9 +5750,7 @@ priv fn resolve_store_scoped_from_global(
         event_global_effective_run.push(gres.effective_run_id.clone())
     }
 
-    let event_scoped_replay_run_ok: Vec<bool> = []
-    let event_scoped_replay_trace_ok: Vec<bool> = []
-    let event_scoped_replay_req_ok: Vec<bool> = []
+    let event_scoped_replay_targets_ok: Vec<bool> = []
     for i in 0..n {
         let ev = state.events[i].event
         if is_replay_event(ev) {
@@ -5557,13 +5765,9 @@ priv fn resolve_store_scoped_from_global(
                 true,
                 in_scope_mask,
             )
-            event_scoped_replay_run_ok.push(rel.run_targets_ok)
-            event_scoped_replay_trace_ok.push(rel.trace_targets_ok)
-            event_scoped_replay_req_ok.push(rel.req_targets_ok)
+            event_scoped_replay_targets_ok.push(rel.all_targets_ok)
         } else {
-            event_scoped_replay_run_ok.push(true)
-            event_scoped_replay_trace_ok.push(true)
-            event_scoped_replay_req_ok.push(true)
+            event_scoped_replay_targets_ok.push(true)
         }
     }
 
@@ -5580,6 +5784,8 @@ priv fn resolve_store_scoped_from_global(
 
     let hints = ScopeGlobalHints {
         active: true,
+        fork_filter: fork_filter.clone(),
+        project_filter: project_filter.clone(),
         event_conflicted,
         event_prov_scope_conflicted,
         event_invalid_parent,
@@ -5590,9 +5796,7 @@ priv fn resolve_store_scoped_from_global(
         event_global_replay_lineage,
         event_global_effective_run,
         event_global_job_origins: global.job_origins.clone(),
-        event_scoped_replay_run_ok,
-        event_scoped_replay_trace_ok,
-        event_scoped_replay_req_ok,
+        event_scoped_replay_targets_ok,
         tx_global_has_conflict,
         tx_global_durability_conflict,
     }
