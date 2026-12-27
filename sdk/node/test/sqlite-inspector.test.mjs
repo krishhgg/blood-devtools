@@ -1555,6 +1555,393 @@ test("PR #20 P2 regression: literal sqlite_ prefix filter includes legal app tab
 });
 
 // =============================================================================
+// Phase 3 Boundary Regression Tests
+// =============================================================================
+
+test("boundary regression: pre-journal UDF scrubs JSON-in-TEXT, nested/malformed/deep JSON, inline secrets, and BLOBs BEFORE temp._bdev_sqlite_tx_journal write", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec("PRAGMA recursive_triggers = ON");
+    db.exec(`
+      CREATE TABLE user_prefs (
+        id INTEGER PRIMARY KEY,
+        prefs_json TEXT,
+        note_text TEXT,
+        payload_blob BLOB
+      );
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_astra_p0_prejournal",
+      projectId: "proj_astra_p0",
+      flushIntervalMs: 0,
+      gzip: "never",
+      syntheticOptIn: {
+        syntheticOptIn: true,
+        localTestTarget: true,
+        projectId: "proj_astra_p0",
+        allowRowValues: true,
+      },
+    });
+
+    for (const mode of ["temp_trigger", "dual"]) {
+      const insp = createSqliteInspector(db, {
+        client,
+        mode,
+        approvedColumns: { user_prefs: ["prefs_json", "note_text", "payload_blob"] },
+      });
+
+      const deepNestedJson =
+        '{"a":'.repeat(36) + '{"password":"CANARY_SQ_DEEP_JSON_999"}' + "}".repeat(36);
+      const blobCanary = Buffer.from("CANARY_SQ_RAW_BLOB_PREJOURNAL_888", "utf8");
+      const expectedBlobDigest = digestSqliteBlob(blobCanary);
+      let midTxJournalDump = "";
+
+      const baseId = mode === "temp_trigger" ? 100n : 200n;
+      await insp.transaction((tx) => {
+        const ins = tx.prepare("INSERT INTO user_prefs VALUES (?, ?, ?, ?)");
+        // 1. Valid JSON-in-TEXT with password credential
+        ins.run(
+          baseId + 1n,
+          '{"password":"CANARY_SQ_TEXT_JSON_123","theme":"dark"}',
+          "Bearer CANARY_SQ_INLINE_BEARER_111",
+          blobCanary,
+        );
+        // 2. Nested JSON-in-TEXT with tokens array
+        ins.run(
+          baseId + 2n,
+          '{"nested":{"tokens":["CANARY_SQ_NESTED_JSON_456"],"ok":true}}',
+          "Authorization: Basic CANARY_SQ_AUTH_222; Cookie: sid=CANARY_SQ_COOKIE_333",
+          null,
+        );
+        // 3. Malformed JSON-in-TEXT (must fail closed to [REDACTED])
+        ins.run(
+          baseId + 3n,
+          '{"password":"CANARY_SQ_MALFORMED_JSON_789',
+          "password=CANARY_SQ_KV_PW_444 api_key=CANARY_SQ_KV_API_555 token=CANARY_SQ_KV_TOK_666 secret=CANARY_SQ_KV_SEC_777",
+          null,
+        );
+        // 4. Deeply nested JSON-in-TEXT (> max depth 32, must fail closed to [REDACTED])
+        ins.run(
+          baseId + 4n,
+          deepNestedJson,
+          "https://alice:CANARY_SQ_URL_PW_888@example.com/reset?token=CANARY_SQ_URL_Q_999",
+          null,
+        );
+
+        // Inspect temp._bdev_sqlite_tx_journal BEFORE cleanup!
+        const journalRows = tx.db.prepare("SELECT * FROM temp._bdev_sqlite_tx_journal").all();
+        assert.equal(journalRows.length, 4, `expected 4 journal rows in ${mode} mode`);
+        midTxJournalDump = JSON.stringify(journalRows);
+
+        // Verify valid JSON-in-TEXT scrubbed in place, malformed/deep failed closed to [REDACTED],
+        // and BLOB stored only as sha256 digest!
+        const row0 = Object.fromEntries(JSON.parse(journalRows[0].new_approved_json));
+        const row1 = Object.fromEntries(JSON.parse(journalRows[1].new_approved_json));
+        const row2 = Object.fromEntries(JSON.parse(journalRows[2].new_approved_json));
+        const row3 = Object.fromEntries(JSON.parse(journalRows[3].new_approved_json));
+
+        assert.deepEqual(JSON.parse(row0.prefs_json[1]), {
+          password: "[REDACTED]",
+          theme: "dark",
+        });
+        assert.equal(row0.note_text[1], "Bearer [REDACTED]");
+        assert.deepEqual(row0.payload_blob, [
+          "blob_digest",
+          expectedBlobDigest,
+          blobCanary.byteLength,
+        ]);
+        assert.deepEqual(JSON.parse(row1.prefs_json[1]), {
+          nested: { tokens: "[REDACTED]", ok: true },
+        });
+        assert.deepEqual(row2.prefs_json, ["redacted", "[REDACTED]"]);
+        assert.deepEqual(row3.prefs_json, ["redacted", "[REDACTED]"]);
+        assert.ok(!midTxJournalDump.includes("CANARY_SQ_"));
+      });
+
+      assert.ok(
+        !midTxJournalDump.includes("CANARY_SQ_"),
+        `raw credential canary reached temp._bdev_sqlite_tx_journal in ${mode} mode: ${midTxJournalDump}`,
+      );
+      insp.cleanupTempArtifacts();
+    }
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    const wire = JSON.stringify(collector.batches);
+    assert.ok(!wire.includes("CANARY_SQ_"), `credential canary leaked on wire: ${wire}`);
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+test("boundary regression: >64-table coverage overflow with 65th no-PK table zzz downgrades completeness to partial", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec("BEGIN");
+    for (let i = 0; i < 64; i += 1) {
+      const suffix = String(i).padStart(2, "0");
+      db.exec(`CREATE TABLE a_pk_${suffix} (id INTEGER PRIMARY KEY, v TEXT)`);
+    }
+    // 65th table sorts alphabetically after all 64 PK tables and lacks an explicit PRIMARY KEY!
+    db.exec("CREATE TABLE zzz (v TEXT)");
+    db.exec("COMMIT");
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_astra_p1_overflow",
+      flushIntervalMs: 0,
+      gzip: "never",
+    });
+
+    const insp = createSqliteInspector(db, { client, mode: "sqlite_changeset" });
+    const txRes = await insp.transaction((tx) => {
+      tx.prepare("INSERT INTO zzz VALUES (?)").run("lost_without_pk");
+    });
+
+    assert.equal(txRes.sessionChanges.length, 0);
+    assert.equal(txRes.tableCoverage.length, 64);
+    assert.equal(txRes.truncatedTableCoverage, true);
+    assert.equal(txRes.hasUnsupportedTablesOverall, true);
+    assert.deepEqual(txRes.sessionSkippedNoPkTables, ["zzz"]);
+    assert.equal(
+      txRes.completeness,
+      "partial",
+      "65th no-PK table past coverage cap MUST downgrade completeness to partial",
+    );
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    const txEv = collector.allEvents().find((e) => e.kind === "db.tx");
+    assertValidEnvelope(txEv);
+    assert.equal(txEv.payload.truncated_table_coverage, true);
+    assert.equal(txEv.completeness, "partial");
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+test("boundary regression: mid-transaction PRAGMA recursive_triggers = OFF (left off OR restored ON before COMMIT) downgrades TEMP trigger completeness to partial", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec("PRAGMA recursive_triggers = ON");
+    db.exec(`
+      CREATE TABLE uniq_toggle (id INTEGER PRIMARY KEY, code TEXT UNIQUE, val TEXT);
+      INSERT INTO uniq_toggle VALUES (1, 'c1', 'v0'), (10, 'c2', 'v0');
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_astra_p1_rec_toggle",
+      flushIntervalMs: 0,
+      gzip: "never",
+    });
+
+    const trigInsp = createSqliteInspector(db, { client, mode: "temp_trigger" });
+
+    // Case 1: Toggled OFF via tx.exec and left OFF at COMMIT.
+    const txLeftOff = await trigInsp.transaction((tx) => {
+      tx.exec("PRAGMA recursive_triggers = OFF");
+      tx.prepare("INSERT OR REPLACE INTO uniq_toggle VALUES (?, ?, ?)").run(2n, "c1", "v1");
+    });
+    assert.equal(txLeftOff.recursiveTriggersBefore, true);
+    assert.equal(txLeftOff.recursiveTriggersAfter, false);
+    assert.equal(txLeftOff.recursiveTriggersMutatedInTx, true);
+    assert.equal(txLeftOff.recursiveTriggersEnabled, false);
+    assert.equal(txLeftOff.completeness, "partial");
+    assert.equal(txLeftOff.triggerChanges.length, 1);
+    assert.equal(txLeftOff.triggerChanges[0].completeness, "partial");
+    assert.equal(
+      txLeftOff.tableCoverage.find((c) => c.table === "uniq_toggle").completeness,
+      "partial",
+    );
+
+    // Restore ON before Case 2.
+    db.exec("PRAGMA recursive_triggers = ON");
+
+    // Case 2: Toggled OFF via direct db.exec AND restored ON before COMMIT!
+    const txRestoredOn = await trigInsp.transaction((tx) => {
+      db.exec("PRAGMA recursive_triggers = 0");
+      tx.prepare("INSERT OR REPLACE INTO uniq_toggle VALUES (?, ?, ?)").run(11n, "c2", "v2");
+      db.exec("PRAGMA recursive_triggers = 1");
+    });
+    assert.equal(txRestoredOn.recursiveTriggersBefore, true);
+    assert.equal(txRestoredOn.recursiveTriggersAfter, true);
+    assert.equal(txRestoredOn.recursiveTriggersMutatedInTx, true);
+    assert.equal(txRestoredOn.recursiveTriggersEnabled, false);
+    assert.equal(
+      txRestoredOn.completeness,
+      "partial",
+      "mid-tx PRAGMA recursive_triggers toggle-and-restore MUST still downgrade tx completeness to partial",
+    );
+    assert.equal(txRestoredOn.triggerChanges[0].completeness, "partial");
+    assert.equal(
+      txRestoredOn.tableCoverage.find((c) => c.table === "uniq_toggle").completeness,
+      "partial",
+    );
+
+    // Case 3: Toggled via db.prepare("PRAGMA recursive_triggers = 0").run() and restored in single multi-stmt db.exec.
+    const txPrepToggle = await trigInsp.transaction((tx) => {
+      db.prepare("PRAGMA recursive_triggers = 0").run();
+      tx.prepare("INSERT INTO uniq_toggle VALUES (?, ?, ?)").run(20n, "c3", "v3");
+      db.exec("PRAGMA recursive_triggers = ON");
+    });
+    assert.equal(txPrepToggle.recursiveTriggersMutatedInTx, true);
+    assert.equal(txPrepToggle.completeness, "partial");
+    assert.equal(txPrepToggle.triggerChanges[0].completeness, "partial");
+
+    // Case 4: Clean transaction with recursive_triggers=ON untouched still reports complete!
+    const txClean = await trigInsp.transaction((tx) => {
+      tx.prepare("INSERT INTO uniq_toggle VALUES (?, ?, ?)").run(30n, "c4", "v4");
+    });
+    assert.equal(txClean.recursiveTriggersEnabled, true);
+    assert.equal(txClean.recursiveTriggersMutatedInTx, false);
+    assert.equal(txClean.completeness, "complete");
+    assert.equal(txClean.triggerChanges[0].completeness, "complete");
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+    const txEvents = collector.allEvents().filter((e) => e.kind === "db.tx");
+    assert.equal(txEvents[0].completeness, "partial");
+    assert.equal(txEvents[1].completeness, "partial");
+    assert.equal(txEvents[2].completeness, "partial");
+    assert.equal(txEvents[3].completeness, "complete");
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+test("boundary regression: omitted snapshot tables never fabricate deletions or additions, while DROP TABLE (verified_absent) and observed_empty work accurately", async () => {
+  const db = new DatabaseSync(":memory:");
+  const collector = await startMockCollector();
+  try {
+    db.exec(`
+      CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER);
+      CREATE TABLE empty_tbl (id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO orders VALUES (1, 500);
+    `);
+
+    const client = createDevToolsClient({
+      mode: "full",
+      collectorUrl: collector.url,
+      producerToken: "tok_astra_p1_snap_omit",
+      flushIntervalMs: 0,
+      gzip: "never",
+    });
+    const insp = createSqliteInspector(db, { client, mode: "snapshot_diff" });
+    const pk1 = computePrimaryKeyDigest("orders", [sqliteValueFromJs(1n)]);
+
+    // 1. Exact repro: before={tables:["orders"]} vs after={tables:[]} -> ZERO fabricated deletions!
+    const snapOrders = captureSqliteSnapshot(db, { refId: "cp_orders", tables: ["orders"] });
+    const snapEmptyFilter = captureSqliteSnapshot(db, { refId: "cp_none", tables: [] });
+
+    const omitAfterDiffs = insp.diffSnapshots(snapOrders, snapEmptyFilter);
+    assert.equal(omitAfterDiffs.length, 1);
+    const omitAfter = omitAfterDiffs[0];
+    assert.equal(omitAfter.table, "orders");
+    assert.equal(omitAfter.before_state, "observed");
+    assert.equal(omitAfter.after_state, "omitted");
+    assert.equal(omitAfter.omitted, true);
+    assert.equal(omitAfter.comparable, false);
+    assert.equal(omitAfter.rows_deleted, 0, "omitted after table MUST NOT fabricate deletions");
+    assert.equal(omitAfter.rows_added, 0);
+    assert.equal(omitAfter.rows_updated, 0);
+    assert.equal(omitAfter.deltas.length, 0);
+    assert.equal(omitAfter.completeness, "partial");
+    assert.equal(omitAfter.payload.unchanged_verified, false);
+
+    // Invariants on omitted snapshot MUST return inconclusive (never passed or fabricated failed).
+    const invOmitUnch = insp.verifyRowInvariant(snapOrders, snapEmptyFilter, {
+      table: "orders",
+      primaryKeyDigest: pk1,
+      checkKind: "row_unchanged",
+      checkName: "orders_omitted_unchanged",
+    });
+    const invOmitChg = insp.verifyRowInvariant(snapOrders, snapEmptyFilter, {
+      table: "orders",
+      primaryKeyDigest: pk1,
+      checkKind: "row_changed",
+      checkName: "orders_omitted_changed",
+    });
+    assert.equal(invOmitUnch.outcome, "inconclusive");
+    assert.equal(invOmitChg.outcome, "inconclusive");
+
+    // 2. Symmetric case: before={tables:[]} vs after={tables:["orders"]} -> ZERO fabricated additions!
+    const omitBeforeDiffs = diffSqliteSnapshots(snapEmptyFilter, snapOrders);
+    assert.equal(omitBeforeDiffs.length, 1);
+    assert.equal(omitBeforeDiffs[0].before_state, "omitted");
+    assert.equal(omitBeforeDiffs[0].after_state, "observed");
+    assert.equal(omitBeforeDiffs[0].rows_added, 0, "omitted before table MUST NOT fabricate additions");
+    assert.equal(omitBeforeDiffs[0].rows_deleted, 0);
+    assert.equal(omitBeforeDiffs[0].completeness, "partial");
+
+    // 3. Genuinely empty observed table vs genuinely empty observed table -> observed + complete + unchanged_verified=true!
+    const snapEmptyTbl1 = captureSqliteSnapshot(db, { refId: "cp_et1", tables: ["empty_tbl"] });
+    const snapEmptyTbl2 = captureSqliteSnapshot(db, { refId: "cp_et2", tables: ["empty_tbl"] });
+    const emptyTblDiff = diffSqliteSnapshots(snapEmptyTbl1, snapEmptyTbl2)[0];
+    assert.equal(emptyTblDiff.before_state, "observed");
+    assert.equal(emptyTblDiff.after_state, "observed");
+    assert.equal(emptyTblDiff.comparable, true);
+    assert.equal(emptyTblDiff.rows_added, 0);
+    assert.equal(emptyTblDiff.rows_deleted, 0);
+    assert.equal(emptyTblDiff.completeness, "complete");
+    assert.equal(emptyTblDiff.payload.unchanged_verified, true);
+
+    // 4. Actual DROP TABLE -> verified_absent -> genuine deletion (rows_deleted: 1, comparable: true)!
+    const snapAllBeforeDrop = captureSqliteSnapshot(db, { refId: "cp_before_drop" });
+    db.exec("DROP TABLE orders");
+    const snapAllAfterDrop = captureSqliteSnapshot(db, { refId: "cp_after_drop" });
+    const dropDiff = diffSqliteSnapshots(snapAllBeforeDrop, snapAllAfterDrop).find(
+      (d) => d.table === "orders",
+    );
+    assert.equal(dropDiff.before_state, "observed");
+    assert.equal(dropDiff.after_state, "verified_absent");
+    assert.equal(dropDiff.comparable, true);
+    assert.equal(dropDiff.rows_deleted, 1);
+    assert.equal(dropDiff.completeness, "complete");
+
+    // Also test explicit filter requesting a dropped table -> explicitly recorded as verified_absent!
+    const snapExplicitDropped = captureSqliteSnapshot(db, {
+      refId: "cp_exp_drop",
+      tables: ["orders"],
+    });
+    assert.equal(snapExplicitDropped.tables.get("orders").state, "verified_absent");
+    const expDropDiff = diffSqliteSnapshots(snapOrders, snapExplicitDropped)[0];
+    assert.equal(expDropDiff.after_state, "verified_absent");
+    assert.equal(expDropDiff.comparable, true);
+    assert.equal(expDropDiff.rows_deleted, 1);
+
+    await client.flush();
+    await client.shutdown();
+    for (const batch of collector.batches) {
+      assertValidBatch(batch);
+    }
+  } finally {
+    db.close();
+    await collector.close();
+  }
+});
+
+// =============================================================================
 // Live compiled bdev-devtools collector round-trip + raw disk canary scan
 // =============================================================================
 

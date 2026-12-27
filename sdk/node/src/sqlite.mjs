@@ -8,10 +8,12 @@ import {
 } from "./sqlite_changeset.mjs";
 import { generateOpaqueId, isValidOpaqueId } from "./context.mjs";
 import {
+  REDACTED_MARKER,
   allowsCategoryForProject,
   isStrictSensitiveKey,
   redactErrorText,
   sanitizeDbColumnValues,
+  sanitizeStructuredPreview,
   truncateUtf8Bytes,
 } from "./redact.mjs";
 import { nowMonoNs, nowUnixNs } from "./transport.mjs";
@@ -33,8 +35,104 @@ const DEFAULT_MAX_SNAPSHOT_ROWS = 100_000;
 const TEMP_JOURNAL_TABLE = "_bdev_sqlite_tx_journal";
 const TEMP_TRIGGER_PREFIX = "_bdev_sqtr_";
 const TEMP_UDF_PK_DIGEST = "_bdev_sqlite_pk_digest";
-const TEMP_UDF_ENCODE_VAL = "_bdev_sqlite_encode_val";
+const TEMP_UDF_SANITIZE_VAL = "_bdev_sanitize_journal_val";
 const HIDDEN_ROWID_ALIASES = Object.freeze(["rowid", "_rowid_", "oid"]);
+
+export const SQLITE_SNAPSHOT_TABLE_STATES = Object.freeze([
+  "observed",
+  "verified_absent",
+  "unsupported",
+  "incomplete",
+  "omitted",
+]);
+
+const CONNECTION_PRAGMA_HOOKS = new WeakMap();
+
+function sqlTouchesRecursiveTriggersPragma(sql) {
+  if (typeof sql !== "string" || sql.length === 0) {
+    return false;
+  }
+  const noComments = stripSqlCommentsOnly(sql);
+  // Match any PRAGMA write form targeting recursive_triggers (including schema-qualified
+  // or quoted identifiers and multi-statement SQL strings).
+  return /\bPRAGMA\b[^;]*?["`[\s.]*recursive_triggers["`\]\s]*(?:=|\()/i.test(noComments);
+}
+
+function readPragmaScalarRaw(rawPrepare, pragmaSql, fallback = 0) {
+  const row = rawPrepare(pragmaSql).get();
+  if (!row || typeof row !== "object") {
+    return fallback;
+  }
+  const vals = Object.values(row);
+  return vals.length > 0 ? vals[0] : fallback;
+}
+
+function ensureConnectionPragmaHook(db) {
+  const existing = CONNECTION_PRAGMA_HOOKS.get(db);
+  if (existing) {
+    return existing;
+  }
+  const rawExec = db.exec.bind(db);
+  const rawPrepare = db.prepare.bind(db);
+  const observers = new Set();
+
+  const notifyBefore = (sql) => {
+    if (observers.size === 0 || !sqlTouchesRecursiveTriggersPragma(sql)) {
+      return false;
+    }
+    for (const obs of observers) {
+      obs.onRecursiveTriggersMutated();
+    }
+    return true;
+  };
+
+  const notifyAfter = (touched) => {
+    if (!touched || observers.size === 0) {
+      return;
+    }
+    const nowOn = Number(readPragmaScalarRaw(rawPrepare, "PRAGMA recursive_triggers", 0)) !== 0;
+    if (!nowOn) {
+      for (const obs of observers) {
+        obs.onRecursiveTriggersObservedOff();
+      }
+    }
+  };
+
+  db.exec = function wrappedSqliteExec(sql) {
+    const touched = notifyBefore(sql);
+    try {
+      return rawExec(sql);
+    } finally {
+      notifyAfter(touched);
+    }
+  };
+
+  db.prepare = function wrappedSqlitePrepare(sql) {
+    const stmt = rawPrepare(sql);
+    if (!sqlTouchesRecursiveTriggersPragma(sql)) {
+      return stmt;
+    }
+    for (const methodName of ["run", "get", "all", "iterate"]) {
+      if (typeof stmt[methodName] !== "function") {
+        continue;
+      }
+      const origMethod = stmt[methodName].bind(stmt);
+      stmt[methodName] = function wrappedPragmaStmtMethod(...args) {
+        const touched = notifyBefore(sql);
+        try {
+          return origMethod(...args);
+        } finally {
+          notifyAfter(touched);
+        }
+      };
+    }
+    return stmt;
+  };
+
+  const hook = { rawExec, rawPrepare, observers };
+  CONNECTION_PRAGMA_HOOKS.set(db, hook);
+  return hook;
+}
 
 function quoteSqlIdent(ident) {
   return `"${String(ident).replace(/"/g, '""')}"`;
@@ -306,6 +404,9 @@ export function inspectSqliteSchema(db, options = {}) {
   const nullablePkTables = [];
   const virtualTables = [];
   let truncatedTableCoverage = false;
+  let hasUnsupportedTablesOverall = false;
+  let hasPartialTablesOverall = false;
+  let uncoveredTableCount = 0;
 
   for (const row of masterRows) {
     const tableName = String(row.name);
@@ -374,10 +475,21 @@ export function inspectSqliteSchema(db, options = {}) {
       nullablePkTables.push(tableName);
     }
 
+    // Always evaluate coverage severity across ALL tables BEFORE enforcing the
+    // 64-entry presentation cap so coverage gaps past index 64 are never lost.
+    const covEntry = classifySingleTableCoverage(meta, mode, recursiveTriggersEnabled);
+    if (covEntry.completeness === "unsupported") {
+      hasUnsupportedTablesOverall = true;
+      uncoveredTableCount += 1;
+    } else if (covEntry.completeness === "partial") {
+      hasPartialTablesOverall = true;
+      uncoveredTableCount += 1;
+    }
+
     if (tableCoverage.length >= MAX_DB_TABLE_COVERAGE) {
       truncatedTableCoverage = true;
     } else {
-      tableCoverage.push(classifySingleTableCoverage(meta, mode, recursiveTriggersEnabled));
+      tableCoverage.push(covEntry);
     }
   }
 
@@ -388,6 +500,10 @@ export function inspectSqliteSchema(db, options = {}) {
     tableList,
     tableCoverage,
     truncatedTableCoverage,
+    hasUnsupportedTablesOverall,
+    hasPartialTablesOverall,
+    uncoveredTableCount,
+    totalTableCount: tableList.length,
     sessionSkippedNoPkTables,
     nullablePkTables,
     virtualTables,
@@ -599,12 +715,19 @@ function toDbColumnValueEntry(columnName, decodedVal) {
         value_type: "blob_digest",
         redacted: false,
       };
+    case "redacted":
+      return {
+        column: columnName,
+        value_preview: null,
+        value_type: "text",
+        redacted: true,
+      };
     case "text":
       return {
         column: columnName,
         value_preview: decodedVal.value,
         value_type: "text",
-        redacted: false,
+        redacted: Boolean(decodedVal.redacted),
       };
     default:
       return null;
@@ -653,11 +776,14 @@ function registerTempTriggerUdfs(db) {
     },
   );
 
-  // Lossless typed value encoder used ONLY for explicitly approved non-credential
-  // columns under project-scoped synthetic opt-in. Encodes IEEE-754 REAL bits
-  // losslessly (`real_bits`) and digests BLOBs in-memory (`blob_digest`).
+  // Pre-journal sanitizer UDF used ONLY for explicitly approved non-credential
+  // columns under project-scoped synthetic opt-in. Scrubs structured JSON
+  // credentials (failing closed to "[REDACTED]" on malformed, deeply nested,
+  // or truncated JSON), scrubs inline secrets/URLs/credentials on scalar text,
+  // encodes IEEE-754 REAL bits losslessly (`real_bits`), and hashes BLOBs
+  // in-memory (`blob_digest`) BEFORE anything is written into TEMP storage.
   db.function(
-    TEMP_UDF_ENCODE_VAL,
+    TEMP_UDF_SANITIZE_VAL,
     { deterministic: true, useBigIntArguments: true },
     (rawVal) => {
       const typed = sqliteValueFromJs(rawVal);
@@ -673,7 +799,14 @@ function registerTempTriggerUdfs(db) {
       if (typed.type === "blob") {
         return JSON.stringify(["blob_digest", typed.digest, typed.byteLength]);
       }
-      return JSON.stringify(["text", typed.value]);
+      const rawText = String(typed.value ?? "");
+      const trimmed = rawText.trimStart();
+      const looksLikeJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+      const clean = sanitizeStructuredPreview(rawText, { maxBytes: 512 });
+      if (clean.omitted || clean.text === null || (looksLikeJson && clean.truncated)) {
+        return JSON.stringify(["redacted", REDACTED_MARKER]);
+      }
+      return JSON.stringify(["text", clean.text, Boolean(clean.redacted)]);
     },
   );
 }
@@ -743,7 +876,7 @@ function installManagedTempTriggers(db, schema, { allowRowValues, approvedColumn
       }
       const pairs = approvedCols.map(
         (c) =>
-          `json_array('${c.replace(/'/g, "''")}', json(${TEMP_UDF_ENCODE_VAL}(${rowRef}.${quoteSqlIdent(c)})))`,
+          `json_array('${c.replace(/'/g, "''")}', json(${TEMP_UDF_SANITIZE_VAL}(${rowRef}.${quoteSqlIdent(c)})))`,
       );
       return `json_array(${pairs.join(", ")})`;
     };
@@ -1076,14 +1209,49 @@ export function captureSqliteSnapshot(db, options = {}) {
   const maxRowsPerTable = options.maxRowsPerTable ?? DEFAULT_MAX_SNAPSHOT_ROWS;
   const schema = inspectSqliteSchema(db, { mode: "snapshot_diff" });
 
-  const requestedTables = Array.isArray(options.tables)
-    ? options.tables.filter((t) => typeof t === "string" && schema.tables.has(t))
-    : schema.tableList.filter((t) => !t.isVirtual).map((t) => t.table);
+  const hasExplicitFilter = Array.isArray(options.tables);
+  const tableFilterMode = hasExplicitFilter ? "explicit" : "all";
+  const requestedTables = hasExplicitFilter
+    ? Array.from(
+        new Set(
+          options.tables
+            .filter((t) => typeof t === "string" && t.trim().length > 0)
+            .map((t) => t.trim()),
+        ),
+      )
+    : schema.tableList.map((t) => t.table);
 
   const tables = new Map();
   for (const tableName of requestedTables) {
     const meta = schema.tables.get(tableName);
-    if (!meta || meta.isVirtual) {
+    if (!meta) {
+      tables.set(tableName, {
+        table: tableName,
+        refId,
+        state: "verified_absent",
+        hasExplicitPk: false,
+        pkColumns: [],
+        rows: new Map(),
+        rowCount: 0,
+        complete: true,
+        unsupported: false,
+        coverageNotes: ["table verified absent from main.sqlite_master at snapshot checkpoint"],
+      });
+      continue;
+    }
+    if (meta.isVirtual) {
+      tables.set(tableName, {
+        table: tableName,
+        refId,
+        state: "unsupported",
+        hasExplicitPk: false,
+        pkColumns: [],
+        rows: new Map(),
+        rowCount: 0,
+        complete: false,
+        unsupported: true,
+        coverageNotes: ["virtual table unsupported by snapshot_diff"],
+      });
       continue;
     }
 
@@ -1094,6 +1262,7 @@ export function captureSqliteSnapshot(db, options = {}) {
       tables.set(tableName, {
         table: tableName,
         refId,
+        state: "unsupported",
         hasExplicitPk: false,
         pkColumns: [],
         rows: new Map(),
@@ -1177,6 +1346,7 @@ export function captureSqliteSnapshot(db, options = {}) {
     tables.set(tableName, {
       table: tableName,
       refId,
+      state: complete ? "observed" : "incomplete",
       hasExplicitPk: meta.hasExplicitPk,
       pkColumns: useRowidFallback ? [hiddenAlias] : [...meta.pkColumns],
       rows,
@@ -1191,14 +1361,61 @@ export function captureSqliteSnapshot(db, options = {}) {
     refId,
     capturedUnixNs: nowUnixNs().toString(),
     schemaVersion: schema.schemaVersion,
+    tableFilterMode,
+    requestedTables: hasExplicitFilter ? [...requestedTables] : null,
     tables,
   };
 }
 
+function resolveSnapshotTableEntry(snap, tableName) {
+  if (snap && snap.tables instanceof Map && snap.tables.has(tableName)) {
+    const entry = snap.tables.get(tableName);
+    const state =
+      typeof entry.state === "string"
+        ? entry.state
+        : entry.unsupported
+          ? "unsupported"
+          : entry.complete === false
+            ? "incomplete"
+            : "observed";
+    return {
+      ...entry,
+      state,
+      rows: entry.rows instanceof Map ? entry.rows : new Map(),
+      coverageNotes: Array.isArray(entry.coverageNotes) ? entry.coverageNotes : [],
+    };
+  }
+  if (snap?.tableFilterMode === "all") {
+    return {
+      table: tableName,
+      state: "verified_absent",
+      rows: new Map(),
+      rowCount: 0,
+      complete: true,
+      unsupported: false,
+      coverageNotes: ["table verified absent from full-database snapshot scan"],
+    };
+  }
+  return {
+    table: tableName,
+    state: "omitted",
+    rows: new Map(),
+    rowCount: 0,
+    complete: false,
+    unsupported: false,
+    coverageNotes: ["table omitted from snapshot table filter; unobserved at checkpoint"],
+  };
+}
+
+function isComparableSnapshotState(state) {
+  return state === "observed" || state === "verified_absent";
+}
+
 /**
  * Computes noncausal added/updated/deleted/unchanged deltas between two
- * digest-only SQLite snapshots. NEVER asserts causal writer identity when
- * concurrent writers are possible.
+ * digest-only SQLite snapshots. NEVER fabricates additions/deletions when a
+ * table was omitted, unsupported, or incomplete in either snapshot, and NEVER
+ * asserts causal writer identity when concurrent writers are possible.
  */
 export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
   const concurrentWritersPossible = options.concurrentWritersPossible !== false;
@@ -1207,32 +1424,30 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
   const causalAttributionAllowed =
     !concurrentWritersPossible && soloIsolationProven && activeWriterConnections <= 1;
 
+  const filterTables = Array.isArray(options.tables)
+    ? new Set(options.tables.filter((t) => typeof t === "string" && t.length > 0))
+    : null;
   const tableNames = Array.from(
-    new Set([...beforeSnap.tables.keys(), ...afterSnap.tables.keys()]),
+    new Set([
+      ...beforeSnap.tables.keys(),
+      ...afterSnap.tables.keys(),
+      ...(filterTables ? filterTables : []),
+    ]),
   ).sort();
-  const filterTables = Array.isArray(options.tables) ? new Set(options.tables) : null;
 
   const diffs = [];
   for (const tableName of tableNames) {
     if (filterTables && !filterTables.has(tableName)) {
       continue;
     }
-    const bTable = beforeSnap.tables.get(tableName) ?? {
-      rows: new Map(),
-      complete: true,
-      unsupported: false,
-      hasExplicitPk: true,
-      coverageNotes: [],
-    };
-    const aTable = afterSnap.tables.get(tableName) ?? {
-      rows: new Map(),
-      complete: true,
-      unsupported: false,
-      hasExplicitPk: true,
-      coverageNotes: [],
-    };
-
-    const isUnsupported = Boolean(bTable.unsupported || aTable.unsupported);
+    const bTable = resolveSnapshotTableEntry(beforeSnap, tableName);
+    const aTable = resolveSnapshotTableEntry(afterSnap, tableName);
+    const bState = bTable.state;
+    const aState = aTable.state;
+    const isOmitted = bState === "omitted" || aState === "omitted";
+    const isUnsupported = bState === "unsupported" || aState === "unsupported";
+    const isIncomplete = bState === "incomplete" || aState === "incomplete";
+    const comparable = isComparableSnapshotState(bState) && isComparableSnapshotState(aState);
 
     let rowsAdded = 0;
     let rowsUpdated = 0;
@@ -1240,28 +1455,30 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
     let rowsUnchanged = 0;
     const deltas = [];
 
-    const allPks = Array.from(new Set([...bTable.rows.keys(), ...aTable.rows.keys()])).sort();
-    for (const pk of allPks) {
-      const hasB = bTable.rows.has(pk);
-      const hasA = aTable.rows.has(pk);
-      const bd = hasB ? bTable.rows.get(pk) : null;
-      const ad = hasA ? aTable.rows.get(pk) : null;
-      if (!hasB && hasA) {
-        rowsAdded += 1;
-        deltas.push({ table: tableName, primary_key_digest: pk, kind: "added", before_digest: null, after_digest: ad });
-      } else if (hasB && !hasA) {
-        rowsDeleted += 1;
-        deltas.push({ table: tableName, primary_key_digest: pk, kind: "deleted", before_digest: bd, after_digest: null });
-      } else if (bd !== ad) {
-        rowsUpdated += 1;
-        deltas.push({ table: tableName, primary_key_digest: pk, kind: "updated", before_digest: bd, after_digest: ad });
-      } else {
-        rowsUnchanged += 1;
-        deltas.push({ table: tableName, primary_key_digest: pk, kind: "unchanged", before_digest: bd, after_digest: ad });
+    if (comparable) {
+      const allPks = Array.from(new Set([...bTable.rows.keys(), ...aTable.rows.keys()])).sort();
+      for (const pk of allPks) {
+        const hasB = bTable.rows.has(pk);
+        const hasA = aTable.rows.has(pk);
+        const bd = hasB ? bTable.rows.get(pk) : null;
+        const ad = hasA ? aTable.rows.get(pk) : null;
+        if (!hasB && hasA) {
+          rowsAdded += 1;
+          deltas.push({ table: tableName, primary_key_digest: pk, kind: "added", before_digest: null, after_digest: ad });
+        } else if (hasB && !hasA) {
+          rowsDeleted += 1;
+          deltas.push({ table: tableName, primary_key_digest: pk, kind: "deleted", before_digest: bd, after_digest: null });
+        } else if (bd !== ad) {
+          rowsUpdated += 1;
+          deltas.push({ table: tableName, primary_key_digest: pk, kind: "updated", before_digest: bd, after_digest: ad });
+        } else {
+          rowsUnchanged += 1;
+          deltas.push({ table: tableName, primary_key_digest: pk, kind: "unchanged", before_digest: bd, after_digest: ad });
+        }
       }
     }
 
-    const bothComplete = !isUnsupported && bTable.complete && aTable.complete;
+    const bothComplete = comparable && bTable.complete && aTable.complete;
     const zeroDiffs = rowsAdded === 0 && rowsUpdated === 0 && rowsDeleted === 0;
     const targetPk =
       typeof options.targetPrimaryKeyDigest === "string" && options.targetPrimaryKeyDigest.length > 0
@@ -1272,19 +1489,72 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
     if (targetPk) {
       const bHas = bTable.rows.has(targetPk);
       const aHas = aTable.rows.has(targetPk);
-      unchangedVerified = bothComplete && bHas && aHas && bTable.rows.get(targetPk) === aTable.rows.get(targetPk);
+      unchangedVerified =
+        bothComplete && bHas && aHas && bTable.rows.get(targetPk) === aTable.rows.get(targetPk);
+    }
+
+    const extraNotes = [];
+    if (bState === "omitted") {
+      extraNotes.push("table omitted from before snapshot; diff suppressed to avoid fabricated additions");
+    }
+    if (aState === "omitted") {
+      extraNotes.push("table omitted from after snapshot; diff suppressed to avoid fabricated deletions");
+    }
+    if (bState === "verified_absent" && aState === "observed") {
+      extraNotes.push("table verified absent in before snapshot (created between checkpoints)");
+    }
+    if (bState === "observed" && aState === "verified_absent") {
+      extraNotes.push("table verified absent in after snapshot (dropped between checkpoints)");
+    }
+    if (!causalAttributionAllowed) {
+      extraNotes.push(
+        "noncausal snapshot_diff: concurrent writers possible; writer identity not attributed",
+      );
+    }
+    if (!bothComplete) {
+      extraNotes.push("incomplete or omitted snapshot coverage: unchanged_verified withheld");
     }
 
     const coverageNotes = Array.from(
-      new Set([
-        ...bTable.coverageNotes,
-        ...aTable.coverageNotes,
-        ...(causalAttributionAllowed
-          ? []
-          : ["noncausal snapshot_diff: concurrent writers possible; writer identity not attributed"]),
-        ...(bothComplete ? [] : ["incomplete snapshot capture: unchanged_verified withheld"]),
-      ]),
+      new Set([...bTable.coverageNotes, ...aTable.coverageNotes, ...extraNotes]),
     ).slice(0, 32);
+
+    let tableCoverage;
+    if (isUnsupported) {
+      tableCoverage = {
+        table: tableName,
+        capture_mode: "unsupported",
+        completeness: "unsupported",
+        reason:
+          "rowid-only table lacks explicit PRIMARY KEY and shadows all hidden rowid aliases (rowid, _rowid_, oid)",
+      };
+    } else if (isOmitted) {
+      tableCoverage = {
+        table: tableName,
+        capture_mode: "snapshot_diff",
+        completeness: "partial",
+        reason:
+          bState === "omitted" && aState === "omitted"
+            ? "table omitted from both before and after snapshots"
+            : bState === "omitted"
+              ? "table omitted from before snapshot; diff suppressed"
+              : "table omitted from after snapshot; diff suppressed",
+      };
+    } else if (isIncomplete || !bothComplete) {
+      tableCoverage = {
+        table: tableName,
+        capture_mode: "snapshot_diff",
+        completeness: "partial",
+        reason: "incomplete snapshot capture on before or after checkpoint; diff suppressed",
+      };
+    } else {
+      tableCoverage = {
+        table: tableName,
+        capture_mode: "snapshot_diff",
+        completeness: causalAttributionAllowed ? "complete" : "partial",
+        reason: causalAttributionAllowed ? null : "noncausal snapshot_diff fallback",
+      };
+    }
 
     const payload = {
       engine: "sqlite",
@@ -1297,30 +1567,17 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
       values_omitted: true,
       causal_attribution_allowed: causalAttributionAllowed,
       coverage_notes: coverageNotes,
-      table_coverage: isUnsupported
-        ? {
-            table: tableName,
-            capture_mode: "unsupported",
-            completeness: "unsupported",
-            reason:
-              "rowid-only table lacks explicit PRIMARY KEY and shadows all hidden rowid aliases (rowid, _rowid_, oid)",
-          }
-        : {
-            table: tableName,
-            capture_mode: "snapshot_diff",
-            completeness: bothComplete && causalAttributionAllowed ? "complete" : "partial",
-            reason: !bothComplete
-              ? "incomplete snapshot capture"
-              : causalAttributionAllowed
-                ? null
-                : "noncausal snapshot_diff fallback",
-          },
+      table_coverage: tableCoverage,
       unchanged_verified: unchangedVerified,
       ...(targetPk ? { target_primary_key_digest: targetPk } : {}),
     };
 
     diffs.push({
       table: tableName,
+      before_state: bState,
+      after_state: aState,
+      omitted: isOmitted,
+      comparable,
       payload,
       deltas,
       rows_added: rowsAdded,
@@ -1338,18 +1595,21 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
 
 /**
  * Evaluates a before/after `row_unchanged` or `row_changed` invariant against
- * two digest-only snapshots.
+ * two digest-only snapshots. Never fabricates deletions/insertions or certifies
+ * unchanged when either snapshot omitted, dropped coverage of, or truncated the table.
  */
 export function evaluateSqliteRowInvariant(
   beforeSnap,
   afterSnap,
   { table, primaryKeyDigest, checkKind = "row_unchanged", checkName = "sqlite_row_invariant" },
 ) {
-  const bTable = beforeSnap.tables.get(table) ?? null;
-  const aTable = afterSnap.tables.get(table) ?? null;
-  const bothComplete = Boolean(bTable?.complete && aTable?.complete);
-  const beforeObserved = Boolean(bTable?.rows.has(primaryKeyDigest));
-  const afterObserved = Boolean(aTable?.rows.has(primaryKeyDigest));
+  const bTable = resolveSnapshotTableEntry(beforeSnap, table);
+  const aTable = resolveSnapshotTableEntry(afterSnap, table);
+  const comparable =
+    isComparableSnapshotState(bTable.state) && isComparableSnapshotState(aTable.state);
+  const bothComplete = comparable && bTable.complete && aTable.complete;
+  const beforeObserved = bTable.state === "observed" && bTable.rows.has(primaryKeyDigest);
+  const afterObserved = aTable.state === "observed" && aTable.rows.has(primaryKeyDigest);
   const beforeDigest = beforeObserved ? bTable.rows.get(primaryKeyDigest) : null;
   const afterDigest = afterObserved ? aTable.rows.get(primaryKeyDigest) : null;
 
@@ -1361,9 +1621,12 @@ export function evaluateSqliteRowInvariant(
       if (beforeObserved && afterObserved && beforeDigest !== afterDigest) {
         outcome = "failed";
         reason = "target row content digest changed between snapshots";
+      } else if (bTable.state === "omitted" || aTable.state === "omitted") {
+        outcome = "inconclusive";
+        reason = "table omitted from before or after snapshot; invariant remains inconclusive";
       } else {
         outcome = "inconclusive";
-        reason = "snapshot incomplete; unchanged invariant remains inconclusive";
+        reason = "snapshot incomplete or unsupported; unchanged invariant remains inconclusive";
       }
     } else if (beforeObserved && afterObserved) {
       if (beforeDigest === afterDigest) {
@@ -1399,6 +1662,9 @@ export function evaluateSqliteRowInvariant(
       reason = beforeObserved
         ? "target row deleted between snapshots (noncausal)"
         : "target row inserted between snapshots (noncausal)";
+    } else if (bTable.state === "omitted" || aTable.state === "omitted") {
+      outcome = "inconclusive";
+      reason = "table omitted from before or after snapshot; row_changed remains inconclusive";
     } else {
       outcome = "inconclusive";
       reason = "insufficient snapshot observation to verify row change";
@@ -1454,6 +1720,7 @@ export function createSqliteInspector(db, options = {}) {
   const defaultProjectId = isValidOpaqueId(options.projectId) ? options.projectId : null;
 
   const runExclusive = createConnectionMutex();
+  const pragmaHook = ensureConnectionPragmaHook(db);
   let lastSchema = null;
   let lastKnownSchemaVersion = null;
   let triggersInstalledForVersion = null;
@@ -1641,7 +1908,17 @@ export function createSqliteInspector(db, options = {}) {
       }
       const preTxSchema = schema;
       const schemaVersionBefore = preTxSchema.schemaVersion;
-      const recursiveTriggersEnabled = preTxSchema.recursiveTriggersEnabled;
+      const recursiveTriggersBefore = preTxSchema.recursiveTriggersEnabled;
+      let recursiveTriggersEverOffInTx = !recursiveTriggersBefore;
+      let recursiveTriggersMutatedInTx = false;
+      const txPragmaObserver = {
+        onRecursiveTriggersMutated() {
+          recursiveTriggersMutatedInTx = true;
+        },
+        onRecursiveTriggersObservedOff() {
+          recursiveTriggersEverOffInTx = true;
+        },
+      };
 
       const savepoints = [];
       const savepointStack = [];
@@ -1855,13 +2132,14 @@ export function createSqliteInspector(db, options = {}) {
       const startMonoNs = nowMonoNs();
       let session = null;
       let txActive = false;
+      pragmaHook.observers.add(txPragmaObserver);
 
       try {
-        db.exec(`BEGIN ${beginMode}`);
+        pragmaHook.rawExec(`BEGIN ${beginMode}`);
         txActive = true;
 
         if (useTempTriggers) {
-          db.exec(`DELETE FROM ${TEMP_JOURNAL_TABLE}`);
+          pragmaHook.rawExec(`DELETE FROM ${TEMP_JOURNAL_TABLE}`);
         }
         if (useSession) {
           // ONE fresh session per transaction.
@@ -1889,17 +2167,32 @@ export function createSqliteInspector(db, options = {}) {
 
         let rawTriggerRows = [];
         if (useTempTriggers) {
-          rawTriggerRows = db
-            .prepare(
+          rawTriggerRows = pragmaHook
+            .rawPrepare(
               `SELECT seq, tbl, op, old_pk_digest, new_pk_digest, changed_cols_json, old_approved_json, new_approved_json FROM ${TEMP_JOURNAL_TABLE} ORDER BY seq ASC`,
             )
             .all();
-          db.exec(`DELETE FROM ${TEMP_JOURNAL_TABLE}`);
+          pragmaHook.rawExec(`DELETE FROM ${TEMP_JOURNAL_TABLE}`);
         }
+
+        // Re-check PRAGMA recursive_triggers pre-commit (in addition to live
+        // pragma mutation observation during the transaction).
+        const recursiveTriggersAfter =
+          Number(readPragmaScalarRaw(pragmaHook.rawPrepare, "PRAGMA recursive_triggers", 0)) !== 0;
+        if (!recursiveTriggersAfter) {
+          recursiveTriggersEverOffInTx = true;
+        }
+        const recursiveTriggersReliable =
+          recursiveTriggersBefore &&
+          recursiveTriggersAfter &&
+          !recursiveTriggersEverOffInTx &&
+          !recursiveTriggersMutatedInTx;
 
         // Capture schema_version INSIDE the transaction before COMMIT so
         // post-commit DDL from another connection never bleeds into this tx.
-        const schemaVersionAfter = Number(readPragmaScalar(db, "PRAGMA main.schema_version", 0));
+        const schemaVersionAfter = Number(
+          readPragmaScalarRaw(pragmaHook.rawPrepare, "PRAGMA main.schema_version", 0),
+        );
         const intraTxSchemaDrift = schemaVersionAfter !== schemaVersionBefore;
         const postTxSchema = intraTxSchemaDrift ? inspectSqliteSchema(db, { mode }) : preTxSchema;
         schema = postTxSchema;
@@ -1907,6 +2200,8 @@ export function createSqliteInspector(db, options = {}) {
         // Preserve capture-time trigger coverage truth: tables created or altered
         // AFTER TEMP triggers were installed were NOT observed by TEMP triggers
         // during this transaction and MUST be flagged as incomplete coverage gaps.
+        // Likewise, if PRAGMA recursive_triggers was off or mutated mid-tx,
+        // downgrade TEMP trigger table coverage to partial.
         let txTableCoverage = postTxSchema.tableCoverage;
         let intraTxTriggerCoverageGap = false;
         if (intraTxSchemaDrift && useTempTriggers) {
@@ -1951,6 +2246,19 @@ export function createSqliteInspector(db, options = {}) {
           // coverage cap or create+drop) means capture-time trigger coverage was incomplete.
           intraTxTriggerCoverageGap = true;
         }
+        if (useTempTriggers && !recursiveTriggersReliable) {
+          txTableCoverage = txTableCoverage.map((cov) => {
+            if (cov.completeness === "complete") {
+              return {
+                ...cov,
+                completeness: "partial",
+                reason:
+                  "PRAGMA recursive_triggers was disabled or modified during transaction; TEMP trigger capture is partial",
+              };
+            }
+            return cov;
+          });
+        }
 
         if (typeof txOptions.beforeCommit === "function") {
           await txOptions.beforeCommit({
@@ -1968,7 +2276,7 @@ export function createSqliteInspector(db, options = {}) {
           if (typeof txOptions.commitExecutor === "function") {
             await txOptions.commitExecutor(db, "COMMIT");
           } else {
-            db.exec("COMMIT");
+            pragmaHook.rawExec("COMMIT");
           }
           txActive = false;
         } catch (commitErr) {
@@ -1984,7 +2292,7 @@ export function createSqliteInspector(db, options = {}) {
           // Cleanly roll back any open transaction so the connection can be reused.
           if (txActive) {
             try {
-              db.exec("ROLLBACK");
+              pragmaHook.rawExec("ROLLBACK");
             } catch {
               // Ignore if SQLite already terminated the transaction.
             }
@@ -2003,7 +2311,9 @@ export function createSqliteInspector(db, options = {}) {
 
           txCount += 1;
           lastRunId = currentRunId;
-          lastKnownSchemaVersion = Number(readPragmaScalar(db, "PRAGMA main.schema_version", 0));
+          lastKnownSchemaVersion = Number(
+            readPragmaScalarRaw(pragmaHook.rawPrepare, "PRAGMA main.schema_version", 0),
+          );
 
           if (client) {
             const emitFailure = () => {
@@ -2098,7 +2408,7 @@ export function createSqliteInspector(db, options = {}) {
             triggerChanges = decodeTempTriggerRows(rawTriggerRows, postTxSchema, {
               txId,
               connectionId,
-              recursiveTriggersEnabled,
+              recursiveTriggersEnabled: recursiveTriggersReliable,
               allowRowValues,
               approvedColumnsOption,
             });
@@ -2140,14 +2450,18 @@ export function createSqliteInspector(db, options = {}) {
           disagreements.length > 0 || (mode === "dual" && captureError !== null);
 
         const txOutcome = captureError ? "committed_journal_missing" : "committed";
-        const hasCoverageGap = txTableCoverage.some((c) => c.completeness !== "complete");
+        const hasCoverageGap =
+          txTableCoverage.some((c) => c.completeness !== "complete") ||
+          postTxSchema.hasUnsupportedTablesOverall ||
+          postTxSchema.hasPartialTablesOverall ||
+          postTxSchema.truncatedTableCoverage;
         let txCompleteness = "complete";
         if (
           captureError ||
           intraTxTriggerCoverageGap ||
           hasCoverageGap ||
           journalVsSessionDisagreement ||
-          (useTempTriggers && !recursiveTriggersEnabled) ||
+          (useTempTriggers && !recursiveTriggersReliable) ||
           sessionChanges.some((c) => c.completeness !== "complete") ||
           triggerChanges.some((c) => c.completeness !== "complete")
         ) {
@@ -2222,10 +2536,16 @@ export function createSqliteInspector(db, options = {}) {
           schemaVersionAfter,
           schemaDrift: intraTxSchemaDrift,
           crossTxSchemaDrift,
-          recursiveTriggersEnabled,
+          recursiveTriggersEnabled: recursiveTriggersReliable,
+          recursiveTriggersBefore,
+          recursiveTriggersAfter,
+          recursiveTriggersMutatedInTx,
           poolReusedConnection,
           savepoints,
           tableCoverage: txTableCoverage,
+          truncatedTableCoverage: postTxSchema.truncatedTableCoverage,
+          hasUnsupportedTablesOverall: postTxSchema.hasUnsupportedTablesOverall,
+          hasPartialTablesOverall: postTxSchema.hasPartialTablesOverall,
           sessionSkippedNoPkTables: postTxSchema.sessionSkippedNoPkTables,
           nullablePkTables: postTxSchema.nullablePkTables,
           decodedChangeset,
@@ -2248,7 +2568,7 @@ export function createSqliteInspector(db, options = {}) {
         if (txActive) {
           let rolledBackCleanly = true;
           try {
-            db.exec("ROLLBACK");
+            pragmaHook.rawExec("ROLLBACK");
           } catch {
             rolledBackCleanly = false;
           }
@@ -2256,7 +2576,9 @@ export function createSqliteInspector(db, options = {}) {
 
           const durationNs = nowMonoNs() - startMonoNs;
           const endUnixNs = nowUnixNs();
-          const schemaVersionAfter = Number(readPragmaScalar(db, "PRAGMA main.schema_version", 0));
+          const schemaVersionAfter = Number(
+            readPragmaScalarRaw(pragmaHook.rawPrepare, "PRAGMA main.schema_version", 0),
+          );
           txCount += 1;
           lastRunId = currentRunId;
           lastKnownSchemaVersion = schemaVersionAfter;
@@ -2299,6 +2621,8 @@ export function createSqliteInspector(db, options = {}) {
           }
         }
         throw err;
+      } finally {
+        pragmaHook.observers.delete(txPragmaObserver);
       }
     });
   }

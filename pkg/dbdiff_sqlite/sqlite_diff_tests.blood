@@ -1061,18 +1061,218 @@ test "fold_sqlite_transaction surfaces MissingInSession, ChangedColumnsMismatch,
     assert fold_noop.trigger_changes.len() == 2u64
 }
 
-test "classify_sqlite_table_coverage enforces MAX_DB_TABLE_COVERAGE truncation bound" {
+test "classify_sqlite_table_coverage enforces MAX_DB_TABLE_COVERAGE truncation bound and preserves >64-table severity" {
     let many: Vec<SqliteTableSchemaInfo> = []
-    for i in 0..70u64 {
+    for i in 0..64u64 {
+        let prefix = if i < 10u64 { "0${i}" } else { "${i}" }
         many.push(SqliteTableSchemaInfo {
-            table: "tbl_${i}",
+            table: "tbl_${prefix}",
             pk_columns: ["id"],
             has_explicit_pk: true,
         })
     }
+    // 65th table sorts alphabetically AFTER all 64 PK tables and lacks a PRIMARY KEY!
+    many.push(SqliteTableSchemaInfo {
+        table: "zzz_nopk",
+        pk_columns: [],
+        has_explicit_pk: false,
+    })
+
     let res = classify_sqlite_table_coverage(many, .SessionOnly, false)
     assert res.truncated_table_coverage
     assert res.coverage.len() == bdev.contract.MAX_DB_TABLE_COVERAGE
     assert res.views.len() == bdev.contract.MAX_DB_TABLE_COVERAGE
+    assert res.total_table_count == 65u64
+    assert res.has_unsupported_tables_overall
+    assert res.uncovered_table_count == 1u64
+    assert res.session_skipped_no_pk_tables == ["zzz_nopk"]
+}
+
+test "fold_sqlite_transaction downgrades completeness on truncated_table_coverage and mid-tx recursive_triggers toggle" {
+    // 1. truncated_table_coverage=true with all 64 visible tables complete MUST still downgrade to Partial.
+    let tx_trunc = make_stored(
+        1u64,
+        "evt_tx_trunc_cov",
+        110_000u64,
+        .DbTx,
+        .SqliteChangeset,
+        .Complete,
+        .Some(.Committed),
+        .Some("tx_trunc"),
+        .Some("conn_1"),
+        .Some("proj_sq"),
+        .DbTx(bdev.contract.DbTxPayload {
+            engine: .Sqlite,
+            tx_id: "tx_trunc",
+            connection_id: "conn_1",
+            outcome: .Committed,
+            autocommit: false,
+            table_coverage: [
+                bdev.contract.DbTableCoverage {
+                    table: "tbl_00",
+                    capture_mode: .SqliteChangeset,
+                    completeness: .Complete,
+                },
+            ],
+            truncated_table_coverage: true,
+            statement_count: 1u64,
+            affected_row_count: .Some(0u64),
+        }),
+    )
+    let fold_trunc = fold_sqlite_transaction([tx_trunc], SqliteFoldOptions {})
+    assert fold_trunc.truncated_table_coverage
+    assert fold_trunc.effective_completeness == .Partial
+
+    // 2. Mid-tx recursive_triggers toggle MUST downgrade TEMP trigger + tx completeness to Partial even when enabled at start/end.
+    let tx_toggle = make_stored(
+        2u64,
+        "evt_tx_toggle",
+        111_000u64,
+        .DbTx,
+        .TxJournal,
+        .Complete,
+        .Some(.Committed),
+        .Some("tx_toggle"),
+        .Some("conn_1"),
+        .Some("proj_sq"),
+        .DbTx(bdev.contract.DbTxPayload {
+            engine: .Sqlite,
+            tx_id: "tx_toggle",
+            connection_id: "conn_1",
+            outcome: .Committed,
+            autocommit: false,
+            statement_count: 3u64,
+        }),
+    )
+    let chg_toggle = make_stored(
+        3u64,
+        "evt_chg_toggle",
+        111_100u64,
+        .DbChange,
+        .TxJournal,
+        .Complete,
+        .Some(.Committed),
+        .Some("tx_toggle"),
+        .Some("conn_1"),
+        .Some("proj_sq"),
+        .DbChange(bdev.contract.DbChangePayload {
+            engine: .Sqlite,
+            table: "uniq_items",
+            operation: .Insert,
+            primary_key_digest: PK_2,
+            values_omitted: true,
+            tx_id: .Some("tx_toggle"),
+            capture_mode: .Some(.TempTrigger),
+            is_net_change: .Some(false),
+        }),
+    )
+    let fold_toggle = fold_sqlite_transaction(
+        [tx_toggle, chg_toggle],
+        SqliteFoldOptions {
+            recursive_triggers_enabled: true,
+            recursive_triggers_toggled_in_tx: true,
+        },
+    )
+    assert !fold_toggle.recursive_triggers_enabled
+    assert fold_toggle.trigger_completeness == .Some(.Partial)
+    assert fold_toggle.trigger_changes[0u64].completeness == .Partial
+    assert fold_toggle.effective_completeness == .Partial
+}
+
+test "diff_table_snapshots and evaluate_row_invariant distinguish omitted vs verified_absent vs observed_empty without fabricating deletions" {
+    let observed_one = TableSnapshot {
+        ref_id: "cp_before",
+        engine: .Sqlite,
+        table: "orders",
+        state: .Observed,
+        rows: [
+            SnapshotRowDigest { primary_key_digest: PK_1, row_content_digest: ROW_V0 },
+        ],
+        complete: true,
+    }
+    let observed_empty = TableSnapshot {
+        ref_id: "cp_after_empty",
+        engine: .Sqlite,
+        table: "orders",
+        state: .Observed,
+        rows: [],
+        complete: true,
+    }
+    let omitted_after = TableSnapshot.omitted("cp_after_omitted", "orders")
+    let omitted_before = TableSnapshot.omitted("cp_before_omitted", "orders")
+    let dropped_after = TableSnapshot.verified_absent("cp_after_dropped", "orders")
+
+    // 1. Observed before vs Omitted after: ZERO fabricated deletions, Partial, Inconclusive invariants!
+    let omit_a = diff_table_snapshots(
+        observed_one,
+        omitted_after,
+        SnapshotConcurrencyContext.concurrent_default(),
+        .None,
+    )
+    assert !omit_a.comparable
+    assert omit_a.before_state == .Observed
+    assert omit_a.after_state == .Omitted
+    assert omit_a.rows_deleted == 0u64
+    assert omit_a.rows_added == 0u64
+    assert omit_a.rows_updated == 0u64
+    assert omit_a.deltas.len() == 0u64
+    assert omit_a.completeness == .Partial
+    assert omit_a.payload.unchanged_verified == .Some(false)
+
+    let inv_omit_unch = evaluate_row_invariant(
+        observed_one,
+        omitted_after,
+        PK_1,
+        .RowUnchanged,
+        "omit_unchanged",
+    )
+    assert inv_omit_unch.payload.outcome == .Inconclusive
+    assert inv_omit_unch.proof_status == .Inconclusive
+
+    let inv_omit_chg = evaluate_row_invariant(
+        observed_one,
+        omitted_after,
+        PK_1,
+        .RowChanged,
+        "omit_changed",
+    )
+    assert inv_omit_chg.payload.outcome == .Inconclusive
+    assert inv_omit_chg.proof_status == .Inconclusive
+
+    // 2. Omitted before vs Observed after: ZERO fabricated additions!
+    let omit_b = diff_table_snapshots(
+        omitted_before,
+        observed_one,
+        SnapshotConcurrencyContext.concurrent_default(),
+        .None,
+    )
+    assert !omit_b.comparable
+    assert omit_b.rows_added == 0u64
+    assert omit_b.rows_deleted == 0u64
+    assert omit_b.completeness == .Partial
+
+    // 3. VerifiedAbsent (genuinely dropped table) reports real deletion and comparable=true.
+    let drop_res = diff_table_snapshots(
+        observed_one,
+        dropped_after,
+        SnapshotConcurrencyContext.concurrent_default(),
+        .None,
+    )
+    assert drop_res.comparable
+    assert drop_res.after_state == .VerifiedAbsent
+    assert drop_res.rows_deleted == 1u64
+    assert drop_res.completeness == .Complete
+
+    // 4. Observed empty vs Observed empty verifies unchanged cleanly.
+    let empty_res = diff_table_snapshots(
+        observed_empty,
+        observed_empty,
+        SnapshotConcurrencyContext.concurrent_default(),
+        .None,
+    )
+    assert empty_res.comparable
+    assert empty_res.rows_added == 0u64
+    assert empty_res.rows_deleted == 0u64
+    assert empty_res.payload.unchanged_verified == .Some(true)
 }
 

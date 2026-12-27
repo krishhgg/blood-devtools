@@ -299,12 +299,20 @@ export function sqliteValueFromTriggerTuple(tuple) {
         bitsHex: bits.toString(16).padStart(16, "0"),
       };
     }
+    case "redacted": {
+      return {
+        type: "redacted",
+        value: null,
+        redacted: true,
+      };
+    }
     case "text": {
       const text = raw === null || raw === undefined ? "" : String(raw);
       return {
         type: "text",
         value: text,
         byteLength: Buffer.byteLength(text, "utf8"),
+        redacted: Boolean(extra),
       };
     }
     case "blob_digest": {

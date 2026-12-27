@@ -33,19 +33,28 @@ pub struct SqliteTableSchemaInfo {
 }
 
 /// Result of classifying per-table SQLite capture coverage.
+///
+/// Preserves worst-case coverage severity (`has_unsupported_tables_overall`,
+/// `has_partial_tables_overall`, `uncovered_table_count`) across ALL tables
+/// independently of the 64-entry presentation cap (`MAX_DB_TABLE_COVERAGE`).
 @derive(Eq, Show)
 pub struct SqliteCoverageReport {
     pub coverage: Vec<bdev.contract.DbTableCoverage>,
     pub views: Vec<bdev.store_api.DbTableCoverageView>,
     pub truncated_table_coverage: bool = false,
+    pub has_unsupported_tables_overall: bool = false,
+    pub has_partial_tables_overall: bool = false,
+    pub total_table_count: u64 = 0,
+    pub uncovered_table_count: u64 = 0,
     pub session_skipped_no_pk_tables: Vec<str> = [],
     pub nullable_pk_tables: Vec<str> = [],
     pub virtual_tables: Vec<str> = [],
 }
 
 /// Classifies per-table capture coverage for SQLite while enforcing bounded
-/// cardinality (`MAX_DB_TABLE_COVERAGE`) and never hiding rowid-only no-PK gaps
-/// or `recursive_triggers=0` trigger limitations.
+/// cardinality (`MAX_DB_TABLE_COVERAGE`), preserving overall coverage severity
+/// across tables past index 64, and never hiding rowid-only no-PK gaps or
+/// `recursive_triggers=0` trigger limitations.
 pub fn classify_sqlite_table_coverage(
     tables: Vec<SqliteTableSchemaInfo>,
     strategy: SqliteCaptureStrategy,
@@ -62,6 +71,10 @@ pub fn classify_sqlite_table_coverage(
     let nullable_pk_tables: Vec<str> = []
     let virtual_tables: Vec<str> = []
     let truncated = false
+    let has_unsupported_overall = false
+    let has_partial_overall = false
+    let total_tables = sorted.len()
+    let uncovered_count: u64 = 0u64
 
     for tbl in sorted {
         if tbl.is_virtual {
@@ -72,12 +85,24 @@ pub fn classify_sqlite_table_coverage(
             nullable_pk_tables.push(tbl.table.clone())
         }
 
+        let item = classify_single_table(tbl, strategy, recursive_triggers_enabled)
+        match item.completeness {
+            .Unsupported => {
+                has_unsupported_overall = true
+                uncovered_count = bdev.linkage.saturating_add_u64(uncovered_count, 1u64)
+            },
+            .Partial => {
+                has_partial_overall = true
+                uncovered_count = bdev.linkage.saturating_add_u64(uncovered_count, 1u64)
+            },
+            .Complete => {},
+        }
+
         if coverage.len() >= bdev.contract.MAX_DB_TABLE_COVERAGE {
             truncated = true
             continue
         }
 
-        let item = classify_single_table(tbl, strategy, recursive_triggers_enabled)
         views.push(bdev.store_api.DbTableCoverageView.from_contract(item))
         coverage.push(move item)
     }
@@ -86,6 +111,10 @@ pub fn classify_sqlite_table_coverage(
         coverage,
         views,
         truncated_table_coverage: truncated,
+        has_unsupported_tables_overall: has_unsupported_overall,
+        has_partial_tables_overall: has_partial_overall,
+        total_table_count: total_tables,
+        uncovered_table_count: uncovered_count,
         session_skipped_no_pk_tables,
         nullable_pk_tables,
         virtual_tables,
@@ -256,6 +285,7 @@ pub struct SqliteSchemaDriftEvent {
 @derive(Eq, Show)
 pub struct SqliteFoldOptions {
     pub recursive_triggers_enabled: bool = false,
+    pub recursive_triggers_toggled_in_tx: bool = false,
     pub dual_source_expected: bool = false,
     pub redaction_policy: bdev.redact.RedactionPolicy = bdev.redact.RedactionPolicy.default(),
 }
@@ -265,8 +295,12 @@ pub struct SqliteFoldOptions {
 /// Key invariants:
 /// - `session_changes` (`sqlite_changeset`) and `trigger_changes` (`tx_journal` /
 ///   `temp_trigger`) are NEVER silently merged.
-/// - Whenever `opts.recursive_triggers_enabled == false`, `trigger_changes`
-///   NEVER report `completeness == .Complete`.
+/// - Whenever `opts.recursive_triggers_enabled == false` OR
+///   `opts.recursive_triggers_toggled_in_tx == true`, `trigger_changes` NEVER
+///   report `completeness == .Complete`.
+/// - Whenever `truncated_table_coverage == true` (tables past index 64 hidden
+///   from the presentation cap), `effective_completeness` is conservatively
+///   downgraded to `.Partial` (never `.Complete`).
 /// - `durable_session_changes` is populated ONLY when durability is confirmed
 ///   `.Committed` (D4 pre-commit extraction + post-commit publish discipline).
 @derive(Eq, Show)
@@ -279,6 +313,7 @@ pub struct SqliteTxFold {
     pub effective_completeness: bdev.contract.Completeness = .Unknown,
     pub trigger_completeness: Option<bdev.contract.Completeness> = .None,
     pub recursive_triggers_enabled: bool = false,
+    pub truncated_table_coverage: bool = false,
     pub session_changes: Vec<bdev.store_api.DbRowChangeView> = [],
     pub durable_session_changes: Vec<bdev.store_api.DbRowChangeView> = [],
     pub trigger_changes: Vec<bdev.store_api.DbRowChangeView> = [],
@@ -832,6 +867,9 @@ pub fn fold_sqlite_transaction(
     let tx_id: Option<str> = .None
     let connection_id: Option<str> = .None
 
+    let effective_rec_triggers =
+        options.recursive_triggers_enabled && !options.recursive_triggers_toggled_in_tx
+
     for stored in tx_events {
         if !is_sqlite_event(stored.event) {
             continue
@@ -868,7 +906,7 @@ pub fn fold_sqlite_transaction(
                     } else if is_trigger_change(clean_v) {
                         let norm_t = normalize_trigger_row_view(
                             clean_v,
-                            options.recursive_triggers_enabled,
+                            effective_rec_triggers,
                         )
                         trigger_changes.push(move norm_t)
                     } else {
@@ -876,7 +914,7 @@ pub fn fold_sqlite_transaction(
                         // conservatively with partial completeness if non-recursive.
                         let norm_t = normalize_trigger_row_view(
                             clean_v,
-                            options.recursive_triggers_enabled,
+                            effective_rec_triggers,
                         )
                         trigger_changes.push(move norm_t)
                     }
@@ -945,10 +983,15 @@ pub fn fold_sqlite_transaction(
     let has_disagreement = disagreements.len() > 0u64 || producer_flagged
     let disagreement_summary = summarize_disagreements(disagreements, options.redaction_policy)
 
-    // Table coverage & explicit coverage gaps (no-PK / nullable-PK / unsupported).
+    // Table coverage & explicit coverage gaps (no-PK / nullable-PK / unsupported),
+    // including truncation past MAX_DB_TABLE_COVERAGE (64).
     let table_coverage: Vec<bdev.store_api.DbTableCoverageView> = match tx_summary {
         .Some(s) => s.table_coverage.clone(),
         .None => [],
+    }
+    let truncated_cov = match tx_summary {
+        .Some(s) => s.truncated_table_coverage,
+        .None => false,
     }
     let coverage_gaps: Vec<bdev.store_api.DbTableCoverageView> = []
     for cov in table_coverage {
@@ -979,13 +1022,13 @@ pub fn fold_sqlite_transaction(
         .None => .None,
     }
 
-    // Compute trigger completeness (NEVER Complete when recursive_triggers=0).
+    // Compute trigger completeness (NEVER Complete when recursive_triggers=0 or toggled mid-tx).
     let trigger_completeness: Option<bdev.contract.Completeness> = if trigger_changes.len() > 0u64 {
         let tc = bdev.contract.Completeness.Complete
         for tr in trigger_changes {
             tc = merge_completeness_conservative(tc, tr.completeness)
         }
-        if !options.recursive_triggers_enabled {
+        if !effective_rec_triggers {
             tc = downgrade_completeness_for_non_recursive_triggers(tc)
         }
         .Some(tc)
@@ -1009,14 +1052,14 @@ pub fn fold_sqlite_transaction(
         eff_comp = merge_completeness_conservative(eff_comp, tc)
     }
     if tx_summary is .Some(s) {
-        if (s.evidence_source is .TxJournal) && !options.recursive_triggers_enabled {
+        if (s.evidence_source is .TxJournal) && !effective_rec_triggers {
             eff_comp = downgrade_completeness_for_non_recursive_triggers(eff_comp)
         }
         if s.outcome is .AmbiguousCommit {
             eff_comp = merge_completeness_conservative(eff_comp, .Unknown)
         }
     }
-    if has_disagreement || coverage_gaps.len() > 0u64 {
+    if has_disagreement || coverage_gaps.len() > 0u64 || truncated_cov {
         eff_comp = merge_completeness_conservative(eff_comp, .Partial)
     }
 
@@ -1040,7 +1083,8 @@ pub fn fold_sqlite_transaction(
         outcome,
         effective_completeness: eff_comp,
         trigger_completeness,
-        recursive_triggers_enabled: options.recursive_triggers_enabled,
+        recursive_triggers_enabled: effective_rec_triggers,
+        truncated_table_coverage: truncated_cov,
         session_changes,
         durable_session_changes,
         trigger_changes,
