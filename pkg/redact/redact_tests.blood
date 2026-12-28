@@ -5267,3 +5267,112 @@ test "credential denial takes precedence over tables, metadata and sibling kinds
         }
     }
 }
+
+priv fn assert_omission_parity(
+    kind: str,
+    payload: str,
+    flag: str,
+    must_omit: bool,
+) -> () fails { bdev.contract.ValidationError } {
+    let raw = "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"evt_flags\",\"producer_id\":\"prod_flags\",\"producer_seq\":\"1\",\"kind\":\"$kind\",\"evidence_source\":\"instrumented_span\",\"completeness\":\"complete\",\"time_unix_ns\":\"1735200000000000000\",\"project_id\":\"p\",\"payload\":$payload}"
+    let event = bdev.contract.validate_ingest_event_json(raw)?
+    let policy = RedactionPolicy.for_local_test_target("p", SyntheticOptIn.all_for_local_test_target())
+    let boundaries: Vec<RedactionBoundary> = [
+        .PrePersistence, .PreIndexing, .PreDiagnosticLogging, .PreExport,
+    ]
+    for b in boundaries {
+        let expected = if must_omit || (b is .PreDiagnosticLogging | .PreExport) {
+            "\"$flag\":true"
+        } else {
+            "\"$flag\":false"
+        }
+        let generic = redact_json_payload_at(raw, policy, b)
+        assert generic.valid_json && generic.json.contains(expected)
+        assert redact_json_payload_at(generic.json, policy, b).json == generic.json
+        // Even when the cap erases the credential signal, the first typed
+        // pass must set the flag and a second pass must keep it set.
+        for cap in [DEFAULT_MAX_FIELD_BYTES, 2u64] {
+            let capped = policy.with_caps(DEFAULT_MAX_BODY_BYTES, cap)
+            let first = sanitize_event_at(event, capped, b)
+            let encoded = encode_validated_event_json(first.event)
+            assert encoded.contains(expected)
+            let again = sanitize_contract_event_json_at(encoded, capped, b)
+            assert again.valid_contract && again.json == encoded
+        }
+    }
+}
+
+test "Redis omission parity for credential commands" {
+    assert_omission_parity("redis.command", r#"{"command":"AUTH","value_omitted":false}"#, "value_omitted", true)?
+}
+
+test "Redis omission parity for credential keys and ordinary keys" {
+    assert_omission_parity("redis.command", r#"{"command":"GET","key_pattern":"session:123","value_omitted":false}"#, "value_omitted", true)?
+    assert_omission_parity("redis.command", r#"{"command":"GET","key_pattern":"cart:123","value_omitted":false}"#, "value_omitted", false)?
+}
+
+test "SQL omission parity for credential and ordinary statements" {
+    assert_omission_parity("db.query", r#"{"engine":"postgres","operation":"update","statement_fingerprint":"UPDATE users SET password = ?","params_omitted":false}"#, "params_omitted", true)?
+    assert_omission_parity("db.query", r#"{"engine":"postgres","operation":"update","statement_fingerprint":"UPDATE items SET title = ?","params_omitted":false}"#, "params_omitted", false)?
+}
+
+test "capped Redis database metadata stays stable when the event kind is lost" {
+    let raw = r#"{"kind":"redis.command","payload":{"db_index":1}}"#
+    let boundaries: Vec<RedactionBoundary> = [
+        .PrePersistence, .PreIndexing, .PreDiagnosticLogging, .PreExport,
+    ]
+    for b in boundaries {
+        for cap in [2u64, 3u64] {
+            let policy = RedactionPolicy.default().with_caps(DEFAULT_MAX_BODY_BYTES, cap)
+            let first = redact_json_payload_at(raw, policy, b)
+            let second = redact_json_payload_at(first.json, policy, b)
+            let third = redact_json_payload_at(second.json, policy, b)
+            assert first.valid_json && second.valid_json && third.valid_json
+            assert first.json == second.json && first.json == third.json
+            assert first.report.truncated && first.report.omitted_by_policy
+            assert !first.json.contains("db_index") && !first.json.contains("redis.command")
+            assert !first.json.contains("sql_params")
+        }
+    }
+}
+
+test "Redis database metadata requires an unambiguous emitted key under opt-in" {
+    let policy = RedactionPolicy.for_local_test_target("p", SyntheticOptIn.all_for_local_test_target())
+    let event = r#"{"project_id":"p","kind":"redis.command","payload":{"db_index":1}}"#
+    let wrapper = r#"{"redis":{"db_index":1,"db":2}}"#
+    let boundaries: Vec<RedactionBoundary> = [
+        .PrePersistence, .PreIndexing, .PreDiagnosticLogging, .PreExport,
+    ]
+    for b in boundaries {
+        let normal = redact_json_payload_at(event, policy, b)
+        assert normal.valid_json && normal.json.contains(r#""db_index":1"#)
+        assert redact_json_payload_at(normal.json, policy, b).json == normal.json
+        for cap in [2u64, 3u64] {
+            let tight = policy.with_caps(DEFAULT_MAX_BODY_BYTES, cap)
+            let direct = redact_json_payload_at(wrapper, tight, b)
+            assert direct.valid_json && direct.json.contains(r#""db_index":1"#)
+            assert direct.json.contains(r#""db":2"#)
+            assert redact_json_payload_at(direct.json, tight, b).json == direct.json
+            let capped = redact_json_payload_at(event, tight, b)
+            assert capped.valid_json && capped.report.omitted_by_policy
+            assert redact_json_payload_at(capped.json, tight, b).json == capped.json
+        }
+    }
+}
+
+test "capped database kinds and replay metadata cannot turn into other domains" {
+    let cases: Vec<str> = [
+        r#"{"kind":"db.change","payload":{"engine":"postgres","table":"orders"}}"#,
+        r#"{"kind":"db.snapshot_diff","payload":{"before_ref":"snap_a","after_ref":"snap_b"}}"#,
+        r#"{"kind":"replay.execution","payload":{"http_status_code":201}}"#,
+    ]
+    for raw in cases {
+        for cap in [2u64, 3u64, 4u64, 5u64] {
+            let policy = RedactionPolicy.default().with_caps(DEFAULT_MAX_BODY_BYTES, cap)
+            let first = sanitize_for_export(raw, policy)
+            let second = sanitize_for_export(first.json, policy)
+            assert first.valid_json && second.valid_json
+            assert first.json == second.json
+        }
+    }
+}
