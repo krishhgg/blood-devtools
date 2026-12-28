@@ -2,16 +2,16 @@
 
 ## Scope of the measurements
 
-Sections 1–5 record the original comparison at `93bf2900d8f47aad4aab6b4f8b4a8b1ff5c7503d`. Section 7 preserves two later queue failures and two successful runs at `869d044`. Both versions counted HTTP successes without requiring each concurrent read and delete to return the expected data. Their throughput and latency measurements stand, but their concurrency checks could pass with empty persistent reads and ineffective deletes. Section 8 covers the corrected gate.
+Sections 1–5 record the original comparison at `93bf2900d8f47aad4aab6b4f8b4a8b1ff5c7503d`. Section 7 preserves two later queue failures and two successful runs at `869d044`. Both versions counted HTTP successes without requiring each concurrent read and delete to return the expected data. Their throughput and latency measurements stand, but their concurrency checks could pass with empty persistent reads and ineffective deletes. Section 8 covers the first correction to the concurrent checks. Sections 1–8 predate the association, crash and retention checks in section 9. Those earlier runs compared event, trace and transaction IDs as independent sets and did not verify transaction durability or membership. The runner requested a forced termination, measured WAL size before exit and reported final live bytes without enforcing the cap.
 
 ## Original comparison
 
 The original candidate used `PRAGMA synchronous = FULL`, post-commit write acknowledgements and default-deny redaction.
 
-- **115,200-row `run_view` latency (mandatory gate: cold and warm p95 below 100 ms):** PASS. Cold `GET /v1/admin/runs/<run_id>` dropped from `12.72 ms` median (`p95 = 13.88 ms`) on baseline `9a0ff14` to `4.76 ms` median (`p95 = 5.10 ms`, range `4.68 to 5.10 ms`, `N = 5` independent restarts), which is `2.67x` faster and `19.6x` below the 100 ms ceiling. Warm `run_view` dropped from `9.47 ms` median (`p95 = 12.44 ms`) to `3.77 ms` median (`p95 = 4.42 ms`, range `3.66 to 4.49 ms`, `N = 30`), which is `2.51x` faster and `22.6x` below the 100 ms ceiling. Every queried run verified all 100 exact event IDs, exact project and fork scope, all 10 distinct trace IDs, all 10 committed transactions with `writer_known = true`, zero conflicting events, and at most `240` SQLite rows fetched out of `115,200` stored rows.
-- **Large-database startup open latency:** PASS. Restart open on 49,000 single-event units dropped from `27,226.0 ms` median (range `27,054.7 to 27,500.6 ms`, `N = 5`) on `9a0ff14` to `145.8 ms` median (range `140.9 to 146.2 ms`, `N = 5`), a `186.7x` speedup. Restart open on 115,200 rows (11,520 units) dropped from `2,061.5 ms` to `53.8 ms` median (`38.3x` faster), and 49,000 rows (4,900 units) dropped from `408.9 ms` to `33.5 ms` median (`12.2x` faster).
+- **115,200-row `run_view` latency (mandatory gate: cold and warm p95 below 100 ms):** PASS. Cold `GET /v1/admin/runs/<run_id>` dropped from `12.72 ms` median (`p95 = 13.88 ms`) on baseline `9a0ff14` to `4.76 ms` median (`p95 = 5.10 ms`, range `4.68 to 5.10 ms`, `N = 5` independent restarts), which is `2.67x` faster and `19.6x` below the 100 ms ceiling. Warm `run_view` dropped from `9.47 ms` median (`p95 = 12.44 ms`) to `3.77 ms` median (`p95 = 4.42 ms`, range `3.66 to 4.49 ms`, `N = 30`), which is `2.51x` faster and `22.6x` below the 100 ms ceiling. Every queried run verified all 100 exact event IDs, exact project and fork scope, all 10 distinct trace IDs, all 10 transaction IDs with `writer_known = true`, zero conflicting events, and at most `240` SQLite rows fetched out of `115,200` stored rows.
+- **Large-database startup without evicted history:** PASS. Restart open on 49,000 single-event units dropped from `27,226.0 ms` median (range `27,054.7 to 27,500.6 ms`, `N = 5`) on `9a0ff14` to `145.8 ms` median (range `140.9 to 146.2 ms`, `N = 5`), a `186.7x` speedup. Restart open on 115,200 rows (11,520 units) dropped from `2,061.5 ms` to `53.8 ms` median (`38.3x` faster), and 49,000 rows (4,900 units) dropped from `408.9 ms` to `33.5 ms` median (`12.2x` faster).
 - **Sustained burst ingestion (N = 5 alternating A/B, 10s warmup plus 60s measured):** Faster by `2.00x` against same-hardware baseline `9a0ff14` (`5,888.2 ev/s` median, range `4,835.3 to 6,166.1 ev/s` vs `2,940.6 ev/s` median, range `2,706.2 to 3,103.5 ev/s`), and `3.99x` faster than the Phase 2 baseline (`1,474.7 ev/s` on `cf90387`). Zero errors, zero duplicates, zero sequence gaps, and exact conservation (`retained == accepted == sent`) across all repetitions.
-- **Residual gap to provisional 10,000 ev/s objective:** Sustained 60-second multi-producer burst across ~440,000 retained rows reaches `5,888.2 ev/s` median (`58.9%` of the provisional `10,000 ev/s` target, leaving a `4,111.8 ev/s` or `1.70x` gap). At small working-set depth (`0 to 10,000` rows), ingest reaches `10,078.3 ev/s`. Separate non-reported `pidstat` and `strace -c` profiles show the single-writer `StoreActor` thread is bound by `77.6%` user-space SQLite B-tree and JSON CPU plus `18.7%` `fdatasync`/`fsync` wait (`5.37 ms/call` under `PRAGMA synchronous = FULL`).
+- **Residual gap to provisional 10,000 ev/s objective:** Sustained 60-second multi-producer burst across ~440,000 retained rows reaches `5,888.2 ev/s` median (`58.9%` of the provisional `10,000 ev/s` target, leaving a `4,111.8 ev/s` or `1.70x` gap). At small working-set depth (`0 to 10,000` rows), ingest reaches `10,078.3 ev/s`. The writer was the busiest thread in a CPU sample. A separate syscall trace recorded a mean of 5.37 ms per `fdatasync` call. Section 4 describes what those profiles can establish.
 - **Concurrent workload gate:** PASS. Over 20 seconds of simultaneous load from 2 `sdk/node` producers, 2 HTTP batch producers, 4 concurrent `run_view` readers, 16 scoped deletions (four requesting physical compaction), and a 128-frame proactive WAL checkpoint threshold, the collector ingested `75,910` events (`51,960` via `sdk/node`) with zero SDK drops, zero HTTP 500 responses, zero reader `503` rejections, zero unexpected errors across `10,565` concurrent reads (`p50 = 3.56 ms`, `p95 = 9.31 ms`), zero sequence gaps, and exact conservation (`75,510 retained + 0 evicted + 400 deleted == 75,910 accepted == 75,910 sent`).
 
 **Saturation limit.** Two later full runs on `869d044` exhausted a producer queue during a compacting delete. Two consecutive runs under lower load passed all seven suites. See [concurrent workload follow-up](#7-concurrent-workload-follow-up) for failure evidence and a separate timing probe.
@@ -30,7 +30,7 @@ The original candidate used `PRAGMA synchronous = FULL`, post-commit write ackno
 ## Summary of optimizations in `93bf290`
 
 1. **Schema and partial index pruning (`pkg/store/schema.blood`, `pkg/store/query.blood`, `pkg/store/delete_export.blood`):** Removed three redundant or unused indexes (`idx_records_trace_span`, `idx_records_process_run_id`, `idx_records_run_time_seq`), converted five sparse indexes (`tx_id`, `job_id`, `request_id`, `db_change`, `evidence_source`) to partial indexes with explicit `INDEXED BY` query hints, added partial `idx_records_fork_id` and `idx_evicted_units_run_exp`, raised writer `PRAGMA cache_size` from the 8 MiB default to 128 MiB (`-131072`), and removed `WHERE 1 = 1` from `execute_paged_query` so unfiltered queries use `idx_records_time_seq` instead of a full table scan. Disk footprint at 115,200 rows fell from `341.75 MiB` to `282.00 MiB` (`17.5%` smaller).
-2. **`O(U + E)` startup hydration (`pkg/store/retention_sync.blood`, `pkg/store/engine.blood`):** Replaced quadratic `O(U^2 + E^2)` hydration pinning with an `O(U + E)` loader that skips temporary pins when `evicted_units_meta` is empty and isolates pin staging strictly to units sharing a `run_id` or `trace_id` with evicted metadata. Switched `SqliteStore.open` to `open_writer_trusted_with_key` (skipping redundant full B-tree admission walks while retaining header, lease, and catalog validation).
+2. **Startup hydration (`pkg/store/retention_sync.blood`, `pkg/store/engine.blood`).** When `evicted_units_meta` is empty, the loader processes live units in a single pass without temporary pins. Shared evicted history can still require quadratic work (section 2). `SqliteStore.open` uses `open_writer_trusted_with_key` to skip redundant full B-tree admission walks while retaining header, lease and catalog validation.
 3. **`run_view` read path (`pkg/store/query.blood`, `apps/bdev/store_actor.blood`):** Collapsed eight separate slice-table existence probes into one single `SELECT EXISTS(...)` statement, short-circuited empty generic record and run tombstone queries, and added `query_run_view_with_ledger_ro` so `GET /v1/admin/runs/<run_id>` reads `loss_ledger` by primary key instead of scanning `retention_units` via `health_snapshot_ro`.
 4. **Writer hot path and group commit (`pkg/store/engine.blood`, `apps/bdev/store_actor.blood`, `apps/bdev/server.blood`):** Eliminated duplicate SHA-256 hashing and round-trip JSON re-validation on ingest, prepared hot SQL statements once per group-commit transaction, switched `producer_rows` updates to zero-copy in-place mutation that skips SQL duplicate probes when `stored_ranges` proves a sequence unseen, moved `accepted_batches` pruning to once per transaction with `O(1)` timestamp guards, guarded post-write age/tombstone sweeps in `O(1)`, moved queue-budget reservation to a shared mutex (`QueueBudgetHandle`) so up to 8 HTTP worker threads feed `StoreActor` in parallel for opportunistic zero-delay multi-batch group commit, and upgraded `ReadGate` to a writer-preferring two-semaphore turnstile so heavy concurrent readers cannot starve scoped deletion or `StoreActor`.
 
@@ -46,9 +46,9 @@ Fixture: `1,152` runs, `100` events per run (`115,200` total rows, `11,520` rete
 | Warm `run_view` p95 (`N = 30`) | `12.44 ms` | `4.42 ms` | `2.81x` faster | `< 100 ms` PASS |
 | 115.2k startup open median (`N = 5`) | `2,061.5 ms` (`2,053.0 to 2,523.3 ms`) | `53.8 ms` (`53.3 to 58.9 ms`) | `38.3x` faster | PASS |
 | Target run completion-to-visible latency | `161.90 ms` | `79.33 ms` | `2.04x` faster | Verified |
-| Max `sql_rows_fetched` (cold and warm) | `240` | `240` | Bounded `<= 300` | 0 table scans |
+| Max `sql_rows_fetched` (cold and warm) | `240` | `240` | Bounded `<= 300` | Returned rows only |
 | `bdev.sqlite` file size (115,200 rows) | `341.75 MiB` | `282.00 MiB` | `-17.5%` | Verified |
-| Verified events / traces / committed txs | `100 / 10 / 10` | `100 / 10 / 10` | Exact ID and scope match | PASS |
+| Verified event / trace / transaction IDs | `100 / 10 / 10` | `100 / 10 / 10` | Exact ID and scope match | PASS |
 
 ### Ingest throughput by retained history depth (during 115,200-row fixture build)
 
@@ -61,11 +61,11 @@ Measured across 4 concurrent producers sending 100-event batches in 10,000-row w
 | `110,000 to 115,200` rows | `2,678.7 ev/s` | `5,688.0 ev/s` | `2.12x` |
 | Cumulative `0 to 115,200` rows | `3,161.1 ev/s` (`36.44s`) | `6,639.4 ev/s` (`17.35s`) | `2.10x` |
 
-Throughput tapers from `10,078.3 ev/s` at 10k rows to `5,688.0 ev/s` at 115k rows as B-tree height and active working set grow past CPU L2/L3 cache into the 128 MiB page cache and WAL frames accumulate before checkpoint.
+Throughput fell from `10,078.3 ev/s` at 10k rows to `5,688.0 ev/s` at 115k rows. The experiment did not isolate B-tree depth, cache effects or WAL activity.
 
 ## 2. Large-database startup open latency (49,000 rows and 115,200 rows)
 
-Independent graceful shutdown (WAL truncated to `0` bytes) followed by cold spawn until `--ready-file` and `/healthz` return HTTP 200 (`N = 5` per regime), plus one uncheckpointed `SIGKILL` crash-recovery restart.
+These datasets contained live units without evicted history. Clean restarts measured process spawn through readiness and a successful health request after graceful shutdown with a zero-byte WAL (five repetitions per regime). The crash case was sampled once per binary.
 
 | Dataset regime | Baseline `9a0ff14` median (range) | Candidate `93bf290` median (range) | Speedup |
 | --- | ---: | ---: | ---: |
@@ -74,11 +74,25 @@ Independent graceful shutdown (WAL truncated to `0` bytes) followed by cold spaw
 | 49,000 rows, 49,000 units (1 ev/unit), clean (`N = 5`) | `27,226.0 ms` (`27,054.7 to 27,500.6 ms`, `p95 = 27,500.6 ms`) | `145.8 ms` (`140.9 to 146.2 ms`, `p95 = 146.2 ms`) | `186.7x` |
 | 115,200 rows, 11,520 units (10 ev/unit), clean (`N = 5`) | `2,061.5 ms` (`2,053.0 to 2,523.3 ms`, `p95 = 2,523.3 ms`) | `53.8 ms` (`53.3 to 58.9 ms`, `p95 = 58.9 ms`) | `38.3x` |
 
-Note on the crash-recovery WAL size: baseline `9a0ff14` ran an unrequested WAL truncate checkpoint every 32 writes (leaving `5.45 MiB` WAL at `SIGKILL`), whereas candidate `93bf290` checkpoints strictly at `--wal-checkpoint-frames` (leaving `199.07 MiB` WAL at `SIGKILL` when `--wal-checkpoint-frames` is set to `65536`). Even while replaying `199.07 MiB` of uncheckpointed WAL frames after `SIGKILL`, `93bf290` recovered all 49,000 rows in `99.7 ms` (`4.1x` faster than baseline's `412.0 ms`).
+The baseline truncated the WAL every 32 writes. The candidate used a 65,536-frame threshold. The measured WAL sizes before the requested kill were 5.45 MiB and 199.07 MiB respectively. Both recovered 49,000 rows. The unequal WAL sizes and single observations limit the comparison.
+
+### Startup with shared evicted history
+
+For `E` evicted units sharing runs or traces, hydration stages and pins the shared units, then unpins and evicts them in timestamp order. Each replay pin change walks the unit map in `handle_pin_replay_original`. Repeating these walks can cost `O(E²)` even with no live units. Eviction also scans for surviving units. The single pass for live units in an empty eviction history gives no general linear bound on startup.
+
+A separate local ARM64 release diagnostic on `10d56ef` used one producer, distinct traces, ten units per run and 100-event batches. After confirming the initial count, it reopened each dataset with a one-byte live cap and verified that nothing remained live. It then timed five fresh process starts per size with a warm filesystem cache. After each start it checked zero retained records and the full expected eviction count. The initial eviction was outside the timed interval.
+
+| Evicted units | Median startup (ms) | Range (ms) |
+| ---: | ---: | ---: |
+| 4,000 | 132.470 | 124.477–180.098 |
+| 8,000 | 455.973 | 434.551–601.860 |
+| 16,000 | 1,590.015 | 1,484.191–2,669.871 |
+
+The growing restart cost is consistent with the repeated scans. This diagnostic measured the candidate alone on a different machine from the Linux comparison. It cannot establish a baseline speedup or isolate the time spent in each function.
 
 ## 3. Sustained burst ingest (alternating A/B) and saturation gate
 
-Workload: 4 concurrent keep-alive HTTP producers posting 100-event JSON batches to `POST /v1/bdev/events` for `10s` warmup plus `60s` measured per repetition, alternating candidate and baseline across `N = 5` pairs (10 total 70-second runs). Every repetition verified `0` HTTP errors, `0` duplicates, `0` rejected events, `0` sequence gaps, exact `retained_records == accepted == sent`, and exact 100-event / 10-trace / 10-tx verification on a post-burst probe run for completion-to-visible latency.
+Workload: 4 concurrent keep-alive HTTP producers posting 100-event JSON batches to `POST /v1/bdev/events` for `10s` warmup plus `60s` measured per repetition, alternating candidate and baseline across `N = 5` pairs (10 total 70-second runs). Every repetition verified `0` HTTP errors, `0` duplicates, `0` rejected events, `0` sequence gaps, exact `retained_records == accepted == sent`, and 100-event / 10-trace / 10-transaction ID set verification on a post-burst probe run for completion-to-visible latency.
 
 | Metric | Baseline `9a0ff14` (`N = 5`) | Candidate `93bf290` (`N = 5`) | Speedup |
 | --- | ---: | ---: | ---: |
@@ -90,7 +104,7 @@ Workload: 4 concurrent keep-alive HTTP producers posting 100-event JSON batches 
 | Retained rows per 70s rep | `185,600 to 225,400` | `373,500 to 452,700` | `100%` conserved, `0` errors |
 
 Per-repetition sustained rates:
-- **Candidate `93bf290`:** `4,835.3`, `5,352.0`, `6,166.1`, `6,107.2`, `5,888.2 ev/s` (the `333.73 ms` completion-to-visible max on Rep 0 coincided with a 65,536-frame WAL truncate checkpoint).
+- **Candidate `93bf290`:** `4,835.3`, `5,352.0`, `6,166.1`, `6,107.2`, `5,888.2 ev/s` (the `333.73 ms` completion-to-visible max on Rep 0 was observed with a 65,536-frame WAL threshold).
 - **Baseline `9a0ff14`:** `2,706.2`, `2,940.6`, `2,762.3`, `3,103.5`, `3,073.7 ev/s`.
 
 ### Saturation `503 Retry-After` gate
@@ -101,31 +115,39 @@ Collector configured with `--max-queue-events 200 --max-queue-bytes 524288 --max
 - `152 / 152` `503` responses carried a valid `Retry-After: 1` header.
 - `0` unexpected status codes, `800` retained records, `0` sequence gaps.
 
-## 4. Measured limiter breakdown ("why not double?")
+## 4. Separate CPU and syscall observations
 
-Collected in two **separate non-reported** burst runs (`--profile-burst`) on candidate `93bf290` so profiler overhead never contaminates reported throughput:
+Two diagnostic bursts on `93bf290` used `--profile-burst`. Neither contributed to the reported throughput repetitions.
 
-1. **Per-thread CPU profile (`pidstat -t -u 1 12` during a 20s burst, `6,501.2 ev/s`, `162,100` retained events):**
-   - Node.js load generator: `3.25%` total CPU (`2.83%` user, `0.42%` system). The load generator is not saturated.
-   - `bdev-cand` total process CPU: `89.25%` (`84.25%` user, `5.00%` system).
-   - Single-writer `StoreActor` thread (`TID 952104`): **`82.33%` CPU (`77.58%` user, `4.75%` system)**.
-   - 8 HTTP worker threads (`TID 952106 to 952113`): `0.75% to 0.83%` CPU each (parallel JSON decode, redaction, and request framing take less than `7%` of one core combined).
-2. **Syscall wall-time profile (`strace -c -f -w` over an 18s burst, `5,488.4 ev/s` under strace overhead, `112,300` retained events across `1,123` batches):**
-   - `fdatasync`: `3.040 s` across `566` calls (`5.37 ms/call`, averaging `0.50` `fdatasync` calls per batch via ~2x group-commit coalescing).
-   - `fsync`: `0.344 s` across `23` calls (`14.94 ms/call`).
-   - Combined sync I/O wait: **`3.383 s` (`~18.7%` of the 18.1s wall time)**.
-   - `pwrite64` (`95,837` calls, `0.991 s`) plus `pread64` (`129,930` calls, `0.957 s`): `1.948 s` of page I/O across ~100k rows.
-   - `futex` (`182.35 s` cumulative across 8 idle/waiting worker threads) and `epoll_pwait2` (`17.89 s` reactor idle wait) reflect HTTP workers waiting on `StoreActor` commit acknowledgements.
+**CPU sample.** During a 20-second burst, `pidstat -t -u 1 12` sampled the following CPU usage as percentages of one core. The diagnostic reported 6,501.2 events/s and 162,100 retained events.
 
-Accounting for `100%` of the single `StoreActor` thread's wall time: `77.6%` user CPU plus `4.8%` kernel CPU plus `~17.7%` `fdatasync`/`fsync` block wait equals `100%`.
+| Process or thread | Total CPU | User | System |
+| --- | ---: | ---: | ---: |
+| Node.js load generator | 3.25% | 2.83% | 0.42% |
+| Collector process | 89.25% | 84.25% | 5.00% |
+| StoreActor thread within collector | 82.33% | 77.58% | 4.75% |
+| Each of eight HTTP workers | 0.75–0.83% | — | — |
 
-**Physical ceiling and path to 10,000 ev/s sustained:** Even if `StoreActor` user-space SQLite/B-tree/JSON CPU were cut in half while keeping `PRAGMA synchronous = FULL` and `5.37 ms` EBS `fdatasync` at 200 events per commit, theoretical throughput caps around `9,500 to 10,300 ev/s`. Crossing `10,000 ev/s` sustained on multi-hundred-thousand-row histories without weakening durability requires deeper batch coalescing (higher concurrency or larger client batches), native bulk/multi-row insert support in `bsqlite` (reducing per-row statement step and B-tree index maintenance overhead), or lower-latency local NVMe storage.
+The writer accounted for most collector CPU. This sample did not distinguish SQLite, JSON processing or other functions within that thread.
+
+**Syscall trace.** A different burst under `strace -c -f -w` reported 5,488.4 events/s and 112,300 retained events across 1,123 batches. Over about 18.1 seconds the trace recorded these cumulative syscall times across threads.
+
+| Call | Count | Cumulative time | Mean time where measured |
+| --- | ---: | ---: | ---: |
+| `fdatasync` | 566 | 3.040 s | 5.37 ms |
+| `fsync` | 23 | 0.344 s | 14.94 ms |
+| `pwrite64` | 95,837 | 0.991 s | — |
+| `pread64` | 129,930 | 0.957 s | — |
+| `futex` | — | 182.35 s | — |
+| `epoll_pwait2` | — | 17.89 s | — |
+
+The two sync calls together accumulated about 3.38 seconds, roughly 18.7% of the trace duration. Calls on different threads can overlap, and tracing adds overhead. This ratio cannot be assigned to writer stall time or added to the separate CPU sample. The observations motivate profiling writer work and durable sync latency together before predicting a throughput ceiling. They do not establish a function-level breakdown or a path to 10,000 events/s.
 
 ## 5. Producer-history growth, retention churn, SDK overhead, and concurrent workload
 
 ### Producer-history growth
 
-- **Contiguous monotonic growth (20,000 events, single producer, 100 ev/batch):** First-quarter batch latency `p50 = 11.40 ms` (`p95 = 12.37 ms`), last-quarter batch latency `p50 = 12.59 ms` (`p95 = 13.54 ms`), confirming `O(1)` coalesced range tracking with no quadratic drift.
+- **Contiguous monotonic growth (20,000 events, single producer, 100 ev/batch):** First-quarter batch latency `p50 = 11.40 ms` (`p95 = 12.37 ms`), last-quarter batch latency `p50 = 12.59 ms` (`p95 = 13.54 ms`), a 1.19 ms increase in the measured median.
 - **Fragmented alternating deletes:** Ingested 200 runs on one producer, deleted all 100 even runs (`200` deleted records, creating 100 disjoint deleted sequence ranges interleaved with live odd ranges, compacting on the final delete), then ingested 50 more 20-event batches (`p50 = 2.94 ms`, `p95 = 3.13 ms`). Final state verified `21,200` retained records and `0` sequence gaps.
 
 ### Steady-state retention churn (30 seconds, 8 MiB `max_live_bytes` cap)
@@ -143,7 +165,7 @@ Instrumented Node HTTP server handling `1,000` requests per round (concurrency 4
 | `null_sink` | `3,503.8 req/s` (`2,514.2 to 3,603.5`) | `1.104 ms` | `1.234 ms` | `+0.686 ms/req` (`-62.5%` req/s) | `0` sent (all discarded) |
 | `full` | `3,791.4 req/s` (`2,900.9 to 3,976.2`) | `0.952 ms` | `1.501 ms` | `+0.534 ms/req` (`-59.4%` req/s) | `18,360 / 18,360` retained, `0` drops |
 
-`full` mode has slightly lower in-request latency (`0.952 ms` vs `1.104 ms`) than `null_sink` because `full` overlaps batch HTTP transmission asynchronously (`shutdown_drain_ms` median `334.9 ms`), whereas `null_sink` builds, serializes, and gzips batches inline on flush. On a realistic app handler taking 10 to 50 ms of application work, `+0.534 ms` per 3-event request is `1.1% to 5.3%` end-to-end overhead.
+The median request p50 was lower in `full` mode than in `null_sink` (0.952 vs 1.104 ms), while the median p95 was higher (1.501 vs 1.234 ms). The request timings exclude the final drain, which took a median 334.9 ms in `full` mode. The test did not isolate the cause of the difference or measure overhead in an application with additional handler work.
 
 ### Concurrent workload gate (20 seconds simultaneous mixed load)
 
@@ -264,3 +286,54 @@ Each run included five independent cold restarts, 30 warm reads, five sustained 
 | Peak sampled WAL in MiB | 154.07 | 150.69 |
 
 Across ten sustained repetitions, median throughput was 6,290.25 events/s (range 5,948.6–6,361.9), 62.9% of the provisional 10,000 events/s objective. These runs measured the candidate alone. The original paired speedup belongs to the earlier comparison. Multi-second reads and deletes remain possible, and the two queue failures in section 7 still limit what can be concluded about operation under heavier load.
+
+## 9. Association, recovery and retention checks
+
+Runner `be665b22dab86c8e9d13b512c1cc08cec757ca47` derives a trace for each event and transaction membership from the submitted fixture. It checks each transaction’s connection, HTTP anchor, trace, request, run, exact member IDs, committed durability and writer/conflict flags. The same checks apply to cold and warm queries, the sustained probe and persistent concurrent reads. Unexpected observations, conflicts, gaps and other unrelated results fail these seeded queries.
+
+A local smoke control on `10d56ef` swapped two trace assignments in 390 responses. Another changed committed transactions to rolled back in 374 responses. Both controls passed the old checks. The revised runner rejected both faults independently in the run-detail and concurrent suites. It also rejected a rolled-back input fixture.
+
+The earlier startup check accepted a zero-byte WAL and a graceful exit in separate controls. The revised runner requires positive pre-kill frame count, successful signal delivery and confirmed `SIGKILL` termination. Before reopening, it checks the surviving WAL header, frame count, file length and final commit frame marker and salts. The database engine handles page and checksum validation. Recovery must retain all committed rows. The churn check now rejects live bytes above budget even if event counts balance. A smoke control retained 1,562,600 bytes against the requested 1,048,576-byte limit and failed as intended.
+
+The two earlier section 8 reports recorded 199.07 MiB of WAL before termination and 8,363,050 live bytes against 8,388,608 in each churn run. The controls demonstrate gaps in the old checks. They do not show that the earlier measurements contained corrupted responses.
+
+### Two consecutive full runs with the revised checks
+
+The candidate ran twice in sequence from 01:47:05 to 02:02:14 UTC on 2026-12-28 on Linux ARM64 (16 vCPUs, 61 GiB RAM, Ubuntu 24.04.5 LTS, Node.js 22.24.0). The runner and collector shared four CPUs (4, 9, 10 and 14) with 97–99% mean idle time per CPU in the minute before launch. One-minute host load was 1.36 at launch. Load samples were two seconds apart. WAL peaks are lower bounds sampled about every 100 ms during the mixed workload. The crash test recorded the exact WAL size after process exit.
+
+The release from `ea8ef7d2ad9b9c88e2d6ba77368e911c3dea6a58` had SHA-256 `ec7b739da2729cc1209fc4a86102e175a82f70a471c2f2a74e333ad1d2171f9f`. The application, package, SDK, workspace and lockfile inputs matched the runner revision byte for byte. The normalized fixtures also matched `10d56ef`. To reproduce the fixture hashes, generate each run with producer `normalized`, starting sequence 1 and base time 0 ns. Hash the UTF-8 output of `JSON.stringify(events)` plus a newline for each run in index order. These hashes exclude run-specific clock and producer values.
+
+| Run indices | SHA-256 |
+| --- | --- |
+| 0–1151 | `375c194b73b4a2401f2a1c9f2424b55dbad2e31b448073152b9266cb03b1a37e` |
+| 8000 and 8001 | `267ce71d37c92e841af3b1a19f58bdac5d583945f55cd8d860725c8ec83ee4d7` |
+| 9999 | `e138088fe6aeb34c9c23e16eaef0dba7452ddd0dc86ded988bfb4cf98330451a` |
+
+All seven suites passed twice. Each run included five cold restarts and 30 warm reads on 115,200 rows, five sustained repetitions with 10 seconds of warmup and 60 seconds of measurement, 30 seconds of retention churn and six rounds per SDK mode. Each crash recovery used one forced termination. Both 20-second mixed workloads completed 16 scoped deletes with zero evictions, SDK refusals, drops, rejections, sequence gaps, writer errors, read failures or reader 503s. Only the separate saturation test deliberately provoked 503s.
+
+| Metric | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Elapsed seconds | 454.1 | 453.96 |
+| Host load, min / median / max | 1.36 / 2.840 / 3.85 | 1.61 / 2.730 / 4.75 |
+| Cold run detail, median (range), p95 / p99 in ms | 4.586 (4.521–4.833), 4.833 / 4.833 | 4.569 (4.404–4.818), 4.818 / 4.818 |
+| Warm run detail, median (range), p95 / p99 in ms | 3.704 (3.529–4.262), 4.197 / 4.262 | 3.628 (3.421–4.119), 4.078 / 4.119 |
+| Clean open median, 49k single-event units / 115.2k rows in ms | 144.650 / 58.295 | 145.020 / 57.864 |
+| Crash WAL, frames / bytes | 50,665 / 208,739,832 | 50,665 / 208,739,832 |
+| Recovery open, 49k rows in 4,900 units (ms) | 95.548 | 93.929 |
+| Sustained events/s, median (range) | 6,307.4 (6,181.7–6,363.9) | 6,310.4 (6,176.9–6,370.0) |
+| Completion to visible, median (range), p95 / p99 in ms | 26.810 (25.376–27.952), 27.952 / 27.952 | 26.983 (26.027–28.522), 28.522 / 28.522 |
+| Valid Retry-After / 503 responses during saturation | 151 / 151 | 149 / 149 |
+| Producer history, retained after 100 disjoint deletes | 21,200 | 21,200 |
+| Churn, retained + evicted = accepted | 13,050 + 56,250 = 69,300 | 13,050 + 56,050 = 69,100 |
+| Churn, final live bytes / cap | 8,363,050 / 8,388,608 | 8,363,050 / 8,388,608 |
+| SDK request p50 by mode, off / null sink / full, median in ms | 0.404 / 1.030 / 0.927 | 0.413 / 1.058 / 0.923 |
+| Mixed workload, retained + deleted = sent and accepted | 86,580 + 400 = 86,980 | 81,920 + 400 = 82,320 |
+| SDK offers accepted | 50,980 | 49,120 |
+| Peak queued events per producer | 3,200 / 3,240 | 4,400 / 4,320 |
+| Verified reads, persistent 1 / persistent 2 / writer / disposable | 1,773 / 1,771 / 1,176 / 2,503 | 1,505 / 1,504 / 1,011 / 2,108 |
+| Verified reads, total | 7,223 | 6,128 |
+| Mixed read p50 / p95 / p99 / max in ms | 4.163 / 13.627 / 17.444 / 2,748.324 | 5.030 / 17.093 / 26.120 / 3,207.253 |
+| Longest delete in ms | 2,743.5 | 3,191.9 |
+| Peak sampled WAL in MiB | 196.58 | 157.02 |
+
+Across ten sustained repetitions the median was 6,308.9 events/s (range 6,176.9–6,370.0), 63.1% of the provisional 10,000 events/s objective. This pair measured only the candidate. The longest mixed read took 3.21 seconds, and the longest delete took 3.19 seconds. The 100 ms gate applies to the dedicated cold and warm p95 measurements. The earlier queue failures in section 7 remain relevant to workloads with slower drains.
