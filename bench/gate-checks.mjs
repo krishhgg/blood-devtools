@@ -107,10 +107,34 @@ export function assertExactRunView(view, expectedSpec) {
   }
   actualTxIds.sort();
   assert.deepEqual(actualTxIds, expectedSpec.expectedTxIdsSorted, "exact 10 tx_ids mismatch");
+  assertSliceRows(view.sql_rows_fetched);
+}
+
+// sql_rows_fetched counts record rows stepped by the indexed slice queries,
+// including rows returned again by a later lookup, plus late-conflict,
+// snapshot-writer, duplicate-conflict and generic-record rows. The pinned run
+// has none of the latter and gives 240: 100 by run, 100 by trace and 40 by
+// transaction. Table-flag probes, tombstones, producer windows, metadata, the
+// ledger and visited index entries are not counted.
+export function assertSliceRows(rows) {
   assert.ok(
-    view.sql_rows_fetched <= 300,
-    `sql_rows_fetched=${view.sql_rows_fetched} exceeded bounded indexed budget (300)`,
+    Number.isSafeInteger(rows) && rows >= 100 && rows <= 300,
+    `sql_rows_fetched must be an integer from 100 to 300, got ${JSON.stringify(rows)}`,
   );
+}
+
+// Backpressure only counts if the collector still admits work. Every HTTP 200
+// must accept its whole batch and every other response must be a retryable 503.
+export function assertSaturation({ acceptedPerOk, batchEvents, busy, busyWithRetry, unexpected, retained, gaps }) {
+  assert.equal(unexpected, 0, `saturation gate saw ${unexpected} non-200/503 responses`);
+  assert.ok(acceptedPerOk.length > 0, "saturation gate admitted no batches");
+  for (const accepted of acceptedPerOk) {
+    assert.equal(accepted, batchEvents, "HTTP 200 must accept the full batch");
+  }
+  assert.ok(busy > 0, "saturation gate expected at least one HTTP 503 under 16x concurrent tiny-queue flood");
+  assert.equal(busyWithRetry, busy, "every HTTP 503 must include a numeric Retry-After >= 1 header");
+  assert.equal(retained, acceptedPerOk.length * batchEvents, "retained_records must equal exact 200-accepted events");
+  assert.equal(gaps, "0", "saturated rejections must leave 0 sequence gaps");
 }
 
 // Check the file that recovery will actually open. Only read the WAL header

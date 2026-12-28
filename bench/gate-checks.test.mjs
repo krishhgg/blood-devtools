@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
-import { assertExactRunView, assertLiveBudget, pinnedRunSpec, verifyCrashWal } from "./gate-checks.mjs";
+import { assertExactRunView, assertLiveBudget, assertSaturation, pinnedRunSpec, verifyCrashWal } from "./gate-checks.mjs";
 
 function fixture() {
   const spec = { runId: "run", projectId: "project", forkId: "fork", events: [] };
@@ -75,6 +75,36 @@ for (const [name, change] of Object.entries({
     assert.throws(() => assertExactRunView(view, spec), assert.AssertionError);
   });
 }
+
+test("slice row count must be an integer between the loaded records and the budget", () => {
+  const { spec, view } = fixture();
+  for (const rows of [100, 240, 300]) assertExactRunView({ ...view, sql_rows_fetched: rows }, spec);
+  for (const rows of [undefined, null, "240", "", true, [240], -1, 0, 99, 240.5, NaN, Infinity, 301]) {
+    assert.throws(() => assertExactRunView({ ...view, sql_rows_fetched: rows }, spec), /sql_rows_fetched/);
+  }
+});
+
+test("saturation requires full admission as well as retryable refusals", () => {
+  const good = {
+    acceptedPerOk: [100, 100], batchEvents: 100, busy: 158, busyWithRetry: 158,
+    unexpected: 0, retained: 200, gaps: "0",
+  };
+  assertSaturation(good);
+  assertSaturation({ ...good, acceptedPerOk: [100], busy: 159, busyWithRetry: 159, retained: 100 });
+  for (const [change, message] of [
+    [{ acceptedPerOk: [], busy: 160, busyWithRetry: 160, retained: 0 }, /admitted no batches/],
+    [{ acceptedPerOk: [100, 99], retained: 199 }, /full batch/],
+    [{ acceptedPerOk: [101, 99] }, /full batch/],
+    [{ acceptedPerOk: [100, undefined] }, /full batch/],
+    [{ busy: 0, busyWithRetry: 0 }, /at least one HTTP 503/],
+    [{ busyWithRetry: 157 }, /Retry-After/],
+    [{ unexpected: 1 }, /non-200\/503/],
+    [{ retained: 199 }, /retained_records/],
+    [{ gaps: "1" }, /sequence gaps/],
+  ]) {
+    assert.throws(() => assertSaturation({ ...good, ...change }), message);
+  }
+});
 
 test("a rollback in the input fixture cannot redefine the expected transaction state", () => {
   const { spec } = fixture();

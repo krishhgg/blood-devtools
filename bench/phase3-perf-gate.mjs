@@ -10,7 +10,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createDevToolsClient, wrapHttpHandler } from "../sdk/node/src/index.mjs";
-import { assertExactRunView, assertLiveBudget, pinnedRunSpec, verifyCrashWal } from "./gate-checks.mjs";
+import { assertExactRunView, assertLiveBudget, assertSaturation, pinnedRunSpec, verifyCrashWal } from "./gate-checks.mjs";
 import { assertDisposableView, assertWriterView, verifyFragmentedRuns } from "./concurrent-views.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1072,8 +1072,7 @@ async function runSaturation503Gate(binPath, satDir) {
     const batchesPerWorker = 10;
     const batchEvents = 100;
 
-    let okCount = 0;
-    let accepted200Events = 0;
+    const acceptedPerOk = [];
     let sat503Count = 0;
     let validRetryAfterCount = 0;
     let unexpectedStatusCount = 0;
@@ -1122,8 +1121,7 @@ async function runSaturation503Gate(binPath, satDir) {
           );
           if (ack.status === 200) {
             const parsed = JSON.parse(ack.body);
-            okCount += 1;
-            accepted200Events += parsed.accepted;
+            acceptedPerOk.push(parsed.accepted);
             seq = seqStart + batchEvents;
           } else if (ack.status === 503) {
             sat503Count += 1;
@@ -1143,16 +1141,20 @@ async function runSaturation503Gate(binPath, satDir) {
     await Promise.all(workers);
 
     const st = await getStatus(collector, agent);
-    assert.equal(unexpectedStatusCount, 0, `saturation gate saw ${unexpectedStatusCount} non-200/503 responses`);
-    assert.ok(sat503Count > 0, "saturation gate expected at least one HTTP 503 under 16x concurrent tiny-queue flood");
-    assert.equal(validRetryAfterCount, sat503Count, "every HTTP 503 must include a numeric Retry-After >= 1 header");
-    assert.equal(st.retained_records, accepted200Events, "retained_records must equal exact 200-accepted events");
-    assert.equal(st.loss_ledger.sequence_gaps, "0", "saturated rejections must leave 0 sequence gaps");
+    assertSaturation({
+      acceptedPerOk,
+      batchEvents,
+      busy: sat503Count,
+      busyWithRetry: validRetryAfterCount,
+      unexpected: unexpectedStatusCount,
+      retained: st.retained_records,
+      gaps: st.loss_ledger.sequence_gaps,
+    });
 
     return {
       pass: true,
-      ok_200_batches: okCount,
-      accepted_200_events: accepted200Events,
+      ok_200_batches: acceptedPerOk.length,
+      accepted_200_events: acceptedPerOk.length * batchEvents,
       saturated_503_batches: sat503Count,
       valid_retry_after_503s: validRetryAfterCount,
       retry_after_seconds_values: Array.from(new Set(retryAfterValues)).sort((a, b) => a - b),

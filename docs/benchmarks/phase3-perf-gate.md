@@ -355,7 +355,7 @@ The release and runner both came from `5c3b4a9d0b0a444383aa17f09e2bb66b81c4d75a`
 
 The runs took place on 2026-12-28 UTC using Linux ARM64 with 16 vCPUs, 61.6 GiB RAM, Blood 0.0.23 and Node.js 22.24.0. The collector and runner shared four CPUs. The normalized fixtures matched the section 9 hashes. The pair took 908.98 seconds of wall time including startup and cleanup. The table gives the runner’s own elapsed times. Release SHA-256 was `2e3c197ac898806127aad2887e7c240911bd8b8c4fc67a0607d0094ba1e3ed11`.
 
-For each run, the runner timed the first run-detail GET after each of five collector restarts, then 30 warm GETs on the same 115,200 rows. Cold timings exclude startup and do not imply an empty filesystem cache. Each seeded view contained 100 events, ten traces and ten transactions. The maximum reported SQL row count was 240 for both cold and warm reads. This counts rows returned to the store. With only five cold samples, the reported cold p95 and p99 both equal the maximum.
+For each run, the runner timed the first run-detail GET after each of five collector restarts, then 30 warm GETs on the same 115,200 rows. Cold timings exclude startup and do not imply an empty filesystem cache. Each seeded view contained 100 events, ten traces and ten transactions. The maximum `sql_rows_fetched` was 240 for both cold and warm reads. It counts rows returned by the indexed slice queries: 100 by run, the same 100 by trace and 40 by transaction. Late-conflict, snapshot-writer, duplicate-conflict and generic-record rows would also count, but this fixture has none. Table-flag probes, tombstones, producer windows, store metadata, the loss ledger and visited index entries are outside this count. With only five cold samples, the reported cold p95 and p99 both equal the maximum.
 
 Each run also included five sustained repetitions with four producers, 10 seconds of warmup and 60 seconds of measurement per repetition, 30 seconds of retention churn and six rounds per SDK mode. Submit-to-visible time starts before posting the batch and ends when the immediate run-detail response has been parsed. It includes the write acknowledgement and read.
 
@@ -390,3 +390,12 @@ The separate overload test used 16 producers and a queue capped at 200 events. E
 Each mixed workload used a 20-second offer window, two SDK producers, two HTTP producers, four readers and 16 scoped deletes. Neither run recorded SDK drops, SDK rejections, writer errors, sequence gaps, reader failures or reader 503s. The **100 ms p95 gate** applies to the dedicated cold and warm GETs. Individual mixed reads and deletes still exceeded two seconds in both runs. The queue failures in section 7 remain relevant under slower drains.
 
 Each recovery observation followed a confirmed `SIGKILL` with 50,665 WAL frames (208,739,832 bytes) still present. This exercises process failure. Power loss and startup with extensive shared eviction history remain outside this pair’s coverage.
+
+### Checks added after this pair
+
+These measurements belong to `5c3b4a9`. The runner used for them had two gaps, and later code closes both.
+
+- The saturation check could pass if every batch received a 503. It now requires at least one admitted batch and full acceptance of every HTTP 200 batch. The pair above admitted 8 and 15 full batches.
+- The row check accepted null, negative and string values. It now requires an integer from 100 to 300. Both reports contain the number 240.
+
+A later store change also affects native sequence zero. If zero was rejected, corrected and accepted, its old rejection marker stayed behind. Deleting or evicting that event could then store two intervals at a limit of one, or three at a limit of two. Accepting zero now clears the old marker and keeps the cumulative rejection count. Opening an older database for writing removes the marker only when the same window explicitly lists zero as stored, deleted or evicted. The timings above do not cover this change.
