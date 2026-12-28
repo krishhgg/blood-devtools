@@ -14206,3 +14206,230 @@ test "72. Only a resolved in-scope parent clears logical job orphan status in bo
         assert scoped.attributed_events.len() == 1 && scoped.attributed_events[0].is_orphan_job
     }
 }
+
+// Exercise the contract boundary before using these synthetic events in the store.
+priv fn checked_fixture(ev: bdev.contract.ValidatedEvent) -> Result<bdev.contract.ValidatedEvent, bdev.contract.ValidationError> {
+    bdev.contract.validate_ingest_envelope(bdev.contract.IngestEnvelope {
+        contract_id: ev.contract_id.clone(),
+        schema_version: ev.schema_version.clone(),
+        event_id: ev.event_id.clone(),
+        producer_id: ev.producer_id.clone(),
+        producer_seq: "${ev.producer_seq}",
+        kind: ev.kind,
+        evidence_source: ev.evidence_source,
+        completeness: ev.completeness,
+        durability: ev.durability,
+        time_unix_ns: "${ev.time_unix_ns}",
+        trace: ev.trace.clone(),
+        ids: ev.ids.clone(),
+        replay: ev.replay.clone(),
+        links: ev.links.clone(),
+        carrier_conflicts: ev.carrier_conflicts.clone(),
+        payload: ev.payload.clone(),
+    })
+}
+
+priv fn replay_job_fixture(id: str, tid: str, sid: str) -> Result<bdev.contract.ValidatedEvent, bdev.contract.ValidationError> {
+    checked_fixture(make_job_event(
+        "event_$id", "producer_$id", 1, 100,
+        bdev.contract.TraceContext { trace_id: .Some(tid.clone()), span_id: .Some(sid.clone()) },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("project_73"), fork_id: .Some("fork-73"),
+            run_id: .Some("run_$id"), request_id: .Some("request_$id"), job_id: .Some("job_$id"),
+        },
+        [], 1, .Succeeded,
+    ))
+}
+
+test "73. Distinct replay targets cannot hide identity reuse or ground a downstream writer" {
+    let tid = "73737373737373737373737373737373"
+    let orig = replay_job_fixture("orig", tid, "7300000000000001")?
+    let other = replay_job_fixture("other", "74747474747474747474747474747474", "7300000000000002")?
+    let writer = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("event_x") }],
+        ..make_db_change_event(
+            "event_d", "producer_d", 1, 105, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {
+                project_id: .Some("project_73"), fork_id: .Some("fork-73"),
+                connection_id: .Some("connection_73"), tx_id: .Some("tx_73"),
+            },
+            "orders",
+        )
+    })?
+    let a = bdev.contract.EventLink { kind: .ReplayOf, event_id: .Some("event_orig") }
+    let b = bdev.contract.EventLink { kind: .ReplayOf, event_id: .Some("event_other") }
+    let j = bdev.contract.EventLink { kind: .ReplayOf, job_id: .Some("job_orig") }
+    let k = bdev.contract.EventLink { kind: .ReplayOf, job_id: .Some("job_other") }
+    let cases: Vec<Vec<bdev.contract.EventLink>> = [
+        [a.clone(), b.clone()], [b.clone(), a.clone()], [j.clone(), k.clone()], [k, j],
+        [a.clone(), a, b.clone()], [b],
+        [
+            bdev.contract.EventLink { kind: .ReplayOf, run_id: .Some("run_orig") },
+            bdev.contract.EventLink { kind: .ReplayOf, run_id: .Some("run_other") },
+        ],
+        [
+            bdev.contract.EventLink { kind: .ReplayOf, request_id: .Some("request_other") },
+            bdev.contract.EventLink { kind: .ReplayOf, request_id: .Some("request_orig") },
+        ],
+    ]
+    for links in cases {
+        let top = bdev.contract.ReplayLink {
+            replay_id: .Some("replay_x"),
+            replay_of_event_id: if links.len() == 1 { .Some("event_orig") } else { .None },
+        }
+        let replay = checked_fixture(make_replay_event(
+            "event_x", "producer_x", 1, 102,
+            bdev.contract.TraceContext { trace_id: .Some(tid.clone()), span_id: .Some("7300000000000002") },
+            bdev.contract.CorrelationIds {
+                project_id: .Some("project_73"), fork_id: .Some("fork-73"), run_id: .Some("run_x"),
+            },
+            top, links,
+        ))?
+        let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+            [orig.clone(), other.clone(), replay.clone(), writer.clone()],
+            [writer.clone(), replay, other.clone(), orig.clone()],
+        ]
+        for seq in orders {
+            let s = State.new()
+            for e in seq {
+                assert ingest_event(mut s, e) is .Accepted { .. }
+            }
+            let rx = expect_some(resolve_event(s, "event_x"))?
+            let lineage = expect_some(rx.replay_lineage)?
+            assert !lineage.isolated
+            assert rx.attribution == .Conflicting && rx.effective_run_id.is_none()
+            assert has_conflict_for_field(rx.attribution_conflicts, .TraceId)
+            assert lineage.replay_of_event_id.is_none() && lineage.replay_of_run_id.is_none()
+            assert lineage.replay_of_trace_id.is_none() && lineage.replay_of_request_id.is_none()
+            assert query_replay_lineage(s, "event_orig").len() == 0
+            assert query_replay_lineage(s, "event_other").len() == 0
+            let rd = expect_some(resolve_event(s, "event_d"))?
+            assert !rd.writer_known && rd.effective_run_id.is_none() && rd.attribution != .Linked
+            let scoped = query_run_scoped(s, "run_x", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+            assert scoped.attributed_events.len() == 0 && scoped.replays.len() == 0
+        }
+    }
+}
+
+test "74. Contradictory replay targets reject fresh identities and retain specific reuse conflicts" {
+    let orig = replay_job_fixture("orig", "73737373737373737373737373737373", "7300000000000001")?
+    let other = replay_job_fixture("other", "74747474747474747474747474747474", "7300000000000002")?
+    let variants: Vec<(str, str, bdev.contract.CarrierField)> = [
+        ("run_orig", "request_x", .RunId),
+        ("run_x", "request_orig", .RequestId),
+        ("run_x", "request_x", .ReplayId),
+    ]
+    for variant in variants {
+        let replay = checked_fixture(make_replay_event(
+            "event_x", "producer_x", 1, 102,
+            bdev.contract.TraceContext {
+                trace_id: .Some("75757575757575757575757575757575"), span_id: .Some("7300000000000003"),
+            },
+            bdev.contract.CorrelationIds {
+                project_id: .Some("project_73"), fork_id: .Some("fork-73"),
+                run_id: .Some(variant.0.clone()), request_id: .Some(variant.1.clone()),
+            },
+            bdev.contract.ReplayLink { replay_id: .Some("replay_x") },
+            [
+                bdev.contract.EventLink { kind: .ReplayOf, job_id: .Some("job_orig"), event_id: .Some("event_orig") },
+                bdev.contract.EventLink { kind: .ReplayOf, job_id: .Some("job_other") },
+            ],
+        ))?
+        let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+            [orig.clone(), other.clone(), replay.clone()], [replay, other.clone(), orig.clone()],
+        ]
+        for seq in orders {
+            let s = State.new()
+            for e in seq {
+                assert ingest_event(mut s, e) is .Accepted { .. }
+            }
+            let rx = expect_some(resolve_event(s, "event_x"))?
+            assert rx.attribution == .Conflicting && !rx.writer_known
+            assert has_conflict_for_field(rx.attribution_conflicts, variant.2)
+            let lineage = expect_some(rx.replay_lineage)?
+            assert !lineage.isolated && lineage.replay_of_event_id.is_none()
+            assert lineage.replay_of_run_id.is_none() && lineage.replay_of_trace_id.is_none()
+            assert lineage.replay_of_request_id.is_none()
+            assert query_run(s, "run_orig", .All).replays.len() == 0
+        }
+    }
+}
+
+test "75. Duplicate and refined replay targets stay eligible and recheck identity on late arrival" {
+    let tid = "73737373737373737373737373737373"
+    let orig = replay_job_fixture("orig", tid, "7300000000000001")?
+    let link = bdev.contract.EventLink { kind: .ReplayOf, event_id: .Some("event_orig") }
+    let fresh = "75757575757575757575757575757575"
+    let variants: Vec<Vec<bdev.contract.EventLink>> = [
+        [link.clone()], [link.clone(), link.clone()],
+        [link.clone(), bdev.contract.EventLink { kind: .ReplayOf, job_id: .Some("job_orig") }],
+    ]
+    for links in variants {
+        for trace in [tid.clone(), fresh.clone()] {
+            let replay = checked_fixture(make_replay_event(
+                "event_x", "producer_x", 1, 102,
+                bdev.contract.TraceContext { trace_id: .Some(trace.clone()), span_id: .Some("7300000000000003") },
+                bdev.contract.CorrelationIds {
+                    project_id: .Some("project_73"), fork_id: .Some("fork-75"), run_id: .Some("run_x"),
+                },
+                bdev.contract.ReplayLink { replay_id: .Some("replay_x"), replay_of_run_id: .Some("run_orig") },
+                links,
+            ))?
+            let s = State.new()
+            assert ingest_event(mut s, replay) is .Accepted { .. }
+            let pending = expect_some(resolve_event(s, "event_x"))?
+            assert pending.attribution == .Direct
+            assert query_replay_lineage(s, "event_orig").len() == 0
+            assert ingest_event(mut s, orig) is .Accepted { .. }
+            let rx = expect_some(resolve_event(s, "event_x"))?
+            let lineage = expect_some(rx.replay_lineage)?
+            if trace == tid {
+                assert !lineage.isolated && rx.attribution == .Conflicting
+                assert has_conflict_for_field(rx.attribution_conflicts, .TraceId)
+            } else {
+                assert lineage.isolated && rx.attribution == .Direct
+                assert lineage.replay_of_trace_id == .Some(tid.clone())
+                assert query_replay_lineage(s, "event_orig").len() == 1
+                assert query_run(s, "run_orig", .All).replays.len() == 1
+                let scoped = query_run_scoped(s, "run_x", .OnlyFork("fork-75"), .OnlyProject("project_73"))
+                assert scoped.replays.len() == 1 && scoped.replays[0].isolated
+                assert scoped.replays[0].replay_of_event_id.is_none()
+                assert scoped.replays[0].replay_of_trace_id.is_none()
+            }
+        }
+    }
+}
+
+test "76. Contradictory job links never attribute reuse from a partial tuple" {
+    let tid = "73737373737373737373737373737373"
+    let orig = replay_job_fixture("orig", tid, "7300000000000001")?
+    let other = replay_job_fixture("other", "74747474747474747474747474747474", "7300000000000002")?
+    let replay = checked_fixture(make_replay_event(
+        "event_x", "producer_x", 1, 102,
+        bdev.contract.TraceContext { trace_id: .Some(tid), span_id: .Some("7300000000000003") },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("project_73"), fork_id: .Some("fork-73"), run_id: .Some("run_x"),
+        },
+        bdev.contract.ReplayLink { replay_id: .Some("replay_x") },
+        [
+            bdev.contract.EventLink { kind: .ReplayOf, job_id: .Some("job_orig"), event_id: .Some("event_other") },
+            bdev.contract.EventLink { kind: .ReplayOf, job_id: .Some("job_other") },
+        ],
+    ))?
+    let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [orig.clone(), other.clone(), replay.clone()], [replay, other, orig],
+    ]
+    for seq in orders {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let rx = expect_some(resolve_event(s, "event_x"))?
+        assert rx.attribution == .Conflicting
+        assert has_conflict_for_field(rx.attribution_conflicts, .ReplayId)
+        assert !has_conflict_for_field(rx.attribution_conflicts, .TraceId)
+        let lineage = expect_some(rx.replay_lineage)?
+        assert !lineage.isolated && lineage.replay_of_event_id.is_none()
+        assert query_replay_lineage(s, "event_other").len() == 0
+    }
+}
