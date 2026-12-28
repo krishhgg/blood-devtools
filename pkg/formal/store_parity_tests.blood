@@ -1589,6 +1589,9 @@ priv fn parity_row_u64_ord(
 
 @derive(Copy)
 priv struct ProducerWatermarkSnapshot {
+    pub zero_stored: bool,
+    pub one_stored: bool,
+    pub two_deleted: bool,
     pub zero_deleted: bool,
     pub zero_evicted: bool,
     pub zero_rejected: bool,
@@ -1611,7 +1614,7 @@ priv fn read_producer_watermark_snapshot(
     defer bsqlite.Database.close(move snap)
     let rs = try {
         snap.query_params(
-            "SELECT evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count, reported_drops, accepted_batches_json FROM producer_windows WHERE producer_id = ?",
+            "SELECT evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count, reported_drops, accepted_batches_json, stored_seqs_json FROM producer_windows WHERE producer_id = ?",
             [parity_sql_text(producer_id)],
         )?
     } catch {
@@ -1633,7 +1636,15 @@ priv fn read_producer_watermark_snapshot(
         bdev.store.MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
     )?
     let ab_json = parity_row_str(rs, 0u64, 6u64, "accepted_batches_json")?
+    let stored = bdev.store.decode_seq_ranges_json(
+        parity_row_str(rs, 0u64, 7u64, "stored_seqs_json")?,
+        "stored_seqs_json",
+        bdev.store.MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+    )?
     ProducerWatermarkSnapshot {
+        zero_stored: bdev.store.seq_ranges_contains(stored, 0u64),
+        one_stored: bdev.store.seq_ranges_contains(stored, 1u64),
+        two_deleted: bdev.store.seq_ranges_contains(del_r, 2u64),
         zero_deleted: del_r.len() > 0u64 && del_r[0].lo == 0u64,
         zero_evicted: ev_r.len() > 0u64 && ev_r[0].lo == 0u64,
         zero_rejected: rej_r.len() > 0u64 && rej_r[0].lo == 0u64,
@@ -3819,5 +3830,459 @@ test "parity 14: evicted pair [0,1] stays terminal through repeated compaction a
             zero_trace(std.path.join(dir, "reopened_$limit.db"), cfg, scenario)?
             zero_trace(std.path.join(dir, "live_$limit.db"), cfg, ZeroCase { retry_live: true, ..scenario })?
         }
+    }
+}
+
+priv fn correction_step(s: CorrectionState, action: CorrectionAction) -> CorrectionState needs { std.test.Asserts } {
+    let .Some(next) = verify.Model.step(CorrectionModel {}, s, action) else {
+        std.test.fail_msg("invalid correction action")
+        return s
+    }
+    next
+}
+
+priv fn correction_submit(
+    mut store: bdev.store.SqliteStore,
+    s: CorrectionState,
+    action: CorrectionAction,
+    now: u64,
+) -> CorrectionState needs { std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let next = correction_step(s, action)
+    let view = ZeroState { native: s.native, external: s.external }
+    let result = zero_write(mut store, view, if action == .Native { .Native } else { .External }, now)?
+    assert result.native == next.native
+    assert result.external == next.external
+    assert store.loss_ledger().rejected_events == next.rejected_events
+    next
+}
+
+priv fn correction_snapshot(
+    store: bdev.store.SqliteStore,
+    s: CorrectionState,
+) -> ProducerWatermarkSnapshot needs { std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let snap = read_producer_watermark_snapshot(store, PARITY_PROD)?
+    assert snap.one_stored
+    assert snap.zero_stored == (s.native == .Live)
+    assert snap.zero_deleted == (s.native == .Deleted)
+    assert snap.zero_evicted == (s.native == .Evicted)
+    if s.deleted_two { assert snap.two_deleted || snap.terminal_watermark_seq >= 2u64 }
+    assert snap.sealed_gap_count == 0u64
+    assert store.loss_ledger().sequence_gaps == 0u64
+    assert store.loss_ledger().rejected_events == s.rejected_events
+    let expected = 1u64
+    if s.external { expected = expected + 1u64 }
+    if s.native == .Live { expected = expected + 1u64 }
+    assert store.retained_records() == expected
+    snap
+}
+
+priv fn correction_bound(snap: ProducerWatermarkSnapshot, limit: u64) needs { std.test.Asserts } {
+    let total = snap.evicted_intervals + snap.deleted_intervals + snap.rejected_intervals
+    assert total <= limit
+}
+
+@derive(Copy)
+priv struct CorrectionCase {
+    pub remove: ZeroNative,
+    pub external: bool,
+    pub limit: u64,
+    pub conflict: bool = true,
+}
+
+priv fn correction_trace(
+    db_path: str,
+    config: bdev.store_api.StoreConfig,
+    scenario: CorrectionCase,
+) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let opts = bdev.store.OpenOptions {
+        db_path: db_path.clone(),
+        config: config.clone(),
+        max_history_seqs_per_producer: scenario.limit,
+        initial_unix_ns: .Some(1_600u64),
+    }
+    let s = CorrectionState {}
+    let seed = bdev.store_api.BatchWriteRequest {
+        producer_id: .Some(PARITY_PROD),
+        sent_unix_ns: 1_500u64,
+        received_unix_ns: 1_600u64,
+        records: [zero_record(1u64, false)],
+    }
+    // Keep snapshots from each transition so the bound can be checked even
+    // if a later write or reopen normalizes an overlapping persisted row.
+    let before_close = {
+        let store = bdev.store.SqliteStore.open(opts)?
+        defer bdev.store.SqliteStore.close(move store)
+        assert bdev.store.write_batch(mut store, seed)?.accepted_count == 1u64
+        if scenario.external { s = correction_submit(mut store, s, .External, 1_601u64)? }
+        if scenario.conflict {
+            // The invalid and corrected native records differ only in event ID.
+            let .ContractEvent(zero) = zero_record(0u64, false) else {
+                std.test.fail_msg("expected native zero")
+                return
+            }
+            let bad = bdev.contract.ValidatedEvent { event_id: "zero_event_1", ..zero }
+            let clash = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                records: [.ContractEvent(bad)], received_unix_ns: 1_602u64, ..seed.clone()
+            })?
+            assert clash.accepted_count == 0u64
+            assert clash.rejected_count == 1u64
+            assert clash.member_outcomes[0] is .DuplicateConflict { .. }
+            s = correction_step(s, .Conflict)
+            assert correction_snapshot(store, s)?.zero_rejected
+            if scenario.external { s = correction_submit(mut store, s, .External, 1_603u64)? }
+        }
+        let initial = correction_snapshot(store, s)?
+        assert initial.zero_rejected == s.pending
+        correction_bound(initial, scenario.limit)
+        s = correction_submit(mut store, s, .Native, 1_604u64)?
+        let admitted = correction_snapshot(store, s)?
+        s = correction_submit(mut store, s, .Native, 1_605u64)?
+        let live = correction_snapshot(store, s)?
+        if scenario.remove == .Live {
+            assert admitted.zero_rejected == s.pending
+            assert live.zero_rejected == s.pending
+        } else if scenario.remove == .Deleted {
+            zero_delete(mut store, 0u64, 2_000u64)?
+            s = correction_step(s, .Delete)
+        } else {
+            let eviction = bdev.store.enforce_age_cap(mut store, 2_000u64)?
+            match eviction {
+                .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+                _ => std.test.fail_msg("expected age eviction of corrected native zero"),
+            }
+            s = correction_step(s, .Evict)
+        }
+        let removed = correction_snapshot(store, s)?
+        if scenario.limit == 2u64 {
+            let next = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                records: [zero_record(2u64, false)], received_unix_ns: 2_001u64, ..seed.clone()
+            })?
+            assert next.accepted_count == 1u64
+            zero_delete(mut store, 2u64, 2_002u64)?
+            s = correction_step(s, .DeleteTwo)
+        }
+        let final_row = correction_snapshot(store, s)?
+        let _ = bdev.store.expire_tombstones(mut store, 2_020u64)?
+        s = correction_submit(mut store, s, .Native, 2_021u64)?
+        let retried = correction_snapshot(store, s)?
+        [admitted, live, removed, final_row, retried]
+    }
+    let reopened = bdev.store.SqliteStore.open(bdev.store.OpenOptions {
+        initial_unix_ns: .Some(2_100u64), ..opts.clone()
+    })?
+    defer bdev.store.SqliteStore.close(move reopened)
+    s = correction_step(s, .Reopen)
+    let restored = correction_snapshot(reopened, s)?
+    if scenario.external { s = correction_submit(mut reopened, s, .External, 2_101u64)? }
+    s = correction_submit(mut reopened, s, .Native, 2_102u64)?
+    let after_retry = correction_snapshot(reopened, s)?
+    for row in before_close { correction_bound(row, scenario.limit) }
+    correction_bound(restored, scenario.limit)
+    correction_bound(after_retry, scenario.limit)
+    for row in before_close { assert !row.zero_rejected }
+    assert !restored.zero_rejected
+    assert !after_retry.zero_rejected
+}
+
+test "parity 15: clean native zero controls keep rejection totals independent of external OTLP" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_clean")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for external in [false, true] {
+            correction_trace(std.path.join(dir, "clean_delete_$external.db"), cfg, CorrectionCase {
+                remove: .Deleted, external, limit: 1u64, conflict: false,
+            })?
+            correction_trace(std.path.join(dir, "clean_evict_$external.db"), cfg, CorrectionCase {
+                remove: .Evicted, external, limit: 2u64, conflict: false,
+            })?
+        }
+    }
+}
+
+test "parity 16: corrected live zero drops stale rejection membership but keeps the rejection count" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_corrected")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for external in [false, true] {
+            correction_trace(std.path.join(dir, "live_$external.db"), cfg, CorrectionCase {
+                remove: .Live, external, limit: 1u64,
+            })?
+        }
+    }
+}
+
+test "parity 17: deleted corrected zero respects history limit 1 across reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_limit_17")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for external in [false, true] {
+            correction_trace(std.path.join(dir, "history_$external.db"), cfg, CorrectionCase {
+                remove: .Deleted, external, limit: 1u64,
+            })?
+        }
+    }
+}
+
+test "parity 18: evicted corrected zero respects history limit 1 across reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_limit_18")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for external in [true, false] {
+            correction_trace(std.path.join(dir, "history_$external.db"), cfg, CorrectionCase {
+                remove: .Evicted, external, limit: 1u64,
+            })?
+        }
+    }
+}
+
+test "parity 19: deleted corrected zero respects history limit 2 across reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_limit_19")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for external in [true, false] {
+            correction_trace(std.path.join(dir, "history_$external.db"), cfg, CorrectionCase {
+                remove: .Deleted, external, limit: 2u64,
+            })?
+        }
+    }
+}
+
+test "parity 20: evicted corrected zero respects history limit 2 across reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_limit_20")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for external in [false, true] {
+            correction_trace(std.path.join(dir, "history_$external.db"), cfg, CorrectionCase {
+                remove: .Evicted, external, limit: 2u64,
+            })?
+        }
+    }
+}
+
+// Every persisted column except the rejected ranges, which are decoded apart.
+priv struct RepairRow {
+    pub rejected: Vec<bdev.store.SeqRange>,
+    pub others: Vec<str>,
+}
+
+priv fn repair_row(mut db: bsqlite.Database) -> RepairRow needs { std.sys.Fs } fails { bdev.store.Error } {
+    let rs = try {
+        db.query_params(
+            "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, terminal_watermark_seq, sealed_gap_count, highest_seq, known_gaps_json, reported_drops, accepted_batches_json, updated_unix_ns, rejected_seqs_json FROM producer_windows WHERE producer_id = ?",
+            [parity_sql_text(PARITY_PROD)],
+        )?
+    } catch {
+        e => fail bdev.store.Error.Sqlite(e)
+    }
+    let others: Vec<str> = []
+    for col in 0..10u64 {
+        others.push(parity_row_str(rs, 0u64, col, "producer_windows")?)
+    }
+    let rejected = bdev.store.decode_seq_ranges_json(
+        parity_row_str(rs, 0u64, 10u64, "rejected_seqs_json")?,
+        "rejected_seqs_json",
+        bdev.store.MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
+    )?
+    RepairRow { rejected, others }
+}
+
+priv fn repair_store_row(store: bdev.store.SqliteStore) -> RepairRow needs { std.sys.Fs } fails { bdev.store.Error } {
+    let snap = store.open_snapshot_reader()?
+    defer bsqlite.Database.close(move snap)
+    repair_row(mut snap)?
+}
+
+priv fn repair_step(s: RepairState, action: RepairAction) -> RepairState needs { std.test.Asserts } {
+    let .Some(next) = verify.Model.step(RepairModel {}, s, action) else {
+        std.test.fail_msg("invalid repair action")
+        return s
+    }
+    next
+}
+
+// Builds one RepairModel initial state on disk, then follows Open, External,
+// Open, External, Native, Native. Sequence ten stays rejected throughout, so
+// the repair must leave a positive marker alone.
+priv fn repair_trace(
+    dir: str,
+    config: bdev.store_api.StoreConfig,
+    start: RepairState,
+) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let limit = 3u64
+    let opts = bdev.store.OpenOptions {
+        db_path: std.path.join(dir, "${start.origin}_${start.watermark}_${start.had_marker}.db"),
+        config: config.clone(),
+        max_history_seqs_per_producer: limit,
+        initial_unix_ns: .Some(1_600u64),
+    }
+    let request = bdev.store_api.BatchWriteRequest {
+        producer_id: .Some(PARITY_PROD), sent_unix_ns: 1_500u64, received_unix_ns: 1_600u64, records: [],
+    }
+    {
+        let store = bdev.store.SqliteStore.open(opts)?
+        defer bdev.store.SqliteStore.close(move store)
+        let positives: Vec<bdev.store_api.TelemetryRecord> = [zero_record(14u64, false)]
+        for slot in 1..10u64 { positives.push(zero_record(slot, false)) }
+        let seed = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+            records: positives, ..request.clone()
+        })?
+        assert seed.accepted_count == 10u64
+        if start.watermark {
+            for i in 1..5u64 { zero_delete(mut store, 2u64 * i, 1_610u64 + i)? }
+        }
+        // Reusing the event ID of sequence one makes these real rejections.
+        for slot in [10u64, 0u64] {
+            if slot == 0u64 && !start.had_marker { continue }
+            let .ContractEvent(ev) = zero_record(slot, false) else {
+                std.test.fail_msg("expected native event")
+                return
+            }
+            let bad = bdev.contract.ValidatedEvent { event_id: "zero_event_1", ..ev }
+            let clash = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                records: [.ContractEvent(bad)], received_unix_ns: 1_620u64, ..request.clone()
+            })?
+            assert clash.member_outcomes[0] is .DuplicateConflict { .. }
+        }
+        if start.origin != .Unseen {
+            let zero = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                records: [zero_record(0u64, false)], received_unix_ns: 1_621u64, ..request.clone()
+            })?
+            assert zero.accepted_count == 1u64
+        }
+        if start.origin == .Deleted {
+            zero_delete(mut store, 0u64, 2_000u64)?
+        } else if start.origin == .Evicted {
+            let eviction = bdev.store.enforce_age_cap(mut store, 2_000u64)?
+            match eviction {
+                .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+                _ => std.test.fail_msg("expected age eviction of native zero"),
+            }
+        }
+        let _ = bdev.store.expire_tombstones(mut store, 2_020u64)?
+    }
+
+    // Earlier builds left the rejected zero in place after admission. Restore
+    // that one column. An unseen zero already has its genuine marker.
+    let before = {
+        let key = config.sip_key()
+        let raw = try {
+            bsqlite.Database.open_writer_trusted_with_key(opts.db_path, dir, key)?
+        } catch {
+            e => fail bdev.store.Error.Sqlite(e)
+        }
+        defer bsqlite.Database.close(move raw)
+        if start.had_marker && start.origin != .Unseen {
+            let row = repair_row(mut raw)?
+            let _ = bdev.store.seq_ranges_insert_one(mut row.rejected, 0u64)
+            try {
+                let _ = raw.exec_params(
+                    "UPDATE producer_windows SET rejected_seqs_json = ? WHERE producer_id = ?",
+                    [parity_sql_text(bdev.store.encode_seq_ranges_json(row.rejected)), parity_sql_text(PARITY_PROD)],
+                )?
+            } catch {
+                e => fail bdev.store.Error.Sqlite(e)
+            }
+        }
+        repair_row(mut raw)?
+    }
+    assert bdev.store.seq_ranges_contains(before.rejected, 0u64) == start.had_marker
+    let watermark = bdev.store.parse_u64_exact(before.others[3], "terminal_watermark_seq")?
+    assert (watermark > 0u64) == start.watermark
+    let s = start
+    // Sequence ten adds one rejection that the model does not track.
+    for now in [2_100u64, 2_200u64] {
+        let store = bdev.store.SqliteStore.open(bdev.store.OpenOptions {
+            initial_unix_ns: .Some(now), ..opts.clone()
+        })?
+        defer bdev.store.SqliteStore.close(move store)
+        s = repair_step(s, .Open)
+        let opened = repair_store_row(store)?
+        assert bdev.store.seq_ranges_contains(opened.rejected, 0u64) == s.marker
+        assert bdev.store.seq_ranges_contains(opened.rejected, 10u64)
+        // Repair touches nothing else, including the window age and buckets.
+        assert opened.others == before.others
+        assert store.loss_ledger().rejected_events == s.rejected_events + 1u64
+        assert store.loss_ledger().sequence_gaps == 0u64
+        let snap = read_producer_watermark_snapshot(store, PARITY_PROD)?
+        correction_bound(snap, limit)
+        assert snap.zero_stored == (s.native == .Live)
+        assert snap.zero_deleted == (s.native == .Deleted)
+        assert snap.zero_evicted == (s.native == .Evicted)
+
+        let external = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+            records: [zero_record(14u64, false)], received_unix_ns: now + 1u64, ..request.clone()
+        })?
+        assert external.member_outcomes[0] is .DuplicateIdempotent { .. }
+        s = repair_step(s, .External)
+        assert read_producer_watermark_snapshot(store, PARITY_PROD)?.zero_rejected == s.marker
+        if now == 2_100u64 { continue }
+
+        let prior = s
+        s = repair_step(s, .Native)
+        let zero = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+            records: [zero_record(0u64, false)], received_unix_ns: now + 2u64, ..request.clone()
+        })?
+        if prior.native == .Unseen {
+            assert zero.member_outcomes[0] is .Accepted { .. }
+        } else if prior.native == .Live {
+            assert zero.member_outcomes[0] is .DuplicateIdempotent { .. }
+        } else {
+            assert zero.member_outcomes[0] is .RejectedEvicted { .. }
+        }
+        let settled = read_producer_watermark_snapshot(store, PARITY_PROD)?
+        correction_bound(settled, limit)
+        assert settled.zero_rejected == s.marker
+        assert settled.zero_stored == (s.native == .Live)
+        assert settled.zero_deleted == (s.native == .Deleted)
+        assert settled.zero_evicted == (s.native == .Evicted)
+        assert store.loss_ledger().rejected_events == s.rejected_events + 1u64
+    }
+}
+
+// Every initial state of the model appears once across parity 21 through 24.
+priv fn repair_cases(
+    origin: ZeroNative,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.test.Asserts } fails { bdev.store.Error, std.os.Errno, std.sys.IoError } {
+    let dir = parity_temp_dir("zero_repair_$origin")?
+    defer parity_cleanup_dir(dir)
+    let cfg = zero_config()?
+    let starts: Vec<RepairState> = []
+    verify.Model.init(RepairModel {}, mut starts)
+    let count = 0u64
+    for start in starts {
+        if start.origin != origin { continue }
+        repair_trace(dir, cfg, start)?
+        count = count + 1u64
+    }
+    assert count == 4u64
+}
+
+test "parity 21: opening an older store drops a rejected zero beside stored zero" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        repair_cases(.Live)?
+    }
+}
+
+test "parity 22: opening an older store drops a rejected zero beside deleted zero" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        repair_cases(.Deleted)?
+    }
+}
+
+test "parity 23: opening an older store drops a rejected zero beside evicted zero" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        repair_cases(.Evicted)?
+    }
+}
+
+test "parity 24: opening a store keeps a rejected zero that only a positive watermark accompanies" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        repair_cases(.Unseen)?
     }
 }

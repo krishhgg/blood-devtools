@@ -123,3 +123,245 @@ impl verify.Model<ZeroState, ZeroAction> for ZeroModel {
         }
     }
 }
+
+// A rejected attempt is counted forever in this trace. Its pending sequence
+// marker is superseded when a corrected event is accepted. Sequence one stays
+// live and separates zero from an optional second deletion at sequence two.
+@derive(Copy, Eq, Hash, Show)
+pub enum CorrectionAction { Conflict, Native, External, Delete, Evict, DeleteTwo, Reopen }
+
+@derive(Copy, Eq, Show)
+pub enum CorrectionFault {
+    None, KeepRejected, ForgetCount, ClearOnExternal, RestoreOnDelete, RestoreOnEvict, RestoreOnReopen,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CorrectionState {
+    pub native: ZeroNative = .Unseen,
+    pub external: bool = false,
+    pub conflict: bool = false,
+    pub pending: bool = false,
+    pub deleted_two: bool = false,
+    pub reopened: bool = false,
+    pub refusals: u64 = 0,
+    pub rejected_events: u64 = 0,
+}
+
+@derive(Copy)
+pub struct CorrectionModel {
+    pub fault: CorrectionFault = .None,
+}
+
+impl verify.Named<CorrectionAction> for CorrectionModel {
+    fn action_name(_m: Self, a: CorrectionAction) -> str {
+        match a {
+            .Conflict => "reuse_event_id_from_one",
+            .Native => "submit_native_zero",
+            .External => "submit_external_zero",
+            .Delete => "delete_corrected_zero",
+            .Evict => "evict_corrected_zero",
+            .DeleteTwo => "write_then_delete_two",
+            .Reopen => "reopen",
+        }
+    }
+}
+
+impl verify.Model<CorrectionState, CorrectionAction> for CorrectionModel {
+    fn init(_m: Self, mut out: Vec<CorrectionState>) {
+        out.push(CorrectionState {})
+    }
+
+    fn actions(_m: Self, s: CorrectionState, mut out: Vec<CorrectionAction>) {
+        if s.native == .Unseen && !s.conflict { out.push(.Conflict) }
+        if s.refusals < 2u64 { out.push(.Native) }
+        out.push(.External)
+        if s.native == .Live {
+            out.push(.Delete)
+            out.push(.Evict)
+        }
+        if (s.native == .Deleted || s.native == .Evicted) && !s.deleted_two {
+            out.push(.DeleteTwo)
+        }
+        if !s.reopened { out.push(.Reopen) }
+    }
+
+    fn step(m: Self, s: CorrectionState, a: CorrectionAction) -> Option<CorrectionState> {
+        let n = s
+        match a {
+            .Conflict => {
+                if s.native != .Unseen || s.conflict { return .None }
+                n.conflict = true
+                n.pending = true
+                n.rejected_events = 1u64
+                n.reopened = false
+            },
+            .Native => {
+                if s.native == .Unseen {
+                    n.native = .Live
+                    n.reopened = false
+                    if m.fault != .KeepRejected { n.pending = false }
+                    if m.fault == .ForgetCount { n.rejected_events = 0u64 }
+                } else if s.native != .Live {
+                    if s.refusals >= 2u64 { return .None }
+                    n.refusals = s.refusals + 1u64
+                    n.rejected_events = s.rejected_events + 1u64
+                }
+            },
+            .External => {
+                n.external = true
+                if m.fault == .ClearOnExternal { n.pending = false }
+            },
+            .Delete | .Evict => {
+                if s.native != .Live { return .None }
+                n.native = if a == .Delete { .Deleted } else { .Evicted }
+                n.reopened = false
+                if (a == .Delete && m.fault == .RestoreOnDelete)
+                    || (a == .Evict && m.fault == .RestoreOnEvict)
+                {
+                    n.pending = s.conflict
+                }
+            },
+            .DeleteTwo => {
+                if s.deleted_two || (s.native != .Deleted && s.native != .Evicted) { return .None }
+                n.deleted_two = true
+                n.reopened = false
+            },
+            .Reopen => {
+                if s.reopened { return .None }
+                n.reopened = true
+                if m.fault == .RestoreOnReopen && s.deleted_two { n.pending = s.conflict }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: CorrectionState, mut broken: Vec<verify.FailureId>) {
+        let terminal = s.native == .Deleted || s.native == .Evicted
+        // The only terminal intervals in this domain are zero and optionally
+        // two. A second zero bucket would exceed either scenario's budget.
+        let limit = if s.deleted_two { 2u64 } else { 1u64 }
+        let intervals = if s.deleted_two { 1u64 } else { 0u64 }
+        if terminal { intervals = intervals + 1u64 }
+        if s.pending { intervals = intervals + 1u64 }
+        if intervals > limit {
+            broken.push(verify.FailureId.invariant("zero_correction", verify.FailureKind.Custom("interval_cap")))
+        } else if s.pending != (s.conflict && s.native == .Unseen) {
+            broken.push(verify.FailureId.invariant("zero_correction", verify.FailureKind.Custom("pending_zero")))
+        }
+        let conflicts = if s.conflict { 1u64 } else { 0u64 }
+        if s.rejected_events != conflicts + s.refusals {
+            broken.push(verify.FailureId.invariant("zero_correction", verify.FailureKind.Custom("rejection_total")))
+        }
+    }
+}
+
+// Opening an older store for writing. Each initial state is a persisted window
+// whose native zero is absent, stored, deleted or evicted, with or without a
+// positive watermark and a rejected zero left on disk. The marker is stale only
+// when the window holds zero explicitly in another bucket.
+@derive(Copy, Eq, Hash, Show)
+pub enum RepairAction { Open, External, Native }
+
+@derive(Copy, Eq, Show)
+pub enum RepairFault { None, MissStored, MissDeleted, MissEvicted, TrustWatermark, ForgetCount }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RepairState {
+    pub origin: ZeroNative = .Unseen,
+    pub watermark: bool = false,
+    pub had_marker: bool = false,
+    pub native: ZeroNative = .Unseen,
+    pub marker: bool = false,
+    pub opens: u64 = 0,
+    pub external: bool = false,
+    pub refusals: u64 = 0,
+    pub rejected_events: u64 = 0,
+}
+
+@derive(Copy)
+pub struct RepairModel {
+    pub fault: RepairFault = .None,
+}
+
+impl verify.Named<RepairAction> for RepairModel {
+    fn action_name(_m: Self, a: RepairAction) -> str {
+        match a {
+            .Open => "open_for_writing",
+            .External => "submit_external_zero",
+            .Native => "submit_native_zero",
+        }
+    }
+}
+
+impl verify.Model<RepairState, RepairAction> for RepairModel {
+    fn init(_m: Self, mut out: Vec<RepairState>) {
+        let origins: Vec<ZeroNative> = [.Unseen, .Live, .Deleted, .Evicted]
+        for origin in origins {
+            for watermark in [false, true] {
+                for had_marker in [false, true] {
+                    out.push(RepairState {
+                        origin, watermark, had_marker, native: origin, marker: had_marker,
+                        rejected_events: if had_marker { 1u64 } else { 0u64 },
+                    })
+                }
+            }
+        }
+    }
+
+    fn actions(_m: Self, s: RepairState, mut out: Vec<RepairAction>) {
+        if s.opens < 2u64 { out.push(.Open) }
+        if s.opens > 0u64 {
+            out.push(.External)
+            if s.refusals < 1u64 { out.push(.Native) }
+        }
+    }
+
+    fn step(m: Self, s: RepairState, a: RepairAction) -> Option<RepairState> {
+        let n = s
+        match a {
+            .Open => {
+                if s.opens >= 2u64 { return .None }
+                n.opens = s.opens + 1u64
+                let explicit = (s.native == .Live && m.fault != .MissStored)
+                    || (s.native == .Deleted && m.fault != .MissDeleted)
+                    || (s.native == .Evicted && m.fault != .MissEvicted)
+                    || (s.watermark && m.fault == .TrustWatermark)
+                if s.marker && explicit {
+                    n.marker = false
+                    if m.fault == .ForgetCount { n.rejected_events = 0u64 }
+                }
+            },
+            .External => {
+                if s.opens == 0u64 { return .None }
+                n.external = true
+            },
+            .Native => {
+                if s.opens == 0u64 { return .None }
+                if s.native == .Unseen {
+                    n.native = .Live
+                    n.marker = false
+                } else if s.native != .Live {
+                    if s.refusals >= 1u64 { return .None }
+                    n.refusals = s.refusals + 1u64
+                    n.rejected_events = s.rejected_events + 1u64
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: RepairState, mut broken: Vec<verify.FailureId>) {
+        // An unopened store may hold the overlap. An open one never does, and
+        // it keeps the marker for as long as native zero was never admitted.
+        if s.opens > 0u64 && s.marker != (s.had_marker && s.native == .Unseen) {
+            broken.push(verify.FailureId.invariant("zero_repair", verify.FailureKind.Custom("marker_evidence")))
+        }
+        if s.origin != .Unseen && s.native != s.origin {
+            broken.push(verify.FailureId.invariant("zero_repair", verify.FailureKind.Custom("zero_moved")))
+        }
+        let marked = if s.had_marker { 1u64 } else { 0u64 }
+        if s.rejected_events != marked + s.refusals {
+            broken.push(verify.FailureId.invariant("zero_repair", verify.FailureKind.Custom("rejection_total")))
+        }
+    }
+}

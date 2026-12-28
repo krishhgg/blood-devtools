@@ -1,18 +1,18 @@
 ---
 name: verify-formal-blood-devtools
-description: "Verify Blood DevTools attribution and isolation, arrival order, LinkState, retries, replay and job lineage, row proofs, pinning, retention, tombstone expiry, sequence conservation, drop accounting, scoped deletion, generation changes and watermark compaction. Check native sequence zero and unsequenced OTLP identity across SQLite restarts. Run on changes to pkg/linkage/, pkg/contract/contract.blood, pkg/store_api/retention.blood, pkg/store_api/telemetry.blood, pkg/store_api/types.blood, pkg/store/engine.blood, pkg/store/retention_sync.blood, pkg/store/delete_export.blood, pkg/store/query.blood, pkg/store/codec.blood, pkg/store/errors.blood, pkg/store/schema.blood or pkg/formal/."
+description: "Verify Blood DevTools attribution and isolation, arrival order, LinkState, retries, replay and job lineage, row proofs, pinning, retention, tombstone expiry, sequence conservation, drop accounting, scoped deletion, generation changes and watermark compaction. Check native sequence zero, corrected rejections and unsequenced OTLP identity across SQLite restarts. Run on changes to pkg/linkage/, pkg/contract/contract.blood, pkg/store_api/retention.blood, pkg/store_api/telemetry.blood, pkg/store_api/types.blood, pkg/store/engine.blood, pkg/store/retention_sync.blood, pkg/store/delete_export.blood, pkg/store/query.blood, pkg/store/codec.blood, pkg/store/errors.blood, pkg/store/schema.blood or pkg/formal/."
 ---
 
 # Formal verification for Blood DevTools
 
-Blood explores 17 finite models. For 16 of them, `Spec.conform` also checks each reachable edge against production code. The remaining model, `ZeroModel`, tracks native sequence zero independently of unsequenced OTLP events. Selected SQLite traces check its predictions across history compaction and clean reopen.
+Blood explores 19 finite models. For 16 of them, `Spec.conform` also checks each reachable edge against production code. The other three cover native sequence zero. `ZeroModel` tracks it independently of unsequenced OTLP events, `CorrectionModel` follows a rejected zero that is later corrected, and `RepairModel` opens older stores that kept a stale rejection. Selected SQLite traces check their predictions across history compaction and clean reopen.
 
 ## When to run this skill
 
 Run this check for edits to any path below, including new files. Use the recorded sync commit to find changes to tracked files.
 
 ```bash
-git diff --name-only e96d34a87b693851d993d6fe78ab5fe4d8242603 -- \
+git diff --name-only 91c35c8958bb7f6788443c1a4fecf14f73b3ca00 -- \
   pkg/linkage \
   pkg/contract/contract.blood \
   pkg/store_api/retention.blood \
@@ -60,6 +60,8 @@ If that command outputs any path, run the formal verification command before ope
     - Harm prevented: losing evicted or deleted sequence history beyond 4,096 disjoint intervals, losing delayed first-delivery `sdk_reported_drops`, resurrecting user-deleted runs on live or post-restart retransmission, double-counting `sdk_reported_drops` after `accepted_batches` pruning, or losing pins, tombstones, watermarks, or generation counters across SQLite restarts or copy-compaction swaps.
 14. **Native sequence zero.** A positive watermark covers sequences starting at one. The store must preserve explicit evidence of deleted or evicted native zero in the original bucket, even when zero and one shared an interval. Retrying terminal zero returns `RejectedEvicted`. An identical live retry returns `DuplicateIdempotent`. A first delivery of unseen zero returns `Accepted`. An unsequenced `ExternalOtlp` event with the same producer and numeric zero uses its own `event_id`.
     - These checks catch deleted data returning on retry, false refusal of first delivery and accidental deduplication across the two identities.
+15. **Corrected and repaired sequence zero.** A rejected native zero leaves a pending marker. Admitting native zero clears that marker and keeps the cumulative `rejected_events` count. An unsequenced external zero does not clear it. Opening an older store for writing drops a rejected zero only when the same producer window lists zero as stored, deleted or evicted. A positive watermark alone is no evidence, so the marker stays and a first delivery of native zero is still accepted. The repair changes no other column of the window.
+    - These checks catch producer history growing past `max_history_seqs_per_producer`, rejection counts lost during correction or repair, and markers dropped without evidence.
 
 ## Tool choice
 
@@ -67,8 +69,8 @@ Blood `0.0.23` supplies the `verify` package (`source: .Blood`, pinned in `packa
 
 - `Spec.explore` performs exhaustive breadth-first search and requires `Proof.Proved` (rejecting `.Bounded`, `.Sampled`, and `.Unknown`).
 - `Spec.conform` uses adapters for the 16 models marked Yes in the bounds table. They exercise production `bdev.linkage` functions, production `bdev.store_api.apply_retention_action` (with `RetentionState` query methods `has_unit`, `is_unit_pinned`, `live_bytes`, `retained_records`, `db_generation`, `refused_resurrections`, `active_tombstone_count`, `total_tombstone_count`, `has_active_tombstone`, `active_tombstones`, `loss_ledger`, `producer_accounting`, and `all_producers_conserved`), and production `bdev.store` `SeqRange` helpers (`seq_ranges_insert_one`, `seq_ranges_remove_one`, `seq_ranges_union`, `seq_ranges_after`, `count_missing_in_interval`, `compute_gaps_from_seq_ranges`, and `seq_ranges_contains` in `parity 7`).
-- `ReachTracker` checks named states and transitions. In `zero 1` it requires all six native cases with the external event present after two rounds and a reopen.
-- `verify.breaks` checks 38 mutations. In `formal 7`, 29 change model behavior and three inject conformance drift through `IsolationSut.with_drift()`, `RetentionPinSut.with_drift()` and `DropWatermarkSut.with_drift()`. In `zero 2`, six change only `ZeroModel`.
+- `ReachTracker` checks named states and transitions. In `zero 1` it requires all six native cases with the external event present after two rounds and a reopen. `zero 3` requires corrected live, deleted and evicted zero after a reopen. `zero 5` requires a repair for each kind of evidence and a marker kept beside a positive watermark.
+- `verify.breaks` checks 49 mutations. In `formal 7`, 29 change model behavior and three inject conformance drift through `IsolationSut.with_drift()`, `RetentionPinSut.with_drift()` and `DropWatermarkSut.with_drift()`. In `zero 2`, `zero 4` and `zero 6`, six, six and five change only `ZeroModel`, `CorrectionModel` and `RepairModel` respectively.
 - `pkg/formal/package.blood` stays pure (`caps: []`). Host capabilities (`test_caps: [.Clock, .Fs, .Random, .Stdio]` and `test_deps: [bdev.store, bsqlite]`) are isolated strictly to the disk and store-codec parity file `pkg/formal/store_parity_tests.blood`, while `pkg/formal/formal_tests.blood` and `pkg/formal/zero_tests.blood` use no host capabilities.
 - Contributors need no extra binary beyond the pinned Blood `0.0.23` toolchain already installed for `blood test`.
 
@@ -82,8 +84,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --db "$(mktemp -d)/formal.db" pkg/formal/
 
 ### Expected results
 
-- Native execution picks and passes all 28 tests, with zero failures, skips or refusals. Expect 12 tests in `pkg/formal/formal_tests.blood` (`formal 1` through `formal 12`), two in `pkg/formal/zero_tests.blood` (`zero 1` and `zero 2`) and 14 in `pkg/formal/store_parity_tests.blood` (`parity 1` through `parity 14`).
-- All 17 models require `Proof.Proved` for exploration, totaling 2,848 states and 9,316 abstract edges.
+- Native execution picks and passes all 42 tests, with zero failures, skips or refusals. Expect 12 tests in `pkg/formal/formal_tests.blood` (`formal 1` through `formal 12`), six in `pkg/formal/zero_tests.blood` (`zero 1` through `zero 6`) and 24 in `pkg/formal/store_parity_tests.blood` (`parity 1` through `parity 24`).
+- All 19 models require `Proof.Proved` for exploration, totaling 3,088 states and 9,896 abstract edges.
 - The following 16 models also require `Proof.Proved` for `Spec.conform` across 2,776 states and 9,056 edges. The two codec adapters in `parity 7` replay 1,306 of those edges a second time.
   - `IsolationModel` (`pkg/formal/model_isolation.blood`): 128 states, 448 edges.
   - `ScopeBucketsModel` (`pkg/formal/model_isolation.blood`): 64 states, 192 edges.
@@ -101,13 +103,13 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --db "$(mktemp -d)/formal.db" pkg/formal/
   - `DeleteGenerationModel` (`pkg/formal/model_retention.blood`): 77 states, 192 edges.
   - `WatermarkCompactionModel` (`pkg/formal/model_watermark.blood`): 202 states, 556 edges.
   - `DropWatermarkModel` (`pkg/formal/model_watermark.blood`): 225 states, 750 edges.
-- `ZeroModel` (`pkg/formal/model_zero.blood`) adds 72 states and 260 abstract edges in `zero 1`. Those edges have no `Spec.conform` adapter.
+- `ZeroModel` (`pkg/formal/model_zero.blood`) adds 72 states and 260 abstract edges in `zero 1`, `CorrectionModel` adds 112 and 316 in `zero 3`, and `RepairModel` adds 128 and 264 in `zero 5`. Those edges have no `Spec.conform` adapter.
 - Full-`RunView` and `ResolvedAttribution` semantic equality passes across all `24` (`4!`) arrival permutations of parent, child, contradictory span, and late carrier conflict (`formal 3`).
-- All 38 mutations must be caught. `formal 7` checks 32 verdicts with `verify.assert_all_break`. `zero 2` checks each of six verdicts with `assert_caught()`.
+- All 49 mutations must be caught. `formal 7` checks 32 verdicts with `verify.assert_all_break`. `zero 2`, `zero 4` and `zero 6` check six, six and five verdicts with `assert_caught()`.
 
 ### Parity inventory
 
-Of the 14 parity tests, 13 exercise SQLite on disk. Only `parity 7` runs codec conformance without a database.
+Of the 24 parity tests, 23 exercise SQLite on disk. Only `parity 7` runs codec conformance without a database.
 
 | Parity test | Scenario |
 | --- | --- |
@@ -123,20 +125,28 @@ Of the 14 parity tests, 13 exercise SQLite on disk. Only `parity 7` runs codec c
 | 10 | Six controls for unseen and live native zero, unsequenced OTLP and terminal zero without compaction |
 | 11 and 12 | Deletion and age eviction of singleton zero, respectively, four traces each |
 | 13 and 14 | Deletion and age eviction of a merged `[0, 1]` interval, respectively, four traces each |
+| 15 | Four controls that write and remove native zero without a rejection, with and without external zero |
+| 16 | Correction of a rejected zero that stays live, two traces |
+| 17 and 18 | Deletion and age eviction of a corrected zero at history limit 1, respectively, two traces each |
+| 19 and 20 | Deletion and age eviction of a corrected zero at history limit 2 with a second disjoint deletion, respectively, two traces each |
+| 21, 22 and 23 | Opening windows with stored, deleted and evicted zero, respectively, with and without a watermark and a stale rejected zero, four windows each |
+| 24 | Opening four windows without native zero, with and without a watermark and a rejected zero, which must stay |
 
 ### Focused sequence-zero checks
 
-Use this command to isolate the seven sequence-zero tests during diagnosis. Expect two pure tests and five disk tests. Run the complete package for verification.
+Use this command to isolate the 21 sequence-zero tests during diagnosis. Expect six pure tests and 15 disk tests. Run the complete package for verification.
 
 ```bash
 BLOOD_NO_VERDICT_CACHE=1 blood test --db "$(mktemp -d)/zero.db" pkg/formal/ \
-  -k 'zero 1:' -k 'zero 2:' -k 'parity 10:' -k 'parity 11:' \
-  -k 'parity 12:' -k 'parity 13:' -k 'parity 14:'
+  -k 'zero 1:' -k 'zero 2:' -k 'zero 3:' -k 'zero 4:' -k 'zero 5:' -k 'zero 6:' \
+  -k 'parity 10:' -k 'parity 11:' -k 'parity 12:' -k 'parity 13:' -k 'parity 14:' \
+  -k 'parity 15:' -k 'parity 16:' -k 'parity 17:' -k 'parity 18:' -k 'parity 19:' \
+  -k 'parity 20:' -k 'parity 21:' -k 'parity 22:' -k 'parity 23:' -k 'parity 24:'
 ```
 
 ### Native and VM execution
 
-Run the three smaller suites from `formal_tests.blood` and both tests from `zero_tests.blood` on the VM.
+Run the three smaller suites from `formal_tests.blood` and all six tests from `zero_tests.blood` on the VM.
 
 ```bash
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm --db "$(mktemp -d)/formal_vm.db" pkg/formal/formal_tests.blood \
@@ -144,8 +154,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm --db "$(mktemp -d)/formal_vm.db"
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm --db "$(mktemp -d)/zero_vm.db" pkg/formal/zero_tests.blood
 ```
 
-- Expect five tests covering the 24 concrete permutations, both mutation suites, `DeleteGenerationModel` (77 states and 192 conformed edges) and `ZeroModel` (72 states and 260 abstract edges).
-- The larger multi-hundred-edge `Spec.conform` suites (`formal 1`, `formal 2`, `formal 4`, `formal 5`, `formal 6`, `formal 8`, `formal 9`, `formal 10`, and `formal 12`) exceed Blood `0.0.23` VM's fixed 64 MiB cumulative allocation cap (`VM byte cap spent (67108864)`) because `Spec.conform` resets fresh `std.SecureMap` tables on every conformed edge without VM garbage collection. Run the full suite under native `blood test` (`BLOOD_NO_VERDICT_CACHE=1 blood test --db "$(mktemp -d)/formal.db" pkg/formal/`), which includes all 28 tests.
+- Expect nine tests covering the 24 concrete permutations, all four mutation suites, `DeleteGenerationModel` (77 states and 192 conformed edges) and the three sequence-zero models.
+- The larger multi-hundred-edge `Spec.conform` suites (`formal 1`, `formal 2`, `formal 4`, `formal 5`, `formal 6`, `formal 8`, `formal 9`, `formal 10`, and `formal 12`) exceed Blood `0.0.23` VM's fixed 64 MiB cumulative allocation cap (`VM byte cap spent (67108864)`) because `Spec.conform` resets fresh `std.SecureMap` tables on every conformed edge without VM garbage collection. Run the full suite under native `blood test` (`BLOOD_NO_VERDICT_CACHE=1 blood test --db "$(mktemp -d)/formal.db" pkg/formal/`), which includes all 42 tests.
 - Use native execution for `pkg/formal/store_parity_tests.blood`. The disk tests use host filesystem, clock and random services.
 
 Before opening or updating a PR, also run the full workspace gate:
@@ -169,14 +179,15 @@ Read the failing test name and `verify` failure kind first:
 3. **`ReachTracker` failure (`[always]` or `[sometimes]`).**
    - Either a required invariant evaluated false or a critical branch became unreachable (vacuous check). Inspect the named reachability site in `pkg/formal/formal_tests.blood` or `pkg/formal/zero_tests.blood` and restore coverage.
 4. **`verify.breaks` failure (`SURVIVED` or `WRONG_FAILURE`).**
-   - Identify the surviving mutant or unexpected failure kind. Check the affected invariant or `Sut.observe` projection. In `zero 2`, each `ZeroFault` must trigger `identity_drift` under `zero_history`. The faults lose deleted, evicted, merged or reopened history, seal unseen zero, or alias the external event to native zero.
+   - Identify the surviving mutant or unexpected failure kind. Check the affected invariant or `Sut.observe` projection. In `zero 2`, each `ZeroFault` must trigger `identity_drift` under `zero_history`. The faults lose deleted, evicted, merged or reopened history, seal unseen zero, or alias the external event to native zero. In `zero 4`, a `CorrectionFault` must trigger `pending_zero`, `rejection_total` or `interval_cap` under `zero_correction`. In `zero 6`, a `RepairFault` must trigger `marker_evidence` or `rejection_total` under `zero_repair`.
 5. **Permutation invariance failure (`formal 3`).**
    - Two concrete arrival orders of `{ParentA, ChildB, ContraSpanC, RecordLateConflictOnA}` produced non-equal `RunView` or `ResolvedAttribution` outputs in production `bdev.linkage`. Check canonical sorting and read-time derivation in `pkg/linkage/resolve.blood` and `pkg/linkage/digest.blood`.
 6. **Disk persistence and codec parity failure (`parity 1` through `parity 9` in `pkg/formal/store_parity_tests.blood`).**
    - On-disk `bdev.store.SqliteStore` or `bdev.store` `SeqRange` compaction diverged from `bdev.store_api.apply_retention_action` or the watermark models in retained units, `live_bytes`, `retained_records`, active tombstones, `db_generation`, `LossLedger`, `ProducerAccounting`, `terminal_watermark_seq`, `sealed_gap_count`, delayed first-delivery drop credits, or deleted-sequence refusal (before or after restart, `expire_tombstones`, `delete_scope`, copy-compaction, >4,096-event sequence range compaction, or bounded `accepted_batches` pruning). Inspect `pkg/store/retention_sync.blood`, `pkg/store/engine.blood`, `pkg/store/delete_export.blood`, `pkg/store/query.blood`, `pkg/store/codec.blood`, `pkg/store/errors.blood`, and `pkg/store/schema.blood`.
-7. **Sequence-zero parity failure (`parity 10` through `parity 14`).**
+7. **Sequence-zero parity failure (`parity 10` through `parity 24`).**
    - Check the initial interval, the first watermark advance and the first retry after reopening. Compare `zero_survivors` with the persisted buckets read by `read_producer_watermark_snapshot`. One accepted record on a terminal retry means data returned. A duplicate conflict may indicate a collision with the external event.
    - Trace the canonical key in `contract_event_dedup_key` and `ingest_one_record_in_tx`. Inspect `compact_terminal_ranges` and `terminal_seq_refusal_reason` if a marker disappeared. Keep the unseen and live controls passing. Treating every zero below a positive watermark as terminal would reject valid data.
+   - In `parity 15` through `parity 20`, a rejected zero left beside a stored zero or a failed `correction_bound` points at the admission path in `ingest_one_record_in_tx`. In `parity 21` through `parity 24`, check the repair in `hydrate_store_state`. A marker missing from `parity 24` means the repair acted without explicit evidence.
 
 ## Updating the verification and advancing the sync commit
 
@@ -211,7 +222,9 @@ Follow these steps when an intentional change updates covered code in `pkg/linka
 | `WatermarkCompactionModel` | 1 producer stream over sequences `1..7` with `max_history_ranges = 2` (`target_keep = 1`), alternating evictions/deletes/rejects, live sequences below watermark, genuine missing gaps sealed across two compaction waves, and permanent evicted/deleted/compacted refusal before and after compaction | 202 | 556 | Yes (`bdev.store_api` + `bdev.store` `codec.blood`) |
 | `DropWatermarkModel` | 4 disjoint batches (`seq = 2, 4, 6, 8`, drop counts `1, 10, 1, 1`) under unrestricted arrival order (all 24 delivery permutations including delayed `B2` arriving last), eviction of `B1`, scoped user deletion of `B3`, and live/post-eviction/post-deletion retries | 225 | 750 | Yes (`bdev.store_api` + `bdev.store` `codec.blood`) |
 | `ZeroModel` | One producer, native and external zero, singleton or paired removal, up to two fragmentation rounds and at most one reopen per stage | 72 | 260 | No. Selected disk traces in parity 10 through 14 |
-| Total | 17 exhaustive models | 2,848 | 9,316 | 16 models, 9,056 edges plus 1,306 codec replays |
+| `CorrectionModel` | One producer, one rejected native zero, its correction, external zero, deletion or eviction, an optional deletion at sequence two and up to two terminal retries | 112 | 316 | No. Selected disk traces in parity 15 through 20 |
+| `RepairModel` | 16 persisted windows (zero absent, stored, deleted or evicted, with or without a watermark and a rejected zero), up to two opens, external zero and native retries | 128 | 264 | No. One disk trace per initial window in parity 21 through 24 |
+| Total | 19 exhaustive models | 3,088 | 9,896 | 16 models, 9,056 edges plus 1,306 codec replays |
 
 ### Sequence-zero bounds
 
@@ -222,6 +235,12 @@ Follow these steps when an intentional change updates covered code in `pkg/linka
 - `parity 10` checks live and unseen zero at history limits 1 and 2. Unseen zero first arrives after the second reopen. Two further controls delete or evict zero at limit 8, where the watermark stays zero.
 - `parity 11` through `parity 14` combine two removal causes, two initial interval shapes, two limits (1 and 2) and two retry schedules. Both schedules retry after reopen. One also retries before close after each round. Singleton cases write external zero before removal. Paired cases first write it after the first reopen and also retry native one.
 - At limits 1 and 2 the watermark must advance each round. After each disjoint deletion the sum of evicted, deleted and rejected interval counts must stay within `max_history_seqs_per_producer`. The traces check the exact surviving event IDs and require both `sequence_gaps` and `sealed_gap_count` to stay zero. The marker must stay in its original bucket. Live and unseen zero must have no terminal marker. These checks exercise producer history compaction with `compact_storage: false`.
+
+`correction_trace` runs 14 selected traces. Each seeds sequence one and, except in the four controls of `parity 15`, rejects native zero by reusing another event's ID before submitting it with its own ID. The traces check the pending marker, the bucket that holds zero, `rejected_events`, the retained record count and the interval limit after each step, then expire tombstones, reopen and retry.
+
+`repair_trace` runs one path from each of the 16 `RepairModel` initial windows, opening the store twice. It builds every window through the public store API, then writes a rejected zero back into `rejected_seqs_json` for the six windows where an earlier build would have left one. All other columns come from the current writer. At history limit 3 it keeps a rejected sequence ten in every window and compares ten other columns before and after opening, including `updated_unix_ns`. `has_any_seq` is not compared.
+
+The trace checks repair of rejected zero only. A positive sequence that was rejected and then corrected keeps its rejected marker until compaction passes it. Compaction also discards a pending rejected zero once a watermark exists, and `rejected_events` still counts it.
 
 **Older databases.** If a previous writer already discarded a terminal zero marker, the remaining positive watermark cannot distinguish that loss from a genuinely unseen zero. These tests verify preservation from a known history. They cannot demonstrate recovery of discarded evidence.
 
@@ -238,7 +257,7 @@ For each of the 16 models with an adapter, `Spec.conform` replays every reachabl
 
 ### Not covered by this formal check
 
-- Exhaustive replay of the 260 `ZeroModel` edges against SQLite, arbitrary fragmentation histories, or recovery of lost zero markers.
+- Exhaustive replay of the 840 `ZeroModel`, `CorrectionModel` and `RepairModel` edges against SQLite, arbitrary fragmentation histories, databases written by an actual older build, or recovery of lost zero markers.
 - OS crash-recovery durability, `fsync` ordering, kernel page caches, copy-on-write filesystems, and SSD wear-leveling block erasure after SQLite `VACUUM` or copy-compaction (disk parity tests check logical SQLite persistence and hydration across clean reopen and compaction swaps, not power-loss or hardware block scrubbing).
 - Concurrent multi-process SQLite lock contention and WAL checkpoint throttling (covered by unit tests in `pkg/store/store_tests.blood`).
 - Network transport, localhost HTTP proxy, OTLP Protobuf/JSON wire decoding (`pkg/otlp/`), and Node/TypeScript SDK capture.
@@ -249,7 +268,7 @@ For each of the 16 models with an adapter, `Spec.conform` replays every reachabl
 
 ## Coverage record
 
-- **Sync commit:** `e96d34a87b693851d993d6fe78ab5fe4d8242603`
+- **Sync commit:** `91c35c8958bb7f6788443c1a4fecf14f73b3ca00`
 - **Blood toolchain:** `0.0.23` (`verify` and `bsqlite` pinned via `package.lock`)
 - **Formal verification package:** `pkg/formal/` (`package.blood`, `fixtures.blood`, `model_isolation.blood`, `model_order_eviction.blood`, `model_duplicates.blood`, `model_jobs_replay.blood`, `model_row_proof.blood`, `model_retention.blood`, `model_drop_ledger.blood`, `model_watermark.blood`, `model_zero.blood`, `formal_tests.blood`, `zero_tests.blood`, `store_parity_tests.blood`)
 
@@ -265,9 +284,9 @@ Covered production files and functions:
 | `pkg/store_api/retention.blood` | `RetentionState.with_config`, `RetentionState.for_deterministic_tests`, `apply_retention_action`, `has_unit`, `get_unit_cloned`, `is_unit_pinned`, `live_bytes`, `retained_records`, `unit_count`, `db_generation`, `refused_resurrections`, `active_tombstone_count`, `total_tombstone_count`, `has_active_tombstone`, `active_tombstones`, `loss_ledger`, `producer_window`, `producer_gaps`, `producer_accounting`, `all_producers_conserved`, `health_snapshot`, `span_target_id`, `seq_target_id`, `RetentionUnit`, `ProducerSeqRef`, `EvictionTombstone`, `TombstoneTargetKind`, `EvictionReason`, `RetryTarget`, `RetentionAction`, `RetentionActionResult`, `ProducerAccounting` |
 | `pkg/store_api/telemetry.blood` | `telemetry_record_dedup_key`, `contract_event_dedup_key`, `DedupKey.canonical_key` for native producer sequences and unsequenced external event IDs |
 | `pkg/store_api/types.blood` | `StoreConfig`, `LossLedger`, `OfferReconciliation`, `reconcile_offered`, `DeletionScope`, `DeletionRequest`, `DeletionOutcome`, `StoreHealthSnapshot` |
-| `pkg/store/retention_sync.blood` | `hydrate_store_state` (including coalesced `SeqRange` interval hydration, monotonic watermark and `sealed_gap_count` hydration, and staged Stage 3a/3b multi-unit eviction hydration), `upsert_retention_unit_row`, `upsert_tombstone_row`, `save_producer_persist_row`, `compute_record_dedup_key`, `compact_producer_history_ranges`, `compact_terminal_ranges` (preserves explicit zero), `compute_producer_window_stats`, `terminal_seq_refusal_reason` (refusing `evicted_ranges`, `deleted_ranges`, and non-live sequences in `[1, terminal_watermark_seq]`), `record_terminal_evicted_seq`, `record_terminal_deleted_seq` (covered via `store_parity_tests.blood`) |
+| `pkg/store/retention_sync.blood` | `hydrate_store_state` (including coalesced `SeqRange` interval hydration, monotonic watermark and `sealed_gap_count` hydration, staged Stage 3a/3b multi-unit eviction hydration, and repair of a rejected zero beside explicit evidence), `upsert_retention_unit_row`, `upsert_tombstone_row`, `save_producer_persist_row`, `compute_record_dedup_key`, `compact_producer_history_ranges`, `compact_terminal_ranges` (preserves explicit zero), `compute_producer_window_stats`, `terminal_seq_refusal_reason` (refusing `evicted_ranges`, `deleted_ranges`, and non-live sequences in `[1, terminal_watermark_seq]`), `record_terminal_evicted_seq`, `record_terminal_deleted_seq` (covered via `store_parity_tests.blood`) |
 | `pkg/store/delete_export.blood` | `delete_scope`, `delete_scope_rows_in_tx`, compaction swap (`copy_all_live_tables` preserving `terminal_watermark_seq` and `sealed_gap_count`) and reader generation refresh (covered via `store_parity_tests.blood`) |
-| `pkg/store/engine.blood` | `SqliteStore.open`, `SqliteStore.close`, `open_snapshot_reader`, `write_batch`, `write_batches_group`, `ingest_one_record_in_tx` (live sequence lookup and external zero handling), `pin_active_run`, `unpin_active_run`, `pin_replay_original`, `unpin_replay_original`, `enforce_size_cap`, `enforce_age_cap`, `expire_tombstones`, `accepted_batch_count`, `loss_ledger`, `health_snapshot`, bounded `accepted_batches` pruning, primary-sequence (`new_seqs.len() > 0`) first-delivery drop crediting, and retry refusal for retained terminal history (covered via `store_parity_tests.blood`) |
+| `pkg/store/engine.blood` | `SqliteStore.open`, `SqliteStore.close`, `open_snapshot_reader`, `write_batch`, `write_batches_group`, `ingest_one_record_in_tx` (live sequence lookup, external zero handling and clearing a rejected zero on admission), `pin_active_run`, `unpin_active_run`, `pin_replay_original`, `unpin_replay_original`, `enforce_size_cap`, `enforce_age_cap`, `expire_tombstones`, `accepted_batch_count`, `loss_ledger`, `health_snapshot`, bounded `accepted_batches` pruning, primary-sequence (`new_seqs.len() > 0`) first-delivery drop crediting, and retry refusal for retained terminal history (covered via `store_parity_tests.blood`) |
 | `pkg/store/query.blood` | `query_records` (surviving run and event identities), `query_run_view` (including `run_evicted`, `ParentEvicted` span resolution, and reconciled `producer_gaps` covered via `store_parity_tests.blood`) |
 | `pkg/store/codec.blood` | `derive_retention_unit_id` scope-isolated `(project_id, fork_id, run_id, trace_id)` unit keying, `SeqRange` JSON codecs, `seq_ranges_insert_one`, `seq_ranges_remove_one`, `seq_ranges_union`, `seq_ranges_after`, `count_missing_in_interval`, `compute_gaps_from_seq_ranges`, `seq_ranges_contains`, and `decode_seq_ranges_json` (covered via `store_parity_tests.blood` including `Spec.conform` in `parity 7`) |
 | `pkg/store/errors.blood` | `OpenOptions.max_history_seqs_per_producer`, `Error`, `DEFAULT_MAX_ACCEPTED_BATCHES`, `DEFAULT_MAX_HISTORY_SEQS_PER_PRODUCER`, `MAX_DECODED_RANGES_PER_PRODUCER_FIELD`, `random_sip_key_words` (covered via `store_parity_tests.blood`) |
