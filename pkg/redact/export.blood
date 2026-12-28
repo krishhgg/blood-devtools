@@ -42,7 +42,9 @@ priv fn sanitize_export_candidate(raw_json: str, policy: RedactionPolicy) -> Red
     if !json_nesting_exceeds_parser_limit(raw_json, policy.effective_max_json_depth()) {
         if bdev.contract.validate_ingest_event_json(raw_json) is .Ok(event) {
             let result = sanitize_validated_json(event, raw_json.len(), policy, .PreExport)
-            return finish_contract_export(move result.json, result.valid_contract, move result.diagnostic, move result.report, policy)
+            // A bounded placeholder is valid JSON, but is never a contract event.
+            let valid = result.valid_contract || (result.report.truncated && result.diagnostic.is_none())
+            return finish_contract_export(move result.json, valid, move result.diagnostic, move result.report, policy)
         }
         if bdev.contract.validate_stored_event_json(raw_json) is .Ok(stored) {
             let clean = sanitize_stored_event_for_export(stored, policy)
@@ -76,7 +78,7 @@ priv fn finish_contract_export(
         report.record_omitted("$$sanitized_contract_invalid")
         "null"
     }
-    RedactedJson { json, valid_json: valid, depth_exceeded: false, diagnostic, report }
+    RedactedJson { valid_json: valid && !json.is_empty(), json, depth_exceeded: false, diagnostic, report }
 }
 
 priv fn encode_stored_export(stored: bdev.contract.StoredEvent) -> str {
@@ -175,7 +177,7 @@ pub fn sanitize_contract_event_json_at(
         let diag = redact_diagnostic_from_raw(boundary, .DepthExceeded, raw_json, .None)
         return SanitizedContractJson {
             event: .None,
-            json: placeholder,
+            json: limit_json_output(move placeholder, eff.max_body_bytes, mut report),
             valid_contract: false,
             diagnostic: .Some(diag),
             report,
@@ -208,7 +210,7 @@ pub fn sanitize_contract_event_json_at(
             w.end_object()
             SanitizedContractJson {
                 event: .None,
-                json: w.finish(),
+                json: limit_json_output(w.finish(), eff.max_body_bytes, mut report),
                 valid_contract: false,
                 diagnostic: .Some(diag),
                 report,
@@ -228,6 +230,13 @@ priv fn sanitize_validated_json(
     let encoded = encode_validated_event_json(sanitized.event)
     let report = sanitized.report
     report.original_byte_len = raw_len
+    // Do not parse an oversized output again just to discard it.
+    if policy.max_body_bytes > 0u64 && encoded.len() > policy.max_body_bytes {
+        let json = limit_json_output(move encoded, policy.max_body_bytes, mut report)
+        return SanitizedContractJson {
+            event: .None, json, valid_contract: false, diagnostic: .None, report,
+        }
+    }
     // Always re-validate encoded output against `bdev.contract` before
     // asserting `valid_contract: true`, failing closed if a tight cap
     // or edge case produces non-conforming contract JSON.
@@ -466,7 +475,7 @@ priv fn sanitize_event_payload(
 ) -> bdev.contract.EventPayload {
     match payload {
         .HttpRequest(h) => {
-            let red_u = redact_url_at(h.route, policy, boundary)
+            let red_u = redact_route_at(h.route, policy, boundary)
             report.merge(red_u.report)
             let clean_route = enforce_contract_route_bounds(
                 red_u.route,
@@ -515,6 +524,10 @@ priv fn sanitize_event_payload(
             }
             let allow_body = policy.allows_category_for_project(.HttpBody, event_project_id)
             let body_omitted = if allow_body { h.body_omitted } else { true }
+            if body_omitted != h.body_omitted { report.record_redacted("payload.body_omitted") }
+            if !allow_body && h.synthetic_payload_allowed == .Some(true) {
+                report.record_redacted("payload.synthetic_payload_allowed")
+            }
             let synth_flag: Option<bool> = if allow_body {
                 h.synthetic_payload_allowed
             } else {
@@ -549,6 +562,7 @@ priv fn sanitize_event_payload(
             let params_omitted = q.params_omitted
                 || !policy.allows_category_for_project(.SqlParams, event_project_id)
                 || requires_credential_omission(.Sql, q.statement_fingerprint, clean_fp)
+            if params_omitted != q.params_omitted { report.record_redacted("payload.params_omitted") }
             let clean_table = sanitize_opt_text_bounded(
                 q.table,
                 "payload.table",
@@ -594,6 +608,7 @@ priv fn sanitize_event_payload(
                 )
             }
             let allow_rows = policy.allows_category_for_project(.RowValues, event_project_id)
+            if !allow_rows && !c.values_omitted { report.record_redacted("payload.values_omitted") }
             .DbChange(bdev.contract.DbChangePayload {
                 engine: c.engine,
                 table: sanitize_text_field_bounded(c.table, "payload.table", policy, boundary, 128u64, 1u64, mut report),
@@ -606,6 +621,7 @@ priv fn sanitize_event_payload(
         },
         .DbSnapshotDiff(d) => {
             let allow_rows = policy.allows_category_for_project(.RowValues, event_project_id)
+            if !allow_rows && !d.values_omitted { report.record_redacted("payload.values_omitted") }
             .DbSnapshotDiff(bdev.contract.DbSnapshotDiffPayload {
                 engine: d.engine,
                 before_ref: d.before_ref.clone(),
@@ -659,6 +675,7 @@ priv fn sanitize_event_payload(
                     }),
                     .None => false,
                 }
+            if value_omitted != r.value_omitted { report.record_redacted("payload.value_omitted") }
             .RedisCommand(bdev.contract.RedisCommandPayload {
                 command: clean_cmd,
                 value_omitted,
@@ -677,6 +694,8 @@ priv fn sanitize_event_payload(
         }),
         .AiCall(a) => {
             let allow_ai = policy.allows_category_for_project(.AiContent, event_project_id)
+            if !allow_ai && !a.prompt_omitted { report.record_redacted("payload.prompt_omitted") }
+            if !allow_ai && !a.output_omitted { report.record_redacted("payload.output_omitted") }
             .AiCall(bdev.contract.AiCallPayload {
                 provider: sanitize_metadata_id_field_bounded(a.provider, "payload.provider", policy, boundary, 64u64, 1u64, mut report),
                 model: sanitize_metadata_id_field_bounded(a.model, "payload.model", policy, boundary, 128u64, 1u64, mut report),
@@ -789,7 +808,7 @@ priv fn sanitize_event_payload(
                     report.record_truncated("payload.target_route")
                     .None
                 } else {
-                    let ru = redact_url_at(rt, policy, boundary)
+                    let ru = redact_route_at(rt, policy, boundary)
                     report.merge(ru.report)
                     .Some(enforce_contract_route_bounds(
                         ru.route,
