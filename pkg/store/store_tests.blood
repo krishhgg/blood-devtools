@@ -8963,6 +8963,204 @@ test "watermark compaction preserves native zero identity through repeated delet
     }
 }
 
+priv fn zero_test_window(store: SqliteStore) -> ProducerPersistRow needs { std.sys.Fs } fails { Error } {
+    let snap = store.open_snapshot_reader()?
+    defer bsqlite.Database.close(move snap)
+    load_producer_persist_row(mut snap, "mixed")?
+}
+
+priv fn zero_test_http(event_id: str, seq: u64, ts: u64, run_id: str) -> bdev.contract.ValidatedEvent {
+    make_contract_http_event(event_id, "mixed", seq, ts, .Some(run_id.clone()), .None, .None, .None, "/zero")
+}
+
+priv fn zero_test_batch(ev: bdev.contract.ValidatedEvent, received_unix_ns: u64) -> bdev.store_api.BatchWriteRequest {
+    bdev.store_api.BatchWriteRequest {
+        producer_id: .Some("mixed"), sent_unix_ns: 210u64, received_unix_ns,
+        records: [.ContractEvent(ev.clone())],
+    }
+}
+
+priv fn zero_test_delete(mut store: SqliteStore, run_id: str, now: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let del = delete_scope(mut store, bdev.store_api.DeletionRequest {
+        scope: .ByRunId(run_id.clone()), requested_unix_ns: now, force_unpin: true, compact_storage: false,
+    })?
+    assert del.deleted_records == 1u64
+}
+
+// Reject native zero by reusing another event's ID, correct the ID, then
+// delete or evict the accepted record. The interval cap comes first so an
+// overrun is reported as one, before the marker checks.
+priv fn check_corrected_zero_history(
+    limit: u64,
+    evict: bool,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.test.Asserts } fails { Error, std.sys.IoError, std.os.Errno } {
+    let dir = new_test_temp_dir("zero_corrected")?
+    defer cleanup_test_temp_dir(dir)
+    let cfg = bdev.store_api.StoreConfig {
+        max_age_ns: 150u64, tombstone_ttl_ns: 5u64, ..new_runtime_store_config()?
+    }
+    let zero = zero_test_http("zero", 0u64, 100u64, "zero_run")
+    let external = bdev.contract.ValidatedEvent {
+        evidence_source: .ExternalOtlp, ..zero_test_http("ext", 0u64, 210u64, "ext_run")
+    }
+    for mixed in [false, true] {
+        let opts = OpenOptions {
+            db_path: std.path.join(dir, "$mixed.db"),
+            config: cfg.clone(), max_history_seqs_per_producer: limit,
+            initial_unix_ns: .Some(210u64),
+        }
+        {
+            let store = SqliteStore.open(opts)?
+            defer SqliteStore.close(move store)
+            let seed = write_batch(mut store, zero_test_batch(zero_test_http("one", 1u64, 210u64, "keep"), 211u64))?
+            assert seed.accepted_count == 1u64
+            let clash = write_batch(mut store, zero_test_batch(
+                bdev.contract.ValidatedEvent { event_id: "one", ..zero.clone() }, 211u64,
+            ))?
+            assert clash.member_outcomes[0] is .DuplicateConflict { .. }
+            if mixed {
+                let ext = write_batch(mut store, zero_test_batch(external, 211u64))?
+                assert ext.accepted_count == 1u64
+            }
+            // Neither the rejection nor the unsequenced external zero admits native zero.
+            let rejected = zero_test_window(store)?
+            assert seq_ranges_contains(rejected.rejected_ranges, 0u64)
+            assert !seq_ranges_contains(rejected.stored_ranges, 0u64)
+
+            let accepted = write_batch(mut store, zero_test_batch(zero, 211u64))?
+            assert accepted.accepted_count == 1u64
+            let live = zero_test_window(store)?
+            if limit > 1u64 {
+                // A second disjoint terminal interval fills the larger cap.
+                let two = write_batch(mut store, zero_test_batch(zero_test_http("two", 2u64, 210u64, "second"), 211u64))?
+                assert two.accepted_count == 1u64
+                zero_test_delete(mut store, "second", 215u64)?
+            }
+            if evict {
+                let result = enforce_age_cap(mut store, 300u64)?
+                match result {
+                    .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+                    _ => assert false,
+                }
+            } else {
+                zero_test_delete(mut store, "zero_run", 300u64)?
+            }
+            let row = zero_test_window(store)?
+            assert row.deleted_ranges.len() + row.evicted_ranges.len() + row.rejected_ranges.len() <= limit
+            assert seq_ranges_contains(live.stored_ranges, 0u64)
+            assert !seq_ranges_contains(live.rejected_ranges, 0u64)
+            assert !seq_ranges_contains(row.rejected_ranges, 0u64)
+            assert seq_ranges_contains(row.deleted_ranges, 0u64) == !evict
+            assert seq_ranges_contains(row.evicted_ranges, 0u64) == evict
+            // Correcting the event does not undo the rejection count.
+            assert store.loss_ledger().rejected_events == 1u64
+            let _ = expire_tombstones(mut store, 310u64)?
+        }
+        let store = SqliteStore.open(OpenOptions { initial_unix_ns: .Some(320u64), ..opts.clone() })?
+        defer SqliteStore.close(move store)
+        assert store.loss_ledger().rejected_events == 1u64
+        let again = write_batch(mut store, zero_test_batch(zero, 321u64))?
+        assert again.member_outcomes[0] is .RejectedEvicted { .. }
+        if mixed {
+            let ext = write_batch(mut store, zero_test_batch(external, 322u64))?
+            assert ext.member_outcomes[0] is .DuplicateIdempotent { .. }
+        }
+        let row = zero_test_window(store)?
+        assert row.deleted_ranges.len() + row.evicted_ranges.len() + row.rejected_ranges.len() <= limit
+        assert seq_ranges_contains(row.stored_ranges, 1u64)
+        assert !seq_ranges_contains(row.stored_ranges, 0u64)
+        assert !seq_ranges_contains(row.rejected_ranges, 0u64)
+        assert seq_ranges_contains(row.deleted_ranges, 0u64) == !evict
+        assert seq_ranges_contains(row.evicted_ranges, 0u64) == evict
+        assert store.loss_ledger().rejected_events == 2u64
+        assert store.loss_ledger().sequence_gaps == 0u64
+        assert store.retained_records() == (if mixed { 2u64 } else { 1u64 })
+    }
+}
+
+test "corrected native zero stays within history limit 1 after deletion and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        check_corrected_zero_history(1u64, false)?
+    }
+}
+
+test "corrected native zero stays within history limit 1 after eviction and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        check_corrected_zero_history(1u64, true)?
+    }
+}
+
+test "corrected native zero stays within history limit 2 after deletion and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        check_corrected_zero_history(2u64, false)?
+    }
+}
+
+test "corrected native zero stays within history limit 2 after eviction and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        check_corrected_zero_history(2u64, true)?
+    }
+}
+
+test "opening an older window drops a rejected zero only beside explicit evidence of an admitted zero" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("zero_repair")?
+        defer cleanup_test_temp_dir(dir)
+        let cfg = new_runtime_store_config()?
+        for state in ["stored", "deleted", "evicted", "watermark"] {
+            let opts = OpenOptions {
+                db_path: std.path.join(dir, "$state.db"), config: cfg.clone(),
+                max_history_seqs_per_producer: 1u64, initial_unix_ns: .Some(210u64),
+            }
+            {
+                let store = SqliteStore.open(opts)?
+                defer SqliteStore.close(move store)
+                let seed = write_batch(mut store, zero_test_batch(zero_test_http("one", 1u64, 210u64, "keep"), 211u64))?
+                assert seed.accepted_count == 1u64
+            }
+            let zero_json = encode_seq_ranges_json([SeqRange { lo: 0u64, hi: 0u64 }])
+            let stored: Vec<SeqRange> = if state == "stored" {
+                [SeqRange { lo: 0u64, hi: 1u64 }]
+            } else {
+                [SeqRange { lo: 1u64, hi: 1u64 }]
+            }
+            {
+                // Reproduce the overlap an earlier build could leave on disk.
+                let raw = bsqlite.Database.open_writer_trusted_with_key(opts.db_path, dir, cfg.sip_key())?
+                defer bsqlite.Database.close(move raw)
+                let _ = raw.exec_params(
+                    "UPDATE producer_windows SET stored_seqs_json = ?, deleted_seqs_json = ?, evicted_seqs_json = ?, rejected_seqs_json = ?, terminal_watermark_seq = ? WHERE producer_id = ?",
+                    [
+                        sql_text(encode_seq_ranges_json(stored)),
+                        sql_text(if state == "deleted" { zero_json } else { "[]" }),
+                        sql_text(if state == "evicted" { zero_json } else { "[]" }),
+                        sql_text(encode_seq_ranges_json([SeqRange { lo: 0u64, hi: 0u64 }, SeqRange { lo: 9u64, hi: 9u64 }])),
+                        sql_u64_ord(if state == "watermark" { 5u64 } else { 0u64 }),
+                        sql_text("mixed"),
+                    ],
+                )?
+            }
+            // The second open must find nothing left to repair.
+            for now in [320u64, 330u64] {
+                let store = SqliteStore.open(OpenOptions { initial_unix_ns: .Some(now), ..opts.clone() })?
+                defer SqliteStore.close(move store)
+                let row = zero_test_window(store)?
+                // A positive watermark alone says nothing about zero.
+                assert seq_ranges_contains(row.rejected_ranges, 0u64) == (state == "watermark")
+                assert seq_ranges_contains(row.rejected_ranges, 9u64)
+                assert seq_ranges_contains(row.stored_ranges, 0u64) == (state == "stored")
+                assert seq_ranges_contains(row.deleted_ranges, 0u64) == (state == "deleted")
+                assert seq_ranges_contains(row.evicted_ranges, 0u64) == (state == "evicted")
+                assert row.terminal_watermark_seq == (if state == "watermark" { 5u64 } else { 0u64 })
+                let snap = store.open_snapshot_reader()?
+                defer bsqlite.Database.close(move snap)
+                let age = snap.query("SELECT updated_unix_ns FROM producer_windows")?
+                assert row_u64_ord(age, 0u64, 0u64, "producer_windows.updated_unix_ns")? == 211u64
+            }
+        }
+    }
+}
+
 test "phase 3 mixed external and native sequence zero retries keep distinct identities across retention and reopen" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
         let dir = new_test_temp_dir("mixed_zero")?
