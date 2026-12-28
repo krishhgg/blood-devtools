@@ -1280,10 +1280,11 @@ async function driveRedactionExportAndDeletion(statePath, state, evidenceDir) {
   // and refuses byte-identical batch retransmission both live and after collector restart.
   const deleteCanary = "verify-delete-canary-8a4c6e2f910b";
   const delBaseNs = BigInt(Date.now()) * 1_000_000n;
-  const deleteBatchLen = 3;
+  // Cover sequence zero as well as 1–3. The sibling starts at 4.
+  const deleteBatchLen = 4;
   const makeDeleteBatch = (batchId, runId, seqOffset, count, includeCanary) => {
     const events = [];
-    for (let i = 1; i <= count; i += 1) {
+    for (let i = 0; i < count; i += 1) {
       const seq = seqOffset + i;
       events.push({
         contract_id: "bdev.run-trace-linkage/1.0.0-rc1",
@@ -1303,7 +1304,7 @@ async function driveRedactionExportAndDeletion(statePath, state, evidenceDir) {
         run_id: runId,
         payload: {
           method: "GET",
-          route: includeCanary && i === 1 ? `/api/${deleteCanary}` : `/api/delete-check/${runId}/${i}`,
+          route: includeCanary && i === 0 ? `/api/${deleteCanary}` : `/api/delete-check/${runId}/${i}`,
           status_code: 200,
           body_omitted: true,
         },
@@ -1335,6 +1336,7 @@ async function driveRedactionExportAndDeletion(statePath, state, evidenceDir) {
     false,
   );
 
+  assert.deepEqual(JSON.parse(deleteBatchRaw).events.map((event) => event.producer_seq), ["0", "1", "2", "3"]);
   const delIngRes = await httpRequest(`${state.url}/v1/bdev/events`, {
     method: "POST",
     headers: {
@@ -1559,6 +1561,7 @@ async function driveRedactionExportAndDeletion(statePath, state, evidenceDir) {
     feature: "redaction-export-and-deletion",
     delete_canary: deleteCanary,
     deleted_batch_len: deleteBatchLen,
+    deleted_sequences: JSON.parse(deleteBatchRaw).events.map((event) => event.producer_seq),
     pre_delete_disk_hits: preDeleteDiskHits,
     db_generation_before: statusBeforeDelete.db_generation,
     delete_output: deleteOut,
