@@ -19,6 +19,8 @@ priv struct ReplayRefSet {
 }
 
 priv struct EventCausalCtx {
+    // Scoped diagnostics never participate in propagation or writer grounding.
+    pub diagnostic_runs: Vec<str> = [],
     pub run_val: Option<str>,
     pub run_carrier: Option<str>,
     pub run_src_proj: Option<str>,
@@ -103,6 +105,7 @@ priv struct ScopeGlobalHints {
     pub event_replay_violated: Vec<bool>,
     pub event_replay_is_child: Vec<bool>,
     pub event_conflict_fields: Vec<Vec<bdev.contract.CarrierField>>,
+    pub event_conflict_runs: Vec<Vec<str>> = [],
     pub event_snapshot_global_linked: Vec<bool>,
     pub event_global_replay_lineage: Vec<Option<ReplayLineageSummary>>,
     pub event_global_effective_run: Vec<Option<str>>,
@@ -945,6 +948,7 @@ priv fn has_direct_writer_anchor(ev: bdev.contract.ValidatedEvent) -> bool {
 }
 
 priv struct CausalLinkEval {
+    pub diagnostic_run: Option<str> = .None,
     pub eligible: bool,
     pub resolved_proj: Option<str>,
     pub resolved_fork: Option<str>,
@@ -994,6 +998,8 @@ priv fn causal_link_run_conflict(c: bdev.contract.DerivedConflict) -> CausalLink
 /// across pairwise multi-field causal-link joins.
 /// Invariant: whenever `run == .Some(r)` and `run_claim == .Some(c)`, `c.value == r`.
 priv struct CausalLinkTuple {
+    // Contradictory identities still carry run conflict evidence, but cannot ground a link.
+    pub identity_ok: bool,
     pub proj: Option<str>,
     pub fork: Option<str>,
     pub run: Option<str>,
@@ -1053,6 +1059,9 @@ priv fn cmp_causal_link_tuple(a: CausalLinkTuple, b: CausalLinkTuple) -> Orderin
     if !(cr is .Equal) {
         return cr
     }
+    if a.identity_ok != b.identity_ok {
+        return if a.identity_ok { .Less } else { .Greater }
+    }
     cmp_opt_claim(a.run_claim, b.run_claim)
 }
 
@@ -1085,12 +1094,10 @@ priv fn cmp_scoped_run_mismatch(a: ScopedRunMismatch, b: ScopedRunMismatch) -> O
     cmp_claims_vec(a.claims, b.claims)
 }
 
-/// Sorts coherent tuples canonically by `(proj, fork, run, run_claim)` and deduplicates by
-/// `(proj, fork, run)`, retaining the canonically smallest `Some` run claim for each distinct
-/// `(proj, fork, run)` so multi-field joins remain compact and 100% arrival-order invariant.
+/// Prefer a supported identity for each (project, fork, run), then the canonical claim.
 priv fn dedup_and_sort_causal_tuples(raw: Vec<CausalLinkTuple>) -> Vec<CausalLinkTuple> {
-    if raw.len() == 0 {
-        return []
+    if raw.len() < 2 {
+        return raw.clone()
     }
     let sorted = raw.clone()
     sorted.sort_by { (a: CausalLinkTuple, b: CausalLinkTuple) -> Ordering =>
@@ -1302,6 +1309,7 @@ priv fn join_tuple_tables(
             }
 
             joined_all.push(CausalLinkTuple {
+                identity_ok: a.identity_ok && b.identity_ok,
                 proj: j_proj,
                 fork: j_fork,
                 run: j_run,
@@ -1414,6 +1422,8 @@ priv fn join_tuple_tables(
 /// them against `(acc_tuples, acc_mismatches)`.
 priv fn eval_link_field_join(
     state: State,
+    tx_inherited: Vec<EventTxInheritance>,
+    identity: Option<bdev.contract.EventLink>,
     src_idx: u64,
     src_ev: bdev.contract.ValidatedEvent,
     src_proj: Option<str>,
@@ -1468,7 +1478,32 @@ priv fn eval_link_field_join(
             .Some(dr) => .Some(dclaim("link_target:${state.events[j].event.event_id}", dr)),
             .None => .None,
         }
+        let identity_ok = true
+        if identity is .Some(expected) {
+            let ev = state.events[j].event
+            let trace = opt_or_str(ev.trace.trace_id, tx_inherited[j].inherited_trace_id)
+            let request = opt_or_str(ev.ids.request_id, tx_inherited[j].inherited_request_id)
+            identity_ok = link_identity_matches(expected, ev, trace, request, true)
+            // A missing value may be refined only when this selector has no
+            // contrary concrete evidence in the candidate's scope.
+            if identity_ok && stored_idxs.len() > 1 && !link_identity_matches(expected, ev, trace, request, false) {
+                for k in stored_idxs {
+                    if k == j || k == src_idx || disqualified[k] || (use_mask && !allowed_mask[k])
+                        || (require_grounded && !grounded[k])
+                        || !opt_scope_compatible(d_proj, cand_proj[k]) || !opt_scope_compatible(d_fork, cand_fork[k])
+                        || !link_target_scope_allows_grounding(src_ev, src_proj, src_fork, cand_proj[k], cand_fork[k], link_fork)
+                    {
+                        continue
+                    }
+                    if contradicts_missing_fields(expected, ev, trace, request, state.events[k].event, tx_inherited[k]) {
+                        identity_ok = false
+                        break
+                    }
+                }
+            }
+        }
         pre_field_tuples.push(CausalLinkTuple {
+            identity_ok,
             proj: d_proj,
             fork: d_fork,
             run: d_run,
@@ -1498,6 +1533,13 @@ priv fn eval_link_field_join(
     }
 
     let field_tuples = dedup_and_sort_causal_tuples(raw_field_tuples)
+    // The first field is already scope-filtered. Joining it to an empty
+    // identity adds no constraints and copies every candidate several times.
+    if acc_mismatches.len() == 0 && acc_tuples.len() == 1 && acc_tuples[0].identity_ok
+        && acc_tuples[0].proj.is_none() && acc_tuples[0].fork.is_none() && acc_tuples[0].run.is_none()
+    {
+        return TupleJoinResult { ok: true, tuples: field_tuples, mismatches: [], scope_conflict: false }
+    }
     join_tuple_tables(
         src_ev,
         src_proj,
@@ -1531,6 +1573,48 @@ priv fn link_identity_matches(
         && link_field_matches(link.checkpoint_id, ev.ids.checkpoint_id, allow_unknown)
         && link_field_matches(link.verification_id, ev.ids.verification_id, allow_unknown)
         && link_field_matches(link.scenario_id, ev.ids.scenario_id, allow_unknown)
+}
+
+// Looking up an event or span again must not reintroduce a concrete run
+// that the identity join discarded, even when the supported owner is runless.
+priv fn causal_target_matches(
+    link: bdev.contract.EventLink,
+    ev: bdev.contract.ValidatedEvent,
+    inherited: EventTxInheritance,
+    run: Option<str>,
+    resolved_run: Option<str>,
+) -> bool {
+    if run.is_some() && run != resolved_run {
+        return false
+    }
+    // Named targets have already been checked by the evaluator.
+    if link.event_id.is_some() {
+        return true
+    }
+    let trace = opt_or_str(ev.trace.trace_id, inherited.inherited_trace_id)
+    let request = opt_or_str(ev.ids.request_id, inherited.inherited_request_id)
+    link_identity_matches(link, ev, trace, request, true)
+}
+
+// A different owner of the same selector can rule out a wildcard only on
+// fields the candidate lacks. Concrete matches remain independently usable.
+priv fn contradicts_missing_fields(
+    expected: bdev.contract.EventLink,
+    ev: bdev.contract.ValidatedEvent,
+    trace: Option<str>,
+    request: Option<str>,
+    peer: bdev.contract.ValidatedEvent,
+    inherited: EventTxInheritance,
+) -> bool {
+    let peer_trace = opt_or_str(peer.trace.trace_id, inherited.inherited_trace_id)
+    let peer_request = opt_or_str(peer.ids.request_id, inherited.inherited_request_id)
+    return (trace.is_none() && !link_field_matches(expected.trace_id, peer_trace, true))
+        || (request.is_none() && !link_field_matches(expected.request_id, peer_request, true))
+        || (ev.trace.span_id.is_none() && !link_field_matches(expected.span_id, peer.trace.span_id, true))
+        || (ev.ids.job_id.is_none() && !link_field_matches(expected.job_id, peer.ids.job_id, true))
+        || (ev.ids.verification_id.is_none() && !link_field_matches(expected.verification_id, peer.ids.verification_id, true))
+        || (ev.ids.scenario_id.is_none() && !link_field_matches(expected.scenario_id, peer.ids.scenario_id, true))
+        || (ev.ids.checkpoint_id.is_none() && !link_field_matches(expected.checkpoint_id, peer.ids.checkpoint_id, true))
 }
 
 /// Shared conjunctive coherent-tuple causal-link evaluator used across run propagation,
@@ -1584,6 +1668,7 @@ priv fn evaluate_causal_link(
     let link_kind_str = link.kind.as_str()
     let acc_tuples: Vec<CausalLinkTuple> = [
         CausalLinkTuple {
+            identity_ok: true,
             proj: .None,
             fork: link.fork_id.clone(),
             run: .None,
@@ -1592,9 +1677,9 @@ priv fn evaluate_causal_link(
     ]
     let acc_mismatches: Vec<ScopedRunMismatch> = []
 
-    // Validate a named event before reducing it to a scope/run tuple. Once
-    // confirmed on that event, a qualifier must not pull in other owners.
-    // Unknown fields still take part in the ordinary scope and run joins.
+    // A confirmed qualifier needs no further lookup, but still constrains
+    // every subsequent identity lookup. A run can contain many identities.
+    let identity: Option<bdev.contract.EventLink> = .None
     let need_trace = link.trace_id.is_some()
     let need_span = link.span_id.is_some()
     let need_request = link.request_id.is_some()
@@ -1622,9 +1707,23 @@ priv fn evaluate_causal_link(
             need_verification = need_verification && target.ids.verification_id.is_none()
             need_scenario = need_scenario && target.ids.scenario_id.is_none()
             need_checkpoint = need_checkpoint && target.ids.checkpoint_id.is_none()
+            if need_trace || need_span || need_request || need_job || need_verification || need_scenario || need_checkpoint {
+                identity = .Some(bdev.contract.EventLink {
+                    kind: link.kind,
+                    trace_id: opt_or_str(link.trace_id, trace),
+                    span_id: opt_or_str(link.span_id, target.trace.span_id),
+                    request_id: opt_or_str(link.request_id, request),
+                    job_id: opt_or_str(link.job_id, target.ids.job_id),
+                    verification_id: opt_or_str(link.verification_id, target.ids.verification_id),
+                    scenario_id: opt_or_str(link.scenario_id, target.ids.scenario_id),
+                    checkpoint_id: opt_or_str(link.checkpoint_id, target.ids.checkpoint_id),
+                })
+            }
         }
         let grp = eval_link_field_join(
             state,
+            tx_inherited,
+            .None,
             src_idx,
             src_ev,
             src_proj,
@@ -1651,6 +1750,10 @@ priv fn evaluate_causal_link(
         }
         acc_tuples = grp.tuples
         acc_mismatches = grp.mismatches
+    } else if ((need_trace || need_span) && (need_request || need_job))
+        || (need_request && need_job) || need_verification || need_scenario || need_checkpoint
+    {
+        identity = .Some(link.clone())
     }
 
     // A supplied trace and span form a mandatory pair, even when the index misses.
@@ -1674,22 +1777,11 @@ priv fn evaluate_causal_link(
                 }
                 return causal_link_rejected()
             }
-            // A precise span, like a named event, cannot acquire a different
-            // request or job from an unrelated record of the same run.
-            if need_request || need_job || need_verification || need_scenario || need_checkpoint {
-                let compatible: Vec<u64> = []
-                for idx in pair_idxs {
-                    let target = state.events[idx].event
-                    let request = opt_or_str(target.ids.request_id, tx_inherited[idx].inherited_request_id)
-                    if link_identity_matches(link, target, target.trace.trace_id, request, true) {
-                        compatible.push(idx)
-                    }
-                }
-                pair_idxs = compatible
-            }
             need_trace = false
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                identity,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -1726,6 +1818,8 @@ priv fn evaluate_causal_link(
             if sidxs.len() > 0 {
                 let grp = eval_link_field_join(
                     state,
+                    tx_inherited,
+                    identity,
                     src_idx,
                     src_ev,
                     src_proj,
@@ -1767,6 +1861,8 @@ priv fn evaluate_causal_link(
         if tidxs.len() > 0 {
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                identity,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -1807,6 +1903,8 @@ priv fn evaluate_causal_link(
         if ridxs.len() > 0 {
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                identity,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -1847,6 +1945,8 @@ priv fn evaluate_causal_link(
         if jidxs.len() > 0 {
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                identity,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -1926,6 +2026,8 @@ priv fn evaluate_causal_link(
         if run_idxs.len() > 0 {
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                .None,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -1959,6 +2061,7 @@ priv fn evaluate_causal_link(
         // Carry the uncontested scope through intermediaries that omit it.
         let inline_run_tuple: Vec<CausalLinkTuple> = [
             CausalLinkTuple {
+                identity_ok: true,
                 proj: claimed_proj,
                 fork: opt_or_str(link.fork_id, claimed_fork),
                 run: .Some(lrun.clone()),
@@ -1998,6 +2101,8 @@ priv fn evaluate_causal_link(
         if vidxs.len() > 0 {
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                identity,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -2038,6 +2143,8 @@ priv fn evaluate_causal_link(
         if scidxs.len() > 0 {
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                identity,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -2078,6 +2185,8 @@ priv fn evaluate_causal_link(
         if ckidxs.len() > 0 {
             let grp = eval_link_field_join(
                 state,
+                tx_inherited,
+                identity,
                 src_idx,
                 src_ev,
                 src_proj,
@@ -2193,17 +2302,23 @@ priv fn evaluate_causal_link(
         })
     }
 
-    let resolved_proj: Option<str> = if surv_projs.len() == 1 {
-        .Some(surv_projs[0].clone())
-    } else {
-        .None
+    // Resolve conflicts before excluding unsupported identities. A contradictory
+    // row can block attribution, but cannot supply a positive run, scope or claim.
+    let supported = false
+    let resolved_proj: Option<str> = .None
+    let resolved_fork: Option<str> = .None
+    let resolved_run: Option<str> = .None
+    for t in acc_tuples {
+        if t.identity_ok {
+            supported = true
+            resolved_proj = opt_or_str(resolved_proj, t.proj)
+            resolved_fork = opt_or_str(resolved_fork, t.fork)
+            resolved_run = opt_or_str(resolved_run, t.run)
+        }
     }
-    let resolved_fork: Option<str> = if surv_forks.len() == 1 {
-        .Some(surv_forks[0].clone())
-    } else {
-        .None
-    }
-    let resolved_run: Option<str> = if surv_runs.len() == 1 {
+    // Narrowing a global conflict can leave one local run whose identity
+    // contradicts the selector. Keep it for conflict reporting only.
+    let diagnostic_run: Option<str> = if use_mask && resolved_run.is_none() && surv_runs.len() == 1 {
         .Some(surv_runs[0].clone())
     } else {
         .None
@@ -2214,7 +2329,7 @@ priv fn evaluate_causal_link(
     let resolved_run_claim: Option<bdev.contract.DerivedConflictClaim> = if resolved_run is .Some(rr) {
         let best: Option<bdev.contract.DerivedConflictClaim> = .None
         for t in acc_tuples {
-            if t.run == .Some(rr.clone()) {
+            if t.identity_ok && t.run == .Some(rr.clone()) {
                 if t.run_claim is .Some(tc) {
                     if tc.value == rr && cmp_opt_claim(.Some(tc.clone()), best) is .Less {
                         best = .Some(tc.clone())
@@ -2231,7 +2346,8 @@ priv fn evaluate_causal_link(
     }
 
     CausalLinkEval {
-        eligible: true,
+        eligible: supported,
+        diagnostic_run,
         resolved_proj,
         resolved_fork,
         resolved_run,
@@ -2896,6 +3012,7 @@ priv fn run_causal_fixed_point(
             // Propagate from explicit links using the shared conjunctive coherent-tuple
             // `evaluate_causal_link` evaluator so disqualified, ungrounded, scope-incompatible,
             // discarded, or contradictory candidates NEVER supply runs, claims, or provenance.
+            let diagnostic_runs: Vec<str> = []
             let link_scope_conflicted = false
             let sorted_links = sort_and_dedup_links(ev.links)
             for link in sorted_links {
@@ -2943,6 +3060,11 @@ priv fn run_causal_fixed_point(
                 }
 
                 if link.kind == .CausedBy && allow_caused_by_run {
+                    if hints.active && link_eval.diagnostic_run is .Some(r) {
+                        if hints.event_conflict_runs[i].contains(r) {
+                            diagnostic_runs.push(r.clone())
+                        }
+                    }
                     if link_eval.run_conflict is .Some(rc) {
                         conflicts.push(move rc)
                         run_conf = true
@@ -2981,7 +3103,7 @@ priv fn run_causal_fixed_point(
                         && !source_disqualified[tidx]
                         && opt_scope_compatible(cand_proj[tidx], link_eval.resolved_proj)
                         && opt_scope_compatible(cand_fork[tidx], link_eval.resolved_fork)
-                        && opt_scope_compatible(cand_run[tidx], link_eval.resolved_run)
+                        && causal_target_matches(link, tev, tx_inherited[tidx], cand_run[tidx], link_eval.resolved_run)
 
                     // Cross-project links are forbidden across ALL link kinds (never trigger on
                     // a discarded span target when another coherent target survived).
@@ -3136,6 +3258,7 @@ priv fn run_causal_fixed_point(
             }
 
             let updated = EventCausalCtx {
+                diagnostic_runs,
                 run_val,
                 run_carrier,
                 run_src_proj,
@@ -4063,7 +4186,9 @@ priv fn collect_valid_solo_check_targets(
                 }
                 let coherent = opt_scope_compatible(cand_proj[tidx], link_eval.resolved_proj)
                     && opt_scope_compatible(cand_fork[tidx], link_eval.resolved_fork)
-                    && opt_scope_compatible(cand_run[tidx], link_eval.resolved_run)
+                    && causal_target_matches(
+                        link, state.events[tidx].event, tx_inherited[tidx], cand_run[tidx], link_eval.resolved_run,
+                    )
                 if coherent && state.events[tidx].event.kind == .CheckInvariant {
                     if !linked_checks.contains(tidx) {
                         linked_checks.push(tidx)
@@ -5102,6 +5227,15 @@ priv fn resolve_store_core(
                     ))
                 }
             }
+            // Only the intersection of global conflict IDs and locally joined
+            // candidates is reportable. Never copy a global carrier into a view.
+            for r in ctx.diagnostic_runs {
+                all_conflicts.push(bdev.contract.DerivedConflict {
+                    field: .RunId,
+                    claims: [dclaim("link:caused_by", r)],
+                    claims_truncated: .None,
+                })
+            }
         }
 
         let uncapped = if all_conflicts.len() > 0 { merge_derived_conflicts_uncapped(all_conflicts) } else { [] }
@@ -5738,6 +5872,7 @@ priv fn resolve_store_scoped_from_global(
         event_replay_violated,
         event_replay_is_child,
         event_conflict_fields,
+        event_conflict_runs: global.conflict_run_ids.clone(),
         event_snapshot_global_linked,
         event_global_replay_lineage,
         event_global_effective_run,
