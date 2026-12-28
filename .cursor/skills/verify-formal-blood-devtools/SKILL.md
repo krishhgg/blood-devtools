@@ -12,7 +12,7 @@ Blood explores 17 finite models. For 16 of them, `Spec.conform` also checks each
 Run this check for edits to any path below, including new files. Use the recorded sync commit to find changes to tracked files.
 
 ```bash
-git diff --name-only c3bc0ff444ac960e91c0350e526430ef8f7f6f6b -- \
+git diff --name-only e96d34a87b693851d993d6fe78ab5fe4d8242603 -- \
   pkg/linkage \
   pkg/contract/contract.blood \
   pkg/store_api/retention.blood \
@@ -249,7 +249,7 @@ For each of the 16 models with an adapter, `Spec.conform` replays every reachabl
 
 ## Coverage record
 
-- **Sync commit:** `c3bc0ff444ac960e91c0350e526430ef8f7f6f6b`
+- **Sync commit:** `e96d34a87b693851d993d6fe78ab5fe4d8242603`
 - **Blood toolchain:** `0.0.23` (`verify` and `bsqlite` pinned via `package.lock`)
 - **Formal verification package:** `pkg/formal/` (`package.blood`, `fixtures.blood`, `model_isolation.blood`, `model_order_eviction.blood`, `model_duplicates.blood`, `model_jobs_replay.blood`, `model_row_proof.blood`, `model_retention.blood`, `model_drop_ledger.blood`, `model_watermark.blood`, `model_zero.blood`, `formal_tests.blood`, `zero_tests.blood`, `store_parity_tests.blood`)
 
