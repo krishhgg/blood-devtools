@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import diagnosticsChannel from "node:diagnostics_channel";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1842,11 +1843,13 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
   const suiteDir = path.join(scratchRoot, "suite_concurrent_workload");
   const dataDir = path.join(suiteDir, "data");
   const agent = new http.Agent({ keepAlive: true, maxSockets: 32 });
-  let collector = await startCollector(binPath, dataDir, path.join(suiteDir, "ready.json"), [
+  let unsubscribe;
+  const checkpointFrames = 128;
+  const collector = await startCollector(binPath, dataDir, path.join(suiteDir, "ready.json"), [
     "--max-live-bytes",
     "1073741824",
     "--wal-checkpoint-frames",
-    "128",
+    String(checkpointFrames),
   ]);
 
   try {
@@ -1934,7 +1937,9 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
       }),
     );
 
-    const deadline = performance.now() + durationSec * 1000;
+    const startedAt = performance.now();
+    const deadline = startedAt + durationSec * 1000;
+    let stopWriters = false;
     let stopReaders = false;
 
     let httpSent = 0;
@@ -1950,13 +1955,97 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
     let readerUnexpectedErr = 0;
     const readerLatMs = [];
 
+    const peakEvents = sdkClients.map(() => 0);
+    const peakBytes = sdkClients.map(() => 0);
+    const activeReaders = new Set();
+    let activeDelete = null;
+    let lastDelete = null;
+    let maxDeleteMs = 0;
+    const elapsed = () => Number((performance.now() - startedAt).toFixed(1));
+
+    // The SDK queues offers synchronously. A refused offer has no HTTP response
+    // of its own. Keep its transport history separate from direct batch POSTs.
+    const latest = {};
+    const failures = [];
+    const statusCounts = {};
+    function observeResponse({ request, response }) {
+      let source;
+      if (request.path === "/v1/bdev/events") source = request.agent === agent ? "http_writer" : "sdk";
+      else if (request.path === "/v1/admin/delete") source = "delete";
+      else if (request.path.startsWith("/v1/admin/runs/")) source = "reader";
+      else return;
+      const status = response.statusCode;
+      const key = source + ":" + status;
+      statusCounts[key] = (statusCounts[key] ?? 0) + 1;
+      latest[source] = {
+        elapsed_ms: elapsed(), source, status_code: status,
+        retry_after: response.headers["retry-after"] ?? null,
+      };
+      if (status !== 200) {
+        failures.push(latest[source]);
+        if (failures.length > 16) failures.shift();
+      }
+    }
+    const responses = diagnosticsChannel.channel("http.client.response.finish");
+    responses.subscribe(observeResponse);
+    unsubscribe = () => responses.unsubscribe(observeResponse);
+
+    async function healthSnapshot(route) {
+      try {
+        const res = await httpReq(collector.baseUrl + route, {
+          headers: route === "/healthz" ? {} : { authorization: `Bearer ${collector.adminToken}` },
+          agent: false, timeoutMs: 2000,
+        });
+        const result = { status_code: res.status, retry_after: res.headers["retry-after"] ?? null };
+        if (res.status === 200) {
+          const { ok, db_generation, retained_records, live_bytes, pending_deletion, wal_frames, loss_ledger } =
+            JSON.parse(res.body);
+          Object.assign(result, { ok, db_generation, retained_records, live_bytes, pending_deletion, wal_frames, loss_ledger });
+        }
+        return result;
+      } catch (err) {
+        return { error: err.code ?? err.name };
+      }
+    }
+
+    async function diagnose(trigger, details) {
+      // Freeze workload state before the status request can wait behind a delete.
+      const walPath = path.join(dataDir, "bdev.sqlite-wal");
+      const walBytes = fileSizeOrZero(walPath);
+      const snapshot = {
+        trigger, elapsed_ms: elapsed(), ...details,
+        sdk_clients: sdkClients.map((client, i) => {
+          const stats = client.stats();
+          return {
+            stats, dropped: sdkTotalDropped(stats),
+            peak_queue_events: Math.max(peakEvents[i], stats.queueLength),
+            peak_queue_bytes: Math.max(peakBytes[i], stats.queueBytes),
+          };
+        }),
+        active_phase: {
+          reader_targets: [...activeReaders], deletes_completed: deletesCompleted,
+          active_delete: activeDelete && { ...activeDelete, elapsed_ms: elapsed() - activeDelete.start_ms },
+          last_delete: lastDelete,
+          // The collector exposes WAL size, not whether a checkpoint is executing.
+          checkpoint_threshold_frames: checkpointFrames, wal_bytes_on_disk: walBytes,
+          checkpoint_in_progress: null,
+        },
+        http: { latest: { ...latest }, counts: { ...statusCounts }, recent_failures: [...failures] },
+      };
+      [snapshot.healthz, snapshot.collector_status] = await Promise.all([
+        healthSnapshot("/healthz"), healthSnapshot("/v1/admin/status"),
+      ]);
+      snapshot.active_phase.wal_bytes_after_health_probe = fileSizeOrZero(walPath);
+      console.error("[concurrent_workload] DIAGNOSTICS " + JSON.stringify(snapshot));
+    }
+
     // 2 direct HTTP batch producers.
     const httpWriterTasks = [0, 1].map((w) =>
       (async () => {
         const producerId = `prod_conc_http_${w}`;
         let seq = 1;
         let b = 0;
-        while (performance.now() < deadline) {
+        while (!stopWriters && performance.now() < deadline) {
           const events = [];
           const runId = `run_conc_hw${w}_${b % 20}`;
           for (let j = 0; j < 50; j += 1) {
@@ -2007,7 +2096,7 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
     const sdkWriterTasks = sdkClients.map((client, idx) =>
       (async () => {
         let i = 0;
-        while (performance.now() < deadline) {
+        while (!stopWriters && performance.now() < deadline) {
           for (let burst = 0; burst < 20; burst += 1) {
             const res = client.recordHttpRequest({
               run_id: `run_conc_sdk${idx}_${i % 10}`,
@@ -2016,10 +2105,21 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
               route: `/conc/sdk/${idx}/${i % 8}`,
               status_code: 200,
             });
-            assert.ok(res && res.accepted, `SDK producer ${idx} rejected offer!`);
+            if (!res?.accepted) {
+              stopWriters = stopReaders = true;
+              const reason = res?.droppedReason ?? (res == null ? "no_sdk_result" : "unspecified");
+              await diagnose("sdk_offer_rejected", {
+                producer_idx: idx, event_index: i, producer_seq: res?.producer_seq ?? null,
+                rejection_reason: reason,
+              });
+              assert.fail(`SDK producer ${idx} rejected offer ${res?.producer_seq ?? i}: ${reason}`);
+            }
             sdkOffered += 1;
             i += 1;
           }
+          const stats = client.stats();
+          peakEvents[idx] = Math.max(peakEvents[idx], stats.queueLength);
+          peakBytes[idx] = Math.max(peakBytes[idx], stats.queueBytes);
           await sleep(15);
         }
       })(),
@@ -2029,7 +2129,10 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
     const deleteTask = (async () => {
       const intervalMs = Math.max(50, Math.floor((durationSec * 1000) / (disposableRunIds.length + 1)));
       for (let d = 0; d < disposableRunIds.length; d += 1) {
+        if (stopWriters) break;
         await sleep(intervalMs);
+        if (stopWriters) break;
+        activeDelete = { run_id: disposableRunIds[d], compact_storage: d % 4 === 3, start_ms: elapsed() };
         const delRes = await httpReq(`${collector.baseUrl}/v1/admin/delete`, {
           method: "POST",
           headers: {
@@ -2039,13 +2142,20 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
           body: JSON.stringify({
             run_id: disposableRunIds[d],
             force_unpin: true,
-            compact_storage: d % 4 === 3,
+            compact_storage: activeDelete.compact_storage,
           }),
           agent,
           timeoutMs: 30_000,
         });
+        const durationMs = Number((elapsed() - activeDelete.start_ms).toFixed(1));
+        maxDeleteMs = Math.max(maxDeleteMs, durationMs);
+        lastDelete = { ...activeDelete, duration_ms: durationMs, status_code: delRes.status };
+        activeDelete = null;
         if (delRes.status === 200) {
           const parsed = JSON.parse(delRes.body);
+          lastDelete.wal_truncated = parsed.wal_truncated;
+          lastDelete.vacuum_ran = parsed.vacuum_ran;
+          lastDelete.copy_compacted = parsed.copy_compacted;
           deletedRecordsTotal += parsed.deleted_records;
           deletesCompleted += 1;
         } else {
@@ -2060,6 +2170,7 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
       (async () => {
         const targetRun = readerTargets[rIdx];
         while (!stopReaders) {
+          activeReaders.add(targetRun);
           const t0 = performance.now();
           try {
             const res = await httpReq(`${collector.baseUrl}/v1/admin/runs/${encodeURIComponent(targetRun)}`, {
@@ -2084,23 +2195,33 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
             }
           } catch {
             readerUnexpectedErr += 1;
+          } finally {
+            activeReaders.delete(targetRun);
           }
           await sleep(5);
         }
       })(),
     );
 
-    await Promise.all([...httpWriterTasks, ...sdkWriterTasks, deleteTask]);
-    // Drain SDK buffers while readers are still active, then stop readers.
-    for (const client of sdkClients) {
-      await client.shutdown(20_000);
+    const writers = [...httpWriterTasks, ...sdkWriterTasks, deleteTask];
+    try {
+      await Promise.all(writers);
+    } finally {
+      // On failure, settle outstanding requests before tearing down their collector.
+      stopWriters = true;
+      await Promise.allSettled(writers);
+      try {
+        for (const client of sdkClients) await client.shutdown(20_000);
+      } finally {
+        stopReaders = true;
+        await Promise.all(readerTasks);
+      }
     }
-    stopReaders = true;
-    await Promise.all(readerTasks);
 
     let sdkDroppedTotal = 0;
     let sdkSentEventsTotal = 0;
     let sdkAcceptedEventsTotal = 0;
+    let sdkRejectedEventsTotal = 0;
     let sdkTransportErrorsTotal = 0;
     let sdkBatchesFailedTotal = 0;
     let sdkInternalErrors = 0;
@@ -2109,6 +2230,7 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
       sdkDroppedTotal += sdkTotalDropped(s);
       sdkSentEventsTotal += s.eventsSent ?? 0;
       sdkAcceptedEventsTotal += s.acceptedEvents ?? 0;
+      sdkRejectedEventsTotal += s.rejectedEvents;
       sdkTransportErrorsTotal += s.transportErrors ?? 0;
       sdkBatchesFailedTotal += s.batchesFailed ?? 0;
       sdkInternalErrors += s.internalErrors ?? 0;
@@ -2120,24 +2242,33 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
     const totalExpectedSent = seedAccepted + httpSent + sdkOffered;
     const totalExpectedAccepted = seedAccepted + httpAccepted + sdkOffered;
 
-    assert.equal(httpErrors, 0, `concurrent HTTP writers saw ${httpErrors} errors`);
-    assert.equal(deleteErrors, 0, `concurrent deleter saw ${deleteErrors} errors`);
-    assert.equal(sdkDroppedTotal, 0, `SDK producers dropped ${sdkDroppedTotal} events`);
-    assert.equal(sdkBatchesFailedTotal, 0, `SDK producers had ${sdkBatchesFailedTotal} failed batches`);
-    assert.equal(sdkTransportErrorsTotal, 0, `SDK producers had ${sdkTransportErrorsTotal} transport errors`);
-    assert.equal(sdkAcceptedEventsTotal, sdkOffered, `SDK acceptedEvents (${sdkAcceptedEventsTotal}) != offered (${sdkOffered})`);
-    assert.equal(sdkInternalErrors, 0, `SDK producers saw ${sdkInternalErrors} internalErrors`);
-    assert.equal(readerUnexpectedErr, 0, `concurrent readers saw ${readerUnexpectedErr} unexpected failures`);
-    assert.equal(reader503, 0, `concurrent readers saw ${reader503} 503 busy rejections under normal 4-reader load`);
-    assert.ok(readerOk > 0, "concurrent readers must complete successful queries");
-    assert.equal(deletesCompleted, disposableRunsCount, "all scoped deletes must complete");
-    assert.equal(seqGaps, 0, `concurrent workload left ${seqGaps} sequence gaps`);
-    assert.equal(
-      st.retained_records + evictedEvents + deletedRecordsTotal,
-      totalExpectedAccepted,
-      `conservation failed: retained(${st.retained_records}) + evicted(${evictedEvents}) + deleted(${deletedRecordsTotal}) != accepted(${totalExpectedAccepted})`,
-    );
-    assert.equal(totalExpectedAccepted, totalExpectedSent, "accepted must equal sent");
+    try {
+      assert.equal(httpErrors, 0, `concurrent HTTP writers saw ${httpErrors} errors`);
+      assert.equal(deleteErrors, 0, `concurrent deleter saw ${deleteErrors} errors`);
+      assert.equal(sdkDroppedTotal, 0, `SDK producers dropped ${sdkDroppedTotal} events`);
+      assert.equal(sdkBatchesFailedTotal, 0, `SDK producers had ${sdkBatchesFailedTotal} failed batches`);
+      assert.equal(sdkTransportErrorsTotal, 0, `SDK producers had ${sdkTransportErrorsTotal} transport errors`);
+      assert.equal(sdkAcceptedEventsTotal, sdkOffered, `SDK acceptedEvents (${sdkAcceptedEventsTotal}) != offered (${sdkOffered})`);
+      assert.equal(sdkInternalErrors, 0, `SDK producers saw ${sdkInternalErrors} internalErrors`);
+      assert.equal(readerUnexpectedErr, 0, `concurrent readers saw ${readerUnexpectedErr} unexpected failures`);
+      assert.equal(reader503, 0, `concurrent readers saw ${reader503} 503 busy rejections under normal 4-reader load`);
+      assert.ok(readerOk > 0, "concurrent readers must complete successful queries");
+      assert.equal(deletesCompleted, disposableRunsCount, "all scoped deletes must complete");
+      assert.equal(seqGaps, 0, `concurrent workload left ${seqGaps} sequence gaps`);
+      assert.equal(
+        st.retained_records + evictedEvents + deletedRecordsTotal,
+        totalExpectedAccepted,
+        `conservation failed: retained(${st.retained_records}) + evicted(${evictedEvents}) + deleted(${deletedRecordsTotal}) != accepted(${totalExpectedAccepted})`,
+      );
+      assert.equal(totalExpectedAccepted, totalExpectedSent, "accepted must equal sent");
+      assert.equal(sdkSentEventsTotal, sdkOffered, "SDK sent count must equal offers");
+      assert.equal(sdkRejectedEventsTotal, 0, "SDK rejected events");
+      assert.equal(Number(st.loss_ledger.rejected_events), 0, "collector rejected events");
+      assert.equal(Number(st.loss_ledger.sdk_reported_drops), 0, "collector recorded SDK drops");
+    } catch (err) {
+      await diagnose("concurrent_assertion_failed", { assertion: err.message });
+      throw err;
+    }
 
     return {
       pass: true,
@@ -2151,6 +2282,10 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
       evicted_events: evictedEvents,
       deleted_records: deletedRecordsTotal,
       deletes_completed: deletesCompleted,
+      delete_max_ms: maxDeleteMs,
+      sdk_peak_queue_events: peakEvents,
+      sdk_peak_queue_bytes: peakBytes,
+      sdk_rejected_events: sdkRejectedEventsTotal,
       sdk_offered: sdkOffered,
       sdk_sent_events: sdkSentEventsTotal,
       sdk_dropped_events: sdkDroppedTotal,
@@ -2162,6 +2297,7 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
       sequence_gaps: seqGaps,
     };
   } finally {
+    unsubscribe?.();
     agent.destroy();
     if (collector) await stopCollectorGraceful(collector);
   }

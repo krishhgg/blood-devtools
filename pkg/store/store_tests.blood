@@ -10097,3 +10097,110 @@ DELETE FROM store_meta WHERE key = 'index_layout_version';
         }
     }
 }
+
+test "proactive WAL checkpoint backs off while slow reader pins snapshot and truncates cleanly after release" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("wal_ckpt_backoff")?
+        defer cleanup_test_temp_dir(dir)
+        let db_path = std.path.join(dir, "wal_backoff.db")
+        let (lo, hi) = random_sip_key_words()?
+        let cfg = bdev.store_api.StoreConfig {
+            wal_checkpoint_frames: 4u64,
+            sip_key_lo: lo,
+            sip_key_hi: hi,
+        }
+
+        let store = SqliteStore.open(OpenOptions {
+            db_path: db_path.clone(),
+            config: cfg.clone(),
+            initial_unix_ns: .Some(80_000u64),
+        })?
+        defer SqliteStore.close(move store)
+
+        let seed = make_contract_http_event(
+            "evt_wb_0",
+            "prod_wb",
+            1u64,
+            80_001u64,
+            .Some("run_wb"),
+            .Some(TEST_TRACE_A),
+            .Some(make_span_hex_for_index(1u64)),
+            .None,
+            "/wb/0",
+        )
+        let w0 = write_batch(
+            mut store,
+            bdev.store_api.BatchWriteRequest {
+                sent_unix_ns: 80_001u64,
+                received_unix_ns: 80_002u64,
+                records: [.ContractEvent(seed)],
+            },
+        )?
+        assert w0.status == .Committed
+        let _ = checkpoint_wal_truncate(mut store)?
+        assert !store.wal_checkpoint_deferred()
+
+        {
+            let slow_reader = store.open_snapshot_reader()?
+            defer bsqlite.Database.close(move slow_reader)
+
+            let _ = slow_reader.exec("BEGIN")?
+            let pin_rs = slow_reader.query("SELECT COUNT(*) FROM telemetry_records")?
+            assert !pin_rs.is_empty()
+
+            // Write enough batches to cross `wal_checkpoint_frames = 4` while slow reader pins snapshot.
+            let seq: u64 = 2u64
+            while !store.wal_checkpoint_deferred() && seq < 40u64 {
+                let ev = make_contract_http_event(
+                    "evt_wb_$seq",
+                    "prod_wb",
+                    seq,
+                    80_000u64 + seq,
+                    .Some("run_wb"),
+                    .Some(TEST_TRACE_A),
+                    .Some(make_span_hex_for_index(seq)),
+                    .None,
+                    "/wb/$seq",
+                )
+                let wr = write_batch(
+                    mut store,
+                    bdev.store_api.BatchWriteRequest {
+                        sent_unix_ns: 80_000u64 + seq,
+                        received_unix_ns: 80_001u64 + seq,
+                        records: [.ContractEvent(ev)],
+                    },
+                )?
+                assert wr.status == .Committed
+                seq = seq + 1u64
+            }
+            let pinned_frames = store.last_blocked_ckpt_wal_frames
+            assert pinned_frames >= 4u64
+
+            // Subsequent proactive checks while the pinned WAL has not doubled defer via backoff.
+            let before_defer = store.writes_since_blocked_ckpt
+            let r1 = maybe_run_proactive_wal_checkpoint(mut store)
+            let r2 = maybe_run_proactive_wal_checkpoint(mut store)
+            assert !r1 && !r2
+            assert store.writes_since_blocked_ckpt == before_defer + 2u64
+            assert store.last_blocked_ckpt_wal_frames == pinned_frames
+
+            let _ = slow_reader.exec("COMMIT")?
+        }
+
+        // After slow reader releases, proactive retries eventually truncate WAL and clear backoff.
+        assert store.wal_checkpoint_deferred()
+        assert !maybe_run_proactive_wal_checkpoint(mut store)
+        assert store.health_snapshot()?.wal_frames >= 4u64
+        let truncated_after_release = false
+        for _ in 0..29u64 {
+            if maybe_run_proactive_wal_checkpoint(mut store) {
+                truncated_after_release = true
+                break
+            }
+        }
+        assert truncated_after_release
+        assert !store.wal_checkpoint_deferred()
+        assert store.writes_since_blocked_ckpt == 0u64
+        assert store.health_snapshot()?.wal_frames == 0u64
+    }
+}

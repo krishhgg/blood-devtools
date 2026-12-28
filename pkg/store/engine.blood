@@ -61,6 +61,8 @@ pub linear struct SqliteStore {
     priv oldest_producer_window_ns: Option<u64>,
     priv trusted_project_id: Option<str>,
     priv require_trusted_project_for_synthetic_opt_in: bool,
+    priv last_blocked_ckpt_wal_frames: u64,
+    priv writes_since_blocked_ckpt: u64,
 }
 
 /// Opens (or creates) a single-writer `bsqlite` WAL store using explicit options.
@@ -215,6 +217,8 @@ pub fn SqliteStore.open(
         oldest_producer_window_ns: hyd.oldest_producer_window_ns,
         trusted_project_id: options.trusted_project_id.clone(),
         require_trusted_project_for_synthetic_opt_in: options.require_trusted_project_for_synthetic_opt_in,
+        last_blocked_ckpt_wal_frames: 0u64,
+        writes_since_blocked_ckpt: 0u64,
     }
 }
 
@@ -2927,7 +2931,10 @@ pub fn expire_tombstones(
     }
     store.writer.push_linear(move w_db)
     match move tx_res {
-        .Ok(r) => r,
+        .Ok(r) => {
+            let _ = maybe_run_proactive_wal_checkpoint(mut store)
+            r
+        },
         .Err(e) => {
             match (try rehydrate_from_writer(mut store)) {
                 .Ok(_) | .Err(_) => (),
@@ -3185,6 +3192,12 @@ priv fn delete_telemetry_rows_for_unit_in_tx(
     evicted_seq_refs
 }
 
+/// True while a busy proactive checkpoint is awaiting a bounded retry.
+/// Explicit checkpoints for deletion and shutdown always bypass this delay.
+pub fn SqliteStore.wal_checkpoint_deferred(store: SqliteStore) -> bool {
+    store.last_blocked_ckpt_wal_frames > 0u64
+}
+
 /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection.
 pub fn checkpoint_wal_truncate(
     mut store: SqliteStore,
@@ -3193,7 +3206,13 @@ pub fn checkpoint_wal_truncate(
     let res = try run_wal_checkpoint_on_db(mut w_db, store.db_path, store.page_size)
     store.writer.push_linear(move w_db)
     match res {
-        .Ok(v) => v,
+        .Ok(v) => {
+            if v.truncated {
+                store.last_blocked_ckpt_wal_frames = 0u64
+                store.writes_since_blocked_ckpt = 0u64
+            }
+            v
+        },
         .Err(e) => fail e,
     }
 }
@@ -3277,10 +3296,28 @@ priv fn maybe_run_proactive_wal_checkpoint(mut store: SqliteStore) -> bool needs
     }
     let current_frames = measure_wal_frames_on_disk(store.db_path, store.page_size)
     if current_frames < threshold {
+        store.last_blocked_ckpt_wal_frames = 0u64
+        store.writes_since_blocked_ckpt = 0u64
         return false
     }
+    // A reader can keep the WAL above threshold across many commits. Retry
+    // when it doubles, after 32 checks, or immediately at the safety ceiling.
+    let blocked_at = store.last_blocked_ckpt_wal_frames
+    if blocked_at > 0u64 && current_frames >= blocked_at && current_frames < MAX_SAFE_WAL_CHECKPOINT_FRAMES {
+        store.writes_since_blocked_ckpt = store.writes_since_blocked_ckpt + 1u64
+        if current_frames - blocked_at < blocked_at && store.writes_since_blocked_ckpt < 32u64 {
+            return false
+        }
+    }
+    store.last_blocked_ckpt_wal_frames = 0u64
+    store.writes_since_blocked_ckpt = 0u64
     match (try checkpoint_wal_truncate(mut store)) {
-        .Ok(r) => r.truncated,
+        .Ok(r) => {
+            if r.busy != 0i64 {
+                store.last_blocked_ckpt_wal_frames = current_frames
+            }
+            r.truncated
+        },
         .Err(_) => false,
     }
 }
