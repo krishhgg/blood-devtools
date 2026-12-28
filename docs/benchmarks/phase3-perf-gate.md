@@ -1,8 +1,12 @@
 # Phase 3 performance gate benchmark report
 
-## Verdict
+## Scope of the measurements
 
-Candidate commit `93bf2900d8f47aad4aab6b4f8b4a8b1ff5c7503d` passes all mandatory Phase 3 performance and correctness gates on Linux ARM64 while keeping `PRAGMA synchronous = FULL`, post-commit write acknowledgements, default-deny redaction, and full causal attribution intact.
+Sections 1–5 record the original comparison at `93bf2900d8f47aad4aab6b4f8b4a8b1ff5c7503d`. Section 7 preserves two later queue failures and two successful runs at `869d044`. Both versions counted HTTP successes without requiring each concurrent read and delete to return the expected data. Their throughput and latency measurements stand, but their concurrency checks could pass with empty persistent reads and ineffective deletes. Section 8 covers the corrected gate.
+
+## Original comparison
+
+The original candidate used `PRAGMA synchronous = FULL`, post-commit write acknowledgements and default-deny redaction.
 
 - **115,200-row `run_view` latency (mandatory gate: cold and warm p95 below 100 ms):** PASS. Cold `GET /v1/admin/runs/<run_id>` dropped from `12.72 ms` median (`p95 = 13.88 ms`) on baseline `9a0ff14` to `4.76 ms` median (`p95 = 5.10 ms`, range `4.68 to 5.10 ms`, `N = 5` independent restarts), which is `2.67x` faster and `19.6x` below the 100 ms ceiling. Warm `run_view` dropped from `9.47 ms` median (`p95 = 12.44 ms`) to `3.77 ms` median (`p95 = 4.42 ms`, range `3.66 to 4.49 ms`, `N = 30`), which is `2.51x` faster and `22.6x` below the 100 ms ceiling. Every queried run verified all 100 exact event IDs, exact project and fork scope, all 10 distinct trace IDs, all 10 committed transactions with `writer_known = true`, zero conflicting events, and at most `240` SQLite rows fetched out of `115,200` stored rows.
 - **Large-database startup open latency:** PASS. Restart open on 49,000 single-event units dropped from `27,226.0 ms` median (range `27,054.7 to 27,500.6 ms`, `N = 5`) on `9a0ff14` to `145.8 ms` median (range `140.9 to 146.2 ms`, `N = 5`), a `186.7x` speedup. Restart open on 115,200 rows (11,520 units) dropped from `2,061.5 ms` to `53.8 ms` median (`38.3x` faster), and 49,000 rows (4,900 units) dropped from `408.9 ms` to `33.5 ms` median (`12.2x` faster).
@@ -159,10 +163,14 @@ The longest read took `1,999.5 ms`. The original run recorded four requests for 
 
 ## 6. Query-plan and differential correctness proofs
 
-Unit and formal proofs committed alongside these benchmarks ensure performance optimizations cannot regress query selectivity or attribution semantics:
+The first 15 plan probes used separate SQL. A result-preserving change to the production seed caused a full scan while those probes still passed. The original differential test compared the run view and checked two ledger counters. It missed an injected SDK drop count of 777.
 
-- **Zero full table scans (`pkg/store/store_tests.blood`):** `inspect_run_view_query_plans` inspects `bsqlite`'s engine-native `RowSet.outcome.plan` (`bsqlite.plan_text`) across all 15 `run_view`, paged-record, tombstone, ledger, and scoped-delete queries (after `probe_explain_query_plan_support` confirms `EXPLAIN QUERY PLAN` is unsupported in `bsqlite 0.1.0`), failing tests if any query chooses `.TableScan`. `query_run_view_with_diagnostics_ro` asserts `sql_rows_fetched <= 300`, `sql_query_count <= 32`, `generic_sql_query_count == 0`, and `bfs_hops_executed <= 2` on a 100-event, 10-trace, 10-tx run inside multi-run history.
-- **Differential equivalence (`pkg/store/store_tests.blood`):** Proves `query_run_view_with_ledger_ro` produces identical `RunView` (`RunView.semantic_eq`) and `LossLedger` results to the full in-memory `bdev.linkage.query_run_scoped` reducer across initial and late carrier conflicts, 3-hop trace/link/`tx_journal` chains, `observed_during_run`, missing vs evicted parent spans, immediate deletion visibility across pre-existing RO handles (`db_generation` refresh), hop-truncated slices (`Inconclusive` row proof), and immediate `checkpoint_wal_truncate` (`busy == 0`) proving zero lingering WAL readers.
+At `ea8ef7d`, the following checks cover these regressions.
+
+- **Query plans.** The store shares SQL definitions and builders between production and 28 plan probes. Blood SQLite 0.1.0 lacks `EXPLAIN QUERY PLAN` and direct plan access on streaming statements. The probes execute the shared SQL with bound values and inspect `RowSet.outcome.plan`. The test rejects `.TableScan` and requires an equality index probe for the 100-event seed. A forced scan returning the same 100 events now fails. Join plans expose only the join algorithm. The existing limits of 300 rows fetched, 32 queries, zero generic queries and two BFS hops remain in force. Rows fetched count results delivered to the store. The engine does not expose physical row visits here.
+- **Run view.** The indexed result is compared with the full in-memory linkage reducer across initial and late conflicts, multi-hop trace/link/transaction chains, observations and missing versus evicted parents. Separate checks cover deletion visibility on an existing reader, an inconclusive proof when the slice is truncated and a non-busy truncate checkpoint.
+- **Ledger.** The fixture independently accounts for all eight counters, first with a single eviction and then with seven SDK drops, one sequence gap, one rejection, one truncated field, two evicted events, one evicted run, one evicted trace and one foreign record of unknown completeness. Injecting 777 SDK drops now fails the comparison.
+- **Retry identity.** The canonical key distinguishes a native sequence zero from unsequenced external OTLP events sharing its producer. The regression checks both insertion orders, exact and conflicting retries, eviction of either identity, deletion and reopen.
 - **Formal verification (`pkg/formal/`):** All 21 uncached formal tests (16 exhaustive models covering 2,776 states and 9,056 conformed edges, 32 planted mutants, and 9 on-disk SQLite parity suites) pass after every store optimization.
 
 ## 7. Concurrent workload follow-up
@@ -220,3 +228,39 @@ Each run included five independent cold starts, 30 warm reads, five sustained re
 | Peak sampled WAL in mixed workload (MiB) | 238.99 | 156.23 |
 
 Across the ten sustained repetitions the median was 6,249.6 events/s (range 5,937.6–6,285.0). These are repeatability checks on the updated candidate. The paired runs did not include a baseline binary, so the earlier A/B speedup applies only to the original comparison.
+
+## 8. Corrected gate
+
+The release and runner came from `ea8ef7d2ad9b9c88e2d6ba77368e911c3dea6a58`. The corrected workload checks both persistent runs against their original fixtures, checks the writer run against complete batches and verifies all 25 observations in each disposable run. It requires 25 deletions per request and an empty read immediately after the acknowledgement. Reads overlapping a delete can see the entire preceding or following snapshot. Separate negative controls redirecting only persistent reads, only deletes, and both together all failed as expected.
+
+An isolated Linux ARM64 run with a 20-second offer window accepted 84,470 of 84,470 events, including 51,320 SDK offers. It retained 84,070 records, deleted 400, evicted zero and verified 7,554 concurrent reads. The two queues peaked at 5,680 and 5,900 of 8,192 slots. Read p95 was 12.432 ms and the maximum was 2,714.720 ms. There were no rejections, drops, gaps, writer errors, reader failures or reader 503s.
+
+### Two consecutive full runs
+
+Both runs used the same Linux ARM64 release and Node.js 22.24.0, pinned to four shared CPUs averaging 99.2–99.3% idle during the minute before launch. Host load was 3.60 at launch. The observer sampled one-minute load every two seconds and WAL size about every 100 ms during the mixed workload. Sampled WAL peaks are lower bounds.
+
+Each run included five independent cold restarts, 30 warm reads, five sustained repetitions with 10 seconds of warmup and 60 seconds of measurement, 30 seconds of retention churn and six rounds per SDK mode. All seven suites passed in each run. Both mixed workloads completed all 16 scoped deletes, with zero evictions, SDK refusals, drops, rejections, sequence gaps, writer errors, reader failures or reader 503s. The saturation suite deliberately provoked 503s.
+
+| Metric | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Elapsed seconds | 453.54 | 453.39 |
+| Host load, min / median / max | 1.21 / 1.570 / 3.71 | 1.54 / 3.140 / 5.59 |
+| Cold run detail, median (range), p95 / p99 in ms | 4.699 (4.597–4.797), 4.797 / 4.797 | 4.813 (4.702–5.004), 5.004 / 5.004 |
+| Warm run detail, median (range), p95 / p99 in ms | 3.690 (3.516–4.420), 4.417 / 4.420 | 3.970 (3.817–4.431), 4.380 / 4.431 |
+| Clean open median, 49k single-event units / 115.2k rows in ms | 145.674 / 58.671 | 144.739 / 58.946 |
+| Sustained events/s, median (range) | 6,307.3 (6,270.5–6,361.9) | 6,259.6 (5,948.6–6,334.0) |
+| Completion to visible, median (range), p95 / p99 in ms | 26.665 (25.931–30.903), 30.903 / 30.903 | 27.106 (18.580–28.251), 28.251 / 28.251 |
+| Valid Retry-After / 503 responses during saturation | 152 / 152 | 147 / 147 |
+| Producer history, retained after 100 disjoint deletes | 21,200 | 21,200 |
+| Churn, retained + evicted = accepted | 13,050 + 56,350 = 69,400 | 13,050 + 55,400 = 68,450 |
+| SDK request p50 by mode, off / null sink / full, median in ms | 0.413 / 1.198 / 0.942 | 0.429 / 1.095 / 0.944 |
+| Mixed workload, retained + deleted = sent and accepted | 82,700 + 400 = 83,100 | 81,810 + 400 = 82,210 |
+| SDK offers accepted | 50,900 | 50,860 |
+| Peak queued events per producer | 3,980 / 3,920 | 3,600 / 3,700 |
+| Verified reads, persistent 1 / persistent 2 / writer / disposable | 1,763 / 1,762 / 1,217 / 2,465 | 1,835 / 1,832 / 1,263 / 2,552 |
+| Verified reads, total | 7,207 | 7,482 |
+| Mixed read p50 / p95 / p99 / max in ms | 4.255 / 12.840 / 17.729 / 2,608.385 | 4.051 / 12.116 / 16.194 / 2,546.302 |
+| Longest delete in ms | 2,606.3 | 2,550.6 |
+| Peak sampled WAL in MiB | 154.07 | 150.69 |
+
+Across ten sustained repetitions, median throughput was 6,290.25 events/s (range 5,948.6–6,361.9), 62.9% of the provisional 10,000 events/s objective. These runs measured the candidate alone. The original paired speedup belongs to the earlier comparison. Multi-second reads and deletes remain possible, and the two queue failures in section 7 still limit what can be concluded about operation under heavier load.

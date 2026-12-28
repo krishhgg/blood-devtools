@@ -42,6 +42,14 @@ Pass `--suite <name[,name]>` to run a subset of the seven suites:
 6. `sdk_overhead`: runs `N = 6` balanced three-way alternating rounds of `sdk/node` modes (`off`, `null_sink`, `full`) using `maxBatchEvents` and `maxQueueEvents`, verifying zero dropped events and exact collector acceptance counts.
 7. `concurrent_workload`: runs 2 Node SDK producers, 2 HTTP batch producers, 4 concurrent `run_view` readers, 1 scoped deleter, and active WAL checkpoints (`--wal-checkpoint-frames 128`) for 20 seconds, requiring zero SDK drops, zero unexpected HTTP 500 or read failures, and exact accounting conservation (`retained + evicted + deleted == accepted == sent`).
 
+### What the concurrent checks verify
+
+Each persistent read must match the seeded 100 event IDs, project, fork, run, ten traces and ten transactions. The writer reader checks a prefix of whole 50-event batches. A commit may be visible before its ACK arrives. Every batch acknowledged before dispatch must be present.
+
+Each disposable run contains 25 untraced HTTP observations. The runner verifies those IDs in `observed_during_run`, requires exactly 25 records removed per delete, then immediately checks that the same run is empty. A read overlapping deletion can see either complete snapshot. The report counts successful reads by run in `verified_reads_by_run`.
+
+Run the snapshot assertion tests without a collector using `node --test bench/concurrent-views.test.mjs`.
+
 ## Profiling a separate non-reported run
 
 Never attach `pidstat` or `strace` during reported benchmark runs. To profile CPU and syscall limiters in a separate run on Linux, use `--profile-burst <seconds>`:
