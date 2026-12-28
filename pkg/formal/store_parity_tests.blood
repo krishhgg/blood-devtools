@@ -1589,6 +1589,11 @@ priv fn parity_row_u64_ord(
 
 @derive(Copy)
 priv struct ProducerWatermarkSnapshot {
+    pub zero_deleted: bool,
+    pub zero_evicted: bool,
+    pub zero_rejected: bool,
+    pub merged_deleted: bool,
+    pub merged_evicted: bool,
     pub evicted_intervals: u64,
     pub deleted_intervals: u64,
     pub rejected_intervals: u64,
@@ -1629,6 +1634,11 @@ priv fn read_producer_watermark_snapshot(
     )?
     let ab_json = parity_row_str(rs, 0u64, 6u64, "accepted_batches_json")?
     ProducerWatermarkSnapshot {
+        zero_deleted: del_r.len() > 0u64 && del_r[0].lo == 0u64,
+        zero_evicted: ev_r.len() > 0u64 && ev_r[0].lo == 0u64,
+        zero_rejected: rej_r.len() > 0u64 && rej_r[0].lo == 0u64,
+        merged_deleted: del_r.len() > 0u64 && del_r[0].lo == 0u64 && del_r[0].hi == 1u64,
+        merged_evicted: ev_r.len() > 0u64 && ev_r[0].lo == 0u64 && ev_r[0].hi == 1u64,
         evicted_intervals: ev_r.len(),
         deleted_intervals: del_r.len(),
         rejected_intervals: rej_r.len(),
@@ -3495,6 +3505,319 @@ test "parity 9: live scoped user deletion refuses byte-identical batch resurrect
                 bdev.store_api.QueryScope { run_id: .Some(P9_RUN_3) },
                 bdev.store_api.PageRequest { limit: 20u64 },
             )?.items.len() == 0u64
+        }
+    }
+}
+
+// Slots 0..13 are native. Slot 14 is an external event sharing the producer
+// and numeric zero, but identified by event ID. Never supply a batch ID.
+priv fn zero_record(slot: u64, age_one: bool) -> bdev.store_api.TelemetryRecord {
+    let external = slot == 14u64
+    let ev = make_parity_event(
+        "zero_event_$slot",
+        if external { 0u64 } else { slot },
+        if slot == 0u64 || (age_one && slot == 1u64) { 100u64 } else { 1_500u64 },
+        "zero_run_$slot",
+        make_parity_trace_hex(slot),
+        make_parity_span_hex(slot),
+        .None,
+        "/zero",
+    )
+    if external {
+        return .ContractEvent(bdev.contract.ValidatedEvent { evidence_source: .ExternalOtlp, ..ev })
+    }
+    .ContractEvent(ev)
+}
+
+priv fn zero_step(s: ZeroState, action: ZeroAction) -> ZeroState needs { std.test.Asserts } {
+    let .Some(next) = verify.Model.step(ZeroModel {}, s, action) else {
+        std.test.fail_msg("invalid zero history action")
+        return s
+    }
+    next
+}
+
+priv fn zero_write(
+    mut store: bdev.store.SqliteStore,
+    s: ZeroState,
+    action: ZeroAction,
+    now: u64,
+) -> ZeroState needs { std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let next = zero_step(s, action)
+    let slot = if action == .External { 14u64 } else { 0u64 }
+    let result = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+        producer_id: .Some(PARITY_PROD),
+        sent_unix_ns: 1_500u64,
+        received_unix_ns: now,
+        records: [zero_record(slot, false)],
+    })?
+    assert result.member_outcomes.len() == 1u64
+    if next.accepted > s.accepted || next.external_accepted > s.external_accepted {
+        assert result.accepted_count == 1u64
+        assert result.member_outcomes[0] is .Accepted { .. }
+    } else if action == .Native && (s.native == .Deleted || s.native == .Evicted) {
+        assert result.accepted_count == 0u64
+        assert result.duplicate_count == 0u64
+        assert result.rejected_count == 1u64
+        assert result.member_outcomes[0] is .RejectedEvicted { .. }
+    } else {
+        assert result.accepted_count == 0u64
+        assert result.duplicate_count == 1u64
+        assert result.member_outcomes[0] is .DuplicateIdempotent { .. }
+    }
+    next
+}
+
+priv fn zero_delete(
+    mut store: bdev.store.SqliteStore,
+    slot: u64,
+    now: u64,
+) needs { std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let result = bdev.store.delete_scope(mut store, bdev.store_api.DeletionRequest {
+        scope: .ByRunId("zero_run_$slot"),
+        requested_unix_ns: now,
+        force_unpin: true,
+        compact_storage: false,
+    })?
+    assert result.deleted_records == 1u64
+}
+
+// Check the actual survivor set, including every odd separator. Counts alone
+// cannot distinguish a disjoint deletion from a contiguous one.
+priv fn zero_survivors(
+    mut store: bdev.store.SqliteStore,
+    s: ZeroState,
+) needs { std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let count = 0u64
+    for slot in 0..15u64 {
+        let present = if slot == 0u64 {
+            s.native == .Live
+        } else if slot == 1u64 {
+            !s.paired
+        } else if slot == 14u64 {
+            s.external
+        } else {
+            slot % 2u64 == 1u64 || slot > 6u64 * s.waves
+        }
+        let page = bdev.store.query_records(
+            mut store,
+            bdev.store_api.QueryScope { run_id: .Some("zero_run_$slot") },
+            bdev.store_api.PageRequest { limit: 2u64 },
+        )?
+        if present {
+            assert page.items.len() == 1u64
+            let .ContractEvent(ev) = page.items[0].record else {
+                std.test.fail_msg("missing contract event")
+                return
+            }
+            assert ev.event_id == "zero_event_$slot"
+            assert ev.producer_seq == (if slot == 14u64 { 0u64 } else { slot })
+            assert (ev.evidence_source == .ExternalOtlp) == (slot == 14u64)
+            count = count + 1u64
+        } else {
+            assert page.items.len() == 0u64
+        }
+    }
+    assert store.retained_records() == count
+    assert store.loss_ledger().sequence_gaps == 0u64
+}
+
+priv fn zero_markers(snap: ProducerWatermarkSnapshot, s: ZeroState) needs { std.test.Asserts } {
+    assert snap.zero_deleted == (s.native == .Deleted)
+    assert snap.zero_evicted == (s.native == .Evicted)
+    assert !snap.zero_rejected
+}
+
+@derive(Copy)
+priv struct ZeroCase {
+    pub native: ZeroNative,
+    pub limit: u64,
+    pub paired: bool = false,
+    pub retry_live: bool = false,
+}
+
+// Selected effectful traces use the same steps as the pure graph. Each wave
+// removes three disjoint positives at limits one and two. At limit eight the identical
+// writes and removals exercise explicit refusal without a watermark.
+priv fn zero_trace(
+    db_path: str,
+    config: bdev.store_api.StoreConfig,
+    scenario: ZeroCase,
+) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { bdev.store.Error } {
+    let native = scenario.native
+    let limit = scenario.limit
+    let s = ZeroState {}
+    let watermark = 0u64
+    for pass in 0..3u64 {
+        let now = 1_600u64 + pass * 500u64
+        let store = bdev.store.SqliteStore.open(bdev.store.OpenOptions {
+            db_path: db_path.clone(),
+            config: config.clone(),
+            max_history_seqs_per_producer: limit,
+            initial_unix_ns: .Some(now),
+        })?
+        defer bdev.store.SqliteStore.close(move store)
+        if pass == 0u64 {
+            let positives: Vec<bdev.store_api.TelemetryRecord> = []
+            for slot in 1..14u64 {
+                positives.push(zero_record(slot, scenario.paired && native == .Evicted))
+            }
+            let seed = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                producer_id: .Some(PARITY_PROD),
+                sent_unix_ns: 1_500u64,
+                received_unix_ns: now,
+                records: positives,
+            })?
+            assert seed.accepted_count == 13u64
+            if native != .Unseen { s = zero_write(mut store, s, .Native, now)? }
+            // Paired cases first introduce external zero after compaction.
+            if !scenario.paired { s = zero_write(mut store, s, .External, now)? }
+            if native == .Deleted {
+                zero_delete(mut store, 0u64, 2_000u64)?
+                if scenario.paired { zero_delete(mut store, 1u64, 2_001u64)? }
+                s = zero_step(s, if scenario.paired { .DeletePair } else { .Delete })
+            } else if native == .Evicted {
+                let expected = if scenario.paired { 2u64 } else { 1u64 }
+                let eviction = bdev.store.enforce_age_cap(mut store, 2_000u64)?
+                match eviction {
+                    .EvictionApplied { evicted_records, .. } => assert evicted_records == expected,
+                    _ => std.test.fail_msg("expected native zero eviction"),
+                }
+                s = zero_step(s, if scenario.paired { .EvictPair } else { .Evict })
+            }
+            let initial = read_producer_watermark_snapshot(store, PARITY_PROD)?
+            zero_markers(initial, s)
+            assert initial.merged_deleted == (scenario.paired && native == .Deleted)
+            assert initial.merged_evicted == (scenario.paired && native == .Evicted)
+            assert initial.terminal_watermark_seq == 0u64
+            // Remove temporary retry guards before probing durable history.
+            let _ = bdev.store.expire_tombstones(mut store, 2_020u64)?
+            if s.removed == 1u64 { s = zero_write(mut store, s, .Native, 2_021u64)? }
+        } else {
+            s = zero_step(s, .Reopen)
+            let snap = read_producer_watermark_snapshot(store, PARITY_PROD)?
+            assert snap.terminal_watermark_seq == watermark
+            assert snap.sealed_gap_count == 0u64
+            zero_survivors(mut store, s)?
+            s = zero_write(mut store, s, .External, now)?
+            if native != .Unseen || pass == 2u64 {
+                s = zero_write(mut store, s, .Native, now)?
+                s = zero_write(mut store, s, .Native, now)?
+            }
+            if s.paired {
+                let one = bdev.store.write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                    producer_id: .Some(PARITY_PROD),
+                    sent_unix_ns: 1_500u64,
+                    received_unix_ns: now,
+                    records: [zero_record(1u64, native == .Evicted)],
+                })?
+                assert one.accepted_count == 0u64
+                assert one.member_outcomes[0] is .RejectedEvicted { .. }
+            }
+            zero_markers(snap, s)
+            zero_markers(read_producer_watermark_snapshot(store, PARITY_PROD)?, s)
+        }
+        zero_survivors(mut store, s)?
+        if pass < 2u64 {
+            let base = 2_030u64 + pass * 500u64
+            let previous = watermark
+            for i in 1..4u64 {
+                zero_delete(mut store, pass * 6u64 + 2u64 * i, base + i)?
+                let snap = read_producer_watermark_snapshot(store, PARITY_PROD)?
+                assert snap.evicted_intervals + snap.deleted_intervals + snap.rejected_intervals <= limit
+                assert snap.terminal_watermark_seq >= previous
+                previous = snap.terminal_watermark_seq
+                assert snap.sealed_gap_count == 0u64
+            }
+            s = zero_step(s, .Fragment)
+            let snap = read_producer_watermark_snapshot(store, PARITY_PROD)?
+            if limit <= 2u64 {
+                assert snap.terminal_watermark_seq > watermark
+            } else {
+                assert snap.terminal_watermark_seq == 0u64
+            }
+            watermark = snap.terminal_watermark_seq
+            if scenario.retry_live && s.native != .Unseen {
+                s = zero_write(mut store, s, .Native, base + 4u64)?
+            }
+            if scenario.retry_live || s.removed == 0u64 { zero_markers(snap, s) }
+            zero_survivors(mut store, s)?
+        }
+    }
+}
+
+priv fn zero_config() -> bdev.store_api.StoreConfig needs { std.sys.Random } fails { bdev.store.Error } {
+    let (lo, hi) = bdev.store.random_sip_key_words()?
+    bdev.store_api.StoreConfig {
+        sip_key_lo: lo,
+        sip_key_hi: hi,
+        max_age_ns: 1_000u64,
+        tombstone_ttl_ns: 10u64,
+    }
+}
+
+test "parity 10: zero controls preserve unseen and live native zero and unsequenced OTLP" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_controls")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for limit in [1u64, 2u64] {
+            zero_trace(std.path.join(dir, "unseen_$limit.db"), cfg, ZeroCase { native: .Unseen, limit })?
+            zero_trace(std.path.join(dir, "live_$limit.db"), cfg, ZeroCase { native: .Live, limit, retry_live: true })?
+        }
+        zero_trace(std.path.join(dir, "deleted.db"), cfg, ZeroCase { native: .Deleted, limit: 8u64, retry_live: true })?
+        zero_trace(std.path.join(dir, "evicted.db"), cfg, ZeroCase { native: .Evicted, limit: 8u64, retry_live: true })?
+    }
+}
+
+test "parity 11: deleted singleton zero stays terminal through repeated compaction and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_11")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for limit in [2u64, 1u64] {
+            let scenario = ZeroCase { native: .Deleted, limit, paired: false }
+            zero_trace(std.path.join(dir, "reopened_$limit.db"), cfg, scenario)?
+            zero_trace(std.path.join(dir, "live_$limit.db"), cfg, ZeroCase { retry_live: true, ..scenario })?
+        }
+    }
+}
+
+test "parity 12: evicted singleton zero stays terminal through repeated compaction and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_12")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for limit in [2u64, 1u64] {
+            let scenario = ZeroCase { native: .Evicted, limit, paired: false }
+            zero_trace(std.path.join(dir, "reopened_$limit.db"), cfg, scenario)?
+            zero_trace(std.path.join(dir, "live_$limit.db"), cfg, ZeroCase { retry_live: true, ..scenario })?
+        }
+    }
+}
+
+test "parity 13: deleted pair [0,1] stays terminal through repeated compaction and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_13")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for limit in [1u64, 2u64] {
+            let scenario = ZeroCase { native: .Deleted, limit, paired: true }
+            zero_trace(std.path.join(dir, "reopened_$limit.db"), cfg, scenario)?
+            zero_trace(std.path.join(dir, "live_$limit.db"), cfg, ZeroCase { retry_live: true, ..scenario })?
+        }
+    }
+}
+
+test "parity 14: evicted pair [0,1] stays terminal through repeated compaction and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = parity_temp_dir("zero_14")?
+        defer parity_cleanup_dir(dir)
+        let cfg = zero_config()?
+        for limit in [1u64, 2u64] {
+            let scenario = ZeroCase { native: .Evicted, limit, paired: true }
+            zero_trace(std.path.join(dir, "reopened_$limit.db"), cfg, scenario)?
+            zero_trace(std.path.join(dir, "live_$limit.db"), cfg, ZeroCase { retry_live: true, ..scenario })?
         }
     }
 }
