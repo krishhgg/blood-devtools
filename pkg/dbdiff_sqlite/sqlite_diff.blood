@@ -1,0 +1,1302 @@
+namespace bdev.dbdiff_sqlite
+
+pub const MAX_DISAGREEMENT_SUMMARY_BYTES: u64 = 512
+
+/// Configured capture strategy for a SQLite inspector connection.
+@derive(Copy, Eq, Show)
+pub enum SqliteCaptureStrategy {
+    SessionOnly,
+    TempTriggerOnly,
+    DualSessionAndTempTrigger,
+    SnapshotDiffFallback,
+}
+
+pub fn SqliteCaptureStrategy.as_str(s: SqliteCaptureStrategy) -> str {
+    match s {
+        .SessionOnly => "sqlite_changeset",
+        .TempTriggerOnly => "temp_trigger",
+        .DualSessionAndTempTrigger => "dual_session_and_temp_trigger",
+        .SnapshotDiffFallback => "snapshot_diff",
+    }
+}
+
+/// Pure schema descriptor for a single SQLite table, typically populated from
+/// `PRAGMA table_xinfo` / `sqlite_master` at transaction start or schema refresh.
+@derive(Eq, Show)
+pub struct SqliteTableSchemaInfo {
+    pub table: str,
+    pub pk_columns: Vec<str> = [],
+    pub has_explicit_pk: bool = false,
+    pub has_nullable_pk: bool = false,
+    pub without_rowid: bool = false,
+    pub is_virtual: bool = false,
+}
+
+/// Result of classifying per-table SQLite capture coverage.
+///
+/// Preserves worst-case coverage severity (`has_unsupported_tables_overall`,
+/// `has_partial_tables_overall`, `uncovered_table_count`) across ALL tables
+/// independently of the 64-entry presentation cap (`MAX_DB_TABLE_COVERAGE`).
+@derive(Eq, Show)
+pub struct SqliteCoverageReport {
+    pub coverage: Vec<bdev.contract.DbTableCoverage>,
+    pub views: Vec<bdev.store_api.DbTableCoverageView>,
+    pub truncated_table_coverage: bool = false,
+    pub has_unsupported_tables_overall: bool = false,
+    pub has_partial_tables_overall: bool = false,
+    pub total_table_count: u64 = 0,
+    pub uncovered_table_count: u64 = 0,
+    pub session_skipped_no_pk_tables: Vec<str> = [],
+    pub nullable_pk_tables: Vec<str> = [],
+    pub virtual_tables: Vec<str> = [],
+}
+
+/// Classifies per-table capture coverage for SQLite while enforcing bounded
+/// cardinality (`MAX_DB_TABLE_COVERAGE`), preserving overall coverage severity
+/// across tables past index 64, and never hiding rowid-only no-PK gaps or
+/// `recursive_triggers=0` trigger limitations.
+pub fn classify_sqlite_table_coverage(
+    tables: Vec<SqliteTableSchemaInfo>,
+    strategy: SqliteCaptureStrategy,
+    recursive_triggers_enabled: bool,
+) -> SqliteCoverageReport {
+    let sorted = tables.clone()
+    sorted.sort_by { (a: SqliteTableSchemaInfo, b: SqliteTableSchemaInfo) -> Ordering =>
+        std.text.cmp(a.table, b.table)
+    }
+
+    let coverage: Vec<bdev.contract.DbTableCoverage> = []
+    let views: Vec<bdev.store_api.DbTableCoverageView> = []
+    let session_skipped_no_pk_tables: Vec<str> = []
+    let nullable_pk_tables: Vec<str> = []
+    let virtual_tables: Vec<str> = []
+    let truncated = false
+    let has_unsupported_overall = false
+    let has_partial_overall = false
+    let total_tables = sorted.len()
+    let uncovered_count: u64 = 0u64
+
+    for tbl in sorted {
+        if tbl.is_virtual {
+            virtual_tables.push(tbl.table.clone())
+        } else if !tbl.has_explicit_pk {
+            session_skipped_no_pk_tables.push(tbl.table.clone())
+        } else if tbl.has_nullable_pk && !tbl.without_rowid {
+            nullable_pk_tables.push(tbl.table.clone())
+        }
+
+        let item = classify_single_table(tbl, strategy, recursive_triggers_enabled)
+        match item.completeness {
+            .Unsupported => {
+                has_unsupported_overall = true
+                uncovered_count = bdev.linkage.saturating_add_u64(uncovered_count, 1u64)
+            },
+            .Partial => {
+                has_partial_overall = true
+                uncovered_count = bdev.linkage.saturating_add_u64(uncovered_count, 1u64)
+            },
+            .Complete => {},
+        }
+
+        if coverage.len() >= bdev.contract.MAX_DB_TABLE_COVERAGE {
+            truncated = true
+            continue
+        }
+
+        views.push(bdev.store_api.DbTableCoverageView.from_contract(item))
+        coverage.push(move item)
+    }
+
+    SqliteCoverageReport {
+        coverage,
+        views,
+        truncated_table_coverage: truncated,
+        has_unsupported_tables_overall: has_unsupported_overall,
+        has_partial_tables_overall: has_partial_overall,
+        total_table_count: total_tables,
+        uncovered_table_count: uncovered_count,
+        session_skipped_no_pk_tables,
+        nullable_pk_tables,
+        virtual_tables,
+    }
+}
+
+priv fn classify_single_table(
+    tbl: SqliteTableSchemaInfo,
+    strategy: SqliteCaptureStrategy,
+    recursive_triggers_enabled: bool,
+) -> bdev.contract.DbTableCoverage {
+    if tbl.is_virtual {
+        return bdev.contract.DbTableCoverage {
+            table: tbl.table.clone(),
+            capture_mode: .Unsupported,
+            completeness: .Unsupported,
+            reason: .Some("virtual table is not supported by sqlite3session or TEMP triggers"),
+        }
+    }
+
+    match strategy {
+        .SessionOnly => {
+            if !tbl.has_explicit_pk {
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .Unsupported,
+                    completeness: .Unsupported,
+                    reason: .Some("rowid-only table lacks explicit PRIMARY KEY; sqlite3session silently skips it"),
+                }
+            } else if tbl.has_nullable_pk && !tbl.without_rowid {
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .SqliteChangeset,
+                    completeness: .Partial,
+                    reason: .Some("nullable PRIMARY KEY column(s); sqlite3session skips rows where any PK column is NULL"),
+                }
+            } else {
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .SqliteChangeset,
+                    completeness: .Complete,
+                    reason: .None,
+                }
+            }
+        },
+        .TempTriggerOnly => {
+            if !recursive_triggers_enabled {
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .TempTrigger,
+                    completeness: .Partial,
+                    reason: .Some("PRAGMA recursive_triggers=0: TEMP triggers miss INSERT OR REPLACE deletes and recursive trigger cascades"),
+                }
+            } else {
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .TempTrigger,
+                    completeness: .Complete,
+                    reason: .None,
+                }
+            }
+        },
+        .DualSessionAndTempTrigger => {
+            if !tbl.has_explicit_pk {
+                let msg = if recursive_triggers_enabled {
+                    "rowid-only table lacks explicit PRIMARY KEY (skipped by sqlite3session); observed only via TEMP triggers"
+                } else {
+                    "rowid-only table lacks explicit PRIMARY KEY (skipped by sqlite3session); TEMP triggers are partial under recursive_triggers=0"
+                }
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .TempTrigger,
+                    completeness: .Partial,
+                    reason: .Some(msg),
+                }
+            } else if tbl.has_nullable_pk && !tbl.without_rowid {
+                let msg = if recursive_triggers_enabled {
+                    "nullable PRIMARY KEY column(s): sqlite3session skips NULL-PK rows; dual TEMP trigger cross-check active"
+                } else {
+                    "nullable PRIMARY KEY column(s) and recursive_triggers=0: session skips NULL-PK rows and TEMP triggers miss INSERT OR REPLACE deletes"
+                }
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .SqliteChangeset,
+                    completeness: .Partial,
+                    reason: .Some(msg),
+                }
+            } else if !recursive_triggers_enabled {
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .SqliteChangeset,
+                    completeness: .Partial,
+                    reason: .Some("dual-source active with PRAGMA recursive_triggers=0: TEMP trigger journal is partial and may disagree with sqlite_changeset"),
+                }
+            } else {
+                bdev.contract.DbTableCoverage {
+                    table: tbl.table.clone(),
+                    capture_mode: .SqliteChangeset,
+                    completeness: .Complete,
+                    reason: .None,
+                }
+            }
+        },
+        .SnapshotDiffFallback => {
+            let reason = if !tbl.has_explicit_pk {
+                "noncausal snapshot_diff fallback on rowid-only table lacking explicit PRIMARY KEY"
+            } else {
+                "noncausal snapshot_diff fallback: cannot assert causal writer identity under concurrent writers"
+            }
+            bdev.contract.DbTableCoverage {
+                table: tbl.table.clone(),
+                capture_mode: .SnapshotDiff,
+                completeness: .Partial,
+                reason: .Some(reason),
+            }
+        },
+    }
+}
+
+/// Kind of disagreement observed between `sqlite_changeset` (native session)
+/// and `tx_journal` (`TEMP` trigger journal) on the same transaction.
+@derive(Copy, Eq, Show)
+pub enum SqliteDisagreementKind {
+    MissingInTrigger,
+    MissingInSession,
+    OperationMismatch,
+    ChangedColumnsMismatch,
+    PrimaryKeyChangeMismatch,
+    ProducerReported,
+}
+
+pub fn SqliteDisagreementKind.as_str(k: SqliteDisagreementKind) -> str {
+    match k {
+        .MissingInTrigger => "missing_in_trigger",
+        .MissingInSession => "missing_in_session",
+        .OperationMismatch => "operation_mismatch",
+        .ChangedColumnsMismatch => "changed_columns_mismatch",
+        .PrimaryKeyChangeMismatch => "primary_key_change_mismatch",
+        .ProducerReported => "producer_reported",
+    }
+}
+
+/// Structured dual-source disagreement record preserved without silently
+/// merging `sqlite_changeset` and `tx_journal` changes.
+@derive(Eq, Show)
+pub struct SqliteSourceDisagreement {
+    pub kind: SqliteDisagreementKind,
+    pub table: str,
+    pub primary_key_digest: Option<str> = .None,
+    pub session_operation: Option<bdev.contract.DbChangeOp> = .None,
+    pub trigger_operation: Option<bdev.contract.DbChangeOp> = .None,
+    pub detail: str,
+}
+
+/// Records `PRAGMA schema_version` drift detected either within a transaction
+/// or between consecutive transactions on the same connection.
+@derive(Eq, Show)
+pub struct SqliteSchemaDriftEvent {
+    pub connection_id: str,
+    pub tx_id: str,
+    pub schema_version_before: u64,
+    pub schema_version_after: u64,
+    pub cross_transaction: bool = false,
+    pub requires_coverage_refresh: bool = true,
+}
+
+/// Folding options controlling SQLite trigger completeness and privacy checks.
+@derive(Eq, Show)
+pub struct SqliteFoldOptions {
+    pub recursive_triggers_enabled: bool = false,
+    pub recursive_triggers_toggled_in_tx: bool = false,
+    pub dual_source_expected: bool = false,
+    pub redaction_policy: bdev.redact.RedactionPolicy = bdev.redact.RedactionPolicy.default(),
+}
+
+/// Folded representation of a single SQLite transaction.
+///
+/// Key invariants:
+/// - `session_changes` (`sqlite_changeset`) and `trigger_changes` (`tx_journal` /
+///   `temp_trigger`) are NEVER silently merged.
+/// - Whenever `opts.recursive_triggers_enabled == false` OR
+///   `opts.recursive_triggers_toggled_in_tx == true`, `trigger_changes` NEVER
+///   report `completeness == .Complete`.
+/// - Whenever `truncated_table_coverage == true` (tables past index 64 hidden
+///   from the presentation cap), `effective_completeness` is conservatively
+///   downgraded to `.Partial` (never `.Complete`).
+/// - `durable_session_changes` is populated ONLY when durability is confirmed
+///   `.Committed` (D4 pre-commit extraction + post-commit publish discipline).
+@derive(Eq, Show)
+pub struct SqliteTxFold {
+    pub tx_id: Option<str> = .None,
+    pub connection_id: Option<str> = .None,
+    pub tx_summary: Option<bdev.store_api.DbTxSummaryView> = .None,
+    pub durability: bdev.contract.Durability = .Unknown,
+    pub outcome: Option<bdev.contract.DbTxOutcome> = .None,
+    pub effective_completeness: bdev.contract.Completeness = .Unknown,
+    pub trigger_completeness: Option<bdev.contract.Completeness> = .None,
+    pub recursive_triggers_enabled: bool = false,
+    pub truncated_table_coverage: bool = false,
+    pub session_changes: Vec<bdev.store_api.DbRowChangeView> = [],
+    pub durable_session_changes: Vec<bdev.store_api.DbRowChangeView> = [],
+    pub trigger_changes: Vec<bdev.store_api.DbRowChangeView> = [],
+    pub snapshot_diffs: Vec<bdev.store_api.DbBeforeAfterCheckView> = [],
+    pub query_count: u64 = 0,
+    pub table_coverage: Vec<bdev.store_api.DbTableCoverageView> = [],
+    pub coverage_gaps: Vec<bdev.store_api.DbTableCoverageView> = [],
+    pub schema_drift: Option<SqliteSchemaDriftEvent> = .None,
+    pub journal_vs_session_disagreement: bool = false,
+    pub disagreements: Vec<SqliteSourceDisagreement> = [],
+    pub disagreement_summary: Option<str> = .None,
+}
+
+/// Aggregate SQLite inspector view folded across multiple stored events.
+@derive(Eq, Show)
+pub struct SqliteInspectorReport {
+    pub transactions: Vec<SqliteTxFold> = [],
+    pub standalone_snapshot_diffs: Vec<bdev.store_api.DbBeforeAfterCheckView> = [],
+    pub schema_drifts: Vec<SqliteSchemaDriftEvent> = [],
+    pub coverage_gaps: Vec<bdev.store_api.DbTableCoverageView> = [],
+    pub total_disagreements: u64 = 0,
+    pub ignored_non_sqlite_events: u64 = 0,
+}
+
+/// Internal normalized row effect used SOLELY for comparing `sqlite_changeset`
+/// against `tx_journal` without altering or merging the stored change vectors.
+priv struct NormalizedRowEffect {
+    pub table: str,
+    pub pk_digest: str,
+    pub op: bdev.contract.DbChangeOp,
+    pub changed_columns: Vec<str>,
+    pub from_pk_move: bool = false,
+}
+
+priv fn sort_and_dedup_strs(xs: Vec<str>) -> Vec<str> {
+    let sorted = xs.clone()
+    sorted.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+    let out: Vec<str> = []
+    for item in sorted {
+        if out.len() == 0u64 || out[out.len() - 1u64] != item {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn cmp_u64_val(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_row_change_view(
+    a: bdev.store_api.DbRowChangeView,
+    b: bdev.store_api.DbRowChangeView,
+) -> Ordering {
+    let ct = cmp_u64_val(a.time_unix_ns, b.time_unix_ns)
+    if !(ct is .Equal) { return ct }
+    let cs = cmp_u64_val(a.ingest_seq, b.ingest_seq)
+    if !(cs is .Equal) { return cs }
+    std.text.cmp(a.event_id, b.event_id)
+}
+
+priv fn is_sqlite_event(ev: bdev.contract.ValidatedEvent) -> bool {
+    match ev.payload {
+        .DbTx(p) => p.engine is .Sqlite,
+        .DbQuery(p) => p.engine is .Sqlite,
+        .DbChange(p) => p.engine is .Sqlite,
+        .DbSnapshotDiff(p) => p.engine is .Sqlite,
+        _ => false,
+    }
+}
+
+priv fn is_session_change(v: bdev.store_api.DbRowChangeView) -> bool {
+    if v.capture_mode is .Some(.SqliteChangeset) {
+        return true
+    }
+    if v.capture_mode is .Some(.TempTrigger) {
+        return false
+    }
+    v.evidence_source is .SqliteChangeset
+}
+
+priv fn is_trigger_change(v: bdev.store_api.DbRowChangeView) -> bool {
+    if v.capture_mode is .Some(.TempTrigger) {
+        return true
+    }
+    if v.capture_mode is .Some(.SqliteChangeset) {
+        return false
+    }
+    v.evidence_source is .TxJournal
+}
+
+priv fn downgrade_completeness_for_non_recursive_triggers(
+    c: bdev.contract.Completeness,
+) -> bdev.contract.Completeness {
+    match c {
+        .Complete => .Partial,
+        .Partial => .Partial,
+        .Truncated => .Truncated,
+        .Unknown => .Unknown,
+    }
+}
+
+priv fn merge_completeness_conservative(
+    a: bdev.contract.Completeness,
+    b: bdev.contract.Completeness,
+) -> bdev.contract.Completeness {
+    if (a is .Unknown) || (b is .Unknown) {
+        return .Unknown
+    }
+    if (a is .Truncated) || (b is .Truncated) {
+        return .Truncated
+    }
+    if (a is .Partial) || (b is .Partial) {
+        return .Partial
+    }
+    .Complete
+}
+
+/// Applies strict `recursive_triggers=0` completeness rules to a trigger row view:
+/// trigger evidence NEVER claims `.Complete` when `recursive_triggers_enabled == false`.
+priv fn normalize_trigger_row_view(
+    v: bdev.store_api.DbRowChangeView,
+    recursive_triggers_enabled: bool,
+) -> bdev.store_api.DbRowChangeView {
+    let eff_comp = if recursive_triggers_enabled {
+        v.completeness
+    } else {
+        downgrade_completeness_for_non_recursive_triggers(v.completeness)
+    }
+    bdev.store_api.DbRowChangeView {
+        completeness: eff_comp,
+        ..v.clone()
+    }
+}
+
+/// Enforces default-deny / scoped synthetic opt-in privacy over SQLite column
+/// values in a `DbRowChangeView` without modifying safe structural metadata.
+pub fn enforce_sqlite_row_change_privacy(
+    view: bdev.store_api.DbRowChangeView,
+    event_project_id: Option<str>,
+    policy: bdev.redact.RedactionPolicy,
+    boundary: bdev.redact.RedactionBoundary,
+) -> bdev.store_api.DbRowChangeView {
+    let eff = policy.for_boundary(boundary)
+    let allow_values = eff.allows_category_for_project(.RowValues, event_project_id)
+    if !allow_values || view.values_omitted {
+        return bdev.store_api.DbRowChangeView {
+            values_omitted: true,
+            before_values: [],
+            after_values: [],
+            ..view.clone()
+        }
+    }
+    let clean_before = filter_sqlite_column_values(view.before_values, view.approved_columns, eff)
+    let clean_after = filter_sqlite_column_values(view.after_values, view.approved_columns, eff)
+    bdev.store_api.DbRowChangeView {
+        values_omitted: false,
+        before_values: clean_before,
+        after_values: clean_after,
+        ..view.clone()
+    }
+}
+
+priv fn str_vec_has(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn filter_sqlite_column_values(
+    vals: Vec<bdev.contract.DbColumnValue>,
+    approved: Vec<str>,
+    policy: bdev.redact.RedactionPolicy,
+) -> Vec<bdev.contract.DbColumnValue> {
+    let out: Vec<bdev.contract.DbColumnValue> = []
+    for cv in vals {
+        if !str_vec_has(approved, cv.column) {
+            continue
+        }
+        if bdev.contract.is_credential_column_name(cv.column)
+            || bdev.redact.is_strict_sensitive_key(cv.column)
+        {
+            out.push(bdev.contract.DbColumnValue {
+                column: cv.column.clone(),
+                value_preview: .None,
+                value_type: cv.value_type,
+                redacted: true,
+            })
+            continue
+        }
+        let clean_preview: Option<str> = match cv.value_preview {
+            .None => .None,
+            .Some(raw) => {
+                if (cv.value_type is .BlobDigest) && bdev.redact.is_valid_sha256_digest(raw) {
+                    .Some(raw.clone())
+                } else {
+                    let scrubbed = bdev.redact.scrub_inline_secrets(raw)
+                    let trunc = bdev.redact.truncate_utf8_bytes(scrubbed.text, 512u64)
+                    let _ = policy
+                    .Some(trunc.text)
+                }
+            },
+        }
+        let was_redacted = match (cv.value_preview, clean_preview) {
+            (.Some(a), .Some(b)) => cv.redacted || (a != b),
+            _ => cv.redacted,
+        }
+        out.push(bdev.contract.DbColumnValue {
+            column: cv.column.clone(),
+            value_preview: clean_preview,
+            value_type: cv.value_type,
+            redacted: was_redacted,
+        })
+    }
+    out
+}
+
+priv fn find_effect_idx(effects: Vec<NormalizedRowEffect>, table: str, pk: str) -> Option<u64> {
+    let n = effects.len()
+    for i in 0..n {
+        if effects[i].table == table && effects[i].pk_digest == pk {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_effect_at(effects: Vec<NormalizedRowEffect>, remove_idx: u64) -> Vec<NormalizedRowEffect> {
+    let out: Vec<NormalizedRowEffect> = []
+    let n = effects.len()
+    for i in 0..n {
+        if i != remove_idx {
+            out.push(effects[i].clone())
+        }
+    }
+    out
+}
+
+priv fn union_sorted_strs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let combined: Vec<str> = []
+    for x in a { combined.push(x.clone()) }
+    for y in b { combined.push(y.clone()) }
+    sort_and_dedup_strs(combined)
+}
+
+priv fn apply_single_effect(
+    effects: Vec<NormalizedRowEffect>,
+    table: str,
+    pk: str,
+    op: bdev.contract.DbChangeOp,
+    changed_cols: Vec<str>,
+    from_pk_move: bool,
+) -> Vec<NormalizedRowEffect> {
+    let norm_cols = sort_and_dedup_strs(changed_cols)
+    let found = find_effect_idx(effects, table, pk)
+    match found {
+        .None => {
+            let next = effects.clone()
+            next.push(NormalizedRowEffect {
+                table: table.clone(),
+                pk_digest: pk.clone(),
+                op,
+                changed_columns: norm_cols,
+                from_pk_move,
+            })
+            next
+        },
+        .Some(idx) => {
+            let prev = effects[idx].clone()
+            match (prev.op, op) {
+                // INSERT then DELETE on the same row within one tx cancels to net no-op.
+                (.Insert, .Delete) => remove_effect_at(effects, idx),
+                // INSERT then UPDATE stays net INSERT.
+                (.Insert, .Update) => {
+                    let next = effects.clone()
+                    next[idx] = NormalizedRowEffect {
+                        table: prev.table,
+                        pk_digest: prev.pk_digest,
+                        op: .Insert,
+                        changed_columns: union_sorted_strs(prev.changed_columns, norm_cols),
+                        from_pk_move: prev.from_pk_move || from_pk_move,
+                    }
+                    next
+                },
+                // DELETE then INSERT on the same PK nets to UPDATE (SQLite session behavior).
+                (.Delete, .Insert) => {
+                    let next = effects.clone()
+                    next[idx] = NormalizedRowEffect {
+                        table: prev.table,
+                        pk_digest: prev.pk_digest,
+                        op: .Update,
+                        changed_columns: union_sorted_strs(prev.changed_columns, norm_cols),
+                        from_pk_move: prev.from_pk_move || from_pk_move,
+                    }
+                    next
+                },
+                // UPDATE then DELETE nets to DELETE.
+                (.Update, .Delete) => {
+                    let next = effects.clone()
+                    next[idx] = NormalizedRowEffect {
+                        table: prev.table,
+                        pk_digest: prev.pk_digest,
+                        op: .Delete,
+                        changed_columns: [],
+                        from_pk_move: prev.from_pk_move || from_pk_move,
+                    }
+                    next
+                },
+                // UPDATE then UPDATE merges changed column sets.
+                (.Update, .Update) => {
+                    let next = effects.clone()
+                    next[idx] = NormalizedRowEffect {
+                        table: prev.table,
+                        pk_digest: prev.pk_digest,
+                        op: .Update,
+                        changed_columns: union_sorted_strs(prev.changed_columns, norm_cols),
+                        from_pk_move: prev.from_pk_move || from_pk_move,
+                    }
+                    next
+                },
+                // Same op repeated (e.g., missed delete on INSERT OR REPLACE -> Insert + Insert).
+                _ => {
+                    let next = effects.clone()
+                    next[idx] = NormalizedRowEffect {
+                        table: prev.table,
+                        pk_digest: prev.pk_digest,
+                        op,
+                        changed_columns: union_sorted_strs(prev.changed_columns, norm_cols),
+                        from_pk_move: prev.from_pk_move || from_pk_move,
+                    }
+                    next
+                },
+            }
+        },
+    }
+}
+
+priv fn normalize_changes_for_comparison(
+    changes: Vec<bdev.store_api.DbRowChangeView>,
+) -> Vec<NormalizedRowEffect> {
+    let effects: Vec<NormalizedRowEffect> = []
+    for ch in changes {
+        if ch.primary_key_changed {
+            if ch.old_primary_key_digest is .Some(old_pk) {
+                if old_pk != ch.primary_key_digest {
+                    effects = apply_single_effect(effects, ch.table, old_pk, .Delete, [], true)
+                    effects = apply_single_effect(
+                        effects,
+                        ch.table,
+                        ch.primary_key_digest,
+                        .Insert,
+                        ch.changed_columns,
+                        true,
+                    )
+                    continue
+                }
+            }
+        }
+        effects = apply_single_effect(
+            effects,
+            ch.table,
+            ch.primary_key_digest,
+            ch.operation,
+            ch.changed_columns,
+            false,
+        )
+    }
+    effects.sort_by { (a: NormalizedRowEffect, b: NormalizedRowEffect) -> Ordering =>
+        let ct = std.text.cmp(a.table, b.table)
+        if !(ct is .Equal) { return ct }
+        std.text.cmp(a.pk_digest, b.pk_digest)
+    }
+    effects
+}
+
+priv fn compare_session_vs_trigger(
+    session_changes: Vec<bdev.store_api.DbRowChangeView>,
+    trigger_changes: Vec<bdev.store_api.DbRowChangeView>,
+    producer_flagged: bool,
+    producer_summary: Option<str>,
+) -> Vec<SqliteSourceDisagreement> {
+    let out: Vec<SqliteSourceDisagreement> = []
+    let s_eff = normalize_changes_for_comparison(session_changes)
+    let t_eff = normalize_changes_for_comparison(trigger_changes)
+
+    let si: u64 = 0u64
+    let ti: u64 = 0u64
+    let sn = s_eff.len()
+    let tn = t_eff.len()
+
+    while si < sn && ti < tn {
+        let se = s_eff[si].clone()
+        let te = t_eff[ti].clone()
+        let ct = std.text.cmp(se.table, te.table)
+        let cmp = if !(ct is .Equal) { ct } else { std.text.cmp(se.pk_digest, te.pk_digest) }
+
+        match cmp {
+            .Less => {
+                let kind = if se.from_pk_move {
+                    SqliteDisagreementKind.PrimaryKeyChangeMismatch
+                } else {
+                    SqliteDisagreementKind.MissingInTrigger
+                }
+                let op_str = bdev.contract.DbChangeOp.as_str(se.op)
+                out.push(SqliteSourceDisagreement {
+                    kind,
+                    table: se.table.clone(),
+                    primary_key_digest: .Some(se.pk_digest.clone()),
+                    session_operation: .Some(se.op),
+                    trigger_operation: .None,
+                    detail: "sqlite_changeset recorded ${op_str} on ${se.table} (${se.pk_digest}) missing from TEMP trigger journal",
+                })
+                si = si + 1u64
+            },
+            .Greater => {
+                let kind = if te.from_pk_move {
+                    SqliteDisagreementKind.PrimaryKeyChangeMismatch
+                } else {
+                    SqliteDisagreementKind.MissingInSession
+                }
+                let op_str = bdev.contract.DbChangeOp.as_str(te.op)
+                out.push(SqliteSourceDisagreement {
+                    kind,
+                    table: te.table.clone(),
+                    primary_key_digest: .Some(te.pk_digest.clone()),
+                    session_operation: .None,
+                    trigger_operation: .Some(te.op),
+                    detail: "TEMP trigger journal recorded ${op_str} on ${te.table} (${te.pk_digest}) missing from sqlite_changeset",
+                })
+                ti = ti + 1u64
+            },
+            .Equal => {
+                if se.op != te.op {
+                    let s_str = bdev.contract.DbChangeOp.as_str(se.op)
+                    let t_str = bdev.contract.DbChangeOp.as_str(te.op)
+                    out.push(SqliteSourceDisagreement {
+                        kind: .OperationMismatch,
+                        table: se.table.clone(),
+                        primary_key_digest: .Some(se.pk_digest.clone()),
+                        session_operation: .Some(se.op),
+                        trigger_operation: .Some(te.op),
+                        detail: "operation mismatch on ${se.table} (${se.pk_digest}): sqlite_changeset=${s_str}, tx_journal=${t_str}",
+                    })
+                } else if (se.op is .Update)
+                    && se.changed_columns.len() > 0u64
+                    && te.changed_columns.len() > 0u64
+                    && se.changed_columns != te.changed_columns
+                {
+                    out.push(SqliteSourceDisagreement {
+                        kind: .ChangedColumnsMismatch,
+                        table: se.table.clone(),
+                        primary_key_digest: .Some(se.pk_digest.clone()),
+                        session_operation: .Some(se.op),
+                        trigger_operation: .Some(te.op),
+                        detail: "changed_columns mismatch on ${se.table} (${se.pk_digest}) between sqlite_changeset and tx_journal",
+                    })
+                }
+                si = si + 1u64
+                ti = ti + 1u64
+            },
+        }
+    }
+
+    while si < sn {
+        let se = s_eff[si].clone()
+        let op_str = bdev.contract.DbChangeOp.as_str(se.op)
+        out.push(SqliteSourceDisagreement {
+            kind: if se.from_pk_move { .PrimaryKeyChangeMismatch } else { .MissingInTrigger },
+            table: se.table.clone(),
+            primary_key_digest: .Some(se.pk_digest.clone()),
+            session_operation: .Some(se.op),
+            trigger_operation: .None,
+            detail: "sqlite_changeset recorded ${op_str} on ${se.table} (${se.pk_digest}) missing from TEMP trigger journal",
+        })
+        si = si + 1u64
+    }
+
+    while ti < tn {
+        let te = t_eff[ti].clone()
+        let op_str = bdev.contract.DbChangeOp.as_str(te.op)
+        out.push(SqliteSourceDisagreement {
+            kind: if te.from_pk_move { .PrimaryKeyChangeMismatch } else { .MissingInSession },
+            table: te.table.clone(),
+            primary_key_digest: .Some(te.pk_digest.clone()),
+            session_operation: .None,
+            trigger_operation: .Some(te.op),
+            detail: "TEMP trigger journal recorded ${op_str} on ${te.table} (${te.pk_digest}) missing from sqlite_changeset",
+        })
+        ti = ti + 1u64
+    }
+
+    if out.len() == 0u64 && producer_flagged {
+        let summary_text = match producer_summary {
+            .Some(s) => s.clone(),
+            .None => "producer reported sqlite_changeset vs tx_journal disagreement",
+        }
+        out.push(SqliteSourceDisagreement {
+            kind: .ProducerReported,
+            table: "*",
+            primary_key_digest: .None,
+            session_operation: .None,
+            trigger_operation: .None,
+            detail: summary_text,
+        })
+    }
+
+    out
+}
+
+priv fn summarize_disagreements(
+    disagreements: Vec<SqliteSourceDisagreement>,
+    policy: bdev.redact.RedactionPolicy,
+) -> Option<str> {
+    if disagreements.len() == 0u64 {
+        return .None
+    }
+    let count = disagreements.len()
+    let first = disagreements[0u64].clone()
+    let raw = if count == 1u64 {
+        first.detail
+    } else {
+        "${count} sqlite_changeset vs tx_journal disagreements (first: ${first.detail})"
+    }
+    let clean = bdev.redact.redact_error_text(raw, policy)
+    let bounded = bdev.redact.truncate_utf8_bytes(clean.text, MAX_DISAGREEMENT_SUMMARY_BYTES)
+    .Some(bounded.text)
+}
+
+/// Folds all SQLite events belonging to a single transaction into a structured
+/// `SqliteTxFold`. Preserves dual-source separation, surfaces disagreements,
+/// enforces `recursive_triggers=0 => partial`, detects schema drift and coverage
+/// gaps, and enforces D4 durability rules.
+pub fn fold_sqlite_transaction(
+    tx_events: Vec<bdev.contract.StoredEvent>,
+    options: SqliteFoldOptions,
+) -> SqliteTxFold {
+    let tx_summary: Option<bdev.store_api.DbTxSummaryView> = .None
+    let session_changes: Vec<bdev.store_api.DbRowChangeView> = []
+    let trigger_changes: Vec<bdev.store_api.DbRowChangeView> = []
+    let snapshot_diffs: Vec<bdev.store_api.DbBeforeAfterCheckView> = []
+    let query_count: u64 = 0u64
+    let tx_id: Option<str> = .None
+    let connection_id: Option<str> = .None
+
+    let effective_rec_triggers =
+        options.recursive_triggers_enabled && !options.recursive_triggers_toggled_in_tx
+
+    for stored in tx_events {
+        if !is_sqlite_event(stored.event) {
+            continue
+        }
+        let proj = stored.event.ids.project_id.clone()
+        if tx_id.is_none() && stored.event.ids.tx_id.is_some() {
+            tx_id = stored.event.ids.tx_id.clone()
+        }
+        if connection_id.is_none() && stored.event.ids.connection_id.is_some() {
+            connection_id = stored.event.ids.connection_id.clone()
+        }
+
+        match stored.event.payload {
+            .DbTx(_) => {
+                if bdev.store_api.DbTxSummaryView.from_stored_event(stored) is .Some(v) {
+                    tx_id = .Some(v.tx_id.clone())
+                    connection_id = .Some(v.connection_id.clone())
+                    tx_summary = .Some(v)
+                }
+            },
+            .DbQuery(_) => {
+                query_count = bdev.linkage.saturating_add_u64(query_count, 1u64)
+            },
+            .DbChange(_) => {
+                if bdev.store_api.DbRowChangeView.from_stored_event(stored) is .Some(raw_v) {
+                    let clean_v = enforce_sqlite_row_change_privacy(
+                        raw_v,
+                        proj,
+                        options.redaction_policy,
+                        .PrePersistence,
+                    )
+                    if is_session_change(clean_v) {
+                        session_changes.push(move clean_v)
+                    } else if is_trigger_change(clean_v) {
+                        let norm_t = normalize_trigger_row_view(
+                            clean_v,
+                            effective_rec_triggers,
+                        )
+                        trigger_changes.push(move norm_t)
+                    } else {
+                        // Fallback bucket for unspecified capture mode: keep in trigger_changes
+                        // conservatively with partial completeness if non-recursive.
+                        let norm_t = normalize_trigger_row_view(
+                            clean_v,
+                            effective_rec_triggers,
+                        )
+                        trigger_changes.push(move norm_t)
+                    }
+                }
+            },
+            .DbSnapshotDiff(_) => {
+                if bdev.store_api.DbBeforeAfterCheckView.from_snapshot_diff(stored) is .Some(sv) {
+                    snapshot_diffs.push(move sv)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    session_changes.sort_by(cmp_row_change_view)
+    trigger_changes.sort_by(cmp_row_change_view)
+
+    // Determine authoritative D4 durability from db.tx outcome.
+    let outcome: Option<bdev.contract.DbTxOutcome> = match tx_summary {
+        .Some(s) => .Some(s.outcome),
+        .None => .None,
+    }
+    let durability: bdev.contract.Durability = match tx_summary {
+        .Some(s) => match s.outcome {
+            .Committed | .CommittedJournalMissing => .Committed,
+            .RolledBack | .Aborted => .RolledBack,
+            .AmbiguousCommit => .Unknown,
+        },
+        .None => .Unknown,
+    }
+
+    // D4: durable_session_changes is populated ONLY after confirmed COMMIT.
+    let durable_session_changes: Vec<bdev.store_api.DbRowChangeView> = []
+    if durability is .Committed {
+        for sc in session_changes {
+            if sc.durability is .Committed {
+                durable_session_changes.push(sc.clone())
+            }
+        }
+    }
+
+    // Dual-source comparison without silently merging sources.
+    let producer_flagged = match tx_summary {
+        .Some(s) => s.journal_vs_session_disagreement,
+        .None => false,
+    }
+    let producer_summary: Option<str> = match tx_summary {
+        .Some(s) => s.disagreement_summary.clone(),
+        .None => .None,
+    }
+    let compare_sources = (session_changes.len() > 0u64 && trigger_changes.len() > 0u64)
+        || (options.dual_source_expected
+            && (session_changes.len() > 0u64 || trigger_changes.len() > 0u64))
+        || producer_flagged
+
+    let disagreements: Vec<SqliteSourceDisagreement> = if compare_sources {
+        compare_session_vs_trigger(
+            session_changes,
+            trigger_changes,
+            producer_flagged,
+            producer_summary,
+        )
+    } else {
+        []
+    }
+    let has_disagreement = disagreements.len() > 0u64 || producer_flagged
+    let disagreement_summary = summarize_disagreements(disagreements, options.redaction_policy)
+
+    // Table coverage & explicit coverage gaps (no-PK / nullable-PK / unsupported),
+    // including truncation past MAX_DB_TABLE_COVERAGE (64).
+    let table_coverage: Vec<bdev.store_api.DbTableCoverageView> = match tx_summary {
+        .Some(s) => s.table_coverage.clone(),
+        .None => [],
+    }
+    let truncated_cov = match tx_summary {
+        .Some(s) => s.truncated_table_coverage,
+        .None => false,
+    }
+    let coverage_gaps: Vec<bdev.store_api.DbTableCoverageView> = []
+    for cov in table_coverage {
+        if !(cov.completeness is .Complete) {
+            coverage_gaps.push(cov.clone())
+        }
+    }
+
+    // Intra-transaction PRAGMA schema_version drift.
+    let schema_drift: Option<SqliteSchemaDriftEvent> = match tx_summary {
+        .Some(s) => match (s.schema_version_before, s.schema_version_after) {
+            (.Some(before_v), .Some(after_v)) => {
+                if before_v != after_v {
+                    .Some(SqliteSchemaDriftEvent {
+                        connection_id: s.connection_id.clone(),
+                        tx_id: s.tx_id.clone(),
+                        schema_version_before: before_v,
+                        schema_version_after: after_v,
+                        cross_transaction: false,
+                        requires_coverage_refresh: true,
+                    })
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+
+    // Compute trigger completeness (NEVER Complete when recursive_triggers=0 or toggled mid-tx).
+    let trigger_completeness: Option<bdev.contract.Completeness> = if trigger_changes.len() > 0u64 {
+        let tc = bdev.contract.Completeness.Complete
+        for tr in trigger_changes {
+            tc = merge_completeness_conservative(tc, tr.completeness)
+        }
+        if !effective_rec_triggers {
+            tc = downgrade_completeness_for_non_recursive_triggers(tc)
+        }
+        .Some(tc)
+    } else {
+        .None
+    }
+
+    // Compute overall transaction effective completeness.
+    let eff_comp: bdev.contract.Completeness = match tx_summary {
+        .Some(s) => s.completeness,
+        .None => if session_changes.len() > 0u64 || trigger_changes.len() > 0u64 {
+            .Partial
+        } else {
+            .Unknown
+        },
+    }
+    for sc in session_changes {
+        eff_comp = merge_completeness_conservative(eff_comp, sc.completeness)
+    }
+    if trigger_completeness is .Some(tc) {
+        eff_comp = merge_completeness_conservative(eff_comp, tc)
+    }
+    if tx_summary is .Some(s) {
+        if (s.evidence_source is .TxJournal) && !effective_rec_triggers {
+            eff_comp = downgrade_completeness_for_non_recursive_triggers(eff_comp)
+        }
+        if s.outcome is .AmbiguousCommit {
+            eff_comp = merge_completeness_conservative(eff_comp, .Unknown)
+        }
+    }
+    if has_disagreement || coverage_gaps.len() > 0u64 || truncated_cov {
+        eff_comp = merge_completeness_conservative(eff_comp, .Partial)
+    }
+
+    // Reflect detected disagreement onto the returned tx_summary view if present.
+    let final_summary: Option<bdev.store_api.DbTxSummaryView> = match tx_summary {
+        .Some(s) => .Some(bdev.store_api.DbTxSummaryView {
+            completeness: eff_comp,
+            durability,
+            journal_vs_session_disagreement: has_disagreement,
+            disagreement_summary: disagreement_summary.clone(),
+            ..s
+        }),
+        .None => .None,
+    }
+
+    SqliteTxFold {
+        tx_id,
+        connection_id,
+        tx_summary: final_summary,
+        durability,
+        outcome,
+        effective_completeness: eff_comp,
+        trigger_completeness,
+        recursive_triggers_enabled: effective_rec_triggers,
+        truncated_table_coverage: truncated_cov,
+        session_changes,
+        durable_session_changes,
+        trigger_changes,
+        snapshot_diffs,
+        query_count,
+        table_coverage,
+        coverage_gaps,
+        schema_drift,
+        journal_vs_session_disagreement: has_disagreement,
+        disagreements,
+        disagreement_summary,
+    }
+}
+
+priv struct TxGroupBucket {
+    pub key: str,
+    pub first_time_ns: u64,
+    pub first_ingest_seq: u64,
+    pub events: Vec<bdev.contract.StoredEvent>,
+}
+
+priv fn event_tx_group_key(ev: bdev.contract.ValidatedEvent) -> Option<str> {
+    match ev.payload {
+        .DbTx(p) => .Some("${p.connection_id}::${p.tx_id}"),
+        .DbQuery(p) => {
+            let tx: Option<str> = match p.tx_id {
+                .Some(v) => .Some(v.clone()),
+                .None => ev.ids.tx_id.clone(),
+            }
+            let conn: Option<str> = match p.connection_id {
+                .Some(v) => .Some(v.clone()),
+                .None => ev.ids.connection_id.clone(),
+            }
+            match (conn, tx) {
+                (.Some(c), .Some(t)) => .Some("${c}::${t}"),
+                (.None, .Some(t)) => .Some("_::${t}"),
+                _ => .None,
+            }
+        },
+        .DbChange(p) => {
+            let tx: Option<str> = match p.tx_id {
+                .Some(v) => .Some(v.clone()),
+                .None => ev.ids.tx_id.clone(),
+            }
+            let conn = ev.ids.connection_id.clone()
+            match (conn, tx) {
+                (.Some(c), .Some(t)) => .Some("${c}::${t}"),
+                (.None, .Some(t)) => .Some("_::${t}"),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn find_bucket_idx(buckets: Vec<TxGroupBucket>, key: str) -> Option<u64> {
+    let n = buckets.len()
+    for i in 0..n {
+        if buckets[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct ConnLastSchema {
+    pub connection_id: str,
+    pub last_schema_version: u64,
+}
+
+priv fn find_conn_schema_idx(entries: Vec<ConnLastSchema>, conn_id: str) -> Option<u64> {
+    let n = entries.len()
+    for i in 0..n {
+        if entries[i].connection_id == conn_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn gap_already_recorded(
+    gaps: Vec<bdev.store_api.DbTableCoverageView>,
+    candidate: bdev.store_api.DbTableCoverageView,
+) -> bool {
+    for g in gaps {
+        if g.table == candidate.table
+            && g.capture_mode == candidate.capture_mode
+            && g.completeness == candidate.completeness
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Folds a stream of stored events into a multi-transaction SQLite inspector
+/// report, detecting cross-transaction `PRAGMA schema_version` drift per
+/// connection, preserving per-transaction dual-source disagreements, and
+/// separating standalone noncausal snapshot diffs.
+pub fn fold_sqlite_inspector_events(
+    events: Vec<bdev.contract.StoredEvent>,
+    options: SqliteFoldOptions,
+) -> SqliteInspectorReport {
+    let buckets: Vec<TxGroupBucket> = []
+    let standalone_snapshot_diffs: Vec<bdev.store_api.DbBeforeAfterCheckView> = []
+    let ignored_non_sqlite: u64 = 0u64
+
+    for stored in events {
+        if !is_sqlite_event(stored.event) {
+            ignored_non_sqlite = bdev.linkage.saturating_add_u64(ignored_non_sqlite, 1u64)
+            continue
+        }
+        if stored.event.payload is .DbSnapshotDiff(_) {
+            if bdev.store_api.DbBeforeAfterCheckView.from_snapshot_diff(stored) is .Some(sv) {
+                standalone_snapshot_diffs.push(move sv)
+            }
+            continue
+        }
+        let key_opt = event_tx_group_key(stored.event)
+        let key = match key_opt {
+            .Some(k) => k,
+            .None => "_unscoped::${stored.event.event_id}",
+        }
+        match find_bucket_idx(buckets, key) {
+            .Some(idx) => {
+                buckets[idx].events.push(stored.clone())
+                if stored.event.time_unix_ns < buckets[idx].first_time_ns {
+                    buckets[idx].first_time_ns = stored.event.time_unix_ns
+                }
+                if stored.ingest_seq < buckets[idx].first_ingest_seq {
+                    buckets[idx].first_ingest_seq = stored.ingest_seq
+                }
+            },
+            .None => {
+                buckets.push(TxGroupBucket {
+                    key,
+                    first_time_ns: stored.event.time_unix_ns,
+                    first_ingest_seq: stored.ingest_seq,
+                    events: [stored.clone()],
+                })
+            },
+        }
+    }
+
+    buckets.sort_by { (a: TxGroupBucket, b: TxGroupBucket) -> Ordering =>
+        let ct = cmp_u64_val(a.first_time_ns, b.first_time_ns)
+        if !(ct is .Equal) { return ct }
+        let cs = cmp_u64_val(a.first_ingest_seq, b.first_ingest_seq)
+        if !(cs is .Equal) { return cs }
+        std.text.cmp(a.key, b.key)
+    }
+
+    let transactions: Vec<SqliteTxFold> = []
+    let schema_drifts: Vec<SqliteSchemaDriftEvent> = []
+    let coverage_gaps: Vec<bdev.store_api.DbTableCoverageView> = []
+    let conn_schemas: Vec<ConnLastSchema> = []
+    let total_disagreements: u64 = 0u64
+
+    for b in buckets {
+        let fold = fold_sqlite_transaction(b.events, options)
+        total_disagreements = bdev.linkage.saturating_add_u64(
+            total_disagreements,
+            fold.disagreements.len(),
+        )
+        for gap in fold.coverage_gaps {
+            if !gap_already_recorded(coverage_gaps, gap) {
+                coverage_gaps.push(gap.clone())
+            }
+        }
+
+        if fold.tx_summary is .Some(s) {
+            // Check cross-transaction drift on the same connection first.
+            if s.schema_version_before is .Some(sv_before) {
+                match find_conn_schema_idx(conn_schemas, s.connection_id) {
+                    .Some(cidx) => {
+                        let prev_ver = conn_schemas[cidx].last_schema_version
+                        if prev_ver != sv_before {
+                            schema_drifts.push(SqliteSchemaDriftEvent {
+                                connection_id: s.connection_id.clone(),
+                                tx_id: s.tx_id.clone(),
+                                schema_version_before: prev_ver,
+                                schema_version_after: sv_before,
+                                cross_transaction: true,
+                                requires_coverage_refresh: true,
+                            })
+                        }
+                        let next_ver = s.schema_version_after ?? sv_before
+                        conn_schemas[cidx].last_schema_version = next_ver
+                    },
+                    .None => {
+                        let next_ver = s.schema_version_after ?? sv_before
+                        conn_schemas.push(ConnLastSchema {
+                            connection_id: s.connection_id.clone(),
+                            last_schema_version: next_ver,
+                        })
+                    },
+                }
+            }
+        }
+        if fold.schema_drift is .Some(drift) {
+            schema_drifts.push(drift.clone())
+        }
+
+        transactions.push(move fold)
+    }
+
+    SqliteInspectorReport {
+        transactions,
+        standalone_snapshot_diffs,
+        schema_drifts,
+        coverage_gaps,
+        total_disagreements,
+        ignored_non_sqlite_events: ignored_non_sqlite,
+    }
+}
