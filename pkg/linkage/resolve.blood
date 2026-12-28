@@ -3101,21 +3101,27 @@ priv struct ReplayOwner {
     pub eligible: bool,
 }
 
+// A missing owner field cannot authorize a match or prove a contradiction.
+priv fn replay_field_matches(expected: Option<str>, actual: Option<str>, allow_unknown: bool) -> bool {
+    expected.is_none() || expected == actual || (allow_unknown && actual.is_none())
+}
+
 priv fn replay_target_matches(
     link: bdev.contract.EventLink,
     ev: bdev.contract.ValidatedEvent,
     owner: ReplayOwner,
+    allow_unknown: bool,
 ) -> bool {
     (link.event_id.is_none() || link.event_id == .Some(ev.event_id.clone()))
-        && (link.run_id.is_none() || link.run_id == owner.run)
-        && (link.trace_id.is_none() || link.trace_id == owner.trace)
-        && (link.span_id.is_none() || link.span_id == ev.trace.span_id)
-        && (link.request_id.is_none() || link.request_id == owner.request)
-        && (link.job_id.is_none() || link.job_id == ev.ids.job_id)
-        && (link.checkpoint_id.is_none() || link.checkpoint_id == ev.ids.checkpoint_id)
-        && (link.fork_id.is_none() || link.fork_id == owner.fork)
-        && (link.verification_id.is_none() || link.verification_id == ev.ids.verification_id)
-        && (link.scenario_id.is_none() || link.scenario_id == ev.ids.scenario_id)
+        && replay_field_matches(link.run_id, owner.run, allow_unknown)
+        && replay_field_matches(link.trace_id, owner.trace, allow_unknown)
+        && replay_field_matches(link.span_id, ev.trace.span_id, allow_unknown)
+        && replay_field_matches(link.request_id, owner.request, allow_unknown)
+        && replay_field_matches(link.job_id, ev.ids.job_id, allow_unknown)
+        && replay_field_matches(link.checkpoint_id, ev.ids.checkpoint_id, allow_unknown)
+        && replay_field_matches(link.fork_id, owner.fork, allow_unknown)
+        && replay_field_matches(link.verification_id, ev.ids.verification_id, allow_unknown)
+        && replay_field_matches(link.scenario_id, ev.ids.scenario_id, allow_unknown)
 }
 
 priv fn find_matching_replay_originals(
@@ -3142,7 +3148,7 @@ priv fn find_matching_replay_originals(
         let any_match = false
         let all_match = true
         for target in refs.targets {
-            if replay_target_matches(target, ev, owner) {
+            if replay_target_matches(target, ev, owner, false) {
                 any_match = true
             } else {
                 all_match = false
@@ -3153,6 +3159,70 @@ priv fn find_matching_replay_originals(
         }
     }
     sort_indices_by_event_id(state, matched)
+}
+
+// Only for negative evidence when no full tuple matched. An explicit event
+// takes precedence even while absent. Otherwise use identifiers that resolve
+// to exactly one stored event. A shared run or fork cannot pick an original.
+priv fn replay_isolation_witnesses(
+    state: State,
+    owners: Vec<ReplayOwner>,
+    replay_idx: u64,
+    refs: ReplayRefSet,
+) -> Vec<u64> {
+    if refs.event_ids.len() == 1 {
+        if state.event_index.get_cloned_str(refs.event_ids[0]) is .Some(idx) {
+            if idx != replay_idx {
+                return [idx]
+            }
+        }
+        return []
+    }
+    let keys: Vec<bdev.contract.EventLink> = []
+    for link in refs.targets {
+        if link.request_id.is_some() {
+            keys.push(bdev.contract.EventLink { kind: .ReplayOf, request_id: link.request_id.clone() })
+        }
+        if link.job_id.is_some() {
+            keys.push(bdev.contract.EventLink { kind: .ReplayOf, job_id: link.job_id.clone() })
+        }
+        if link.trace_id.is_some() {
+            keys.push(bdev.contract.EventLink { kind: .ReplayOf, trace_id: link.trace_id.clone() })
+        }
+        if link.span_id.is_some() {
+            let trace: Option<str> = if refs.trace_ids.len() == 1 { .Some(refs.trace_ids[0].clone()) } else { .None }
+            keys.push(bdev.contract.EventLink { kind: .ReplayOf, trace_id: trace, span_id: link.span_id.clone() })
+        }
+        if link.verification_id.is_some() {
+            keys.push(bdev.contract.EventLink { kind: .ReplayOf, verification_id: link.verification_id.clone() })
+        }
+        if link.checkpoint_id.is_some() {
+            keys.push(bdev.contract.EventLink { kind: .ReplayOf, checkpoint_id: link.checkpoint_id.clone() })
+        }
+        if link.scenario_id.is_some() {
+            keys.push(bdev.contract.EventLink { kind: .ReplayOf, scenario_id: link.scenario_id.clone() })
+        }
+    }
+    let witnesses: Vec<u64> = []
+    for key in sort_and_dedup_links(keys) {
+        let unique: Option<u64> = .None
+        for j in 0..state.events.len() {
+            if j == replay_idx || !replay_target_matches(key, state.events[j].event, owners[j], false) {
+                continue
+            }
+            if unique.is_some() {
+                unique = .None
+                break
+            }
+            unique = .Some(j)
+        }
+        if unique is .Some(idx) {
+            if !witnesses.contains(idx) {
+                witnesses.push(idx)
+            }
+        }
+    }
+    sort_indices_by_event_id(state, witnesses)
 }
 
 // Infer only unanimous fields. Narrowing scope must never resolve a global ambiguity.
@@ -3222,15 +3292,6 @@ priv fn validate_replay_isolation_at_idx(
         .None => .None,
     }
 
-    if refs.contradictory {
-        violates = true
-        conflicts.push(make_field_conflict(
-            .ReplayId,
-            dclaim("replay_targets", "contradictory"),
-            dclaim("replay_policy", "consistent_target_ids_required"),
-        ))
-    }
-
     // Require fresh explicit replay execution identity.
     if ev.ids.run_id.is_none() {
         violates = true
@@ -3282,6 +3343,29 @@ priv fn validate_replay_isolation_at_idx(
         })
     }
     let sorted_orig_idxs = find_matching_replay_originals(state, owners, event_idx, refs, false)
+
+    // A failed join is not evidence of isolation. Reconcile constraints with
+    // known owners globally so filtering cannot manufacture a unique witness.
+    // Only the exact matcher above may authorize positive lineage in Stage 7.
+    let target_conflict = refs.contradictory
+    if !use_mask && !target_conflict && sorted_orig_idxs.len() == 0 {
+        sorted_orig_idxs = replay_isolation_witnesses(state, owners, event_idx, refs)
+        for j in sorted_orig_idxs {
+            for target in refs.targets {
+                if !replay_target_matches(target, state.events[j].event, owners[j], true) {
+                    target_conflict = true
+                }
+            }
+        }
+    }
+    if target_conflict {
+        violates = true
+        conflicts.push(make_field_conflict(
+            .ReplayId,
+            dclaim("replay_targets", "contradictory"),
+            dclaim("replay_policy", "consistent_target_ids_required"),
+        ))
+    }
 
     let orig_runs = refs.run_ids.clone()
     let orig_traces = refs.trace_ids.clone()
@@ -5399,7 +5483,12 @@ priv fn resolve_store_core(
             .None => .None,
         }
         let eligible_origs: Vec<u64> = []
-        let matched = find_matching_replay_originals(state, owners, i, refs, true)
+        let target_conflict = has_conflict_for_field(replay_results[i].conflicts, .ReplayId)
+        let matched: Vec<u64> = if target_conflict {
+            []
+        } else {
+            find_matching_replay_originals(state, owners, i, refs, true)
+        }
         for j in matched {
             if !hints.active || hints.event_global_originals[i].contains(j) {
                 eligible_origs.push(j)
@@ -5431,7 +5520,7 @@ priv fn resolve_store_core(
                 global_event = gl.replay_of_event_id.clone()
             }
         }
-        let visible = !refs.contradictory && (!hints.active || eligible_origs.len() > 0)
+        let visible = !target_conflict && (!hints.active || eligible_origs.len() > 0)
         let rv = replay_results[i]
         let final_lin = ReplayLineageSummary {
             replay_event_id: ev.event_id.clone(),
