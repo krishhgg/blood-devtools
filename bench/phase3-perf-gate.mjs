@@ -10,6 +10,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createDevToolsClient, wrapHttpHandler } from "../sdk/node/src/index.mjs";
+import { assertExactRunView, assertLiveBudget, pinnedRunSpec, verifyCrashWal } from "./gate-checks.mjs";
 import { assertDisposableView, assertWriterView } from "./concurrent-views.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -365,12 +366,6 @@ async function stopCollectorGraceful(collector) {
   assert.equal(ex.code, 0, `expected graceful shutdown exit 0, got code=${ex.code} signal=${ex.signal}`);
 }
 
-async function killCollectorImmediate(collector) {
-  if (!collector) return;
-  collector.child.kill("SIGKILL");
-  await collector.exitPromise;
-}
-
 function fileSizeOrZero(filePath) {
   try {
     return fs.statSync(filePath).size;
@@ -421,9 +416,6 @@ function buildPinned100EventRun({
 }) {
   const runId = `run_bench_${String(runIdx).padStart(4, "0")}`;
   const events = [];
-  const expectedEventIds = [];
-  const expectedTraceIds = new Set();
-  const expectedTxIds = new Set();
 
   for (let j = 0; j < 100; j += 1) {
     const seq = startSeq + j;
@@ -435,10 +427,6 @@ function buildPinned100EventRun({
     const connId = `conn_r${runIdx}_t${tSlot}`;
     const txId = `tx_r${runIdx}_t${tSlot}`;
     const timeNs = (baseTimeNs + BigInt(runIdx) * 1000n + BigInt(j)).toString();
-
-    expectedEventIds.push(eventId);
-    expectedTraceIds.add(trId);
-    expectedTxIds.add(txId);
 
     if (j < 10) {
       // Trace root + transaction anchor HTTP event.
@@ -531,63 +519,7 @@ function buildPinned100EventRun({
     }
   }
 
-  return {
-    runId,
-    projectId,
-    forkId,
-    events,
-    expectedEventIdsSorted: expectedEventIds.slice().sort(),
-    expectedTraceIdsSorted: Array.from(expectedTraceIds).sort(),
-    expectedTxIdsSorted: Array.from(expectedTxIds).sort(),
-  };
-}
-
-function assertExactRunView(view, expectedSpec) {
-  assert.equal(view.ok, true, `run_view ok must be true for ${expectedSpec.runId}`);
-  assert.equal(view.run_id, expectedSpec.runId, "run_id mismatch");
-  assert.equal(view.run_evicted, false, "target run must not be evicted");
-  assert.equal(view.truncated_by_slice_limit, false, "target run must not be truncated");
-  assert.equal(
-    view.attributed_events.length,
-    expectedSpec.expectedEventIdsSorted.length,
-    `attributed_events count mismatch for ${expectedSpec.runId}`,
-  );
-  assert.equal(view.conflicting_events.length, 0, "conflicting_events must be empty");
-
-  const actualEventIds = [];
-  const actualTraceIds = new Set();
-  for (const ev of view.attributed_events) {
-    actualEventIds.push(ev.event_id);
-    assert.equal(ev.effective_run_id, expectedSpec.runId, `wrong effective_run_id on ${ev.event_id}`);
-    assert.equal(ev.effective_project_id, expectedSpec.projectId, `wrong effective_project_id on ${ev.event_id}`);
-    assert.equal(ev.effective_fork_id, expectedSpec.forkId, `wrong effective_fork_id on ${ev.event_id}`);
-    assert.ok(ev.effective_trace_id, `missing effective_trace_id on ${ev.event_id}`);
-    actualTraceIds.add(ev.effective_trace_id);
-  }
-  actualEventIds.sort();
-  assert.deepEqual(actualEventIds, expectedSpec.expectedEventIdsSorted, "exact 100 event_ids mismatch");
-
-  const actualTraceSorted = Array.from(actualTraceIds).sort();
-  assert.deepEqual(actualTraceSorted, expectedSpec.expectedTraceIdsSorted, "exact 10 trace_ids mismatch");
-
-  assert.equal(
-    view.transactions.length,
-    expectedSpec.expectedTxIdsSorted.length,
-    `expected ${expectedSpec.expectedTxIdsSorted.length} transactions, got ${view.transactions.length}`,
-  );
-  const actualTxIds = [];
-  for (const tx of view.transactions) {
-    assert.equal(tx.writer_known, true, `tx ${tx.tx_id} must have writer_known=true`);
-    assert.equal(tx.has_conflict, false, `tx ${tx.tx_id} must have has_conflict=false`);
-    assert.equal(tx.attributed_run_id, expectedSpec.runId, `tx ${tx.tx_id} wrong attributed_run_id`);
-    actualTxIds.push(tx.tx_id);
-  }
-  actualTxIds.sort();
-  assert.deepEqual(actualTxIds, expectedSpec.expectedTxIdsSorted, "exact 10 tx_ids mismatch");
-  assert.ok(
-    view.sql_rows_fetched <= 300,
-    `sql_rows_fetched=${view.sql_rows_fetched} exceeded bounded indexed budget (300)`,
-  );
+  return pinnedRunSpec({ runId, projectId, forkId, events });
 }
 
 async function queryRunViewTimed(collector, runId, agent) {
@@ -668,14 +600,7 @@ async function runSuiteRunView115k(binPath, mode, scratchRoot) {
               baseTimeNs,
             });
             if (sampleRunIndices.has(rIdx)) {
-              specsByRunIdx.set(rIdx, {
-                runId: spec.runId,
-                projectId: spec.projectId,
-                forkId: spec.forkId,
-                expectedEventIdsSorted: spec.expectedEventIdsSorted,
-                expectedTraceIdsSorted: spec.expectedTraceIdsSorted,
-                expectedTxIdsSorted: spec.expectedTxIdsSorted,
-              });
+              specsByRunIdx.set(rIdx, spec);
             }
 
             const tSend = performance.now();
@@ -898,10 +823,10 @@ async function measureStartupRegime(binPath, scratchRoot, label, totalRows, even
     let crashRecoveryMs = null;
     let crashWalBytes = 0;
     if (testCrashWal) {
-      // Kill without graceful shutdown while WAL holds uncheckpointed frames!
-      crashWalBytes = fileSizeOrZero(path.join(dataDir, "bdev.sqlite-wal"));
-      await killCollectorImmediate(collector);
+      assert.ok(collector.child.kill("SIGKILL"), "unable to kill collector");
+      const exit = await collector.exitPromise;
       collector = null;
+      crashWalBytes = verifyCrashWal(path.join(dataDir, "bdev.sqlite-wal"), st0.wal_frames, exit);
       collector = await startCollector(binPath, dataDir, path.join(regimeDir, "ready-crash.json"), [
         "--max-live-bytes",
         "2147483648",
@@ -936,6 +861,8 @@ async function measureStartupRegime(binPath, scratchRoot, label, totalRows, even
       db_mib: Number((dbBytes / (1024 * 1024)).toFixed(2)),
       clean_restart_ms: summarize(cleanRestartMs),
       uncheckpointed_crash_open_ms: crashRecoveryMs,
+      uncheckpointed_wal_frames: testCrashWal ? st0.wal_frames : 0,
+      uncheckpointed_wal_bytes: crashWalBytes,
       uncheckpointed_wal_mib: Number((crashWalBytes / (1024 * 1024)).toFixed(2)),
     };
   } finally {
@@ -1588,6 +1515,7 @@ async function runSuiteRetentionChurn(binPath, mode, scratchRoot) {
     const evictedEvents = Number(st.loss_ledger.evicted_events);
     const seqGaps = Number(st.loss_ledger.sequence_gaps);
 
+    assertLiveBudget(st.live_bytes, maxLiveBytes);
     assert.equal(totalErrors, 0, `retention churn saw ${totalErrors} HTTP errors`);
     assert.ok(evictedEvents > 0, `retention churn must actively evict events (got evicted_events=${evictedEvents})`);
     assert.equal(seqGaps, 0, `retention churn must leave 0 sequence gaps (got ${seqGaps})`);
