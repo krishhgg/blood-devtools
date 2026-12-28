@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertDisposableView, assertWriterView } from "./concurrent-views.mjs";
+import { assertDisposableView, assertWriterView, verifyFragmentedRuns } from "./concurrent-views.mjs";
 
 const runId = "fixture";
 function view(observed, attributed) {
@@ -50,4 +50,22 @@ test("an active run permits pre-ACK reads but never partial batches, missing ACK
   assert.throws(() => assertWriterView(view([], events.slice(1)), runId, issued, 0), /partial/);
   events[0].effective_trace_id = "other";
   assert.throws(() => assertWriterView(view([], events), runId, issued, 50), assert.AssertionError);
+});
+
+test("fragmentation requires every even run absent and exact odd survivors", async () => {
+  const snapshots = (deleted) => async (runId) => {
+    const i = Number(runId.slice("run_fg_".length));
+    const records = deleted.includes(i) ? [] : [1, 2].map((k) => ({
+      ...observations[0], event_id: `ev_fg_${2 * i + k}`, effective_run_id: runId,
+    }));
+    return { ...view(records, []), run_id: runId };
+  };
+  assert.equal(await verifyFragmentedRuns(4, snapshots([0, 2])), 2);
+  await assert.rejects(verifyFragmentedRuns(4, snapshots([0, 1])), /missing events/);
+  await assert.rejects(verifyFragmentedRuns(4, snapshots([2])), /stale read/);
+  await assert.rejects(verifyFragmentedRuns(4, async (id) => {
+    const result = await snapshots([0, 2])(id);
+    if (id === "run_fg_3") result.observed_during_run[0].event_id = "ev_fg_3";
+    return result;
+  }), /wrong events/);
 });

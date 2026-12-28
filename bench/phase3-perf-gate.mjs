@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createDevToolsClient, wrapHttpHandler } from "../sdk/node/src/index.mjs";
 import { assertExactRunView, assertLiveBudget, pinnedRunSpec, verifyCrashWal } from "./gate-checks.mjs";
-import { assertDisposableView, assertWriterView } from "./concurrent-views.mjs";
+import { assertDisposableView, assertWriterView, verifyFragmentedRuns } from "./concurrent-views.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,12 +59,10 @@ function parseArgs(argv) {
       opts.compareBinary = argv[++i];
     } else if (a.startsWith("--compare-binary=")) {
       opts.compareBinary = a.slice("--compare-binary=".length);
-    } else if (a === "--suite") {
-      const raw = argv[++i];
-      opts.suites = raw === "all" ? ALL_SUITES.slice() : raw.split(",").map((s) => s.trim()).filter(Boolean);
-    } else if (a.startsWith("--suite=")) {
-      const raw = a.slice("--suite=".length);
-      opts.suites = raw === "all" ? ALL_SUITES.slice() : raw.split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (a === "--suite" || a.startsWith("--suite=")) {
+      const raw = a === "--suite" ? argv[++i] : a.slice("--suite=".length);
+      opts.suites = raw === "all" ? ALL_SUITES.slice() : (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+      assert.ok(opts.suites.length > 0, "--suite requires at least one suite");
     } else if (a === "--out-json") {
       opts.outJson = argv[++i];
     } else if (a.startsWith("--out-json=")) {
@@ -1333,13 +1331,13 @@ async function runSuiteProducerHistoryGrowth(binPath, mode, scratchRoot) {
         agent,
       );
       assert.equal(ack.status, 200);
+      assert.equal(JSON.parse(ack.body).accepted, 2);
       fAccepted += 2;
     }
 
     // Delete every even run (`run_fg_0`, `run_fg_2`, ...), creating `fragRuns/2` disjoint
     // deleted intervals interleaved with live odd intervals!
     let fDeleted = 0;
-    const evenCount = Math.ceil(fragRuns / 2);
     for (let r = 0; r < fragRuns; r += 2) {
       const compact = r + 2 >= fragRuns; // compact on the final alternating delete
       const delRes = await httpReq(`${collector.baseUrl}/v1/admin/delete`, {
@@ -1394,11 +1392,16 @@ async function runSuiteProducerHistoryGrowth(binPath, mode, scratchRoot) {
         agent,
       );
       assert.equal(ack.status, 200);
+      assert.equal(JSON.parse(ack.body).accepted, 20);
       fAccepted += 20;
       postFragLatMs.push(ack.elapsedMs);
     }
 
     const st = await getStatus(collector, agent);
+    const verifiedDeletes = await verifyFragmentedRuns(fragRuns, async (runId) =>
+      (await queryRunViewTimed(collector, runId, agent)).view,
+    );
+    assert.equal(fDeleted, 2 * verifiedDeletes);
     const expectedRetained = contigBatches * contigBatchSize + fAccepted - fDeleted;
     assert.equal(st.retained_records, expectedRetained, "exact conservation failed after fragmented deletes");
     assert.equal(st.loss_ledger.sequence_gaps, "0", "fragmented alternating deletes must leave 0 sequence gaps");
@@ -1408,7 +1411,7 @@ async function runSuiteProducerHistoryGrowth(binPath, mode, scratchRoot) {
       contiguous_events: contigBatches * contigBatchSize,
       contiguous_early_batch_ms: contigEarly,
       contiguous_late_batch_ms: contigLate,
-      fragmented_disjoint_deletes: evenCount,
+      fragmented_disjoint_deletes: verifiedDeletes,
       fragmented_deleted_records: fDeleted,
       post_fragmentation_batch_ms: summarize(postFragLatMs),
       total_retained_verified: st.retained_records,
@@ -2348,7 +2351,9 @@ async function main() {
     }
 
     report.total_elapsed_sec = Number(((performance.now() - tAll) / 1000).toFixed(2));
-    report.all_passed = Object.values(report.suites).every((s) => s && s.pass === true);
+    const results = Object.values(report.suites);
+    assert.ok(results.length > 0, "performance gate ran no suites");
+    report.all_passed = results.every((s) => s && s.pass === true);
 
     if (opts.outJson) {
       fs.mkdirSync(path.dirname(path.resolve(opts.outJson)), { recursive: true });

@@ -26,8 +26,11 @@ export function pinnedRunSpec({ runId, projectId, forkId, events }) {
     tx.members.push(ev.event_id);
     txById.set(ev.tx_id, tx);
   }
+  const requestByTrace = new Map();
   for (const tx of txById.values()) {
     assert.ok(tx.connection && tx.anchor && tx.request && tx.members.length > 1, "incomplete fixture transaction");
+    assert.ok(!requestByTrace.has(tx.trace), "multiple request anchors on a pinned trace");
+    requestByTrace.set(tx.trace, tx.request);
     tx.members.sort();
   }
   const traces = new Set(traceByEvent.values());
@@ -35,7 +38,7 @@ export function pinnedRunSpec({ runId, projectId, forkId, events }) {
   assert.equal(traces.size, 10);
   assert.equal(txById.size, 10);
   return {
-    runId, projectId, forkId, events, traceByEvent, txById,
+    runId, projectId, forkId, events, traceByEvent, requestByTrace, txById,
     expectedEventIdsSorted: [...traceByEvent.keys()].sort(),
     expectedTraceIdsSorted: [...traces].sort(),
     expectedTxIdsSorted: [...txById.keys()].sort(),
@@ -72,6 +75,7 @@ export function assertExactRunView(view, expectedSpec) {
     assert.equal(ev.effective_fork_id, expectedSpec.forkId, `wrong effective_fork_id on ${ev.event_id}`);
     assert.ok(ev.effective_trace_id, `missing effective_trace_id on ${ev.event_id}`);
     assert.equal(ev.effective_trace_id, expectedSpec.traceByEvent.get(ev.event_id), `wrong trace on ${ev.event_id}`);
+    assert.equal(ev.effective_request_id, expectedSpec.requestByTrace.get(ev.effective_trace_id), `wrong request on ${ev.event_id}`);
     assert.deepEqual(ev.attribution_conflicts, []);
     actualTraceIds.add(ev.effective_trace_id);
   }

@@ -43,3 +43,17 @@ function assertHttpView(view, runId, events, eventIds, projectId) {
     assert.equal(ev.effective_fork_id, null);
   }
 }
+
+// Check the alternating history after the timed writes, independently of
+// the delete targets and ACK totals. Each run originally held two events.
+export async function verifyFragmentedRuns(runCount, readView) {
+  let deleted = 0;
+  for (let i = 0; i < runCount; i += 1) {
+    const runId = `run_fg_${i}`;
+    const ids = [`ev_fg_${2 * i + 1}`, `ev_fg_${2 * i + 2}`];
+    const removed = i % 2 === 0;
+    assertDisposableView(await readView(runId), runId, ids, removed, removed);
+    if (removed) deleted += 1;
+  }
+  return deleted;
+}

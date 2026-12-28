@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { assertExactRunView, assertLiveBudget, pinnedRunSpec, verifyCrashWal } from "./gate-checks.mjs";
@@ -31,6 +33,7 @@ function fixture() {
   }
   view.attributed_events = spec.events.map((ev) => ({
     event_id: ev.event_id, effective_trace_id: ev.trace_id, effective_project_id: "project",
+    effective_request_id: ev.trace_id.replace("trace", "req"),
     effective_fork_id: "fork", effective_run_id: "run", attribution_conflicts: [],
   }));
   return { spec: pinnedRunSpec(spec), view };
@@ -49,6 +52,11 @@ for (const [name, change] of Object.entries({
     const [a, b] = [v.attributed_events[0], v.attributed_events[10]];
     [a.effective_trace_id, b.effective_trace_id] = [b.effective_trace_id, a.effective_trace_id];
   },
+  "swapped effective requests": (v) => {
+    const [a, b] = [v.attributed_events[1], v.attributed_events[11]];
+    [a.effective_request_id, b.effective_request_id] = [b.effective_request_id, a.effective_request_id];
+  },
+  "missing child request": (v) => { v.attributed_events[2].effective_request_id = null; },
   "swapped writes": (v) => {
     const [a, b] = v.transactions;
     [a.event_ids[1], b.event_ids[1]] = [b.event_ids[1], a.event_ids[1]];
@@ -103,4 +111,16 @@ test("un-pinned churn enforces the live byte cap even when counts balance", () =
   assertLiveBudget(1024, 1024);
   assert.throws(() => assertLiveBudget(1025, 1024), /exceeded cap/);
   assert.throws(() => assertLiveBudget(null, 1024), /invalid live_bytes/);
+});
+
+test("empty suite selections cannot produce a passing report", () => {
+  const runner = fileURLToPath(new URL("./phase3-perf-gate.mjs", import.meta.url));
+  for (const args of [["--suite", ""], ["--suite=  , , "], ["--suite"]]) {
+    const result = spawnSync(process.execPath, [runner, "--full", "--binary", process.execPath, ...args], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--suite requires at least one suite/);
+    assert.doesNotMatch(result.stdout, /"all_passed": true/);
+  }
 });

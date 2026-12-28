@@ -32,19 +32,19 @@ node bench/phase3-perf-gate.mjs --full \
 
 Pass `--compare-binary /tmp/bdev-devtools-baseline` to interleave `N = 5` alternating A/B sustained-burst repetitions between the candidate and baseline binaries on the same host.
 
-Pass `--suite <name[,name]>` to run a subset of the seven suites:
+Pass `--suite <name[,name]>` to run a nonempty subset of the seven suites. Empty selections fail before the build starts.
 
 1. `run_view_115k`: builds a pinned 115,200-row fixture (1,152 runs, 100 events per run, 10 distinct traces and 10 committed `tx_id` transactions per run), records ingest throughput by history depth (10k, 50k, 115k rows), measures completion-to-visible latency, measures `N = 5` independent cold restarts and `N = 30` warm `GET /v1/admin/runs/<run_id>` queries, verifies exact event IDs, scope, 10 trace IDs, 10 transaction IDs, and bounded `sql_rows_fetched <= 300`, and fails if cold or warm p95 reaches 100 ms.
 2. `startup_open_49k`: measures `N = 5` clean restart opens at 49,000 rows under both 10-event-per-unit (4,900 units) and 1-event-per-unit (49,000 units) layouts, plus one crash-recovery restart. It checks the pre-kill WAL frame count, confirms SIGKILL, and checks the remaining file length and final commit frame header before restarting.
 3. `ingest_sustained`: runs `N = 5` repetitions of 4 concurrent HTTP producers (10s warmup plus 60s measured per repetition), reports events/sec, batch ACK latency, completion-to-visible latency, and exact conservation (`retained == accepted == sent`, zero sequence gaps), followed by a tiny-queue `503 Retry-After` saturation gate.
-4. `producer_history_growth`: measures single-producer contiguous monotonic growth (20,000 events) and fragmented alternating run deletion (100 disjoint deleted intervals interleaved with live runs) with zero sequence gaps.
+4. `producer_history_growth`: measures single-producer contiguous monotonic growth (20,000 events) and fragmented alternating run deletion (100 disjoint deleted intervals interleaved with live runs) with zero sequence gaps. After the timed writes, it verifies that every even run is empty and every odd run contains both original event IDs.
 5. `retention_churn`: drives 30 seconds of steady-state ingestion under an active 8 MiB `max_live_bytes` cap and verifies `final_live_bytes <= max_live_bytes`, `retained + evicted == accepted == sent` and zero sequence gaps.
 6. `sdk_overhead`: runs `N = 6` balanced three-way alternating rounds of `sdk/node` modes (`off`, `null_sink`, `full`) using `maxBatchEvents` and `maxQueueEvents`, verifying zero dropped events and exact collector acceptance counts.
 7. `concurrent_workload`: runs 2 Node SDK producers, 2 HTTP batch producers, 4 concurrent `run_view` readers, 1 scoped deleter, and active WAL checkpoints (`--wal-checkpoint-frames 128`) for 20 seconds, requiring zero SDK drops, zero unexpected HTTP 500 or read failures, and exact accounting conservation (`retained + evicted + deleted == accepted == sent`).
 
 ### What the concurrent checks verify
 
-Each persistent read must match the seeded 100 event IDs, project, fork, run and each event’s trace. For all ten transactions the runner checks exact members, anchor, connection, run, trace, request, committed durability and writer/conflict flags. These fixtures expect no observations, gaps or conflicts. The same validator checks the latency fixture and the post-burst probe.
+Each persistent read must match the seeded 100 event IDs, project, fork, run and each event’s trace and the request ID of its fixture root. For all ten transactions the runner checks exact members, anchor, connection, run, trace, request, committed durability and writer/conflict flags. These fixtures expect no observations, gaps or conflicts. The same validator checks the latency fixture and the post-burst probe.
 
 The reader tracking the active writer checks a prefix of whole 50-event batches. A commit may be visible before its ACK arrives. Every batch acknowledged before dispatch must be present.
 
