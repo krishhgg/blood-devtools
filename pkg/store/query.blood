@@ -11,7 +11,7 @@ pub struct QueryPlanCheck {
     pub rows_returned: u64,
 }
 
-/// Execution-level SQL query-count, rows-visited, and BFS-hop diagnostics for a
+/// Execution-level SQL query-count, rows fetched, and BFS-hop diagnostics for a
 /// bounded `RunView` query.
 @derive(Copy, Eq, Show)
 pub struct RunViewQueryStats {
@@ -152,6 +152,20 @@ priv fn execute_paged_query(
     cursor_opt: Option<(u64, u64)>,
     fetch_limit: u64,
 ) -> Vec<StoredTelemetryRecord> needs { std.sys.Fs } fails { Error } {
+    let (sql_str, params) = paged_query_sql(scope, cursor_opt, fetch_limit)
+    let rs = try {
+        db.query_params(sql_str, params.view_of())?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    decode_stored_records_rowset(rs)?
+}
+
+priv fn paged_query_sql(
+    scope: bdev.store_api.QueryScope,
+    cursor_opt: Option<(u64, u64)>,
+    fetch_limit: u64,
+) -> (str, Vec<bsqlite.OwnedVal>) {
     let sql = std.bytes.Bytes.with_capacity(512u64)
     sql.push_str(
         "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records",
@@ -222,13 +236,7 @@ priv fn execute_paged_query(
     }
     params.push(bsqlite.OwnedVal.Int(limit_i64))
 
-    let sql_str = sql.into_str_lossy()
-    let rs = try {
-        db.query_params(sql_str, params.view_of())?
-    } catch {
-        e => fail Error.Sqlite(e)
-    }
-    decode_stored_records_rowset(rs)?
+    (sql.into_str_lossy(), move params)
 }
 
 /// Computes a `bdev.linkage.RunView` from ONLY the bounded indexed causal slice
@@ -525,9 +533,37 @@ pub struct QueryPlanSample {
     pub producer_id: str,
 }
 
-/// Inspects `bsqlite`'s actual chosen execution plan (`RowSet.outcome.plan`) across
-/// every `run_view`, paged-record, tombstone, ledger, and scoped-delete query shape
-/// so any accidental full table scan regression fails unit tests immediately.
+// Prepared statements expose rows but no plan. Use the same closed set of
+// SQL definitions for streaming execution and the RowSet plan probes.
+@derive(Copy, Eq)
+priv enum SliceQuery {
+    Run, RunRefs, Request, RequestRefs, Trace, TraceRefs, Tx, Job, Event, EventRefs, ProcessRefs,
+}
+
+priv fn slice_sql(shape: SliceQuery) -> str {
+    match shape {
+        .Run => "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        .RunRefs => "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_run_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_run_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+        .Request => "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_request_id WHERE request_id IS NOT NULL AND request_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        .RequestRefs => "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_request_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_request_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+        .Trace => "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        .TraceRefs => "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_trace_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_trace_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+        .Tx => "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_tx_id WHERE tx_id IS NOT NULL AND tx_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        .Job => "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_job_id WHERE job_id IS NOT NULL AND job_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        .Event => "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        .EventRefs => "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_event_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_event_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+        .ProcessRefs => "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_runless_proc_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.process_run_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+    }
+}
+
+priv const SQL_RUN_TOMBSTONE: str = "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ? AND expires_at_unix_ns > ?"
+priv const SQL_TRACE_PARTNERS: str = "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 17"
+priv const SQL_TX_PARTNERS: str = "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_tx_id WHERE tx_id IS NOT NULL AND tx_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 33"
+priv const SQL_LINK_PARTNER: str = "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' LIMIT 1"
+priv const SQL_LATE_CONFLICTS: str = "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id DESC LIMIT ?"
+
+/// Execute representative production SQL with bound values. Join plans report
+/// the join algorithm only. Returned rows are not a count of storage visits.
 pub fn inspect_run_view_query_plans(
     mut store: SqliteStore,
     sample: QueryPlanSample,
@@ -539,93 +575,88 @@ pub fn inspect_run_view_query_plans(
         checks.push(check_one_query_plan(
             mut r_db,
             "seed_run_contract_events",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+            slice_sql(.Run),
             [sql_text(sample.run_id)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "bfs_trace_contract_events",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+            slice_sql(.Trace),
             [sql_text(sample.trace_id)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "bfs_tx_contract_events",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_tx_id WHERE tx_id IS NOT NULL AND tx_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+            slice_sql(.Tx),
             [sql_text(sample.tx_id)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "bfs_job_contract_events",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_job_id WHERE job_id IS NOT NULL AND job_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+            slice_sql(.Job),
             [sql_text(sample.job_id)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "bfs_request_contract_events",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_request_id WHERE request_id IS NOT NULL AND request_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+            slice_sql(.Request),
             [sql_text(sample.request_id)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "bfs_event_id_contract_events",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+            slice_sql(.Event),
             [sql_text(sample.event_id)],
         )?)
-        checks.push(check_one_query_plan(
-            mut r_db,
-            "snapshot_competing_db_change",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_db_change_run WHERE record_kind = 'contract_event' AND event_kind = 'db.change' AND run_id IS NULL ORDER BY ingest_seq ASC LIMIT 64",
-            [],
-        )?)
-        checks.push(check_one_query_plan(
-            mut r_db,
-            "snapshot_competing_tx_journal",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_evsrc_run WHERE record_kind = 'contract_event' AND evidence_source IN ('tx_journal', 'sqlite_changeset') AND evidence_source = 'tx_journal' AND run_id IS NULL ORDER BY ingest_seq ASC LIMIT 64",
-            [],
-        )?)
-        checks.push(check_one_query_plan(
-            mut r_db,
-            "generic_records_for_run",
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = 'generic_span' ORDER BY ingest_seq ASC LIMIT 100",
-            [sql_text(sample.run_id)],
-        )?)
+        for probe in [
+            (SliceQuery.RunRefs, sample.run_id.clone(), "run_refs"),
+            (SliceQuery.RequestRefs, sample.request_id.clone(), "request_refs"),
+            (SliceQuery.TraceRefs, sample.trace_id.clone(), "trace_refs"),
+            (SliceQuery.EventRefs, sample.event_id.clone(), "event_refs"),
+            (SliceQuery.ProcessRefs, "proc_missing", "process_refs"),
+        ] {
+            checks.push(check_one_query_plan(mut r_db, probe.2, slice_sql(probe.0), [sql_text(probe.1)])?)
+        }
+        for clause in writer_trace_clauses() {
+            for spec in writer_specs() {
+                let (sql, params) = writer_probe_sql(spec, clause, true, .None, .None)
+                checks.push(check_one_query_plan(mut r_db, "snapshot_competing_writer", sql, params.view_of())?)
+            }
+        }
+        checks.push(check_one_query_plan(mut r_db, "trace_partners", SQL_TRACE_PARTNERS, [sql_text(sample.trace_id)])?)
+        checks.push(check_one_query_plan(mut r_db, "tx_partners", SQL_TX_PARTNERS, [sql_text(sample.tx_id)])?)
+        checks.push(check_one_query_plan(mut r_db, "link_partner", SQL_LINK_PARTNER, [sql_text(sample.event_id)])?)
+        checks.push(check_one_query_plan(mut r_db, "late_conflicts", SQL_LATE_CONFLICTS, [sql_text(sample.event_id), .Int(8i64)])?)
+        let (generic_sql, generic_params) = generic_run_sql(sample.run_id, "generic_span", .All, .All, 100u64)
+        checks.push(check_one_query_plan(mut r_db, "generic_records_for_run", generic_sql, generic_params.view_of())?)
         checks.push(check_one_query_plan(
             mut r_db,
             "delete_scope_by_fork_id",
-            "SELECT ingest_seq FROM telemetry_records INDEXED BY idx_records_fork_id WHERE fork_id IS NOT NULL AND fork_id = ?",
+            SQL_DELETE_FORK_ROWS,
             [sql_text(sample.fork_id)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "producer_window_lookup",
-            "SELECT producer_id FROM producer_windows WHERE producer_id = ?",
+            SQL_PRODUCER_WINDOW,
             [sql_text(sample.producer_id)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "tombstone_run_lookup",
-            "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ? AND expires_at_unix_ns > ?",
+            SQL_RUN_TOMBSTONE,
             [sql_text(sample.run_id), sql_u64_ord(0u64)],
         )?)
         checks.push(check_one_query_plan(
             mut r_db,
             "loss_ledger_pk_lookup",
-            "SELECT sdk_reported_drops FROM loss_ledger WHERE id = 1",
+            SQL_LOSS_LEDGER,
             [],
         )?)
-        checks.push(check_one_query_plan(
-            mut r_db,
-            "records_paged_by_run",
-            "SELECT ingest_seq FROM telemetry_records WHERE run_id = ? ORDER BY time_unix_ns ASC, ingest_seq ASC LIMIT 50",
-            [sql_text(sample.run_id)],
-        )?)
-        checks.push(check_one_query_plan(
-            mut r_db,
-            "records_paged_unfiltered",
-            "SELECT ingest_seq FROM telemetry_records ORDER BY time_unix_ns ASC, ingest_seq ASC LIMIT 50",
-            [],
-        )?)
+        let (run_sql, run_params) = paged_query_sql(bdev.store_api.QueryScope { run_id: .Some(sample.run_id.clone()) }, .None, 50u64)
+        checks.push(check_one_query_plan(mut r_db, "records_paged_by_run", run_sql, run_params.view_of())?)
+        let (page_sql, page_params) = paged_query_sql(bdev.store_api.QueryScope {}, .None, 50u64)
+        checks.push(check_one_query_plan(mut r_db, "records_paged_unfiltered", page_sql, page_params.view_of())?)
         checks
     }
     store.reader.push_linear(move r_db)
@@ -1148,7 +1179,7 @@ priv fn build_bounded_linkage_slice(
     // streaming rows lazily and halting immediately past `max_slice_records`.
     fetch_and_ingest_slice_batch_prepared(
         mut db,
-        "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+        .Run,
         [run_id.clone()],
         max_slice_records,
         run_id,
@@ -1162,7 +1193,7 @@ priv fn build_bounded_linkage_slice(
     if !bfs.truncated_by_slice_limit && flags.has_run_refs {
         fetch_and_ingest_slice_batch_prepared(
             mut db,
-            "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_run_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_run_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+            .RunRefs,
             [run_id.clone()],
             max_slice_records,
             run_id,
@@ -1212,7 +1243,7 @@ priv fn build_bounded_linkage_slice(
         if !bfs.truncated_by_slice_limit && cur_runs.len() > 0u64 {
             fetch_and_ingest_slice_batch_prepared(
                 mut db,
-                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+                .Run,
                 cur_runs,
                 max_slice_records,
                 run_id,
@@ -1224,7 +1255,7 @@ priv fn build_bounded_linkage_slice(
             if !bfs.truncated_by_slice_limit && flags.has_run_refs {
                 fetch_and_ingest_slice_batch_prepared(
                     mut db,
-                    "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_run_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_run_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+                    .RunRefs,
                     cur_runs,
                     max_slice_records,
                     run_id,
@@ -1239,7 +1270,7 @@ priv fn build_bounded_linkage_slice(
         if !bfs.truncated_by_slice_limit && cur_requests.len() > 0u64 {
             fetch_and_ingest_slice_batch_prepared(
                 mut db,
-                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_request_id WHERE request_id IS NOT NULL AND request_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+                .Request,
                 cur_requests,
                 max_slice_records,
                 run_id,
@@ -1251,7 +1282,7 @@ priv fn build_bounded_linkage_slice(
             if !bfs.truncated_by_slice_limit && flags.has_request_refs {
                 fetch_and_ingest_slice_batch_prepared(
                     mut db,
-                    "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_request_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_request_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+                    .RequestRefs,
                     cur_requests,
                     max_slice_records,
                     run_id,
@@ -1266,7 +1297,7 @@ priv fn build_bounded_linkage_slice(
         if !bfs.truncated_by_slice_limit && cur_traces.len() > 0u64 {
             fetch_and_ingest_slice_batch_prepared(
                 mut db,
-                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+                .Trace,
                 cur_traces,
                 max_slice_records,
                 run_id,
@@ -1278,7 +1309,7 @@ priv fn build_bounded_linkage_slice(
             if !bfs.truncated_by_slice_limit && flags.has_trace_refs {
                 fetch_and_ingest_slice_batch_prepared(
                     mut db,
-                    "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_trace_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_trace_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+                    .TraceRefs,
                     cur_traces,
                     max_slice_records,
                     run_id,
@@ -1293,7 +1324,7 @@ priv fn build_bounded_linkage_slice(
         if !bfs.truncated_by_slice_limit && cur_txs.len() > 0u64 {
             fetch_and_ingest_slice_batch_prepared(
                 mut db,
-                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_tx_id WHERE tx_id IS NOT NULL AND tx_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+                .Tx,
                 cur_txs,
                 max_slice_records,
                 run_id,
@@ -1307,7 +1338,7 @@ priv fn build_bounded_linkage_slice(
         if !bfs.truncated_by_slice_limit && cur_jobs.len() > 0u64 {
             fetch_and_ingest_slice_batch_prepared(
                 mut db,
-                "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_job_id WHERE job_id IS NOT NULL AND job_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+                .Job,
                 cur_jobs,
                 max_slice_records,
                 run_id,
@@ -1328,7 +1359,7 @@ priv fn build_bounded_linkage_slice(
             if unloaded_events.len() > 0u64 {
                 fetch_and_ingest_slice_batch_prepared(
                     mut db,
-                    "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC",
+                    .Event,
                     unloaded_events,
                     max_slice_records,
                     run_id,
@@ -1343,7 +1374,7 @@ priv fn build_bounded_linkage_slice(
         if !bfs.truncated_by_slice_limit && flags.has_event_refs && cur_event_refs.len() > 0u64 {
             fetch_and_ingest_slice_batch_prepared(
                 mut db,
-                "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_event_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.ref_event_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+                .EventRefs,
                 cur_event_refs,
                 max_slice_records,
                 run_id,
@@ -1357,7 +1388,7 @@ priv fn build_bounded_linkage_slice(
         if !bfs.truncated_by_slice_limit && flags.has_runless_proc_refs && cur_procs.len() > 0u64 {
             fetch_and_ingest_slice_batch_prepared(
                 mut db,
-                "SELECT t.ingest_seq, t.record_kind, t.received_unix_ns, t.dedup_key, t.content_digest, t.unit_id, t.byte_size, t.payload_json FROM record_runless_proc_refs r JOIN telemetry_records t ON t.ingest_seq = r.ingest_seq WHERE r.process_run_id = ? AND t.record_kind = 'contract_event' ORDER BY t.ingest_seq ASC",
+                .ProcessRefs,
                 cur_procs,
                 max_slice_records,
                 run_id,
@@ -1459,7 +1490,7 @@ priv fn build_bounded_linkage_slice(
                 bfs.sql_query_count = bdev.linkage.saturating_add_u64(bfs.sql_query_count, 1u64)
                 let run_tomb_rs = try {
                     db.query_params(
-                        "SELECT target_id FROM eviction_tombstones WHERE target_kind = 'run' AND target_id = ? AND expires_at_unix_ns > ?",
+                        SQL_RUN_TOMBSTONE,
                         [sql_text(run_id), sql_u64_ord(effective_collector_ns)],
                     )?
                 } catch {
@@ -1571,7 +1602,7 @@ priv fn load_late_conflicts_batch_into_state(
     let lc_limit_val = bsqlite.OwnedVal.Int(max_late_conflicts_per_event.to_i64())
     let st = try {
         db.prepare(
-            "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id DESC LIMIT ?",
+            SQL_LATE_CONFLICTS,
         )?
     } catch {
         e => fail Error.Sqlite(e)
@@ -1631,7 +1662,7 @@ priv fn load_late_conflicts_for_event_into_state(
     let lc_limit_i64 = max_late_conflicts_per_event.to_i64()
     let lc_rs = try {
         db.query_params(
-            "SELECT field, claims_json FROM late_carrier_conflicts WHERE event_id = ? ORDER BY id DESC LIMIT ?",
+            SQL_LATE_CONFLICTS,
             [sql_text(event_id), bsqlite.OwnedVal.Int(lc_limit_i64)],
         )?
     } catch {
@@ -1652,6 +1683,49 @@ priv enum CandidateWriterVerdict {
     Competing(Vec<(u64, bdev.contract.ValidatedEvent)>),
     CleanLinkedWriter,
     UnverifiedOverCap,
+}
+
+priv fn writer_specs() -> Vec<(str, str)> {
+    [
+        ("idx_records_db_change_run", "event_kind = 'db.change'"),
+        ("idx_records_evsrc_run", "evidence_source IN ('tx_journal', 'sqlite_changeset') AND evidence_source = 'tx_journal'"),
+        ("idx_records_evsrc_run", "evidence_source IN ('tx_journal', 'sqlite_changeset') AND evidence_source = 'sqlite_changeset'"),
+    ]
+}
+
+priv fn writer_trace_clauses() -> Vec<str> {
+    [
+        "trace_id IS NULL AND request_id IS NULL",
+        "(trace_id IS NOT NULL OR request_id IS NOT NULL)",
+    ]
+}
+
+priv fn writer_probe_sql(
+    wspec: (str, str),
+    tclause: str,
+    run_scoped: bool,
+    project_id: Option<str>,
+    fork_id: Option<str>,
+) -> (str, Vec<bsqlite.OwnedVal>) {
+    let widx = wspec.0
+    let wpred = wspec.1
+    let sql = "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY $widx WHERE record_kind = 'contract_event' AND $wpred"
+    let params: Vec<bsqlite.OwnedVal> = []
+    if run_scoped {
+        sql = "$sql AND run_id IS NULL"
+    }
+    sql = "$sql AND $tclause"
+    if project_id is .Some(sp) {
+        sql = "$sql AND (project_id IS NULL OR project_id = ?)"
+        params.push(sql_text(sp))
+    }
+    if fork_id is .Some(sf) {
+        sql = "$sql AND (fork_id IS NULL OR fork_id = ?)"
+        params.push(sql_text(sf))
+    }
+    sql = "$sql ORDER BY ingest_seq ASC LIMIT ?"
+    params.push(bsqlite.OwnedVal.Int(MAX_COMPETING_WRITER_PROBES.to_i64()))
+    (sql, move params)
 }
 
 /// Runs bounded indexed SQLite probes for competing unscoped/runless DB writers
@@ -1706,41 +1780,14 @@ priv fn probe_competing_db_writers_for_snapshot(
         }
     }
 
-    let writer_specs: Vec<(str, str)> = [
-        ("idx_records_db_change_run", "event_kind = 'db.change'"),
-        ("idx_records_evsrc_run", "evidence_source IN ('tx_journal', 'sqlite_changeset') AND evidence_source = 'tx_journal'"),
-        ("idx_records_evsrc_run", "evidence_source IN ('tx_journal', 'sqlite_changeset') AND evidence_source = 'sqlite_changeset'"),
-    ]
-    let trace_clauses: Vec<str> = [
-        "trace_id IS NULL AND request_id IS NULL",
-        "(trace_id IS NOT NULL OR request_id IS NOT NULL)",
-    ]
-
+    let specs = writer_specs()
     let added_total: u64 = 0u64
-    let probe_limit = MAX_COMPETING_WRITER_PROBES
-    let limit_i64 = probe_limit.to_i64()
-
-    for tclause in trace_clauses {
-        for wspec in writer_specs {
-            let widx = wspec.0
-            let wpred = wspec.1
-            let sql = "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY $widx WHERE record_kind = 'contract_event' AND $wpred"
-            let params: Vec<bsqlite.OwnedVal> = []
-            if snap_res.effective_run_id.is_some() {
-                sql = "$sql AND run_id IS NULL"
-            }
-            sql = "$sql AND $tclause"
-            if snap_res.effective_project_id is .Some(sp) {
-                sql = "$sql AND (project_id IS NULL OR project_id = ?)"
-                params.push(sql_text(sp))
-            }
-            if snap_ev.ids.fork_id is .Some(sf) {
-                sql = "$sql AND (fork_id IS NULL OR fork_id = ?)"
-                params.push(sql_text(sf))
-            }
-            sql = "$sql ORDER BY ingest_seq ASC LIMIT ?"
-            params.push(bsqlite.OwnedVal.Int(limit_i64))
-
+    for tclause in writer_trace_clauses() {
+        for wspec in specs {
+            let (sql, params) = writer_probe_sql(
+                wspec, tclause, snap_res.effective_run_id.is_some(),
+                snap_res.effective_project_id, snap_ev.ids.fork_id,
+            )
             bfs.sql_query_count = bdev.linkage.saturating_add_u64(bfs.sql_query_count, 1u64)
             let rs = try {
                 db.query_params(sql, params.view_of())?
@@ -1818,7 +1865,7 @@ priv fn probe_competing_db_writers_for_snapshot(
                 }
             }
 
-            if row_cnt >= probe_limit {
+            if row_cnt >= MAX_COMPETING_WRITER_PROBES {
                 // Bounded probe hit its ceiling without finding a witness: decline
                 // solo-isolation promotion conservatively rather than scanning unboundedly.
                 return (false, added_total)
@@ -1868,7 +1915,7 @@ priv fn verify_candidate_is_competing_db_writer(
             sql_query_count = bdev.linkage.saturating_add_u64(sql_query_count, 1u64)
             let tx_rs = try {
                 db.query_params(
-                    "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records INDEXED BY idx_records_tx_id WHERE tx_id IS NOT NULL AND tx_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 33",
+                    SQL_TX_PARTNERS,
                     [sql_text(txid)],
                 )?
             } catch {
@@ -1909,7 +1956,7 @@ priv fn verify_candidate_is_competing_db_writer(
             sql_query_count = bdev.linkage.saturating_add_u64(sql_query_count, 1u64)
             let sp_rs = try {
                 db.query_params(
-                    "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE trace_id = ? AND record_kind = 'contract_event' ORDER BY ingest_seq ASC LIMIT 17",
+                    SQL_TRACE_PARTNERS,
                     [sql_text(tid)],
                 )?
             } catch {
@@ -1944,7 +1991,7 @@ priv fn verify_candidate_is_competing_db_writer(
                     sql_query_count = bdev.linkage.saturating_add_u64(sql_query_count, 1u64)
                     let lk_rs = try {
                         db.query_params(
-                            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE event_id = ? AND record_kind = 'contract_event' LIMIT 1",
+                            SQL_LINK_PARTNER,
                             [sql_text(leid)],
                         )?
                     } catch {
@@ -2057,12 +2104,12 @@ priv fn demote_unverified_solo_snapshots(
     }
 }
 
-/// Prepares `sql` ONCE and executes it across every ID in `ids`, streaming
+/// Prepares the query ONCE and executes it across every ID in `ids`, streaming
 /// rows lazily via `bsqlite.Statement.step` so already-loaded rows skip JSON
 /// decoding and iteration halts immediately past `max_slice_records`.
 priv fn fetch_and_ingest_slice_batch_prepared(
     mut db: bsqlite.Database,
-    sql: str,
+    shape: SliceQuery,
     ids: Vec<str>,
     max_slice_records: u64,
     target_run_id: str,
@@ -2074,7 +2121,7 @@ priv fn fetch_and_ingest_slice_batch_prepared(
     if bfs.truncated_by_slice_limit || ids.len() == 0u64 {
         return
     }
-    let st = try { db.prepare(sql)? } catch { e => fail Error.Sqlite(e) }
+    let st = try { db.prepare(slice_sql(shape))? } catch { e => fail Error.Sqlite(e) }
     let run_res = try {
         for id_val in ids {
             if bfs.truncated_by_slice_limit {
@@ -2197,6 +2244,49 @@ priv fn enqueue_slice_record_links(
     }
 }
 
+priv fn generic_run_sql(
+    run_id: str,
+    rk: str,
+    project_filter: bdev.linkage.ProjectFilter,
+    fork_filter: bdev.linkage.ForkFilter,
+    rem: u64,
+) -> (str, Vec<bsqlite.OwnedVal>) {
+    let sql = std.bytes.Bytes.with_capacity(384u64)
+    sql.push_str(
+        "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = ?",
+    )
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id), sql_text(rk)]
+    match project_filter {
+        .All => (),
+        .OnlyProject(pid) => {
+            sql.push_str(" AND project_id = ?")
+            params.push(sql_text(pid))
+        },
+        .ProjectlessOnly => {
+            sql.push_str(" AND project_id IS NULL")
+        },
+    }
+    match fork_filter {
+        .All => (),
+        .OnlyFork(fid) => {
+            sql.push_str(" AND fork_id = ?")
+            params.push(sql_text(fid))
+        },
+        .ForklessOnly => {
+            sql.push_str(" AND fork_id IS NULL")
+        },
+    }
+    let fetch_lim = bdev.linkage.saturating_add_u64(rem, 1u64)
+    let lim_i64 = if fetch_lim > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        fetch_lim.to_i64()
+    }
+    sql.push_str(" ORDER BY ingest_seq ASC LIMIT ?")
+    params.push(bsqlite.OwnedVal.Int(lim_i64))
+    (sql.into_str_lossy(), move params)
+}
+
 /// Queries bounded non-contract (`generic_span` / `generic_log` / `generic_metric`)
 /// telemetry records for `run_id` via `idx_records_run_kind_seq` honoring
 /// `fork_filter` and `project_filter`.
@@ -2217,44 +2307,11 @@ priv fn query_generic_records_for_run(
         if truncated {
             break
         }
-        let sql = std.bytes.Bytes.with_capacity(384u64)
-        sql.push_str(
-            "SELECT ingest_seq, record_kind, received_unix_ns, dedup_key, content_digest, unit_id, byte_size, payload_json FROM telemetry_records WHERE run_id = ? AND record_kind = ?",
-        )
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id), sql_text(rk)]
-        match project_filter {
-            .All => (),
-            .OnlyProject(pid) => {
-                sql.push_str(" AND project_id = ?")
-                params.push(sql_text(pid))
-            },
-            .ProjectlessOnly => {
-                sql.push_str(" AND project_id IS NULL")
-            },
-        }
-        match fork_filter {
-            .All => (),
-            .OnlyFork(fid) => {
-                sql.push_str(" AND fork_id = ?")
-                params.push(sql_text(fid))
-            },
-            .ForklessOnly => {
-                sql.push_str(" AND fork_id IS NULL")
-            },
-        }
         let rem = bdev.linkage.saturating_sub_u64(max_records, out.len())
-        let fetch_lim = bdev.linkage.saturating_add_u64(rem, 1u64)
-        let lim_i64 = if fetch_lim > 9_223_372_036_854_775_807u64 {
-            9_223_372_036_854_775_807i64
-        } else {
-            fetch_lim.to_i64()
-        }
-        sql.push_str(" ORDER BY ingest_seq ASC LIMIT ?")
-        params.push(bsqlite.OwnedVal.Int(lim_i64))
-
+        let (sql, params) = generic_run_sql(run_id, rk, project_filter, fork_filter, rem)
         query_count = bdev.linkage.saturating_add_u64(query_count, 1u64)
         let rs = try {
-            db.query_params(sql.into_str_lossy(), params.view_of())?
+            db.query_params(sql, params.view_of())?
         } catch {
             e => fail Error.Sqlite(e)
         }

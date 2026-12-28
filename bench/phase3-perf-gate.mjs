@@ -10,6 +10,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createDevToolsClient, wrapHttpHandler } from "../sdk/node/src/index.mjs";
+import { assertDisposableView, assertWriterView } from "./concurrent-views.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -1856,6 +1857,12 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
     const baseTimeNs = BigInt(Date.now()) * 1_000_000n;
 
     // Seed 2 persistent readable runs + N disposable runs to delete under live load.
+    const persistent = new Map();
+    const disposable = new Map();
+    const deleted = new Set();
+    const writerRun = "run_conc_hw0_0";
+    const issued = [];
+    let acked = 0;
     let seedAccepted = 0;
     let seedSeq = 1;
     for (let i = 0; i < 2; i += 1) {
@@ -1879,6 +1886,8 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
         agent,
       );
       assert.equal(ack.status, 200);
+      assert.equal(JSON.parse(ack.body).accepted, 100);
+      persistent.set(spec.runId, spec);
       seedAccepted += 100;
     }
 
@@ -1917,6 +1926,11 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
         agent,
       );
       assert.equal(ack.status, 200);
+      assert.equal(JSON.parse(ack.body).accepted, 25);
+      const ids = events.map((ev) => ev.event_id);
+      disposable.set(runId, ids);
+      const { view } = await queryRunViewTimed(collector, runId, agent);
+      assertDisposableView(view, runId, ids, false, false);
       seedAccepted += 25;
     }
 
@@ -2069,6 +2083,7 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
               payload: { method: "GET", route: `/conc/hw/${w}`, status_code: 200, body_omitted: true, target_host: "localhost" },
             });
           }
+          if (runId === writerRun) issued.push(...events);
           httpSent += 50;
           const ack = await postBatch(
             collector,
@@ -2084,7 +2099,10 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
           );
           b += 1;
           if (ack.status === 200) {
-            httpAccepted += JSON.parse(ack.body).accepted;
+            const accepted = JSON.parse(ack.body).accepted;
+            assert.equal(accepted, 50, "HTTP batch must commit atomically");
+            if (runId === writerRun) acked += accepted;
+            httpAccepted += accepted;
           } else {
             httpErrors += 1;
           }
@@ -2156,6 +2174,11 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
           lastDelete.wal_truncated = parsed.wal_truncated;
           lastDelete.vacuum_ran = parsed.vacuum_ran;
           lastDelete.copy_compacted = parsed.copy_compacted;
+          const runId = disposableRunIds[d];
+          assert.equal(parsed.deleted_records, 25, `wrong deletion count for ${runId}`);
+          deleted.add(runId);
+          const { view } = await queryRunViewTimed(collector, runId, agent);
+          assertDisposableView(view, runId, disposable.get(runId), true, true);
           deletedRecordsTotal += parsed.deleted_records;
           deletesCompleted += 1;
         } else {
@@ -2165,11 +2188,15 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
     })();
 
     // 4 concurrent run_view readers continuously querying active + disposable runs!
-    const readerTargets = ["run_bench_8000", "run_bench_8001", "run_conc_hw0_0", "run_conc_del_0"];
+    const readerTargets = [...persistent.keys(), writerRun, disposableRunIds[0]];
+    const readerCounts = readerTargets.map(() => 0);
+    let firstReaderError;
     const readerTasks = [0, 1, 2, 3].map((rIdx) =>
       (async () => {
         const targetRun = readerTargets[rIdx];
         while (!stopReaders) {
+          const deletedAtDispatch = deleted.has(targetRun);
+          const ackedAtDispatch = acked;
           activeReaders.add(targetRun);
           const t0 = performance.now();
           try {
@@ -2182,10 +2209,15 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
             const dt = performance.now() - t0;
             if (res.status === 200) {
               const parsed = JSON.parse(res.body);
-              assert.equal(parsed.ok, true);
-              for (const ev of parsed.attributed_events) {
-                assert.equal(ev.effective_run_id, targetRun, "cross-run leak under concurrent load");
+              if (persistent.has(targetRun)) {
+                assertExactRunView(parsed, persistent.get(targetRun));
+              } else if (targetRun === writerRun) {
+                assertWriterView(parsed, targetRun, issued, ackedAtDispatch);
+              } else {
+                const deleteStarted = deleted.has(targetRun) || activeDelete?.run_id === targetRun;
+                assertDisposableView(parsed, targetRun, disposable.get(targetRun), deletedAtDispatch, deleteStarted);
               }
+              readerCounts[rIdx] += 1;
               readerOk += 1;
               readerLatMs.push(dt);
             } else if (res.status === 503) {
@@ -2193,7 +2225,8 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
             } else {
               readerUnexpectedErr += 1;
             }
-          } catch {
+          } catch (err) {
+            firstReaderError ??= err;
             readerUnexpectedErr += 1;
           } finally {
             activeReaders.delete(targetRun);
@@ -2250,10 +2283,18 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
       assert.equal(sdkTransportErrorsTotal, 0, `SDK producers had ${sdkTransportErrorsTotal} transport errors`);
       assert.equal(sdkAcceptedEventsTotal, sdkOffered, `SDK acceptedEvents (${sdkAcceptedEventsTotal}) != offered (${sdkOffered})`);
       assert.equal(sdkInternalErrors, 0, `SDK producers saw ${sdkInternalErrors} internalErrors`);
+      if (firstReaderError) throw firstReaderError;
+      assert.ok(readerCounts.every((n) => n > 0), "each concurrent reader must succeed");
       assert.equal(readerUnexpectedErr, 0, `concurrent readers saw ${readerUnexpectedErr} unexpected failures`);
       assert.equal(reader503, 0, `concurrent readers saw ${reader503} 503 busy rejections under normal 4-reader load`);
       assert.ok(readerOk > 0, "concurrent readers must complete successful queries");
       assert.equal(deletesCompleted, disposableRunsCount, "all scoped deletes must complete");
+      assert.equal(deletedRecordsTotal, 25 * disposableRunsCount);
+      for (const [runId, spec] of persistent) {
+        assertExactRunView((await queryRunViewTimed(collector, runId, agent)).view, spec);
+      }
+      assert.ok(acked > 0, "active reader must have a committed target");
+      assertWriterView((await queryRunViewTimed(collector, writerRun, agent)).view, writerRun, issued, acked);
       assert.equal(seqGaps, 0, `concurrent workload left ${seqGaps} sequence gaps`);
       assert.equal(
         st.retained_records + evictedEvents + deletedRecordsTotal,
@@ -2291,6 +2332,7 @@ async function runSuiteConcurrentWorkload(binPath, mode, scratchRoot) {
       sdk_dropped_events: sdkDroppedTotal,
       http_writer_errors: httpErrors,
       reader_ok_queries: readerOk,
+      verified_reads_by_run: Object.fromEntries(readerTargets.map((id, i) => [id, readerCounts[i]])),
       reader_503_count: reader503,
       reader_unexpected_errors: readerUnexpectedErr,
       reader_latency_ms: summarize(readerLatMs),

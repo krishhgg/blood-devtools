@@ -8819,7 +8819,111 @@ priv fn make_phase3_tx_db_event(
     }
 }
 
-test "phase 3 query plans reject full table scans and enforce bounded rows-visited on 100-event 10-trace 10-tx run" {
+test "phase 3 mixed external and native sequence zero retries keep distinct identities across retention and reopen" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = new_test_temp_dir("mixed_zero")?
+        defer cleanup_test_temp_dir(dir)
+        let cfg = new_runtime_store_config()?
+        for native_first in [false, true] {
+            let db_path = std.path.join(dir, if native_first { "native.db" } else { "external.db" })
+            let ext_time = if native_first { 200u64 } else { 100u64 }
+            let native_time = if native_first { 100u64 } else { 200u64 }
+            let external = bdev.contract.ValidatedEvent {
+                evidence_source: .ExternalOtlp,
+                ..make_contract_http_event("ext_zero", "mixed", 0u64, ext_time, .Some("ext_run"), .None, .None, .None, "/ext")
+            }
+            let native = make_contract_http_event("native_zero", "mixed", 0u64, native_time, .Some("native_run"), .None, .None, .None, "/native")
+            let first = if native_first { native.clone() } else { external.clone() }
+            let second = if native_first { external.clone() } else { native.clone() }
+            // No batch identity: each retry must hit record-level deduplication.
+            let pair = bdev.store_api.BatchWriteRequest {
+                producer_id: .Some("mixed"),
+                sent_unix_ns: 210u64,
+                received_unix_ns: 211u64,
+                records: [.ContractEvent(first), .ContractEvent(second)],
+            }
+            let conflicts = bdev.store_api.BatchWriteRequest {
+                producer_id: .Some("mixed"),
+                sent_unix_ns: 212u64,
+                received_unix_ns: 213u64,
+                records: [
+                    .ContractEvent(bdev.contract.ValidatedEvent { event_id: "another_native", ..native.clone() }),
+                    .ContractEvent(bdev.contract.ValidatedEvent { time_unix_ns: 101u64, ..external.clone() }),
+                ],
+            }
+            for pass in 0..3u64 {
+                let store = SqliteStore.open(OpenOptions {
+                    db_path: db_path.clone(),
+                    config: bdev.store_api.StoreConfig { max_age_ns: 150u64, ..cfg.clone() },
+                    initial_unix_ns: .Some(210u64 + pass),
+                })?
+                defer SqliteStore.close(move store)
+                if pass == 0u64 {
+                    let initial = write_batch(mut store, pair)?
+                    assert initial.accepted_count == 2u64
+                }
+                if pass < 2u64 {
+                    let retry = write_batch(mut store, pair)?
+                    for i in 0..2u64 {
+                        match retry.member_outcomes[i] {
+                            .DuplicateIdempotent { existing_ingest_seq, dedup_key } => {
+                                assert existing_ingest_seq == i + 1u64
+                                assert dedup_key == compute_record_dedup_key(pair.records[i], "", i)
+                            },
+                            _ => assert false,
+                        }
+                    }
+                    let conflict = write_batch(mut store, conflicts)?
+                    assert conflict.rejected_count == 2u64
+                    match conflict.member_outcomes[0] {
+                        .DuplicateConflict { existing_id, .. } => assert existing_id == "native_zero",
+                        _ => assert false,
+                    }
+                    match conflict.member_outcomes[1] {
+                        .DuplicateConflict { existing_id, .. } => assert existing_id == "ext_zero",
+                        _ => assert false,
+                    }
+                }
+                if pass == 1u64 {
+                    // Age out only the first event, then reopen and check both identities.
+                    let eviction = enforce_age_cap(mut store, 300u64)?
+                    match eviction {
+                        .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+                        _ => assert false,
+                    }
+                }
+                if pass == 2u64 {
+                    let native_req = bdev.store_api.BatchWriteRequest {
+                        records: [.ContractEvent(native.clone())],
+                        received_unix_ns: 301u64,
+                        ..pair.clone()
+                    }
+                    if native_first {
+                        let refused = write_batch(mut store, native_req)?
+                        assert refused.member_outcomes[0] is .RejectedEvicted { .. }
+                        let ext_live = write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                            records: [.ContractEvent(external.clone())],
+                            ..native_req.clone()
+                        })?
+                        assert ext_live.member_outcomes[0] is .DuplicateIdempotent { .. }
+                        continue
+                    }
+                    let live = write_batch(mut store, native_req)?
+                    assert live.member_outcomes[0] is .DuplicateIdempotent { .. }
+                    let del = delete_scope(mut store, bdev.store_api.DeletionRequest {
+                        scope: .ByRunId("native_run"), requested_unix_ns: 302u64,
+                        force_unpin: true, compact_storage: true,
+                    })?
+                    assert del.deleted_records == 1u64
+                    let refused = write_batch(mut store, native_req)?
+                    assert refused.member_outcomes[0] is .RejectedEvicted { .. }
+                }
+            }
+        }
+    }
+}
+
+test "phase 3 query plans reject full table scans and enforce bounded rows fetched on 100-event 10-trace 10-tx run" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live } {
         let dir = new_test_temp_dir("p3_qplan")?
         defer cleanup_test_temp_dir(dir)
@@ -8833,7 +8937,7 @@ test "phase 3 query plans reject full table scans and enforce bounded rows-visit
         defer SqliteStore.close(move store)
 
         // 1. Ingest 500 unrelated background events across 10 runs so any full scan
-        //    would show up immediately in `sql_rows_fetched` and `QueryPlanCheck`.
+        //    is distinguishable from a selective result via the chosen plan.
         for bg_r in 0..10u64 {
             let bg_recs: Vec<bdev.store_api.TelemetryRecord> = []
             for k in 0..50u64 {
@@ -8941,7 +9045,7 @@ test "phase 3 query plans reject full table scans and enforce bounded rows-visit
         })?
         assert tgt_res.accepted_count == 100u64
 
-        // 3. Verify `bsqlite` plan-inspection support & zero full table scans across all 15 query shapes.
+        // 3. Verify `bsqlite` plan-inspection support & zero full table scans across all sampled production queries.
         assert !probe_explain_query_plan_support(mut store)?
         let plans = inspect_run_view_query_plans(
             mut store,
@@ -8956,7 +9060,10 @@ test "phase 3 query plans reject full table scans and enforce bounded rows-visit
                 producer_id: "prod_tgt",
             },
         )?
-        assert plans.len() == 15u64
+        assert plans.len() == 28u64
+        assert plans[0].label == "seed_run_contract_events"
+        assert plans[0].rows_returned == 100u64
+        assert plans[0].plan_text == bsqlite.plan_text(.IndexEq)
         for ck in plans {
             assert !ck.is_table_scan
             assert !ck.plan_text.is_empty()
@@ -9305,6 +9412,17 @@ test "phase 3 differential proof: query_run_view_detailed_ro matches full linkag
                 received_unix_ns: 5_001u64,
                 records: [.ContractEvent(ev_evicted_parent)],
             })?
+            // A second unit has its own run and trace. Only the later age
+            // sweep will retire it, adding one run and one trace to the ledger.
+            let isolated = write_batch(mut store, bdev.store_api.BatchWriteRequest {
+                producer_id: .Some("isolated"),
+                sent_unix_ns: 8_500u64, received_unix_ns: 8_501u64,
+                records: [.ContractEvent(make_contract_http_event(
+                    "isolated_event", "isolated", 1u64, 8_500u64, .Some("isolated_run"),
+                    .Some(TEST_TRACE_A), .Some(TEST_SPAN_1), .None, "/isolated",
+                ))],
+            })?
+            assert isolated.accepted_count == 1u64
             let _ = pin_active_run(mut store, run_main, 10_000u64)?
             let _ = pin_active_run(mut store, run_del, 10_000u64)?
 
@@ -9389,6 +9507,9 @@ test "phase 3 differential proof: query_run_view_detailed_ro matches full linkag
         assert store_ledger.evicted_events == 1u64
         assert store_ledger.sequence_gaps == 0u64
 
+        // The child still holds the parent trace live. No run was evicted.
+        assert store_ledger == bdev.store_api.LossLedger { evicted_events: 1u64 }
+
         // Verify explicit observed_during_run, missing_parent vs evicted_parent, and both conflicts!
         assert store_res.run_view.observed_during_run.len() == 1u64
         assert store_res.run_view.observed_during_run[0].event_id == "evt_diff_observed"
@@ -9421,6 +9542,45 @@ test "phase 3 differential proof: query_run_view_detailed_ro matches full linkag
         assert trunc_diag.stats.loaded_record_count == 2u64
         let trunc_proof = query_row_invariant_proof_with_limit_ro(mut ro, run_main, .All, .All, "items:1", 2u64)?
         assert trunc_proof.status == .Inconclusive
+
+        // Independently account for every counter, including nonzero losses
+        // outside the queried run. Only sequence 2 is missing. A conflicting
+        // retry of 1 is rejected, and one oversized log field is truncated.
+        let severity = std.bytes.Bytes.with_capacity(bdev.redact.DEFAULT_MAX_FIELD_BYTES + 1u64)
+        for _ in 0..(bdev.redact.DEFAULT_MAX_FIELD_BYTES + 1u64) {
+            severity.push_byte('x')
+        }
+        let losses = write_batch(mut store2, bdev.store_api.BatchWriteRequest {
+            batch_id: .Some("b_losses"),
+            producer_id: .Some("prod_losses"),
+            sent_unix_ns: 10_503u64,
+            received_unix_ns: 10_504u64,
+            dropped_before_batch: .Some(7u64),
+            records: [
+                .ContractEvent(make_contract_http_event("loss_1", "prod_losses", 1u64, 10_502u64, .Some("loss_run"), .Some(TEST_TRACE_B), .Some(TEST_SPAN_1), .None, "/one")),
+                .ContractEvent(make_contract_http_event("loss_3", "prod_losses", 3u64, 10_503u64, .Some("loss_run"), .Some(TEST_TRACE_B), .Some(TEST_SPAN_2), .None, "/three")),
+                .ContractEvent(make_contract_http_event("conflict_1", "prod_losses", 1u64, 10_504u64, .None, .None, .None, .None, "/conflict")),
+                .GenericLog(bdev.store_api.NormalizedLog {
+                    time_unix_ns: 10_505u64, observed_unix_ns: 10_505u64,
+                    severity_text: .Some(severity.into_str_lossy()),
+                }),
+            ],
+        })?
+        assert losses.accepted_count == 3u64
+        assert losses.rejected_count == 1u64
+        let second_sweep = enforce_age_cap(mut store2, 11_600u64)?
+        match second_sweep {
+            .EvictionApplied { evicted_records, .. } => assert evicted_records == 1u64,
+            _ => assert false,
+        }
+        let (after_loss, loss_ledger) = query_run_view_with_ledger_ro(mut ro, run_main, .All, .All)?
+        assert bdev.linkage.RunView.semantic_eq(after_loss.run_view, ref_view)
+        let expected = bdev.store_api.LossLedger {
+            sdk_reported_drops: 7u64, sequence_gaps: 1u64, rejected_events: 1u64,
+            truncated_fields: 1u64, evicted_events: 2u64, evicted_runs: 1u64,
+            evicted_traces: 1u64, foreign_otlp_unknown_completeness_records: 1u64,
+        }
+        assert loss_ledger == expected
 
         // Verify bounded RO snapshot leaves ZERO long-running WAL readers blocking checkpoint.
         let ck = checkpoint_wal_truncate(mut store2)?
@@ -10024,7 +10184,7 @@ DELETE FROM store_meta WHERE key = 'index_layout_version';
                     producer_id: "prod_mig",
                 },
             )?
-            assert plans.len() == 15u64
+            assert plans.len() == 28u64
             for ck in plans {
                 assert !ck.is_table_scan
             }
