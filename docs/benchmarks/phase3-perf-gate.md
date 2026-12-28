@@ -2,6 +2,8 @@
 
 ## Scope of the measurements
 
+[Section 10](#10-results-with-the-corrected-runner) reports the latest pair at `5c3b4a9`. Both runs passed the cold and warm latency gate. Median sustained ingestion across ten repetitions was 6,302.7 events/s, below the provisional 10,000 events/s objective. Sections 1–9 describe earlier revisions. Their pass results apply only to the checks each revision ran.
+
 Sections 1–5 record the original comparison at `93bf2900d8f47aad4aab6b4f8b4a8b1ff5c7503d`. Section 7 preserves two later queue failures and two successful runs at `869d044`. Both versions counted HTTP successes without requiring each concurrent read and delete to return the expected data. Their throughput and latency measurements stand, but their concurrency checks could pass with empty persistent reads and ineffective deletes. Section 8 covers the first correction to the concurrent checks. Sections 1–8 predate the association, crash and retention checks in section 9. Those earlier runs compared event, trace and transaction IDs as independent sets and did not verify transaction durability or membership. The runner requested a forced termination, measured WAL size before exit and reported final live bytes without enforcing the cap.
 
 ## Original comparison
@@ -148,7 +150,7 @@ The two sync calls together accumulated about 3.38 seconds, roughly 18.7% of the
 ### Producer-history growth
 
 - **Contiguous monotonic growth (20,000 events, single producer, 100 ev/batch):** First-quarter batch latency `p50 = 11.40 ms` (`p95 = 12.37 ms`), last-quarter batch latency `p50 = 12.59 ms` (`p95 = 13.54 ms`), a 1.19 ms increase in the measured median.
-- **Fragmented alternating deletes:** Ingested 200 runs on one producer, deleted all 100 even runs (`200` deleted records, creating 100 disjoint deleted sequence ranges interleaved with live odd ranges, compacting on the final delete), then ingested 50 more 20-event batches (`p50 = 2.94 ms`, `p95 = 3.13 ms`). Final state verified `21,200` retained records and `0` sequence gaps.
+- **Fragmented alternating deletes:** Ingested 200 runs on one producer, requested deletion of the 100 even runs (200 records reported deleted, with compaction requested on the final delete), then ingested 50 more 20-event batches (`p50 = 2.94 ms`, `p95 = 3.13 ms`). Final state verified `21,200` retained records and `0` sequence gaps.
 
 ### Steady-state retention churn (30 seconds, 8 MiB `max_live_bytes` cap)
 
@@ -192,8 +194,8 @@ At `ea8ef7d`, the following checks cover these regressions.
 - **Query plans.** The store shares SQL definitions and builders between production and 28 plan probes. Blood SQLite 0.1.0 lacks `EXPLAIN QUERY PLAN` and direct plan access on streaming statements. The probes execute the shared SQL with bound values and inspect `RowSet.outcome.plan`. The test rejects `.TableScan` and requires an equality index probe for the 100-event seed. A forced scan returning the same 100 events now fails. Join plans expose only the join algorithm. The existing limits of 300 rows fetched, 32 queries, zero generic queries and two BFS hops remain in force. Rows fetched count results delivered to the store. The engine does not expose physical row visits here.
 - **Run view.** The indexed result is compared with the full in-memory linkage reducer across initial and late conflicts, multi-hop trace/link/transaction chains, observations and missing versus evicted parents. Separate checks cover deletion visibility on an existing reader, an inconclusive proof when the slice is truncated and a non-busy truncate checkpoint.
 - **Ledger.** The fixture independently accounts for all eight counters, first with a single eviction and then with seven SDK drops, one sequence gap, one rejection, one truncated field, two evicted events, one evicted run, one evicted trace and one foreign record of unknown completeness. Injecting 777 SDK drops now fails the comparison.
-- **Retry identity.** The canonical key distinguishes a native sequence zero from unsequenced external OTLP events sharing its producer. The regression checks both insertion orders, exact and conflicting retries, eviction of either identity, deletion and reopen.
-- **Formal verification (`pkg/formal/`):** All 21 uncached formal tests (16 exhaustive models covering 2,776 states and 9,056 conformed edges, 32 planted mutants, and 9 on-disk SQLite parity suites) pass after every store optimization.
+- **Retry identity.** The canonical key distinguishes a native sequence zero from unsequenced external OTLP events sharing its producer. The regression checks both insertion orders, exact and conflicting retries, eviction of either identity, deletion and reopen. It did not force producer-history compaction with a terminal zero. Section 10 covers that case.
+- **Formal verification (`pkg/formal/`):** All 21 uncached formal tests (16 exhaustive models covering 2,776 states and 9,056 conformed edges, 32 planted mutants, and 8 SQLite disk suites and one codec parity suite) were reported passing at that revision. The watermark model covered positive sequences only.
 
 ## 7. Concurrent workload follow-up
 
@@ -239,7 +241,7 @@ Each run included five independent cold starts, 30 warm reads, five sustained re
 | Sustained events/s, median (range) | 6,268.3 (5,937.6–6,283.9) | 6,205.3 (6,130.8–6,285.0) |
 | Completion to visible, median (ms) | 27.247 | 26.759 |
 | Saturation test, valid Retry-After / 503 responses | 152 / 152 | 150 / 150 |
-| Producer history, retained after 100 disjoint deletes | 21,200 | 21,200 |
+| Producer history, retained after 100 planned alternating deletes | 21,200 | 21,200 |
 | Churn, retained + evicted = accepted | 13,050 + 51,750 = 64,800 | 13,050 + 54,850 = 67,900 |
 | SDK full mode, retained / p50 added per request (ms) | 18,360 / 0.527 | 18,360 / 0.523 |
 | Mixed workload, retained + deleted = sent and accepted | 85,340 + 400 = 85,740 | 84,750 + 400 = 85,150 |
@@ -273,7 +275,7 @@ Each run included five independent cold restarts, 30 warm reads, five sustained 
 | Sustained events/s, median (range) | 6,307.3 (6,270.5–6,361.9) | 6,259.6 (5,948.6–6,334.0) |
 | Completion to visible, median (range), p95 / p99 in ms | 26.665 (25.931–30.903), 30.903 / 30.903 | 27.106 (18.580–28.251), 28.251 / 28.251 |
 | Valid Retry-After / 503 responses during saturation | 152 / 152 | 147 / 147 |
-| Producer history, retained after 100 disjoint deletes | 21,200 | 21,200 |
+| Producer history, retained after 100 planned alternating deletes | 21,200 | 21,200 |
 | Churn, retained + evicted = accepted | 13,050 + 56,350 = 69,400 | 13,050 + 55,400 = 68,450 |
 | SDK request p50 by mode, off / null sink / full, median in ms | 0.413 / 1.198 / 0.942 | 0.429 / 1.095 / 0.944 |
 | Mixed workload, retained + deleted = sent and accepted | 82,700 + 400 = 83,100 | 81,810 + 400 = 82,210 |
@@ -323,7 +325,7 @@ All seven suites passed twice. Each run included five cold restarts and 30 warm 
 | Sustained events/s, median (range) | 6,307.4 (6,181.7–6,363.9) | 6,310.4 (6,176.9–6,370.0) |
 | Completion to visible, median (range), p95 / p99 in ms | 26.810 (25.376–27.952), 27.952 / 27.952 | 26.983 (26.027–28.522), 28.522 / 28.522 |
 | Valid Retry-After / 503 responses during saturation | 151 / 151 | 149 / 149 |
-| Producer history, retained after 100 disjoint deletes | 21,200 | 21,200 |
+| Producer history, retained after 100 planned alternating deletes | 21,200 | 21,200 |
 | Churn, retained + evicted = accepted | 13,050 + 56,250 = 69,300 | 13,050 + 56,050 = 69,100 |
 | Churn, final live bytes / cap | 8,363,050 / 8,388,608 | 8,363,050 / 8,388,608 |
 | SDK request p50 by mode, off / null sink / full, median in ms | 0.404 / 1.030 / 0.927 | 0.413 / 1.058 / 0.923 |
@@ -337,3 +339,54 @@ All seven suites passed twice. Each run included five cold restarts and 30 warm 
 | Peak sampled WAL in MiB | 196.58 | 157.02 |
 
 Across ten sustained repetitions the median was 6,308.9 events/s (range 6,176.9–6,370.0), 63.1% of the provisional 10,000 events/s objective. This pair measured only the candidate. The longest mixed read took 3.21 seconds, and the longest delete took 3.19 seconds. The 100 ms gate applies to the dedicated cold and warm p95 measurements. The earlier queue failures in section 7 remain relevant to workloads with slower drains.
+
+## 10. Results with the corrected runner
+
+The release and runner both came from `5c3b4a9d0b0a444383aa17f09e2bb66b81c4d75a`. Two consecutive full runs passed all seven suites. Across the ten sustained repetitions the median was **6,302.7 events/s** (range 6,244.9–6,392.6). That leaves **3,697.3 events/s (37.0%)** to reach the provisional 10,000 events/s objective. This pair measured the candidate alone and cannot establish a speedup.
+
+### What changed
+
+- **Suite selection.** Earlier runners could report success for an empty selection. Both section 9 reports contained all seven suites. The new runner rejects empty selections and requires a nonempty report.
+- **Request attribution.** Section 9 checked each transaction’s request but could miss swapped requests on individual events. The runner now compares every seeded event’s effective request with its trace root. Swapping the requests of two database events failed both the run-detail and concurrent checks. Reordering intact results still passed.
+- **Alternating deletes.** The old history test checked totals and reported the intended number of disjoint deletes. After timed writes the new test reads every original run, requiring each even run to be empty and each odd run to contain both original event IDs. In a separate smoke control, read-only SQLite inspection confirmed ten disjoint ranges for the valid workload and one range for redirected consecutive deletes. The runner rejected the latter despite equal deletion totals. The full runs verified the survivors over HTTP.
+- **Native sequence zero.** A positive watermark covers sequences starting at one. Older compaction could discard an explicit deleted or evicted zero and allow a retry after reopen. The store now preserves that marker in its original history, separately from unsequenced external OTLP events. Disk tests cover repeated compaction and reopen at interval limits one and two, plus deletion at the default limit of 4,096 intervals. A legacy window that already lost its marker cannot distinguish a terminal zero from an unseen zero. The fix makes no retroactive inference from the watermark.
+
+### Workload and measurements
+
+The runs took place on 2026-12-28 UTC using Linux ARM64 with 16 vCPUs, 61.6 GiB RAM, Blood 0.0.23 and Node.js 22.24.0. The collector and runner shared four CPUs. The normalized fixtures matched the section 9 hashes. The pair took 908.98 seconds of wall time including startup and cleanup. The table gives the runner’s own elapsed times. Release SHA-256 was `2e3c197ac898806127aad2887e7c240911bd8b8c4fc67a0607d0094ba1e3ed11`.
+
+For each run, the runner timed the first run-detail GET after each of five collector restarts, then 30 warm GETs on the same 115,200 rows. Cold timings exclude startup and do not imply an empty filesystem cache. Each seeded view contained 100 events, ten traces and ten transactions. The maximum reported SQL row count was 240 for both cold and warm reads. This counts rows returned to the store. With only five cold samples, the reported cold p95 and p99 both equal the maximum.
+
+Each run also included five sustained repetitions with four producers, 10 seconds of warmup and 60 seconds of measurement per repetition, 30 seconds of retention churn and six rounds per SDK mode. Submit-to-visible time starts before posting the batch and ends when the immediate run-detail response has been parsed. It includes the write acknowledgement and read.
+
+| Metric | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Runner elapsed (s) | 453.63 | 454.75 |
+| Sampled one-minute host load, min / median / max | 0.73 / 1.47 / 2.78 | 1.31 / 2.57 / 3.58 |
+| Cold GET, median (range), p95 / p99 (ms) | 4.566 (4.489–4.700), 4.700 / 4.700 | 4.742 (4.498–4.802), 4.802 / 4.802 |
+| Warm GET, median (range), p95 / p99 (ms) | 3.735 (3.517–4.206), 4.182 / 4.206 | 3.924 (3.668–4.372), 4.204 / 4.372 |
+| Fixture target, submit to visible (ms) | 76.434 | 78.419 |
+| Clean open median, 49,000 single-event units / 115,200 rows (ms) | 145.277 / 58.181 | 145.531 / 58.277 |
+| Crash recovery, 49,000 rows in 4,900 units (ms) | 94.117 | 98.922 |
+| Sustained events/s, median (range) | 6,314.4 (6,277.9–6,392.6) | 6,292.2 (6,244.9–6,327.8) |
+| Post-burst probe, submit to visible, median (range), p95 / p99 (ms) | 28.025 (26.704–28.319), 28.319 / 28.319 | 27.251 (26.891–27.551), 27.551 / 27.551 |
+| Overload, HTTP 200 / 503 batches | 8 / 152 | 15 / 145 |
+| Overload, accepted and retained events | 800 | 1,500 |
+| History, verified alternating deletes / retained records | 100 / 21,200 | 100 / 21,200 |
+| Churn, retained + evicted = accepted | 13,050 + 55,500 = 68,550 | 13,050 + 55,950 = 69,000 |
+| Churn, final live bytes / cap | 8,363,050 / 8,388,608 | 8,363,050 / 8,388,608 |
+| SDK request p50, median by mode, off / null sink / full (ms) | 0.420 / 1.111 / 0.975 | 0.419 / 1.119 / 0.958 |
+| Mixed workload, total elapsed including drain (s) | 26.33 | 26.83 |
+| Mixed workload, retained + deleted = accepted = sent | 79,080 + 400 = 79,480 | 85,790 + 400 = 86,190 |
+| SDK offers accepted / peak events in queue 1 / queue 2 | 51,080 / 5,180 / 5,120 | 50,840 / 3,900 / 3,800 |
+| Verified mixed reads | 7,428 | 7,144 |
+| Mixed read p50 / p95 / p99 / max (ms) | 4.190 / 12.052 / 16.566 / 2,456.087 | 4.165 / 13.794 / 18.660 / 2,742.426 |
+| Longest scoped delete (ms) | 2,459.6 | 2,741.8 |
+
+### Saturation and limits
+
+The separate overload test used 16 producers and a queue capped at 200 events. Every 503 carried `Retry-After: 1`. Only HTTP 200 and 503 occurred, all accepted events were retained and the sequence gap count stayed zero. A refused batch did not advance the producer sequence. This establishes backpressure behavior. The test does not establish eventual delivery of refused batches.
+
+Each mixed workload used a 20-second offer window, two SDK producers, two HTTP producers, four readers and 16 scoped deletes. Neither run recorded SDK drops, SDK rejections, writer errors, sequence gaps, reader failures or reader 503s. The **100 ms p95 gate** applies to the dedicated cold and warm GETs. Individual mixed reads and deletes still exceeded two seconds in both runs. The queue failures in section 7 remain relevant under slower drains.
+
+Each recovery observation followed a confirmed `SIGKILL` with 50,665 WAL frames (208,739,832 bytes) still present. This exercises process failure. Power loss and startup with extensive shared eviction history remain outside this pair’s coverage.
