@@ -320,6 +320,7 @@ priv struct ObjectMetaPeek {
     pub project_id_valid: Option<str>,
     pub project_id_bad: bool,
     pub force_cred: bool,
+    pub sql_signals: SqlSignals,
     pub has_tabular_rows_sibling: bool,
     pub has_columns_array: bool,
     pub columns_key_preserved: bool,
@@ -336,36 +337,105 @@ priv fn is_tabular_rows_key_alnum(a: str) -> bool {
     a == "rows" || a == "values" || a == "data" || a == "records" || a == "tuples"
 }
 
-/// Checks whether a raw JSON scalar string or array element classified as
-/// `.RedisValue` carries a Redis credential verb (`AUTH`, `ACL`, `HELLO`,
-/// `CONFIG`, `MIGRATE`, `RESTORE`) or credential key token (`session:*`, etc.).
+@derive(Copy)
+priv struct JsonPreview {
+    pub boundary: RedactionBoundary,
+    pub cap: u64,
+}
+
+/// A later project_id can change the representation of a raw statement.
+/// Retain only the decisions until the complete object scope is known.
+@derive(Copy)
+priv struct SqlSignals {
+    pub masked: bool = false,
+    pub synthetic: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum RedisField {
+    Command,
+    Key,
+    Keys,
+    Arguments,
+}
+
+priv fn redis_field_for_peek(a: str, in_redis: bool) -> Option<RedisField> {
+    if a == "rediscommand" || a == "rediscmd"
+        || (in_redis && (a == "command" || a == "cmd" || a == "op" || a == "operation"))
+    {
+        return .Some(.Command)
+    }
+    if is_redis_key_field_alnum(a) || (in_redis && a == "key") {
+        return .Some(.Key)
+    }
+    if a == "rediskeys" || a == "rediskeypattern" || (in_redis && (a == "keys" || a == "pattern")) {
+        return .Some(.Keys)
+    }
+    if a == "redisargs" || a == "redisargv" || a == "redisop"
+        || (in_redis && (a == "argv" || a == "args" || a == "arguments"))
+    {
+        return .Some(.Arguments)
+    }
+    .None
+}
+
+priv fn redis_scalar_requires_omission(raw: str, field: RedisField, preview: JsonPreview) -> bool {
+    let projected = match field {
+        .Command => project_json_command(raw, preview.boundary, preview.cap),
+        .Key => project_redis_key(raw, preview.cap),
+        .Arguments | .Keys => project_plain_json_string(raw, preview.boundary, preview.cap),
+    }
+    let source: CredentialSource = if field is .Key | .Keys { .RedisKey } else { .RedisCommand }
+    requires_credential_omission(source, raw, projected.text)
+}
+
+/// Read through a separate cursor so a decision about a later field can
+/// protect earlier siblings without modifying the writer or its report.
 priv fn raw_redis_value_is_credential_bearing(
     raw_slice: [u8],
     vk: std.json.Kind,
+    field: RedisField,
+    preview: JsonPreview,
 ) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw_slice)
     if vk is .Str {
-        let c = std.json.Cursor.new(raw_slice)
-        return is_redis_credential_text(c.as_str()?)
+        return redis_scalar_requires_omission(c.as_str()?, field, preview)
     }
     if vk is .Array {
-        let c = std.json.Cursor.new(raw_slice)
-        let idx: u64 = 0u64
+        let first = true
         while true {
             let .Some(el) = c.next_elem()? else { break }
             if el.kind()? is .Str {
-                let s = el.as_str()?
-                if (idx == 0u64 && is_redis_credential_command(s))
-                    || is_redis_credential_key_or_pattern(s)
-                {
+                let role: RedisField = if first && (field is .Command | .Arguments) { .Arguments } else { .Keys }
+                if redis_scalar_requires_omission(el.as_str()?, role, preview) {
                     return true
                 }
             } else {
                 el.skip_value()?
             }
-            idx = idx + 1u64
+            first = false
         }
     }
     false
+}
+
+priv fn json_sql_requires_omission(
+    raw: str,
+    key: str,
+    preview: JsonPreview,
+    mut signals: SqlSignals,
+) -> bool {
+    let masked = project_json_sql(raw, preview.boundary, preview.cap, false)
+    let deny_masked = requires_credential_omission(.Sql, raw, masked.text)
+    if !is_sql_text_key_alnum(key) || (preview.boundary is .PreDiagnosticLogging | .PreExport) {
+        return deny_masked
+    }
+    signals.masked = signals.masked || deny_masked
+    if !signals.synthetic {
+        let synthetic = project_json_sql(raw, preview.boundary, preview.cap, true)
+        signals.synthetic = requires_credential_omission(.Sql, raw, synthetic.text)
+    }
+    signals.masked && signals.synthetic
 }
 
 /// Single-pass top-level peek over a raw JSON object slice consolidating:
@@ -380,11 +450,12 @@ priv fn raw_redis_value_is_credential_bearing(
 /// - tabular `columns` + `rows`/`values`/`data` credential-column masking.
 priv fn peek_object_metadata(
     raw_slice: [u8],
-    max_field_bytes: u64,
+    preview: JsonPreview,
     container_ctx: ContainerContext,
     already_force_cred: bool,
 ) -> ObjectMetaPeek fails { std.json.Bad } {
     let pc = std.json.Cursor.new(raw_slice)
+    let max_field_bytes = preview.cap
     let mask: Vec<bool> = []
     if !(pc.kind()? is .Object) {
         return ObjectMetaPeek {
@@ -398,6 +469,7 @@ priv fn peek_object_metadata(
             project_id_valid: .None,
             project_id_bad: false,
             force_cred: already_force_cred,
+            sql_signals: SqlSignals {},
             has_tabular_rows_sibling: false,
             has_columns_array: false,
             columns_key_preserved: false,
@@ -418,6 +490,7 @@ priv fn peek_object_metadata(
     let project_id_valid: Option<str> = .None
     let project_id_bad = false
     let force_cred = already_force_cred
+    let sql_signals = SqlSignals {}
     let has_rows = false
     let has_cols = false
     let cols_key_preserved = false
@@ -445,7 +518,8 @@ priv fn peek_object_metadata(
                 if !is_safe_header(raw_label.trim()) {
                     has_unsafe_header_name = true
                 }
-                if !force_cred && in_redis && ak == "key" && is_redis_credential_key_or_pattern(raw_label) {
+                if !force_cred && in_redis && ak == "key"
+                    && redis_scalar_requires_omission(raw_label, .Key, preview) {
                     force_cred = true
                 }
             } else {
@@ -506,176 +580,25 @@ priv fn peek_object_metadata(
             } else {
                 project_id_bad = true
             }
-        } else if !force_cred
-            && (ak == "rediscommand"
-                || ak == "rediscmd"
-                || ak == "redisop"
-                || (in_redis && (ak == "command" || ak == "cmd" || ak == "op" || ak == "operation")))
-        {
-            if vk is .Str {
-                let cmd_s = f.value.as_str()?
-                consumed = true
-                if is_redis_credential_text(cmd_s) {
-                    force_cred = true
-                }
-            } else if vk is .Array {
-                consumed = true
-                let idx: u64 = 0u64
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        let s = el.as_str()?
-                        if (idx == 0u64 && is_redis_credential_command(s))
-                            || is_redis_credential_key_or_pattern(s)
-                        {
-                            force_cred = true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                    idx = idx + 1u64
-                }
-            }
-        } else if !force_cred
-            && (ak == "rediskey"
-                || ak == "rediskeys"
-                || ak == "rediskeypattern"
-                || ak == "keypattern"
-                || (in_redis && (ak == "keys" || ak == "pattern")))
-        {
-            if vk is .Str {
-                let ks = f.value.as_str()?
-                consumed = true
-                if is_redis_credential_key_or_pattern(ks) {
-                    force_cred = true
-                }
-            } else if vk is .Array {
-                consumed = true
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        if is_redis_credential_key_or_pattern(el.as_str()?) {
-                            force_cred = true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                }
-            }
-        } else if !force_cred
-            && (ak == "redisargs"
-                || ak == "redisargv"
-                || (in_redis && (ak == "argv" || ak == "args" || ak == "arguments")))
-        {
-            if vk is .Str {
-                let s = f.value.as_str()?
-                consumed = true
-                if is_redis_credential_text(s) {
-                    force_cred = true
-                }
-            } else if vk is .Array {
-                consumed = true
-                let idx: u64 = 0u64
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        let s = el.as_str()?
-                        if (idx == 0u64 && is_redis_credential_command(s))
-                            || is_redis_credential_key_or_pattern(s)
-                        {
-                            force_cred = true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                    idx = idx + 1u64
-                }
-            }
-        } else if ak == "payload" {
-            if !force_cred {
+        } else if !force_cred {
+            if redis_field_for_peek(ak, in_redis) is .Some(field) {
+                force_cred = raw_redis_value_is_credential_bearing(f.value.raw()?, vk, field, preview)?
+            } else if ak == "payload" {
                 if sibling_kind_ctx is .Redis {
-                    if vk is .Str {
-                        let ps = f.value.as_str()?
-                        consumed = true
-                        if is_redis_credential_text(ps) {
-                            force_cred = true
-                        }
-                    } else if vk is .Array {
-                        consumed = true
-                        let idx: u64 = 0u64
-                        while true {
-                            let .Some(el) = f.value.next_elem()? else { break }
-                            if el.kind()? is .Str {
-                                let s = el.as_str()?
-                                if (idx == 0u64 && is_redis_credential_command(s))
-                                    || is_redis_credential_key_or_pattern(s)
-                                {
-                                    force_cred = true
-                                }
-                            } else {
-                                el.skip_value()?
-                            }
-                            idx = idx + 1u64
-                        }
-                    } else if vk is .Object {
-                        let sub_raw = f.value.raw()?
-                        if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
-                            force_cred = true
-                        }
-                    }
+                    force_cred = peek_redis_payload(f.value.raw()?, vk, 1u64, preview)?
                 } else if !seen_kind {
                     deferred_payload_check = true
                 }
-            }
-        } else if !force_cred
-            && (is_sql_text_key_alnum(ak)
-                || is_sql_fingerprint_key_alnum(ak)
-                || ak == "sqlstatement")
-        {
-            if vk is .Str {
-                let sql_s = f.value.as_str()?
-                consumed = true
-                if sql_statement_touches_credentials(sql_s) {
-                    force_cred = true
-                }
-            }
-        } else if (in_redis || in_sql) && (ak == "request" || ak == "req") {
-            if vk is .Object {
-                let sub_raw = f.value.raw()?
-                if in_redis && !force_cred {
-                    if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
-                        force_cred = true
-                    }
-                }
-                if in_sql && !force_cred {
-                    if peek_object_sql_touches_credentials(sub_raw, 1u64)? {
-                        force_cred = true
-                    }
-                }
-            } else if in_redis && !force_cred {
+            } else if is_sql_text_key_alnum(ak) || is_sql_fingerprint_key_alnum(ak) || ak == "sqlstatement" {
                 if vk is .Str {
-                    let s = f.value.as_str()?
                     consumed = true
-                    if is_redis_credential_text(s) {
-                        force_cred = true
-                    }
-                } else if vk is .Array {
-                    consumed = true
-                    let idx: u64 = 0u64
-                    while true {
-                        let .Some(el) = f.value.next_elem()? else { break }
-                        if el.kind()? is .Str {
-                            let s = el.as_str()?
-                            if (idx == 0u64 && is_redis_credential_command(s))
-                                || is_redis_credential_key_or_pattern(s)
-                            {
-                                force_cred = true
-                            }
-                        } else {
-                            el.skip_value()?
-                        }
-                        idx = idx + 1u64
-                    }
+                    force_cred = json_sql_requires_omission(f.value.as_str()?, ak, preview, mut sql_signals)
+                }
+            } else if ak == "request" || ak == "req" {
+                if in_redis {
+                    force_cred = peek_redis_payload(f.value.raw()?, vk, 1u64, preview)?
+                } else if in_sql && (vk is .Object) {
+                    force_cred = peek_object_sql_touches_credentials(f.value.raw()?, 1u64, preview, mut sql_signals)?
                 }
             }
         }
@@ -718,7 +641,7 @@ priv fn peek_object_metadata(
     }
 
     if deferred_payload_check && !force_cred && (sibling_kind_ctx is .Redis) {
-        if peek_object_redis_payload_only(raw_slice)? {
+        if peek_object_redis_payload_only(raw_slice, preview)? {
             force_cred = true
         }
     }
@@ -734,6 +657,7 @@ priv fn peek_object_metadata(
         project_id_valid,
         project_id_bad,
         force_cred,
+        sql_signals,
         has_tabular_rows_sibling: has_rows,
         has_columns_array: has_cols,
         columns_key_preserved: cols_key_preserved,
@@ -743,167 +667,48 @@ priv fn peek_object_metadata(
     }
 }
 
-priv fn peek_object_redis_payload_only(raw_slice: [u8]) -> bool fails { std.json.Bad } {
+priv fn peek_object_redis_payload_only(raw_slice: [u8], preview: JsonPreview) -> bool fails { std.json.Bad } {
     let pc = std.json.Cursor.new(raw_slice)
-    if !(pc.kind()? is .Object) {
-        return false
-    }
     while true {
         let .Some(f) = pc.next_field()? else { break }
-        let ak = strip_alnum_lower(f.key_str()?)
-        let vk = f.value.kind()?
-        if ak == "payload" {
-            if vk is .Str {
-                let ps = f.value.as_str()?
-                if is_redis_credential_command(ps) || is_redis_credential_key_or_pattern(ps) {
-                    return true
-                }
-            } else if vk is .Array {
-                let idx: u64 = 0u64
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        let s = el.as_str()?
-                        if (idx == 0u64 && is_redis_credential_command(s))
-                            || is_redis_credential_key_or_pattern(s)
-                        {
-                            return true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                    idx = idx + 1u64
-                }
-            } else if vk is .Object {
-                let sub_raw = f.value.raw()?
-                if peek_object_redis_credential_bearing(sub_raw, 1u64, .Redis)? {
-                    return true
-                }
-                f.value.skip_value()?
-            } else {
-                f.value.skip_value()?
-            }
-        } else {
-            f.value.skip_value()?
+        if strip_alnum_lower(f.key_str()?) == "payload"
+            && peek_redis_payload(f.value.raw()?, f.value.kind()?, 1u64, preview)?
+        {
+            return true
         }
+        f.value.skip_value()?
     }
     false
 }
 
 /// Bounded sub-object peek for nested `request`/`req`/`payload` inside Redis.
-priv fn peek_object_redis_credential_bearing(
+priv fn peek_redis_payload(
     raw_slice: [u8],
+    vk: std.json.Kind,
     nest_depth: u64,
-    container_ctx: ContainerContext,
+    preview: JsonPreview,
 ) -> bool fails { std.json.Bad } {
+    if !(vk is .Object) {
+        return raw_redis_value_is_credential_bearing(raw_slice, vk, .Arguments, preview)?
+    }
     if nest_depth > 2u64 {
         return false
     }
     let pc = std.json.Cursor.new(raw_slice)
-    if !(pc.kind()? is .Object) {
-        return false
-    }
-    let in_redis = container_ctx is .Redis
     while true {
         let .Some(f) = pc.next_field()? else { break }
         let ak = strip_alnum_lower(f.key_str()?)
-        let vk = f.value.kind()?
-        if ak == "rediscommand"
-            || ak == "rediscmd"
-            || ak == "redisop"
-            || (in_redis && (ak == "command" || ak == "cmd" || ak == "op" || ak == "operation"))
-        {
-            if vk is .Str {
-                if is_redis_credential_text(f.value.as_str()?) {
-                    return true
-                }
-            } else if vk is .Array {
-                let idx: u64 = 0u64
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        let s = el.as_str()?
-                        if (idx == 0u64 && is_redis_credential_command(s))
-                            || is_redis_credential_key_or_pattern(s)
-                        {
-                            return true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                    idx = idx + 1u64
-                }
-            } else {
-                f.value.skip_value()?
+        let child_kind = f.value.kind()?
+        if redis_field_for_peek(ak, true) is .Some(field) {
+            if raw_redis_value_is_credential_bearing(f.value.raw()?, child_kind, field, preview)? {
+                return true
             }
-        } else if ak == "rediskey"
-            || ak == "rediskeys"
-            || ak == "rediskeypattern"
-            || ak == "keypattern"
-            || (in_redis && (ak == "key" || ak == "keys" || ak == "pattern"))
-        {
-            if vk is .Str {
-                if is_redis_credential_key_or_pattern(f.value.as_str()?) {
-                    return true
-                }
-            } else if vk is .Array {
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        if is_redis_credential_key_or_pattern(el.as_str()?) {
-                            return true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                }
-            } else {
-                f.value.skip_value()?
+        } else if ak == "request" || ak == "req" {
+            if peek_redis_payload(f.value.raw()?, child_kind, nest_depth + 1u64, preview)? {
+                return true
             }
-        } else if ak == "redisargs"
-            || ak == "redisargv"
-            || (in_redis && (ak == "argv" || ak == "args" || ak == "arguments"))
-        {
-            if vk is .Str {
-                if is_redis_credential_text(f.value.as_str()?) {
-                    return true
-                }
-            } else if vk is .Array {
-                let idx: u64 = 0u64
-                while true {
-                    let .Some(el) = f.value.next_elem()? else { break }
-                    if el.kind()? is .Str {
-                        let s = el.as_str()?
-                        if (idx == 0u64 && is_redis_credential_command(s))
-                            || is_redis_credential_key_or_pattern(s)
-                        {
-                            return true
-                        }
-                    } else {
-                        el.skip_value()?
-                    }
-                    idx = idx + 1u64
-                }
-            } else {
-                f.value.skip_value()?
-            }
-        } else if in_redis && (ak == "request" || ak == "req") {
-            if vk is .Object {
-                let sub_raw = f.value.raw()?
-                if peek_object_redis_credential_bearing(sub_raw, nest_depth + 1u64, .Redis)? {
-                    return true
-                }
-                f.value.skip_value()?
-            } else if vk is .Str {
-                if is_redis_credential_text(f.value.as_str()?) {
-                    return true
-                }
-            } else {
-                f.value.skip_value()?
-            }
-        } else {
-            f.value.skip_value()?
         }
+        f.value.skip_value()?
     }
     false
 }
@@ -912,6 +717,8 @@ priv fn peek_object_redis_credential_bearing(
 priv fn peek_object_sql_touches_credentials(
     raw_slice: [u8],
     nest_depth: u64,
+    preview: JsonPreview,
+    mut sql_signals: SqlSignals,
 ) -> bool fails { std.json.Bad } {
     if nest_depth > 2u64 {
         return false
@@ -929,7 +736,7 @@ priv fn peek_object_sql_touches_credentials(
             || ak == "sqlstatement"
         {
             if vk is .Str {
-                if sql_statement_touches_credentials(f.value.as_str()?) {
+                if json_sql_requires_omission(f.value.as_str()?, ak, preview, mut sql_signals) {
                     return true
                 }
             } else {
@@ -937,7 +744,7 @@ priv fn peek_object_sql_touches_credentials(
             }
         } else if (ak == "request" || ak == "req") && (vk is .Object) {
             let sub_raw = f.value.raw()?
-            if peek_object_sql_touches_credentials(sub_raw, nest_depth + 1u64)? {
+            if peek_object_sql_touches_credentials(sub_raw, nest_depth + 1u64, preview, mut sql_signals)? {
                 return true
             }
             f.value.skip_value()?
@@ -1711,16 +1518,12 @@ priv fn sanitize_json_object_impl(
     // - tabular `columns` + `rows`/`values`/`data` classify as `.RowValues`
     //   only at root or in database contexts, with credential cells masked.
     let raw_obj = c.raw()?
-    let nv_peek = peek_object_metadata(
-        raw_obj,
-        state.policy.max_field_bytes,
-        container_ctx,
-        force_cred,
-    )?
-    // Disable all scoped permissions (including contract omission flags)
-    // throughout a credential-bearing subtree, independent of child context.
-    let cur_force_cred = nv_peek.force_cred
-    let cur_scope_denied = scope_denied || cur_force_cred
+    let preview = JsonPreview {
+        boundary: state.boundary,
+        cap: state.policy.max_field_bytes,
+    }
+    let nv_peek = peek_object_metadata(raw_obj, preview, container_ctx, force_cred)?
+    let cur_scope_denied = scope_denied || nv_peek.force_cred
     let cur_project_id: Option<str> = if cur_scope_denied {
         .None
     } else if nv_peek.seen_project_id {
@@ -1751,6 +1554,17 @@ priv fn sanitize_json_object_impl(
         }
     } else {
         active_project_id.clone()
+    }
+    // Choose the SQL projection before releasing any sibling. A credential
+    // denial, including an inherited one, disables every scoped permission.
+    let cur_force_cred = nv_peek.force_cred || if state.policy.allows_category_for_project(.SqlParams, cur_project_id) {
+        nv_peek.sql_signals.synthetic
+    } else {
+        nv_peek.sql_signals.masked
+    }
+    if cur_force_cred {
+        cur_scope_denied = true
+        cur_project_id = .None
     }
     let paired_table = nv_peek.has_columns_array && nv_peek.has_tabular_rows_sibling
     let allow_table = container_ctx is .None | .Sql | .DbRow
@@ -2070,22 +1884,9 @@ priv fn sanitize_json_object_impl(
         if is_redis_key {
             let vk = val_cursor.kind()?
             if vk is .Str {
-                let raw_k = val_cursor.as_str()?
-                let norm = normalize_redis_key_pattern(raw_k)
-                if norm.report.has_redactions() {
-                    state.report.record_redacted(field_path)
-                }
-                let kp_cap = if state.policy.max_field_bytes < 256u64 {
-                    state.policy.max_field_bytes
-                } else {
-                    256u64
-                }
-                let capped_k = cap_redis_key_pattern(norm.text, kp_cap)
-                if capped_k.truncated {
-                    state.report.record_truncated(field_path)
-                }
-                let encoded = encode_json_string(capped_k.text)
-                entries.insert(move emitted_key, move encoded)
+                let key = project_redis_key(val_cursor.as_str()?, state.policy.max_field_bytes)
+                record_projection(key, field_path, mut state.report)
+                entries.insert(move emitted_key, encode_json_string(key.text))
                 continue
             }
             if is_redis_ctx_key {
@@ -2173,19 +1974,9 @@ priv fn sanitize_json_object_impl(
         if is_redis_cmd_key {
             let vk = val_cursor.kind()?
             if vk is .Str {
-                let raw_cmd = val_cursor.as_str()?
-                let cmd_scrub = scrub_redis_command_string(raw_cmd)
-                if cmd_scrub.redacted {
-                    state.report.record_redacted(field_path)
-                }
-                let cleaned = sanitize_plain_json_string(
-                    cmd_scrub.text,
-                    mut state,
-                    field_path,
-                    state.policy.max_field_bytes,
-                )
-                let encoded = encode_json_string(cleaned)
-                entries.insert(move emitted_key, move encoded)
+                let cmd = project_json_command(val_cursor.as_str()?, state.boundary, state.policy.max_field_bytes)
+                record_projection(cmd, field_path, mut state.report)
+                entries.insert(move emitted_key, encode_json_string(cmd.text))
                 continue
             }
         }
@@ -2214,74 +2005,16 @@ priv fn sanitize_json_object_impl(
         // and SQL text strings (`sql`, `query`, `statement`, `raw_sql`) apply
         // ONLY at root (`.None`) or inside `.Sql` (never inside `.DbRow`/`.Job`/
         // `.Ai`/`.Redis`/`.Http`).
-        if is_sql_fingerprint_key_alnum(alnum_key) && (container_ctx is .None | .Sql) {
-            let vk = val_cursor.kind()?
-            if vk is .Str {
-                let raw_sql = val_cursor.as_str()?
-                let red_sql = redact_sql_literal(raw_sql)
-                if red_sql.report.has_redactions() {
-                    state.report.record_redacted(field_path)
-                }
-                let final_sql = sanitize_plain_json_string(
-                    red_sql.text,
-                    mut state,
-                    field_path,
-                    state.policy.max_field_bytes,
-                )
-                let encoded = encode_json_string(final_sql)
-                entries.insert(move emitted_key, move encoded)
-                continue
-            }
-        }
-
-        if is_sql_text_key_alnum(alnum_key) && (container_ctx is .None | .Sql) {
-            let vk = val_cursor.kind()?
-            if vk is .Str {
-                let raw_sql = val_cursor.as_str()?
-                let post_cap_sql_key = if preserve_canonical {
-                    true
-                } else {
-                    is_sql_text_key_alnum(strip_alnum_lower(emitted_key))
-                }
-                let final_sql = if !state.policy.allows_category_for_project(.SqlParams, cur_project_id)
-                    || !post_cap_sql_key
-                {
-                    let red_sql = redact_sql_literal(raw_sql)
-                    if red_sql.report.has_redactions() {
-                        state.report.record_redacted(field_path)
-                    }
-                    sanitize_plain_json_string(red_sql.text, mut state, field_path, state.policy.max_field_bytes)
-                } else {
-                    // Synthetic SQL opt-in NEVER permits credential literals or PG DETAIL.
-                    let cred_sql = redact_sql_credential_literals(raw_sql)
-                    if cred_sql.report.has_redactions() {
-                        state.report.record_redacted(field_path)
-                    }
-                    let pg_d = strip_postgres_detail_only(cred_sql.text)
-                    let cur_sql = pg_d.text
-                    if pg_d.stripped_detail {
-                        state.report.record_redacted(field_path)
-                    }
-                    let inline_s = scrub_inline_secrets(cur_sql)
-                    cur_sql = inline_s.text
-                    if inline_s.redacted {
-                        state.report.record_redacted(field_path)
-                    }
-                    let host_s = scrub_private_hosts(cur_sql)
-                    cur_sql = host_s.text
-                    if host_s.redacted {
-                        state.report.record_redacted(field_path)
-                    }
-                    let capped_sql = truncate_utf8_bytes(cur_sql, state.policy.max_field_bytes)
-                    if capped_sql.truncated {
-                        state.report.record_truncated(field_path)
-                    }
-                    capped_sql.text
-                }
-                let encoded = encode_json_string(final_sql)
-                entries.insert(move emitted_key, move encoded)
-                continue
-            }
+        let sql_text = is_sql_text_key_alnum(alnum_key)
+        if (sql_text || is_sql_fingerprint_key_alnum(alnum_key))
+            && (container_ctx is .None | .Sql) && (vk_peek is .Str)
+        {
+            let allow_literals = sql_text && state.policy.allows_category_for_project(.SqlParams, cur_project_id)
+                && (preserve_canonical || is_sql_text_key_alnum(strip_alnum_lower(emitted_key)))
+            let sql = project_json_sql(val_cursor.as_str()?, state.boundary, state.policy.max_field_bytes, allow_literals)
+            record_projection(sql, field_path, mut state.report)
+            entries.insert(move emitted_key, encode_json_string(sql.text))
+            continue
         }
 
         // Conflicting domains and nested job payloads were denied above.
@@ -2362,7 +2095,7 @@ priv fn sanitize_json_object_impl(
             let raw_slice = val_cursor.raw()?
             let promoted_to_cred = match base_cat {
                 .RedisValue => (is_direct_redis_cmd_obj && nv_peek.has_sensitive_name)
-                    || raw_redis_value_is_credential_bearing(raw_slice, vk_peek)?,
+                    || raw_redis_value_is_credential_bearing(raw_slice, vk_peek, .Arguments, preview)?,
                 _ => false,
             }
             let cat: PayloadCategory = if promoted_to_cred {
@@ -2639,45 +2372,55 @@ priv fn sanitize_plain_json_string(
 ) -> str {
     let fld = if path.is_empty() { "$$root" } else { path }
 
-    // Preserve exact reserved redaction markers intact across passes even under tiny caps.
+    let value = project_plain_json_string(raw, state.boundary, max_bytes)
+    record_projection(value, fld, mut state.report)
+    value.text
+}
+
+priv fn project_plain_json_string(raw: str, boundary: RedactionBoundary, max_bytes: u64) -> ProjectedText {
     if raw == REDACTED_MARKER || raw == REDACTED_PRIVATE_KEY || raw == REDACTED_MALFORMED_URL {
-        return raw.clone()
+        return ProjectedText { text: raw.clone(), redacted: false, truncated: false }
     }
-
-    // Always strip Postgres DETAIL clauses if embedded in any string value.
     let pg = strip_postgres_detail_and_statement(raw)
-    let current = pg.text
-    if pg.stripped_detail || pg.redacted_statement {
-        state.report.record_redacted(fld)
+    let scrubbed = scrub_inline_secrets(pg.text)
+    let host = scrub_private_hosts(scrubbed.text)
+    let redacted = pg.stripped_detail || pg.redacted_statement || scrubbed.redacted || host.redacted
+    let current = host.text
+    if boundary is .PreExport | .PreDiagnosticLogging {
+        let paths = scrub_local_paths(current)
+        current = paths.text
+        redacted = redacted || paths.redacted
     }
-
-    let scrubbed = scrub_inline_secrets(current)
-    current = scrubbed.text
-    if scrubbed.redacted {
-        state.report.record_redacted(fld)
-    }
-
-    // Always scrub private non-loopback network hosts BEFORE truncation on
-    // every boundary so capture-time caps cannot strip private DNS suffixes.
-    let host_scrubbed = scrub_private_hosts(current)
-    current = host_scrubbed.text
-    if host_scrubbed.redacted {
-        state.report.record_redacted(fld)
-    }
-
-    if state.boundary is .PreExport | .PreDiagnosticLogging {
-        let path_scrubbed = scrub_local_paths(current)
-        current = path_scrubbed.text
-        if path_scrubbed.redacted {
-            state.report.record_redacted(fld)
-        }
-    }
-
     let capped = truncate_scrubbed_text_preserving_markers(current, max_bytes, scrubbed.redacted)
-    if capped.truncated {
-        state.report.record_truncated(fld)
+    ProjectedText { text: capped.text, redacted, truncated: capped.truncated }
+}
+
+/// The pre-scan uses exactly the writer's scalar transformations. It never
+/// mutates the report or serializes a second copy of the object.
+priv fn project_json_command(raw: str, boundary: RedactionBoundary, cap: u64) -> ProjectedText {
+    let cmd = scrub_redis_command_string(raw)
+    let value = project_plain_json_string(cmd.text, boundary, cap)
+    value.redacted = value.redacted || cmd.redacted
+    value
+}
+
+priv fn project_json_sql(raw: str, boundary: RedactionBoundary, cap: u64, allow_literals: bool) -> ProjectedText {
+    if !allow_literals {
+        let sql = redact_sql_literal(raw)
+        let value = project_plain_json_string(sql.text, boundary, cap)
+        value.redacted = value.redacted || sql.report.has_redactions()
+        return value
     }
-    capped.text
+    let sql = redact_sql_credential_literals(raw)
+    let pg = strip_postgres_detail_only(sql.text)
+    let scrubbed = scrub_inline_secrets(pg.text)
+    let host = scrub_private_hosts(scrubbed.text)
+    let capped = truncate_utf8_bytes(host.text, cap)
+    ProjectedText {
+        text: capped.text,
+        redacted: sql.report.has_redactions() || pg.stripped_detail || scrubbed.redacted || host.redacted,
+        truncated: capped.truncated,
+    }
 }
 
 priv fn emit_secure_map_as_json_object(entries: std.SecureMap<str, str>) -> str {
