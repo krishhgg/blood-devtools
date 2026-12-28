@@ -202,15 +202,14 @@ pub fn sanitize_contract_event_json_at(
                 .None,
                 .Some("contract validation error: $code_str"),
             )
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("redacted_invalid_contract_event", true)
-            w.field_str("error_code", code_str)
-            w.field_u64("original_byte_len", raw_len)
-            w.end_object()
+            // A placeholder from an earlier pass keeps its first reason and size.
+            let placeholder = match read_placeholder_marker(std.bytes.of_str(raw_json)) {
+                .Some(earlier) => earlier.json,
+                .None => format_invalid_event_placeholder(code_str, raw_len),
+            }
             SanitizedContractJson {
                 event: .None,
-                json: limit_json_output(w.finish(), eff.max_body_bytes, mut report),
+                json: limit_json_output(move placeholder, eff.max_body_bytes, mut report),
                 valid_contract: false,
                 diagnostic: .Some(diag),
                 report,
@@ -218,6 +217,16 @@ pub fn sanitize_contract_event_json_at(
         },
         .Ok(validated) => sanitize_validated_json(validated, raw_len, policy, boundary),
     }
+}
+
+priv fn format_invalid_event_placeholder(error_code: str, original_byte_len: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("redacted_invalid_contract_event", true)
+    w.field_str("error_code", error_code)
+    w.field_u64("original_byte_len", original_byte_len)
+    w.end_object()
+    w.finish()
 }
 
 priv fn sanitize_validated_json(
@@ -488,39 +497,23 @@ priv fn sanitize_event_payload(
                     report.record_truncated("payload.target_host")
                     .None
                 } else {
-                    let stripped = strip_host_userinfo(raw_h)
-                    if stripped.redacted {
-                        report.record_redacted("payload.target_host")
+                    let host = settle_projection(raw_h, REDACTED_MARKER, policy.max_field_bytes) { s =>
+                        let stripped = strip_host_userinfo(s)
+                        let value = project_error_text(stripped.text, policy.max_field_bytes, boundary)
+                        value.redacted = value.redacted || stripped.redacted
+                        bound_contract_text(value, 255u64, 1u64)
                     }
-                    .Some(sanitize_text_field_bounded(
-                        stripped.text,
-                        "payload.target_host",
-                        policy,
-                        boundary,
-                        255u64,
-                        1u64,
-                        mut report,
-                    ))
+                    record_projection(host, "payload.target_host", mut report)
+                    .Some(host.text)
                 }
             } else {
                 .None
             }
             let clean_header_names: Vec<str> = []
             for hname in h.redacted_header_names {
-                let path_s = scrub_local_paths(hname)
-                if path_s.redacted {
-                    report.record_redacted("payload.redacted_header_names")
-                }
-                let scrubbed = sanitize_text_field_bounded(
-                    path_s.text,
-                    "payload.redacted_header_names",
-                    policy,
-                    boundary,
-                    128u64,
-                    0u64,
-                    mut report,
-                )
-                clean_header_names.push(normalize_contract_header_name(to_ascii_lower(scrubbed.trim())))
+                let name = project_redacted_header_name(hname, policy.max_field_bytes, boundary)
+                record_projection(name, "payload.redacted_header_names", mut report)
+                clean_header_names.push(name.text)
             }
             let allow_body = policy.allows_category_for_project(.HttpBody, event_project_id)
             let body_omitted = if allow_body { h.body_omitted } else { true }
@@ -544,24 +537,18 @@ priv fn sanitize_event_payload(
             })
         },
         .DbQuery(q) => {
-            let red_sql = redact_sql_literal(q.statement_fingerprint)
-            report.merge(red_sql.report)
-            let bounded_fp = sanitize_text_field_bounded(
-                red_sql.text,
-                "payload.statement_fingerprint",
-                policy,
-                boundary,
-                512u64,
-                1u64,
-                mut report,
-            )
-            let clean_fp = stabilize_sql_fingerprint(bounded_fp)
-            if clean_fp != bounded_fp {
-                report.record_redacted("payload.statement_fingerprint")
+            report.merge(redact_sql_literal(q.statement_fingerprint).report)
+            let fingerprint = settle_projection(q.statement_fingerprint, REDACTED_MARKER, policy.max_field_bytes) { s =>
+                let sql = redact_sql_literal(s)
+                let value = project_error_text(sql.text, policy.max_field_bytes, boundary)
+                value.redacted = value.redacted || sql.report.has_redactions()
+                bound_contract_text(value, 512u64, 1u64)
             }
+            record_projection(fingerprint, "payload.statement_fingerprint", mut report)
+            let clean_fp = fingerprint.text.clone()
             let params_omitted = q.params_omitted
                 || !policy.allows_category_for_project(.SqlParams, event_project_id)
-                || requires_credential_omission(.Sql, q.statement_fingerprint, clean_fp)
+                || projection_requires_omission(.Sql, q.statement_fingerprint, fingerprint)
             if params_omitted != q.params_omitted { report.record_redacted("payload.params_omitted") }
             let clean_table = sanitize_opt_text_bounded(
                 q.table,
@@ -634,47 +621,28 @@ priv fn sanitize_event_payload(
             })
         },
         .RedisCommand(r) => {
+            let key_denied = false
             let clean_kp: Option<str> = if r.key_pattern is .Some(raw_kp) {
                 if policy.max_field_bytes == 0u64 {
                     report.record_truncated("payload.key_pattern")
+                    key_denied = requires_credential_omission(.RedisKey, raw_kp, "")
                     .None
                 } else {
                     let key = project_redis_key(raw_kp, policy.max_field_bytes)
                     record_projection(key, "payload.key_pattern", mut report)
+                    key_denied = projection_requires_omission(.RedisKey, raw_kp, key)
                     .Some(if key.text.is_empty() { "*" } else { key.text })
                 }
             } else {
                 .None
             }
-            let cmd_redis = scrub_redis_command_string(r.command)
-            if cmd_redis.redacted {
-                report.record_redacted("payload.command")
-            }
-            let cmd_scrubbed = sanitize_text_field_bounded(
-                cmd_redis.text,
-                "payload.command",
-                policy,
-                boundary,
-                64u64,
-                0u64,
-                mut report,
-            )
-            let clean_cmd = normalize_contract_redis_command(
-                cmd_scrubbed,
-                policy.max_field_bytes,
-                "payload.command",
-                mut report,
-            )
+            let command = project_contract_redis_command(r.command, policy.max_field_bytes, boundary)
+            record_projection(command, "payload.command", mut report)
+            let clean_cmd = command.text.clone()
             let value_omitted = r.value_omitted
                 || !policy.allows_category_for_project(.RedisValue, event_project_id)
-                || requires_credential_omission(.RedisCommand, r.command, clean_cmd)
-                || match r.key_pattern {
-                    .Some(raw) => requires_credential_omission(.RedisKey, raw, match clean_kp {
-                        .Some(key) => key,
-                        .None => "",
-                    }),
-                    .None => false,
-                }
+                || projection_requires_omission(.RedisCommand, r.command, command)
+                || key_denied
             if value_omitted != r.value_omitted { report.record_redacted("payload.value_omitted") }
             .RedisCommand(bdev.contract.RedisCommandPayload {
                 command: clean_cmd,
@@ -1207,24 +1175,18 @@ priv fn sanitize_metadata_id_field_bounded(
     min_chars: u64,
     mut report: RedactionReport,
 ) -> str {
-    if contains_sensitive_header_or_structured_creds(raw) {
-        report.record_redacted(field)
-        let eff = policy.for_boundary(boundary)
-        let capped = truncate_utf8_bytes(REDACTED_MARKER, eff.max_field_bytes)
-        if capped.truncated {
-            report.record_truncated(field)
+    let cap = policy.max_field_bytes
+    let value = settle_projection(raw, REDACTED_MARKER, cap) { s =>
+        let text = if contains_sensitive_header_or_structured_creds(s) {
+            let marker = truncate_utf8_bytes(REDACTED_MARKER, cap)
+            ProjectedText { text: marker.text, redacted: true, truncated: marker.truncated }
+        } else {
+            project_error_text(s, cap, boundary)
         }
-        let clamped = truncate_utf8_chars(capped.text, max_chars)
-        if clamped.truncated {
-            report.record_truncated(field)
-        }
-        if min_chars >= 1u64 && clamped.text.is_empty() {
-            report.record_truncated(field)
-            return "-"
-        }
-        return clamped.text
+        bound_contract_text(text, max_chars, min_chars)
     }
-    sanitize_text_field_bounded(raw, field, policy, boundary, max_chars, min_chars, mut report)
+    record_projection(value, field, mut report)
+    value.text
 }
 
 priv fn sanitize_text_field_bounded(
@@ -1236,22 +1198,12 @@ priv fn sanitize_text_field_bounded(
     min_chars: u64,
     mut report: RedactionReport,
 ) -> str {
-    let red = redact_error_text_at(raw, policy, boundary)
-    if red.report.has_redactions() {
-        report.record_redacted(field)
+    let cap = policy.max_field_bytes
+    let value = settle_projection(raw, REDACTED_MARKER, cap) { s =>
+        bound_contract_text(project_error_text(s, cap, boundary), max_chars, min_chars)
     }
-    if red.report.truncated {
-        report.record_truncated(field)
-    }
-    let clamped = truncate_utf8_chars(red.text, max_chars)
-    if clamped.truncated {
-        report.record_truncated(field)
-    }
-    if min_chars >= 1u64 && clamped.text.is_empty() {
-        report.record_truncated(field)
-        return "-"
-    }
-    clamped.text
+    record_projection(value, field, mut report)
+    value.text
 }
 
 priv fn sanitize_opt_text_bounded(
@@ -1304,53 +1256,53 @@ priv fn sanitize_tracestate_opt(
     } else {
         512u64
     }
-    let capped_policy = policy.with_caps(policy.max_body_bytes, byte_cap)
-    let red = redact_error_text_at(raw, capped_policy, boundary)
-    if red.report.has_redactions() {
-        report.record_redacted(field)
-    }
-    if red.report.truncated {
-        report.record_truncated(field)
-    }
-    // Enforce printable ASCII (0x20..=0x7E) strictly.
-    let rn = red.text.len()
-    let out = std.bytes.Bytes.with_capacity(rn)
-    for i in 0..rn {
-        let b = red.text.byte(i)
-        if b >= 0x20u8 && b <= 0x7eu8 {
-            out.push_byte(b)
-        } else {
-            out.push_byte(' ')
+    let value = settle_projection(raw, REDACTED_MARKER, byte_cap) { s =>
+        let red = project_error_text(s, byte_cap, boundary)
+        // Enforce printable ASCII (0x20..=0x7E) strictly. Each byte
+        // maps to one byte, so the cap still holds.
+        let rn = red.text.len()
+        let out = std.bytes.Bytes.with_capacity(rn)
+        for i in 0..rn {
+            let b = red.text.byte(i)
+            out.push_byte(if b >= 0x20u8 && b <= 0x7eu8 { b } else { ' ' })
         }
+        ProjectedText { text: out.into_str_lossy(), redacted: red.redacted, truncated: red.truncated }
     }
-    let ascii_str = out.into_str_lossy()
-    let clamped = truncate_utf8_bytes(ascii_str, byte_cap)
-    if clamped.truncated {
-        report.record_truncated(field)
-    }
-    if clamped.text.is_empty() {
+    record_projection(value, field, mut report)
+    if value.text.is_empty() {
         report.record_truncated(field)
         return Option.None
     }
-    Option.Some(clamped.text)
+    Option.Some(value.text)
 }
 
-/// Normalizes a sanitized Redis command into `bdev.contract.validate_redis_command`
+/// Projects a Redis command into `bdev.contract.validate_redis_command`
 /// grammar (`^[A-Z0-9._-]{1,64}$`), clamping to `min(max_field_bytes, 64)` and
 /// emitting minimal valid placeholder `"X"` under `max_field_bytes == 0`.
-priv fn normalize_contract_redis_command(
-    cleaned: str,
+priv fn project_contract_redis_command(
+    raw: str,
     max_field_bytes: u64,
-    field: str,
-    mut report: RedactionReport,
-) -> str {
+    boundary: RedactionBoundary,
+) -> ProjectedText {
     if max_field_bytes == 0u64 {
-        report.record_truncated(field)
-        return "X"
+        return ProjectedText { text: "X", redacted: scrub_redis_command_string(raw).redacted, truncated: true }
     }
-    let cap = if max_field_bytes < 64u64 { max_field_bytes } else { 64u64 }
+    let cap = min_u64(max_field_bytes, 64u64)
+    settle_projection(raw, "REDACTED", cap) { s =>
+        let command = scrub_redis_command_string(s)
+        let value = bound_contract_text(project_error_text(command.text, max_field_bytes, boundary), 64u64, 0u64)
+        let name = normalize_contract_redis_command(value.text, cap)
+        ProjectedText {
+            text: name.text,
+            redacted: command.redacted || value.redacted,
+            truncated: value.truncated || name.truncated,
+        }
+    }
+}
+
+priv fn normalize_contract_redis_command(cleaned: str, cap: u64) -> TruncatedText {
     let n = cleaned.len()
-    let out = std.bytes.Bytes.with_capacity(if n < cap { n } else { cap })
+    let out = std.bytes.Bytes.with_capacity(n)
     for i in 0..n {
         let b = cleaned.byte(i)
         // Strip bracket characters introduced by `[REDACTED]` cleanly.
@@ -1364,21 +1316,10 @@ priv fn normalize_contract_redis_command(
         } else {
             '_'
         }
-        if out.len() >= cap {
-            report.record_truncated(field)
-            break
-        }
         out.push_byte(mapped)
     }
-    let res = out.into_str_lossy()
-    if res.is_empty() {
-        let fb = truncate_utf8_bytes("REDACTED", cap)
-        if fb.truncated {
-            report.record_truncated(field)
-        }
-        return fb.text
-    }
-    res
+    let name = out.into_str_lossy()
+    truncate_utf8_bytes(if name.is_empty() { "REDACTED" } else { name }, cap)
 }
 
 priv fn sanitize_opt_sha256_digest(

@@ -40,6 +40,79 @@ priv struct ProjectedText {
     pub text: str,
     pub redacted: bool,
     pub truncated: bool,
+    /// The first pass, when settling went on to change it. Settling can remove
+    /// a credential signal, and that must not release the fields beside it.
+    pub unsettled: Option<str> = .None,
+}
+
+/// `requires_credential_omission` for every form that the projection took.
+priv fn projection_requires_omission(source: CredentialSource, raw: str, value: ProjectedText) -> bool {
+    requires_credential_omission(source, raw, value.text) || match value.unsettled {
+        .Some(first) => identifies_credentials(source, first),
+        .None => false,
+    }
+}
+
+/// Most values settle in one or two passes. The bound only limits the work
+/// spent on a hostile value before its field marker replaces it.
+priv const MAX_SETTLE_PASSES: u64 = 4
+
+/// The one place where a cap and a classifier meet. `project` is a field's
+/// complete projection, with its cap as the last step. A cut can expose text
+/// that the same projection would classify differently (`static01.localhost`
+/// becomes `static01.local`), so repeat it until the text stops changing.
+/// The result is a fixed point of `project`, or else the field's `marker`.
+/// Every pass applies the full policy, so repeating it can only remove data.
+priv fn settle_projection(
+    raw: str,
+    marker: str,
+    cap: u64,
+    project: str -> ProjectedText,
+) -> ProjectedText {
+    settle_from(raw, project(raw), marker, cap, project)
+}
+
+/// Settles a value whose first pass the caller already ran for its report.
+priv fn settle_from(
+    raw: str,
+    move first: ProjectedText,
+    marker: str,
+    cap: u64,
+    project: str -> ProjectedText,
+) -> ProjectedText {
+    let cur = first
+    if cur.text == raw { return cur }
+    let unsettled: Option<str> = .None
+    for _ in 0..MAX_SETTLE_PASSES {
+        let next = project(cur.text)
+        if next.text == cur.text { return cur }
+        if unsettled.is_none() { unsettled = .Some(cur.text.clone()) }
+        cur = ProjectedText {
+            text: next.text,
+            redacted: cur.redacted || next.redacted,
+            truncated: cur.truncated || next.truncated,
+            unsettled: unsettled.clone(),
+        }
+    }
+    let fallback = truncate_utf8_bytes(marker, cap)
+    ProjectedText { text: fallback.text, redacted: true, truncated: cur.truncated || fallback.truncated, unsettled }
+}
+
+/// Reduces a pass that keeps a detailed report to what settling needs.
+priv fn projection_of(text: str, report: RedactionReport) -> ProjectedText {
+    ProjectedText { text: text.clone(), redacted: report.has_redactions(), truncated: report.truncated }
+}
+
+/// Applies a contract field's character limit to an already capped value.
+/// Required fields fall back to `-`, the shortest text the contract accepts.
+priv fn bound_contract_text(value: ProjectedText, max_chars: u64, min_chars: u64) -> ProjectedText {
+    let clamped = truncate_utf8_chars(value.text, max_chars)
+    let missing = min_chars >= 1u64 && clamped.text.is_empty()
+    ProjectedText {
+        text: if missing { "-" } else { clamped.text },
+        redacted: value.redacted,
+        truncated: value.truncated || clamped.truncated || missing,
+    }
 }
 
 priv fn record_projection(value: ProjectedText, path: str, mut report: RedactionReport) -> () {
@@ -149,6 +222,14 @@ pub fn contains_ascii_icase(haystack: str, needle: str) -> bool {
             return true
         }
         i = i + 1
+    }
+    false
+}
+
+priv fn contains_either_byte(s: str, a: u8, b: u8) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == a || c == b { return true }
     }
     false
 }
@@ -2714,6 +2795,20 @@ priv fn is_already_redacted_auth_span(input: str, val_start: u64, val_end: u64) 
     rem == REDACTED_MARKER.len() && matches_exact_at(input, p, REDACTED_MARKER)
 }
 
+/// Cheap test before a word is copied and classified: can a value follow it?
+/// Accepts every form that `scrub_inline_secrets` handles after a key, where
+/// closing punctuation and space may precede `=`, `:` or a pair's comma.
+priv fn may_assign_value(input: str, key_end: u64) -> bool {
+    let p = key_end
+    while p < input.len() {
+        let b = input.byte(p)
+        if b == '=' || b == ':' || b == ',' { return true }
+        if !is_ascii_ws(b) && b != '"' && b != '\'' && b != '\\' && b != ']' && b != ')' { return false }
+        p = p + 1u64
+    }
+    false
+}
+
 /// Scrubs inline credential patterns inside arbitrary text (headers, JSON
 /// string values, error messages, logs, and SQL comments).
 pub fn scrub_inline_secrets(input: str) -> ScrubResult {
@@ -2908,7 +3003,7 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
                     key_end = key_end - 1u64
                 }
                 let key_len = key_end - i
-                if key_len >= 3u64 && key_end < n {
+                if key_len >= 3u64 && may_assign_value(input, key_end) {
                     let key_buf = std.bytes.Bytes.with_capacity(key_len)
                     key_buf.push_str_range(input, i, key_len)
                     let key_str = key_buf.into_str_lossy()
@@ -3248,6 +3343,20 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
                                         continue
                                     }
 
+                                    // The PEM branch above emits this marker. Read it back as
+                                    // that marker, not as a list, under the same rule. It still
+                                    // counts as a redaction, so a cap that loses the marker
+                                    // withholds the text around it.
+                                    if matches_exact_at(input, val_start, REDACTED_PRIVATE_KEY) {
+                                        let end_mark = val_start + REDACTED_PRIVATE_KEY.len()
+                                        if end_mark >= n || is_kv_value_stop(input.byte(end_mark)) {
+                                            out.push_str_range(input, i, end_mark - i)
+                                            redacted = true
+                                            i = end_mark
+                                            continue
+                                        }
+                                    }
+
                                     // List/container value on other sensitive keys (`api_key: ["..."]`, `token=(...)`).
                                     if first_v == '[' || first_v == '{' || (first_v == '(' && !matches_exact_at(input, val_start, "(?)")) {
                                         let cont_end = scan_balanced_container_end(input, val_start)
@@ -3285,8 +3394,14 @@ pub fn scrub_inline_secrets(input: str) -> ScrubResult {
             }
         }
 
-        out.push_byte(b)
-        i = i + 1u64
+        // Copy the rest of a word at once. No rule above starts inside one,
+        // apart from those that begin with `-`, `:`, `?` or `#`.
+        let run = i + 1u64
+        while run < n && is_key_char(input.byte(run - 1u64)) && is_ascii_alnum(input.byte(run)) {
+            run = run + 1u64
+        }
+        out.push_str_range(input, i, run - i)
+        i = run
     }
 
     ScrubResult {
@@ -3667,6 +3782,10 @@ priv fn match_posix_home_user_end(input: str, start: u64) -> Option<u64> {
 /// UNC paths `\\host\<share>\...`, `//host/.../Users/<name>/...`) into
 /// `<local-path>...`.
 pub fn scrub_local_paths(input: str) -> ScrubResult {
+    // Every form contains a path separator.
+    if !contains_either_byte(input, '/', '\\') {
+        return ScrubResult { text: input.clone(), redacted: false }
+    }
     let n = input.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let redacted = false
@@ -3753,8 +3872,14 @@ pub fn scrub_local_paths(input: str) -> ScrubResult {
             }
         }
 
-        out.push_byte(b)
-        i = i + 1u64
+        // Copy the rest of a word at once: a path starts at a separator, or
+        // at a drive letter that does not follow a letter or digit.
+        let run = i + 1u64
+        while run < n && is_ascii_alnum(input.byte(run - 1u64)) && is_ascii_alnum(input.byte(run)) {
+            run = run + 1u64
+        }
+        out.push_str_range(input, i, run - i)
+        i = run
     }
 
     ScrubResult {
@@ -3784,6 +3909,10 @@ pub fn scrub_report_path(path: str) -> str {
 /// - IPv6 ULA `fc00::/7`, link-local `fe80::/10`, and private IPv4-mapped `::ffff:<private>`
 /// - Private DNS suffixes: `.internal`, `.local`, `.lan`, `.corp`, `.home.arpa`, `.ts.net`
 pub fn scrub_private_hosts(input: str) -> ScrubResult {
+    // Every address and private suffix contains a dot or a colon.
+    if !contains_either_byte(input, '.', ':') {
+        return ScrubResult { text: input.clone(), redacted: false }
+    }
     let n = input.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let redacted = false
@@ -3846,8 +3975,13 @@ pub fn scrub_private_hosts(input: str) -> ScrubResult {
             }
         }
 
-        out.push_byte(b)
-        i = i + 1u64
+        // Copy the rest of a word at once: a host never starts inside one.
+        let run = i + 1u64
+        while run < n && is_ascii_alnum(input.byte(run - 1u64)) && is_ascii_alnum(input.byte(run)) {
+            run = run + 1u64
+        }
+        out.push_str_range(input, i, run - i)
+        i = run
     }
 
     ScrubResult {

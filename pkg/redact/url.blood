@@ -23,8 +23,13 @@ pub fn redact_url(raw: str, policy: RedactionPolicy) -> RedactedUrl {
 
 // Already projected paths may begin with any number of slashes. Only
 // URL fields interpret a leading double slash as a network authority.
+// A route has no authority, so `url` repeats the settled `route`.
 priv fn redact_route_at(raw: str, policy: RedactionPolicy, boundary: RedactionBoundary) -> RedactedUrl {
-    redact_url_impl(raw, policy, boundary, true)
+    let eff = policy.for_boundary(boundary)
+    let out = redact_url_once(raw, eff, boundary, true)
+    settle_route(raw, mut out, eff, boundary)
+    out.url = out.route.clone()
+    out
 }
 
 pub fn redact_url_at(
@@ -32,16 +37,44 @@ pub fn redact_url_at(
     policy: RedactionPolicy,
     boundary: RedactionBoundary,
 ) -> RedactedUrl {
-    redact_url_impl(raw, policy, boundary, false)
+    let eff = policy.for_boundary(boundary)
+    let out = redact_url_field_at(raw, eff, boundary)
+    settle_route(raw, mut out, eff, boundary)
+    out
 }
 
-priv fn redact_url_impl(
+/// Settles only `url`. The JSON sanitizer does not read a URL field's `route`.
+priv fn redact_url_field_at(raw: str, policy: RedactionPolicy, boundary: RedactionBoundary) -> RedactedUrl {
+    let eff = policy.for_boundary(boundary)
+    let out = redact_url_once(raw, eff, boundary, false)
+    let first = projection_of(out.url, out.report)
+    let url = settle_from(raw, move first, REDACTED_MALFORMED_URL, eff.max_field_bytes) { s =>
+        let once = redact_url_once(s, eff, boundary, false)
+        projection_of(once.url, once.report)
+    }
+    record_projection(url, "url", mut out.report)
+    out.url = url.text
+    out
+}
+
+priv fn settle_route(raw: str, mut out: RedactedUrl, eff: RedactionPolicy, boundary: RedactionBoundary) -> () {
+    let first = projection_of(out.route, out.report)
+    let route = settle_from(raw, move first, "/[REDACTED]", eff.max_field_bytes) { s =>
+        let once = redact_url_once(s, eff, boundary, true)
+        projection_of(once.route, once.report)
+    }
+    record_projection(route, "url.route", mut out.report)
+    out.route = route.text
+}
+
+/// One unsettled pass, for use with `settle_projection` only.
+/// `eff` is already restricted to `boundary`.
+priv fn redact_url_once(
     raw: str,
-    policy: RedactionPolicy,
+    eff: RedactionPolicy,
     boundary: RedactionBoundary,
     route_field: bool,
 ) -> RedactedUrl {
-    let eff = policy.for_boundary(boundary)
     let report = RedactionReport.new(raw.len())
 
     // Recognize canonical `[REDACTED_MALFORMED_URL]` (and its exact
@@ -221,11 +254,11 @@ priv fn redact_url_impl(
     let capped_url_res = truncate_utf8_bytes(final_url, eff.max_field_bytes)
     let out_final_url = if capped_url_res.truncated {
         report.record_truncated("url")
-        let cand = capped_url_res.text
-        if is_valid_capped_url_fixed_point(cand, final_url, eff, boundary) {
-            cand
-        } else {
+        // Never keep part of a marker such as `?k=[REDA`.
+        if would_slice_atomic_bracket_marker(final_url, eff.max_field_bytes) {
             truncate_utf8_bytes(REDACTED_MALFORMED_URL, eff.max_field_bytes).text
+        } else {
+            capped_url_res.text
         }
     } else {
         capped_url_res.text
@@ -245,89 +278,6 @@ priv fn redact_url_impl(
         malformed: false,
         report,
     }
-}
-
-/// Verifies that a byte-capped redacted URL remains a valid, marker-intact
-/// fixed point under `redact_url_at` so tight `max_field_bytes` caps (such as
-/// 3, 8, 12, 24) never drift across Pass 1 -> Pass 2 -> Pass 3.
-priv fn is_valid_capped_url_fixed_point(
-    cand: str,
-    full_url: str,
-    eff: RedactionPolicy,
-    boundary: RedactionBoundary,
-) -> bool {
-    if cand.is_empty() || has_disallowed_url_bytes(cand) {
-        return false
-    }
-    if would_slice_atomic_bracket_marker(full_url, eff.max_field_bytes) {
-        return false
-    }
-    let cn = cand.len()
-    if find_byte_in_range(cand, 0u64, cn, '#').is_some() {
-        return false
-    }
-    let q_opt = find_byte_in_range(cand, 0u64, cn, '?')
-    let before_q = match q_opt {
-        .Some(qpos) => {
-            if !eff.keep_query_param_names {
-                return false
-            }
-            let q_re = format_redacted_query_keys(cand, qpos + 1u64, cn)
-            if q_re.is_empty() {
-                return false
-            }
-            let q_actual_len = cn - (qpos + 1u64)
-            let q_buf = std.bytes.Bytes.with_capacity(q_actual_len)
-            q_buf.push_str_range(cand, qpos + 1u64, q_actual_len)
-            if q_buf.into_str_lossy() != q_re {
-                return false
-            }
-            qpos
-        },
-        .None => cn,
-    }
-    if before_q == 0u64 {
-        return false
-    }
-    if cand.byte(0u64) == '/' {
-        if before_q >= 2u64 && cand.byte(1u64) == '/' {
-            let auth = parse_authority_and_path(cand, 2u64, before_q)
-            if !auth.valid || auth.had_userinfo {
-                return false
-            }
-            if scrub_private_hosts(auth.host_port).redacted {
-                return false
-            }
-        }
-    } else {
-        let sep_opt = find_scheme_sep(cand, before_q)
-        let .Some(scheme_end) = sep_opt else { return false }
-        if !is_valid_scheme(cand, scheme_end) {
-            return false
-        }
-        let auth = parse_authority_and_path(cand, scheme_end + 3u64, before_q)
-        if !auth.valid || auth.had_userinfo {
-            return false
-        }
-        if scrub_private_hosts(auth.host_port).redacted {
-            return false
-        }
-    }
-    if scrub_private_hosts(cand).redacted {
-        return false
-    }
-    let base_buf = std.bytes.Bytes.with_capacity(before_q)
-    base_buf.push_str_range(cand, 0u64, before_q)
-    let base_str = base_buf.into_str_lossy()
-    if scrub_inline_secrets(base_str).redacted {
-        return false
-    }
-    if boundary is .PreExport | .PreDiagnosticLogging {
-        if scrub_local_paths(cand).redacted {
-            return false
-        }
-    }
-    true
 }
 
 priv struct AuthorityParse {

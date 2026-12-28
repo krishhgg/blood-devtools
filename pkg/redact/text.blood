@@ -54,65 +54,90 @@ pub fn redact_error_text_at(
     boundary: RedactionBoundary,
 ) -> RedactedText {
     let eff = policy.for_boundary(boundary)
+    let first = redact_error_text_once(raw, eff.max_field_bytes, boundary)
     let report = RedactionReport.new(raw.len())
+    if first.pg_detail { report.record_redacted("error.pg_detail") }
+    if first.pg_statement { report.record_redacted("error.pg_statement") }
+    if first.inline_secret { report.record_redacted("error.inline_secret") }
+    if first.private_host { report.record_redacted("error.private_host") }
+    if first.local_path { report.record_redacted("error.local_path") }
+    if first.quoted_value { report.record_redacted("error.quoted_value") }
+    let settled = settle_from(raw, first.projection(), REDACTED_MARKER, eff.max_field_bytes) { s =>
+        project_error_text(s, eff.max_field_bytes, boundary)
+    }
+    if settled.redacted && !report.has_redactions() { report.record_redacted("error.text") }
+    if settled.truncated { report.record_truncated("error.text") }
+    RedactedText { text: settled.text, report }
+}
 
+/// One unsettled pass, for use inside `settle_projection` only.
+priv fn project_error_text(raw: str, cap: u64, boundary: RedactionBoundary) -> ProjectedText {
+    redact_error_text_once(raw, cap, boundary).projection()
+}
+
+/// What one pass removed. Only the first pass is worth naming in a report.
+priv struct ErrorTextPass {
+    pub text: str,
+    pub pg_detail: bool,
+    pub pg_statement: bool,
+    pub inline_secret: bool,
+    pub private_host: bool,
+    pub local_path: bool,
+    pub quoted_value: bool,
+    pub truncated: bool,
+}
+
+priv fn ErrorTextPass.projection(p: ErrorTextPass) -> ProjectedText {
+    ProjectedText {
+        text: p.text.clone(),
+        redacted: p.pg_detail || p.pg_statement || p.inline_secret
+            || p.private_host || p.local_path || p.quoted_value,
+        truncated: p.truncated,
+    }
+}
+
+priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) -> ErrorTextPass {
     // Step 1: Strip Postgres `DETAIL:` / `CONTEXT:` / `WHERE:` / `STATEMENT:` /
     // `QUERY:` / `LINE <n>:` clauses fail-closed through end-of-message, and
     // normalize standalone SQL statements.
     let pg = strip_postgres_detail_and_statement(raw)
-    let current = pg.text
-    if pg.stripped_detail {
-        report.record_redacted("error.pg_detail")
-    }
-    if pg.redacted_statement {
-        report.record_redacted("error.pg_statement")
-    }
 
     // Step 2: Scrub inline credentials, connection strings, Bearer/Basic, JWTs, API keys.
-    let scrubbed = scrub_inline_secrets(current)
-    current = scrubbed.text
-    if scrubbed.redacted {
-        report.record_redacted("error.inline_secret")
-    }
+    let secrets = scrub_inline_secrets(pg.text)
 
     // Step 3: Always scrub private non-loopback network hosts BEFORE truncation
     // on every boundary so capture-time caps cannot strip private DNS suffixes.
-    let host_scrubbed = scrub_private_hosts(current)
-    current = host_scrubbed.text
-    if host_scrubbed.redacted {
-        report.record_redacted("error.private_host")
-    }
+    let hosts = scrub_private_hosts(secrets.text)
+    let current = hosts.text
 
     // Step 4: Scrub local filesystem paths on export and diagnostic boundaries
     // BEFORE quote scrubbing so paths containing apostrophes (`O'Connor`) are
     // normalized cleanly into `<local-path>/...`.
+    let local_path = false
     if boundary is .PreExport | .PreDiagnosticLogging {
-        let path_scrubbed = scrub_local_paths(current)
-        current = path_scrubbed.text
-        if path_scrubbed.redacted {
-            report.record_redacted("error.local_path")
-        }
+        let paths = scrub_local_paths(current)
+        current = paths.text
+        local_path = paths.redacted
     }
 
     // Step 5: Fail-closed scrubbing of quoted conversion/type/value error literals
     // (`"..."` and `'...'`) while preserving existing `[REDACTED]`/`[OMITTED]`
     // markers idempotently.
-    let q_scrubbed = scrub_quoted_error_values(current)
-    current = q_scrubbed.text
-    if q_scrubbed.redacted {
-        report.record_redacted("error.quoted_value")
-    }
+    let quoted = scrub_quoted_error_values(current)
 
     // Step 6: Enforce byte cap on UTF-8 boundary without slicing inside
     // `[REDACTED]` markers or leaving destabilizing credential prefixes.
-    let capped = truncate_scrubbed_text_preserving_markers(current, eff.max_field_bytes, scrubbed.redacted)
-    if capped.truncated {
-        report.record_truncated("error.text")
-    }
+    let capped = truncate_scrubbed_text_preserving_markers(quoted.text, cap, secrets.redacted)
 
-    RedactedText {
+    ErrorTextPass {
         text: capped.text,
-        report,
+        pg_detail: pg.stripped_detail,
+        pg_statement: pg.redacted_statement,
+        inline_secret: secrets.redacted,
+        private_host: hosts.redacted,
+        local_path,
+        quoted_value: quoted.redacted,
+        truncated: capped.truncated,
     }
 }
 
@@ -288,8 +313,13 @@ priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
             }
         }
 
-        out.push_byte(raw.byte(i))
-        i = i + 1u64
+        // Every rule above needs a clause boundary, so copy up to the next one.
+        let run = i + 1u64
+        while run < n && !is_pg_clause_boundary(raw.byte(run - 1u64)) {
+            run = run + 1u64
+        }
+        out.push_str_range(raw, i, run - i)
+        i = run
     }
 
     PgStripResult {
@@ -585,6 +615,9 @@ priv fn is_preserved_redacted_inner(s: str, start: u64, end: u64) -> bool {
 /// `"[REDACTED]"` / `"[OMITTED...]"` markers idempotently and skips English
 /// contraction apostrophes preceded by 2+ ASCII letters (e.g. `don't`).
 priv fn scrub_quoted_error_values(input: str) -> ScrubResult {
+    if !contains_either_byte(input, '"', '\'') {
+        return ScrubResult { text: input.clone(), redacted: false }
+    }
     let n = input.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let redacted = false
@@ -2130,11 +2163,4 @@ priv fn sql_spans_equal(s: str, a: u64, b: u64, len: u64) -> bool {
         }
     }
     true
-}
-
-/// A field cap can cut through a quoted SQLite identifier. Run the same
-/// literal scanner on the bounded fingerprint to mask an unfinished token.
-priv fn stabilize_sql_fingerprint(bounded: str) -> str {
-    if !bounded.contains("`") { return bounded.clone() }
-    redact_sql_literal(bounded).text
 }
