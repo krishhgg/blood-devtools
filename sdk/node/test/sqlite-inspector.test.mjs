@@ -30,6 +30,7 @@ import {
   captureSqliteSnapshot,
   createSqliteInspector,
   diffSqliteSnapshots,
+  evaluateSqliteRowInvariant,
   inspectSqliteSchema,
 } from "../src/sqlite.mjs";
 import { REPO_ROOT, assertValidBatch, assertValidEnvelope, startMockCollector } from "./helpers.mjs";
@@ -1830,6 +1831,86 @@ test("boundary regression: mid-transaction PRAGMA recursive_triggers = OFF (left
   }
 });
 
+test("snapshot identity and coverage gaps withhold deltas and both row verdicts", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE orders(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO orders VALUES (1, 'v0')");
+    const before = captureSqliteSnapshot(db);
+    const original = before.tables.get("orders");
+    const [primaryKeyDigest] = original.rows.keys();
+    db.exec("UPDATE orders SET v = 'v1'");
+    const after = captureSqliteSnapshot(db);
+    const entry = after.tables.get("orders");
+    const withEntry = (patch) => ({
+      ...after, tables: new Map([["orders", { ...entry, ...patch }]]),
+    });
+    const falseAbsence = captureSqliteSnapshot(db, { tables: ["orders"] });
+    Object.assign(falseAbsence.tables.get("orders"), {
+      state: "verified_absent", rows: new Map(), rowCount: 0,
+    });
+    const cases = [
+      withEntry({ table: "messages", rows: new Map(), rowCount: 0 }),
+      falseAbsence,
+      withEntry({ rows: new Map([[primaryKeyDigest, undefined]]) }),
+      withEntry({ table: "messages" }),
+      withEntry({ table: "messages", rows: original.rows }),
+      withEntry({ engine: "postgres" }),
+      { ...after, engine: "postgres" },
+      withEntry({ refId: before.refId }),
+      withEntry({ complete: false }),
+      withEntry({ unsupported: true }),
+      withEntry({ state: "verified_absent" }),
+      withEntry({ state: "verified_absent", rows: new Map(), rowCount: 0, complete: false }),
+      withEntry({ rows: undefined }),
+      withEntry({ rowCount: 0 }),
+      withEntry({ state: "incomplete" }),
+      { ...after, tables: new Map([["orders", null]]) },
+      { ...after, tables: new Map() },
+      { ...after, tableFilterMode: "explicit", requestedTables: [] },
+    ];
+    for (const other of cases) {
+      for (const [left, right] of [[before, other], [other, before]]) {
+        const [diff] = diffSqliteSnapshots(left, right, {
+          concurrentWritersPossible: false, soloIsolationProven: true,
+        });
+        assert.equal(diff.comparable, false);
+        assert.equal(diff.completeness, "partial");
+        assert.notEqual(diff.payload.table_coverage.completeness, "complete");
+        assert.equal(diff.payload.causal_attribution_allowed, false);
+        assert.equal(diff.payload.unchanged_verified, false);
+        assert.deepEqual(diff.deltas, []);
+        assert.equal(diff.rows_added + diff.rows_updated + diff.rows_deleted + diff.rows_unchanged, 0);
+        const [targeted] = diffSqliteSnapshots(left, right, { targetPrimaryKeyDigest: primaryKeyDigest });
+        assert.equal(targeted.payload.unchanged_verified, false);
+        for (const checkKind of ["row_changed", "row_unchanged"]) {
+          const check = evaluateSqliteRowInvariant(left, right, {
+            table: "orders", primaryKeyDigest, checkKind,
+          });
+          assert.equal(check.outcome, "inconclusive");
+        }
+      }
+    }
+
+    const checkChange = (left, right) => evaluateSqliteRowInvariant(left, right, {
+      table: "orders", primaryKeyDigest, checkKind: "row_changed",
+    }).outcome;
+    assert.equal(checkChange(before, after), "passed");
+    assert.equal(checkChange(before, before), "failed");
+    db.exec("DELETE FROM orders");
+    const empty = captureSqliteSnapshot(db);
+    const [emptyMismatch] = diffSqliteSnapshots(empty, cases[0]);
+    assert.equal(emptyMismatch.payload.unchanged_verified, false);
+    assert.equal(diffSqliteSnapshots(empty, empty)[0].payload.unchanged_verified, true);
+    db.exec("DROP TABLE orders");
+    const absent = captureSqliteSnapshot(db);
+    assert.equal(checkChange(before, absent), "passed");
+    assert.equal(checkChange(absent, before), "passed");
+    assert.equal(diffSqliteSnapshots(absent, before)[0].rows_added, 1);
+  } finally {
+    db.close();
+  }
+});
+
 test("boundary regression: omitted snapshot tables never fabricate deletions or additions, while DROP TABLE (verified_absent) and observed_empty work accurately", async () => {
   const db = new DatabaseSync(":memory:");
   const collector = await startMockCollector();
@@ -2153,6 +2234,17 @@ test("live compiled bdev-devtools collector round-trip: real node:sqlite transac
         checkKind: "row_unchanged",
         checkName: "live_row_2_unchanged",
       });
+
+      // A misfiled checkpoint must stay inconclusive after collector ingestion.
+      const mismatch = insp.captureSnapshot({ refId: "cp_live_bad", tables: ["uniq_live"] });
+      mismatch.tables.get("uniq_live").table = "nopk_live";
+      insp.diffSnapshots(sBefore, mismatch);
+      insp.verifyRowInvariant(sBefore, mismatch, {
+        table: "uniq_live",
+        primaryKeyDigest: computePrimaryKeyDigest("uniq_live", [sqliteValueFromJs(2n)]),
+        checkKind: "row_changed",
+        checkName: "live_mismatched_identity",
+      });
     });
 
     const flushRes = await client.flush();
@@ -2185,11 +2277,19 @@ test("live compiled bdev-devtools collector round-trip: real node:sqlite transac
       ),
       "persisted db.tx must preserve rowid-only no-PK table coverage gap",
     );
-    assert.equal(dbSnaps.length, 1);
-    assert.equal(dbSnaps[0].payload.causal_attribution_allowed, false);
-    assert.equal(dbSnaps[0].payload.unchanged_verified, true);
-    assert.equal(checks.length, 1);
-    assert.equal(checks[0].payload.outcome, "passed");
+    assert.equal(dbSnaps.length, 2);
+    const valid = dbSnaps.find((r) => r.payload.after_ref === "cp_live_a");
+    assert.equal(valid.payload.causal_attribution_allowed, false);
+    assert.equal(valid.payload.unchanged_verified, true);
+    const gap = dbSnaps.find((r) => r.payload.after_ref === "cp_live_bad");
+    assert.equal(gap.completeness, "partial");
+    assert.equal(gap.payload.table_coverage.completeness, "partial");
+    assert.equal(gap.payload.unchanged_verified, false);
+    assert.equal(gap.payload.rows_deleted + gap.payload.rows_updated + gap.payload.rows_added, 0);
+    assert.equal(checks.length, 2);
+    const outcomes = new Map(checks.map((r) => [r.payload.check_name, r.payload.outcome]));
+    assert.equal(outcomes.get("live_row_2_unchanged"), "passed");
+    assert.equal(outcomes.get("live_mismatched_identity"), "inconclusive");
 
     // Verify CLI run view against live collector.
     const { stdout: cliRunStdout } = await execFileAsync(

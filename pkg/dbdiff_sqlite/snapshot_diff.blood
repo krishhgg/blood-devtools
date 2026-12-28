@@ -49,10 +49,37 @@ pub struct TableSnapshot {
 }
 
 pub fn TableSnapshot.effective_state(snap: TableSnapshot) -> TableSnapshotState {
-    if (snap.state is .Observed) && !snap.complete {
+    if snap.state.is_comparable() && !snap.complete {
+        return .Incomplete
+    }
+    if (snap.state is .VerifiedAbsent) && snap.rows.len() != 0u64 {
         return .Incomplete
     }
     snap.state
+}
+
+/// A row digest is meaningful only within one fully observed SQLite table.
+/// Explicit coverage can restrict that evidence, never supply missing evidence.
+priv fn prepare_snapshot_pair(
+    before: TableSnapshot,
+    after: TableSnapshot,
+    coverage: Option<bdev.contract.DbTableCoverage>,
+) -> (bool, Vec<SnapshotRowDigest>, Vec<SnapshotRowDigest>) {
+    if before.engine != .Sqlite || after.engine != .Sqlite
+        || before.table == "" || before.table != after.table
+        || !before.effective_state().is_comparable() || !after.effective_state().is_comparable() {
+        return (false, [], [])
+    }
+    if coverage is .Some(c) {
+        if c.table != after.table || c.capture_mode != .SnapshotDiff || c.completeness != .Complete {
+            return (false, [], [])
+        }
+    }
+    // Diff and invariant checks must see the same unique digest for each key.
+    match (checked_snapshot_rows(before.rows), checked_snapshot_rows(after.rows)) {
+        (.Some(b), .Some(a)) => (true, b, a),
+        _ => (false, [], []),
+    }
 }
 
 pub fn TableSnapshot.omitted(ref_id: str, table: str) -> TableSnapshot {
@@ -180,21 +207,26 @@ pub struct SnapshotDiffFoldSummary {
     pub effective_causal_attribution_allowed: bool = false,
 }
 
-priv fn sort_and_dedup_snapshot_rows(rows: Vec<SnapshotRowDigest>) -> Vec<SnapshotRowDigest> {
+priv fn checked_snapshot_rows(rows: Vec<SnapshotRowDigest>) -> Option<Vec<SnapshotRowDigest>> {
     let sorted = rows.clone()
     sorted.sort_by { (a: SnapshotRowDigest, b: SnapshotRowDigest) -> Ordering =>
         std.text.cmp(a.primary_key_digest, b.primary_key_digest)
     }
     let out: Vec<SnapshotRowDigest> = []
     for r in sorted {
+        if !bdev.redact.is_valid_sha256_digest(r.primary_key_digest)
+            || !bdev.redact.is_valid_sha256_digest(r.row_content_digest) {
+            return .None
+        }
         if out.len() > 0u64 && out[out.len() - 1u64].primary_key_digest == r.primary_key_digest {
-            // Keep deterministic last entry for identical PK digest.
-            out[out.len() - 1u64] = r.clone()
+            if out[out.len() - 1u64].row_content_digest != r.row_content_digest {
+                return .None
+            }
         } else {
             out.push(r.clone())
         }
     }
-    out
+    .Some(out)
 }
 
 priv fn push_bounded_note(mut notes: Vec<str>, note: str) {
@@ -223,9 +255,14 @@ pub fn diff_table_snapshots(
 ) -> TableSnapshotDiffResult {
     let b_state = before.effective_state()
     let a_state = after.effective_state()
-    let comparable = b_state.is_comparable() && a_state.is_comparable()
+    let (comparable, b_rows, a_rows) = prepare_snapshot_pair(before, after, table_cov)
     let is_omitted = (b_state is .Omitted) || (a_state is .Omitted)
-    let is_unsupported = (b_state is .Unsupported) || (a_state is .Unsupported)
+    let explicitly_unsupported = match table_cov {
+        .Some(c) => c.table == after.table
+            && (c.completeness == .Unsupported || c.capture_mode == .Unsupported),
+        .None => false,
+    }
+    let is_unsupported = (b_state is .Unsupported) || (a_state is .Unsupported) || explicitly_unsupported
 
     let deltas: Vec<SnapshotRowDelta> = []
     let added: u64 = 0u64
@@ -234,17 +271,6 @@ pub fn diff_table_snapshots(
     let unchanged: u64 = 0u64
 
     if comparable {
-        let b_rows = if b_state is .Observed {
-            sort_and_dedup_snapshot_rows(before.rows)
-        } else {
-            []
-        }
-        let a_rows = if a_state is .Observed {
-            sort_and_dedup_snapshot_rows(after.rows)
-        } else {
-            []
-        }
-
         let bi: u64 = 0u64
         let ai: u64 = 0u64
         let bn = b_rows.len()
@@ -329,10 +355,9 @@ pub fn diff_table_snapshots(
         }
     }
 
-    let both_complete = comparable && before.complete && after.complete
     let zero_diffs = added == 0u64 && updated == 0u64 && deleted == 0u64
-    let unchanged_verified = both_complete && zero_diffs
-    let causal_allowed = ctx.allows_causal_attribution()
+    let unchanged_verified = comparable && zero_diffs
+    let causal_allowed = comparable && ctx.allows_causal_attribution()
 
     let notes: Vec<str> = []
     for n in before.coverage_notes { push_bounded_note(mut notes, n) }
@@ -349,61 +374,55 @@ pub fn diff_table_snapshots(
             "table omitted from after snapshot; diff suppressed to avoid fabricated deletions",
         )
     }
-    if (b_state is .VerifiedAbsent) && (a_state is .Observed) {
+    if comparable && (b_state is .VerifiedAbsent) && (a_state is .Observed) {
         push_bounded_note(
             mut notes,
             "table verified absent in before snapshot (created between checkpoints)",
         )
     }
-    if (b_state is .Observed) && (a_state is .VerifiedAbsent) {
+    if comparable && (b_state is .Observed) && (a_state is .VerifiedAbsent) {
         push_bounded_note(
             mut notes,
             "table verified absent in after snapshot (dropped between checkpoints)",
         )
     }
-    if !causal_allowed {
+    if !ctx.allows_causal_attribution() {
         push_bounded_note(
             mut notes,
             "noncausal snapshot_diff: concurrent writers possible; writer identity not attributed",
         )
     }
-    if !both_complete {
+    if !comparable {
         push_bounded_note(
             mut notes,
-            "incomplete or omitted snapshot coverage: unchanged_verified withheld",
+            "incomparable snapshot identity or coverage: diff and unchanged verification withheld",
         )
     }
 
-    let eff_cov: Option<bdev.contract.DbTableCoverage> = match table_cov {
-        .Some(c) => .Some(c.clone()),
-        .None => if is_unsupported {
-            .Some(bdev.contract.DbTableCoverage {
-                table: after.table.clone(),
-                capture_mode: .Unsupported,
-                completeness: .Unsupported,
-                reason: .Some("snapshot identity unsupported on before or after checkpoint"),
-            })
-        } else if is_omitted {
-            .Some(bdev.contract.DbTableCoverage {
-                table: after.table.clone(),
-                capture_mode: .SnapshotDiff,
-                completeness: .Partial,
-                reason: .Some("table omitted from before or after snapshot; diff suppressed"),
-            })
-        } else {
-            .Some(bdev.contract.DbTableCoverage {
-                table: after.table.clone(),
-                capture_mode: .SnapshotDiff,
-                completeness: if both_complete && causal_allowed { .Complete } else { .Partial },
-                reason: if !both_complete {
-                    .Some("incomplete snapshot capture; diff suppressed")
-                } else if causal_allowed {
-                    .None
-                } else {
-                    .Some("noncausal snapshot_diff fallback")
-                },
-            })
-        },
+    let eff_cov: Option<bdev.contract.DbTableCoverage> = if comparable && table_cov.is_some() {
+        table_cov.clone()
+    } else if is_unsupported {
+        .Some(bdev.contract.DbTableCoverage {
+            table: after.table.clone(),
+            capture_mode: .Unsupported,
+            completeness: .Unsupported,
+            reason: .Some("snapshot identity unsupported on before or after checkpoint"),
+        })
+    } else {
+        .Some(bdev.contract.DbTableCoverage {
+            table: after.table.clone(),
+            capture_mode: .SnapshotDiff,
+            completeness: if causal_allowed { .Complete } else { .Partial },
+            reason: if is_omitted {
+                .Some("table omitted from before or after snapshot; diff suppressed")
+            } else if !comparable {
+                .Some("incomparable snapshot identity or coverage; diff suppressed")
+            } else if causal_allowed {
+                .None
+            } else {
+                .Some("noncausal snapshot_diff fallback")
+            },
+        })
     }
 
     let payload = bdev.contract.DbSnapshotDiffPayload {
@@ -433,7 +452,7 @@ pub fn diff_table_snapshots(
         rows_deleted: deleted,
         rows_unchanged: unchanged,
         causal_writer_claimed: false,
-        completeness: if both_complete { .Complete } else { .Partial },
+        completeness: if comparable { .Complete } else { .Partial },
     }
 }
 
@@ -461,19 +480,14 @@ pub fn evaluate_row_invariant(
     check_kind: bdev.contract.CheckKind,
     check_name: str,
 ) -> RowInvariantEvaluation {
-    let b_state = before.effective_state()
-    let a_state = after.effective_state()
-    let comparable = b_state.is_comparable() && a_state.is_comparable()
-    let both_complete = comparable && before.complete && after.complete
-    let is_omitted = (b_state is .Omitted) || (a_state is .Omitted)
-
-    let b_digest: Option<str> = if b_state is .Observed {
-        find_row_digest(before.rows, target_primary_key_digest)
+    let (comparable, b_rows, a_rows) = prepare_snapshot_pair(before, after, .None)
+    let b_digest: Option<str> = if comparable {
+        find_row_digest(b_rows, target_primary_key_digest)
     } else {
         .None
     }
-    let a_digest: Option<str> = if a_state is .Observed {
-        find_row_digest(after.rows, target_primary_key_digest)
+    let a_digest: Option<str> = if comparable {
+        find_row_digest(a_rows, target_primary_key_digest)
     } else {
         .None
     }
@@ -485,117 +499,36 @@ pub fn evaluate_row_invariant(
     let proof_status: bdev.linkage.RowProofStatus = .Inconclusive
     let reason: Option<str> = .None
 
-    match check_kind {
-        .RowUnchanged => {
-            if !both_complete {
-                if before_observed && after_observed {
-                    match (b_digest, a_digest) {
-                        (.Some(bd), .Some(ad)) => {
-                            if bd != ad {
-                                outcome = .Failed
-                                proof_status = .ProvenViolated
-                                reason = .Some("target row digest changed between before and after snapshots")
-                            } else {
-                                outcome = .Inconclusive
-                                proof_status = .Inconclusive
-                                reason = .Some("snapshot incomplete; unchanged invariant remains inconclusive")
-                            }
-                        },
-                        _ => {
-                            outcome = .Inconclusive
-                            proof_status = .Inconclusive
-                            reason = .Some("snapshot incomplete; unchanged invariant remains inconclusive")
-                        },
-                    }
-                } else if is_omitted {
-                    outcome = .Inconclusive
-                    proof_status = .Inconclusive
-                    reason = .Some("table omitted from before or after snapshot; unchanged invariant remains inconclusive")
-                } else {
-                    outcome = .Inconclusive
-                    proof_status = .Inconclusive
-                    reason = .Some("snapshot incomplete or unsupported; target row observation missing")
-                }
-            } else if before_observed && after_observed {
-                match (b_digest, a_digest) {
-                    (.Some(bd), .Some(ad)) => {
-                        if bd == ad {
-                            outcome = .Passed
-                            proof_status = .ProvenUnchanged
-                            reason = .Some("target row observed in both snapshots with identical content digest")
-                        } else {
-                            outcome = .Failed
-                            proof_status = .ProvenViolated
-                            reason = .Some("target row content digest changed between snapshots")
-                        }
-                    },
-                    _ => {
-                        outcome = .Inconclusive
-                        proof_status = .Inconclusive
-                        reason = .Some("missing row digest")
-                    },
-                }
-            } else if before_observed != after_observed {
-                outcome = .Failed
-                proof_status = .ProvenViolated
-                reason = if before_observed {
-                    .Some("target row was deleted between before and after snapshots")
-                } else {
-                    .Some("target row was inserted between before and after snapshots")
-                }
-            } else {
-                outcome = .Inconclusive
-                proof_status = .Inconclusive
-                reason = .Some("target row absent in both before and after snapshots; before_observed and after_observed are false")
-            }
-        },
-        .RowChanged => {
-            if before_observed && after_observed {
-                match (b_digest, a_digest) {
-                    (.Some(bd), .Some(ad)) => {
-                        if bd != ad {
-                            outcome = .Passed
-                            proof_status = .ProvenChanged
-                            reason = .Some("target row content digest changed between snapshots (noncausal)")
-                        } else if both_complete {
-                            outcome = .Failed
-                            proof_status = .ProvenViolated
-                            reason = .Some("target row remained unchanged between before and after snapshots")
-                        } else {
-                            outcome = .Inconclusive
-                            proof_status = .Inconclusive
-                            reason = .Some("snapshot incomplete; cannot prove unchanged violation")
-                        }
-                    },
-                    _ => {
-                        outcome = .Inconclusive
-                        proof_status = .Inconclusive
-                        reason = .Some("missing row digest")
-                    },
-                }
-            } else if before_observed != after_observed && both_complete {
-                outcome = .Passed
-                proof_status = .ProvenChanged
-                reason = if before_observed {
-                    .Some("target row deleted between before and after snapshots (noncausal)")
-                } else {
-                    .Some("target row inserted between before and after snapshots (noncausal)")
-                }
-            } else if is_omitted {
-                outcome = .Inconclusive
-                proof_status = .Inconclusive
-                reason = .Some("table omitted from before or after snapshot; row_changed remains inconclusive")
-            } else {
-                outcome = .Inconclusive
-                proof_status = .Inconclusive
-                reason = .Some("insufficient snapshot observation to verify row change")
-            }
-        },
-        .Generic => {
-            outcome = .Inconclusive
-            proof_status = .Inconclusive
-            reason = .Some("generic check kind requires explicit evaluator")
-        },
+    if !comparable {
+        reason = .Some("snapshot identity or coverage does not permit comparison")
+    } else if check_kind == .Generic {
+        reason = .Some("generic check kind requires explicit evaluator")
+    } else if !before_observed && !after_observed {
+        reason = .Some("target row absent in both snapshots")
+    } else if b_digest == a_digest {
+        reason = .Some("target row observed in both snapshots with identical content digest")
+        if check_kind == .RowUnchanged {
+            outcome = .Passed
+            proof_status = .ProvenUnchanged
+        } else {
+            outcome = .Failed
+            proof_status = .ProvenViolated
+        }
+    } else {
+        reason = if !before_observed {
+            .Some("target row inserted between snapshots (noncausal)")
+        } else if !after_observed {
+            .Some("target row deleted between snapshots (noncausal)")
+        } else {
+            .Some("target row content digest changed between snapshots (noncausal)")
+        }
+        if check_kind == .RowChanged {
+            outcome = .Passed
+            proof_status = .ProvenChanged
+        } else {
+            outcome = .Failed
+            proof_status = .ProvenViolated
+        }
     }
 
     let payload = bdev.contract.CheckInvariantPayload {

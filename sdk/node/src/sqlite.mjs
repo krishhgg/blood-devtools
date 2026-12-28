@@ -31,6 +31,7 @@ const MAX_DB_TABLE_COVERAGE = 64;
 const MAX_DB_SAVEPOINTS = 64;
 const MAX_DISAGREEMENT_SUMMARY_BYTES = 512;
 const DEFAULT_MAX_SNAPSHOT_ROWS = 100_000;
+const SNAPSHOT_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 const TEMP_JOURNAL_TABLE = "_bdev_sqlite_tx_journal";
 const TEMP_TRIGGER_PREFIX = "_bdev_sqtr_";
@@ -1359,56 +1360,86 @@ export function captureSqliteSnapshot(db, options = {}) {
 
   return {
     refId,
+    engine: "sqlite",
     capturedUnixNs: nowUnixNs().toString(),
     schemaVersion: schema.schemaVersion,
     tableFilterMode,
     requestedTables: hasExplicitFilter ? [...requestedTables] : null,
+    // A missing entry only proves absence if the schema scan also excluded it.
+    scannedTables: new Set(requestedTables.filter((name) => schema.tables.has(name))),
     tables,
   };
 }
 
 function resolveSnapshotTableEntry(snap, tableName) {
-  if (snap && snap.tables instanceof Map && snap.tables.has(tableName)) {
-    const entry = snap.tables.get(tableName);
-    const state =
-      typeof entry.state === "string"
-        ? entry.state
-        : entry.unsupported
-          ? "unsupported"
-          : entry.complete === false
-            ? "incomplete"
-            : "observed";
-    return {
-      ...entry,
-      state,
-      rows: entry.rows instanceof Map ? entry.rows : new Map(),
-      coverageNotes: Array.isArray(entry.coverageNotes) ? entry.coverageNotes : [],
-    };
+  const gap = (state, reason) => ({ state, coverageNotes: [reason] });
+  const inconsistent = () => gap("incomplete", "inconsistent snapshot identity or coverage");
+  if (
+    snap?.engine !== "sqlite" ||
+    !(snap.tables instanceof Map) ||
+    !(snap.scannedTables instanceof Set) ||
+    typeof tableName !== "string" || !tableName.length
+  ) {
+    return inconsistent();
   }
-  if (snap?.tableFilterMode === "all") {
-    return {
-      table: tableName,
-      state: "verified_absent",
-      rows: new Map(),
-      rowCount: 0,
-      complete: true,
-      unsupported: false,
-      coverageNotes: ["table verified absent from full-database snapshot scan"],
-    };
+
+  const present = snap.tables.has(tableName);
+  if (snap.tableFilterMode === "all") {
+    if (present !== snap.scannedTables.has(tableName)) return inconsistent();
+    if (!present) {
+      return {
+        state: "verified_absent",
+        rows: new Map(),
+        coverageNotes: ["table verified absent from full-database snapshot scan"],
+      };
+    }
+  } else if (snap.tableFilterMode === "explicit" && Array.isArray(snap.requestedTables)) {
+    if (!snap.requestedTables.includes(tableName)) {
+      return gap("omitted", "table omitted from snapshot table filter; unobserved at checkpoint");
+    }
+  } else {
+    return inconsistent();
   }
-  return {
-    table: tableName,
-    state: "omitted",
-    rows: new Map(),
-    rowCount: 0,
-    complete: false,
-    unsupported: false,
-    coverageNotes: ["table omitted from snapshot table filter; unobserved at checkpoint"],
-  };
+
+  const entry = snap.tables.get(tableName);
+  if (
+    entry?.table !== tableName ||
+    entry.refId !== snap.refId ||
+    (entry.engine !== undefined && entry.engine !== "sqlite")
+  ) {
+    return inconsistent();
+  }
+  if (!SQLITE_SNAPSHOT_TABLE_STATES.includes(entry.state)) return inconsistent();
+  const coverageNotes = Array.isArray(entry.coverageNotes) ? entry.coverageNotes : [];
+  if (!isComparableSnapshotState(entry.state)) return { state: entry.state, coverageNotes };
+  if (
+    entry.complete !== true ||
+    entry.unsupported !== false ||
+    !(entry.rows instanceof Map) ||
+    entry.rowCount !== entry.rows.size ||
+    (entry.state === "observed") !== snap.scannedTables.has(tableName) ||
+    (entry.state === "verified_absent" && entry.rows.size !== 0)
+  ) {
+    return inconsistent();
+  }
+  for (const [key, digest] of entry.rows) {
+    if (typeof key !== "string" || !SNAPSHOT_DIGEST.test(key) ||
+        typeof digest !== "string" || !SNAPSHOT_DIGEST.test(digest)) {
+      return inconsistent();
+    }
+  }
+  return { state: entry.state, rows: entry.rows, coverageNotes };
 }
 
 function isComparableSnapshotState(state) {
   return state === "observed" || state === "verified_absent";
+}
+
+function snapshotPair(before, after, table) {
+  const bTable = resolveSnapshotTableEntry(before, table);
+  const aTable = resolveSnapshotTableEntry(after, table);
+  const comparable = isComparableSnapshotState(bTable.state) && isComparableSnapshotState(aTable.state);
+  return { bTable, aTable, comparable };
 }
 
 /**
@@ -1421,7 +1452,7 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
   const concurrentWritersPossible = options.concurrentWritersPossible !== false;
   const soloIsolationProven = options.soloIsolationProven === true;
   const activeWriterConnections = Number(options.activeWriterConnections ?? 0);
-  const causalAttributionAllowed =
+  const isolationProven =
     !concurrentWritersPossible && soloIsolationProven && activeWriterConnections <= 1;
 
   const filterTables = Array.isArray(options.tables)
@@ -1429,8 +1460,10 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
     : null;
   const tableNames = Array.from(
     new Set([
-      ...beforeSnap.tables.keys(),
-      ...afterSnap.tables.keys(),
+      ...(beforeSnap.tables instanceof Map ? beforeSnap.tables.keys() : []),
+      ...(afterSnap.tables instanceof Map ? afterSnap.tables.keys() : []),
+      ...(beforeSnap.scannedTables instanceof Set ? beforeSnap.scannedTables : []),
+      ...(afterSnap.scannedTables instanceof Set ? afterSnap.scannedTables : []),
       ...(filterTables ? filterTables : []),
     ]),
   ).sort();
@@ -1440,14 +1473,12 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
     if (filterTables && !filterTables.has(tableName)) {
       continue;
     }
-    const bTable = resolveSnapshotTableEntry(beforeSnap, tableName);
-    const aTable = resolveSnapshotTableEntry(afterSnap, tableName);
+    const { bTable, aTable, comparable } = snapshotPair(beforeSnap, afterSnap, tableName);
+    const causalAttributionAllowed = comparable && isolationProven;
     const bState = bTable.state;
     const aState = aTable.state;
     const isOmitted = bState === "omitted" || aState === "omitted";
     const isUnsupported = bState === "unsupported" || aState === "unsupported";
-    const isIncomplete = bState === "incomplete" || aState === "incomplete";
-    const comparable = isComparableSnapshotState(bState) && isComparableSnapshotState(aState);
 
     let rowsAdded = 0;
     let rowsUpdated = 0;
@@ -1478,19 +1509,17 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
       }
     }
 
-    const bothComplete = comparable && bTable.complete && aTable.complete;
     const zeroDiffs = rowsAdded === 0 && rowsUpdated === 0 && rowsDeleted === 0;
     const targetPk =
       typeof options.targetPrimaryKeyDigest === "string" && options.targetPrimaryKeyDigest.length > 0
         ? options.targetPrimaryKeyDigest
         : null;
 
-    let unchangedVerified = bothComplete && zeroDiffs;
-    if (targetPk) {
+    let unchangedVerified = comparable && zeroDiffs;
+    if (comparable && targetPk) {
       const bHas = bTable.rows.has(targetPk);
       const aHas = aTable.rows.has(targetPk);
-      unchangedVerified =
-        bothComplete && bHas && aHas && bTable.rows.get(targetPk) === aTable.rows.get(targetPk);
+      unchangedVerified = bHas && aHas && bTable.rows.get(targetPk) === aTable.rows.get(targetPk);
     }
 
     const extraNotes = [];
@@ -1506,12 +1535,12 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
     if (bState === "observed" && aState === "verified_absent") {
       extraNotes.push("table verified absent in after snapshot (dropped between checkpoints)");
     }
-    if (!causalAttributionAllowed) {
+    if (!isolationProven) {
       extraNotes.push(
         "noncausal snapshot_diff: concurrent writers possible; writer identity not attributed",
       );
     }
-    if (!bothComplete) {
+    if (!comparable) {
       extraNotes.push("incomplete or omitted snapshot coverage: unchanged_verified withheld");
     }
 
@@ -1525,8 +1554,7 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
         table: tableName,
         capture_mode: "unsupported",
         completeness: "unsupported",
-        reason:
-          "rowid-only table lacks explicit PRIMARY KEY and shadows all hidden rowid aliases (rowid, _rowid_, oid)",
+        reason: "snapshot identity unsupported on before or after checkpoint",
       };
     } else if (isOmitted) {
       tableCoverage = {
@@ -1540,7 +1568,7 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
               ? "table omitted from before snapshot; diff suppressed"
               : "table omitted from after snapshot; diff suppressed",
       };
-    } else if (isIncomplete || !bothComplete) {
+    } else if (!comparable) {
       tableCoverage = {
         table: tableName,
         capture_mode: "snapshot_diff",
@@ -1586,7 +1614,7 @@ export function diffSqliteSnapshots(beforeSnap, afterSnap, options = {}) {
       rows_unchanged: rowsUnchanged,
       causal_attribution_allowed: causalAttributionAllowed,
       causal_writer_claimed: false,
-      completeness: bothComplete ? "complete" : "partial",
+      completeness: comparable ? "complete" : "partial",
     });
   }
 
@@ -1603,32 +1631,21 @@ export function evaluateSqliteRowInvariant(
   afterSnap,
   { table, primaryKeyDigest, checkKind = "row_unchanged", checkName = "sqlite_row_invariant" },
 ) {
-  const bTable = resolveSnapshotTableEntry(beforeSnap, table);
-  const aTable = resolveSnapshotTableEntry(afterSnap, table);
-  const comparable =
-    isComparableSnapshotState(bTable.state) && isComparableSnapshotState(aTable.state);
-  const bothComplete = comparable && bTable.complete && aTable.complete;
-  const beforeObserved = bTable.state === "observed" && bTable.rows.has(primaryKeyDigest);
-  const afterObserved = aTable.state === "observed" && aTable.rows.has(primaryKeyDigest);
+  const { bTable, aTable, comparable } = snapshotPair(beforeSnap, afterSnap, table);
+  const beforeObserved = comparable && bTable.rows.has(primaryKeyDigest);
+  const afterObserved = comparable && aTable.rows.has(primaryKeyDigest);
   const beforeDigest = beforeObserved ? bTable.rows.get(primaryKeyDigest) : null;
   const afterDigest = afterObserved ? aTable.rows.get(primaryKeyDigest) : null;
 
   let outcome = "inconclusive";
   let reason = "insufficient snapshot observation";
 
-  if (checkKind === "row_unchanged") {
-    if (!bothComplete) {
-      if (beforeObserved && afterObserved && beforeDigest !== afterDigest) {
-        outcome = "failed";
-        reason = "target row content digest changed between snapshots";
-      } else if (bTable.state === "omitted" || aTable.state === "omitted") {
-        outcome = "inconclusive";
-        reason = "table omitted from before or after snapshot; invariant remains inconclusive";
-      } else {
-        outcome = "inconclusive";
-        reason = "snapshot incomplete or unsupported; unchanged invariant remains inconclusive";
-      }
-    } else if (beforeObserved && afterObserved) {
+  if (!comparable) {
+    reason = bTable.state === "omitted" || aTable.state === "omitted"
+      ? "table omitted from before or after snapshot"
+      : "snapshot identity or coverage does not permit comparison";
+  } else if (checkKind === "row_unchanged") {
+    if (beforeObserved && afterObserved) {
       if (beforeDigest === afterDigest) {
         outcome = "passed";
         reason = "target row observed in both snapshots with identical content digest";
@@ -1650,24 +1667,15 @@ export function evaluateSqliteRowInvariant(
       if (beforeDigest !== afterDigest) {
         outcome = "passed";
         reason = "target row content digest changed between snapshots (noncausal)";
-      } else if (bothComplete) {
+      } else {
         outcome = "failed";
         reason = "target row remained unchanged between snapshots";
-      } else {
-        outcome = "inconclusive";
-        reason = "snapshot incomplete; cannot prove unchanged violation";
       }
-    } else if (beforeObserved !== afterObserved && bothComplete) {
+    } else if (beforeObserved !== afterObserved) {
       outcome = "passed";
       reason = beforeObserved
         ? "target row deleted between snapshots (noncausal)"
         : "target row inserted between snapshots (noncausal)";
-    } else if (bTable.state === "omitted" || aTable.state === "omitted") {
-      outcome = "inconclusive";
-      reason = "table omitted from before or after snapshot; row_changed remains inconclusive";
-    } else {
-      outcome = "inconclusive";
-      reason = "insufficient snapshot observation to verify row change";
     }
   }
 
