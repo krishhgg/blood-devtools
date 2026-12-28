@@ -453,6 +453,7 @@ priv fn peek_object_metadata(
     preview: JsonPreview,
     container_ctx: ContainerContext,
     already_force_cred: bool,
+    policy_project: Option<str>,
 ) -> ObjectMetaPeek fails { std.json.Bad } {
     let pc = std.json.Cursor.new(raw_slice)
     let max_field_bytes = preview.cap
@@ -511,7 +512,8 @@ priv fn peek_object_metadata(
             if vk is .Str {
                 let raw_label = f.value.as_str()?
                 consumed = true
-                if is_sensitive_label_token(raw_label) {
+                if is_sensitive_label_token(raw_label)
+                    || is_sensitive_label_token(project_plain_json_string(raw_label, preview.boundary, preview.cap).text) {
                     has_sensitive_name = true
                 }
                 has_header_name = true
@@ -598,7 +600,7 @@ priv fn peek_object_metadata(
                 if in_redis {
                     force_cred = peek_redis_payload(f.value.raw()?, vk, 1u64, preview)?
                 } else if in_sql && (vk is .Object) {
-                    force_cred = peek_object_sql_touches_credentials(f.value.raw()?, 1u64, preview, mut sql_signals)?
+                    force_cred = peek_object_sql_touches_credentials(f.value.raw()?, 1u64, preview, policy_project, mut sql_signals)?
                 }
             }
         }
@@ -718,7 +720,8 @@ priv fn peek_object_sql_touches_credentials(
     raw_slice: [u8],
     nest_depth: u64,
     preview: JsonPreview,
-    mut sql_signals: SqlSignals,
+    policy_project: Option<str>,
+    mut parent: SqlSignals,
 ) -> bool fails { std.json.Bad } {
     if nest_depth > 2u64 {
         return false
@@ -727,16 +730,33 @@ priv fn peek_object_sql_touches_credentials(
     if !(pc.kind()? is .Object) {
         return false
     }
+    // Keep both projections local until all fields (including a late
+    // project_id) are known. A nested denial applies only to its subtree.
+    let local = SqlSignals {}
+    let seen_project = false
+    let denied = false
     while true {
         let .Some(f) = pc.next_field()? else { break }
         let ak = strip_alnum_lower(f.key_str()?)
         let vk = f.value.kind()?
-        if is_sql_text_key_alnum(ak)
+        if ak == "projectid" {
+            if seen_project { denied = true }
+            seen_project = true
+            if vk is .Str {
+                let id = f.value.as_str()?
+                if !is_clean_valid_project_id(id) || policy_project != .Some(id) {
+                    denied = true
+                }
+            } else {
+                denied = true
+                f.value.skip_value()?
+            }
+        } else if is_sql_text_key_alnum(ak)
             || is_sql_fingerprint_key_alnum(ak)
             || ak == "sqlstatement"
         {
             if vk is .Str {
-                if json_sql_requires_omission(f.value.as_str()?, ak, preview, mut sql_signals) {
+                if json_sql_requires_omission(f.value.as_str()?, ak, preview, mut local) {
                     return true
                 }
             } else {
@@ -744,7 +764,7 @@ priv fn peek_object_sql_touches_credentials(
             }
         } else if (ak == "request" || ak == "req") && (vk is .Object) {
             let sub_raw = f.value.raw()?
-            if peek_object_sql_touches_credentials(sub_raw, nest_depth + 1u64, preview, mut sql_signals)? {
+            if peek_object_sql_touches_credentials(sub_raw, nest_depth + 1u64, preview, policy_project, mut local)? {
                 return true
             }
             f.value.skip_value()?
@@ -752,7 +772,9 @@ priv fn peek_object_sql_touches_credentials(
             f.value.skip_value()?
         }
     }
-    false
+    parent.masked = parent.masked || local.masked
+    parent.synthetic = parent.synthetic || (if denied { local.masked } else { local.synthetic })
+    parent.masked && parent.synthetic
 }
 
 /// Sanitizes a tabular `rows`/`values`/`data` array alongside a `columns`
@@ -936,7 +958,8 @@ priv fn sanitize_json_array(
             let ek = elem.kind()?
             if ek is .Str {
                 let raw_s = elem.as_str()?
-                if is_sensitive_label_token(raw_s) {
+                let projected = project_plain_json_string(raw_s, state.boundary, state.policy.max_field_bytes)
+                if is_sensitive_label_token(raw_s) || is_sensitive_label_token(projected.text) {
                     redact_next = true
                     if idx == 0u64 {
                         leading_sensitive_tuple = true
@@ -951,13 +974,8 @@ priv fn sanitize_json_array(
                         continue
                     }
                 }
-                let cleaned = sanitize_plain_json_string(
-                    raw_s,
-                    mut state,
-                    elem_path,
-                    state.policy.max_field_bytes,
-                )
-                out.push_str(encode_json_string(cleaned))
+                record_projection(projected, elem_path, mut state.report)
+                out.push_str(encode_json_string(projected.text))
                 idx = idx + 1u64
                 continue
             } else if leading_sensitive_tuple && idx >= 2u64 {
@@ -1522,7 +1540,7 @@ priv fn sanitize_json_object_impl(
         boundary: state.boundary,
         cap: state.policy.max_field_bytes,
     }
-    let nv_peek = peek_object_metadata(raw_obj, preview, container_ctx, force_cred)?
+    let nv_peek = peek_object_metadata(raw_obj, preview, container_ctx, force_cred, state.policy.project_id)?
     let cur_scope_denied = scope_denied || nv_peek.force_cred
     let cur_project_id: Option<str> = if cur_scope_denied {
         .None
@@ -1653,6 +1671,7 @@ priv fn sanitize_json_object_impl(
             true
         } else {
             is_sensitive_key_checked(raw_key, flat_key, alnum_key)
+                || (raw_key != emitted_key && is_sensitive_key(emitted_key))
         }
 
         let is_redis_cmd_key = ((container_ctx is .None | .Redis)
@@ -2089,7 +2108,14 @@ priv fn sanitize_json_object_impl(
         } else if is_wrapper_leaf {
             default_payload_category_for_context(child_ctx)
         } else {
-            classify_policy_category_in_context(alnum_key, container_ctx)
+            // A metadata name can become a payload field when capped.
+            // Preserve the original restriction and classify new aliases too.
+            let original = classify_policy_category_in_context(alnum_key, container_ctx)
+            if original.is_none() && raw_key != emitted_key {
+                classify_policy_category_in_context(emitted_alnum, emitted_ctx)
+            } else {
+                original
+            }
         }
         if base_cat_opt is .Some(base_cat) {
             let raw_slice = val_cursor.raw()?
@@ -2409,6 +2435,9 @@ priv fn project_json_sql(raw: str, boundary: RedactionBoundary, cap: u64, allow_
         let sql = redact_sql_literal(raw)
         let value = project_plain_json_string(sql.text, boundary, cap)
         value.redacted = value.redacted || sql.report.has_redactions()
+        let stable = stabilize_sql_fingerprint(value.text)
+        value.redacted = value.redacted || stable != value.text
+        value.text = stable
         return value
     }
     let sql = redact_sql_credential_literals(raw)
