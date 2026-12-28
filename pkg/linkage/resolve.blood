@@ -1000,6 +1000,8 @@ priv fn causal_link_run_conflict(c: bdev.contract.DerivedConflict) -> CausalLink
 priv struct CausalLinkTuple {
     // Contradictory identities still carry run conflict evidence, but cannot ground a link.
     pub identity_ok: bool,
+    // Only mixed selectors need an identity key. No scope or run is carried here.
+    pub identity: Option<bdev.contract.EventLink> = .None,
     pub proj: Option<str>,
     pub fork: Option<str>,
     pub run: Option<str>,
@@ -1062,6 +1064,15 @@ priv fn cmp_causal_link_tuple(a: CausalLinkTuple, b: CausalLinkTuple) -> Orderin
     if a.identity_ok != b.identity_ok {
         return if a.identity_ok { .Less } else { .Greater }
     }
+    let identity_order: Ordering = match (a.identity, b.identity) {
+        (.Some(x), .Some(y)) => cmp_event_link(x, y),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => .Equal,
+    }
+    if !(identity_order is .Equal) {
+        return identity_order
+    }
     cmp_opt_claim(a.run_claim, b.run_claim)
 }
 
@@ -1094,7 +1105,8 @@ priv fn cmp_scoped_run_mismatch(a: ScopedRunMismatch, b: ScopedRunMismatch) -> O
     cmp_claims_vec(a.claims, b.claims)
 }
 
-/// Prefer a supported identity for each (project, fork, run), then the canonical claim.
+/// A later selector can distinguish owners with identical scope and run.
+/// Collapse only equivalent identities, retaining the canonical claim.
 priv fn dedup_and_sort_causal_tuples(raw: Vec<CausalLinkTuple>) -> Vec<CausalLinkTuple> {
     if raw.len() < 2 {
         return raw.clone()
@@ -1108,6 +1120,7 @@ priv fn dedup_and_sort_causal_tuples(raw: Vec<CausalLinkTuple>) -> Vec<CausalLin
         let same_as_prev = if out.len() > 0 {
             let prev = out[out.len() - 1]
             prev.proj == t.proj && prev.fork == t.fork && prev.run == t.run
+                && prev.identity_ok == t.identity_ok && prev.identity == t.identity
         } else {
             false
         }
@@ -1308,8 +1321,22 @@ priv fn join_tuple_tables(
                 (.None, .None) => .None,
             }
 
+            let identity_ok = a.identity_ok && b.identity_ok
+            let identity: Option<bdev.contract.EventLink> = .None
+            if identity_ok {
+                identity = match (a.identity, b.identity) {
+                    (.Some(x), .Some(y)) => merge_causal_identity(x, y),
+                    (.Some(x), .None) => .Some(x.clone()),
+                    (.None, .Some(y)) => .Some(y.clone()),
+                    (.None, .None) => .None,
+                }
+                if a.identity.is_some() && b.identity.is_some() && identity.is_none() {
+                    identity_ok = false
+                }
+            }
             joined_all.push(CausalLinkTuple {
-                identity_ok: a.identity_ok && b.identity_ok,
+                identity_ok,
+                identity,
                 proj: j_proj,
                 fork: j_fork,
                 run: j_run,
@@ -1479,6 +1506,7 @@ priv fn eval_link_field_join(
             .None => .None,
         }
         let identity_ok = true
+        let key: Option<bdev.contract.EventLink> = .None
         if identity is .Some(expected) {
             let ev = state.events[j].event
             let trace = opt_or_str(ev.trace.trace_id, tx_inherited[j].inherited_trace_id)
@@ -1486,7 +1514,9 @@ priv fn eval_link_field_join(
             identity_ok = link_identity_matches(expected, ev, trace, request, true)
             // A missing value may be refined only when this selector has no
             // contrary concrete evidence in the candidate's scope.
-            if identity_ok && !link_identity_matches(expected, ev, trace, request, false) {
+            if identity_ok {
+                let concrete = report_identity(ev, trace, request)
+                key = .Some(concrete.clone())
                 // Naming an incomplete report does not erase contrary evidence
                 // on its exact span. Peers may veto a missing qualifier, but
                 // only the named event can supply a positive tuple here.
@@ -1507,15 +1537,33 @@ priv fn eval_link_field_join(
                     {
                         continue
                     }
-                    if contradicts_missing_fields(expected, ev, trace, request, state.events[k].event, tx_inherited[k]) {
+                    let peer = state.events[k].event
+                    if contradicts_missing_fields(expected, ev, trace, request, peer, tx_inherited[k]) {
                         identity_ok = false
                         break
+                    }
+                    // A report of this exact span can constrain a later join,
+                    // even when the link itself omits the disputed qualifier.
+                    // It never supplies the named record's scope, run or claim.
+                    if trace.is_some() && ev.trace.span_id.is_some()
+                        && peer.trace.span_id == ev.trace.span_id && peer.trace.trace_id == trace
+                    {
+                        let peer_request = opt_or_str(peer.ids.request_id, tx_inherited[k].inherited_request_id)
+                        let missing = fill_identity(concrete, report_identity(peer, trace, peer_request))
+                        if key is .Some(current) {
+                            key = merge_causal_identity(current, missing)
+                        }
+                        if key.is_none() {
+                            identity_ok = false
+                            break
+                        }
                     }
                 }
             }
         }
         pre_field_tuples.push(CausalLinkTuple {
             identity_ok,
+            identity: key,
             proj: d_proj,
             fork: d_fork,
             run: d_run,
@@ -1563,6 +1611,44 @@ priv fn eval_link_field_join(
         field_tuples,
         saw_foreign_scope_mismatch || saw_foreign_proj_mismatch || saw_foreign_fork_mismatch,
     )
+}
+
+// Keep only attribution qualifiers. Run and scope are checked separately by
+// the tuple join, and the event ID selects a report rather than a whole span.
+priv fn report_identity(
+    ev: bdev.contract.ValidatedEvent, trace: Option<str>, request: Option<str>,
+) -> bdev.contract.EventLink {
+    bdev.contract.EventLink {
+        kind: .CausedBy,
+        trace_id: trace.clone(), span_id: ev.trace.span_id.clone(), request_id: request.clone(),
+        job_id: ev.ids.job_id.clone(), verification_id: ev.ids.verification_id.clone(),
+        checkpoint_id: ev.ids.checkpoint_id.clone(), scenario_id: ev.ids.scenario_id.clone(),
+    }
+}
+
+priv fn fill_identity(a: bdev.contract.EventLink, b: bdev.contract.EventLink) -> bdev.contract.EventLink {
+    bdev.contract.EventLink {
+        kind: a.kind,
+        trace_id: opt_or_str(a.trace_id, b.trace_id),
+        span_id: opt_or_str(a.span_id, b.span_id),
+        request_id: opt_or_str(a.request_id, b.request_id),
+        job_id: opt_or_str(a.job_id, b.job_id),
+        verification_id: opt_or_str(a.verification_id, b.verification_id),
+        checkpoint_id: opt_or_str(a.checkpoint_id, b.checkpoint_id),
+        scenario_id: opt_or_str(a.scenario_id, b.scenario_id),
+    }
+}
+
+priv fn merge_causal_identity(a: bdev.contract.EventLink, b: bdev.contract.EventLink) -> Option<bdev.contract.EventLink> {
+    if !opt_scope_compatible(a.trace_id, b.trace_id) || !opt_scope_compatible(a.span_id, b.span_id)
+        || !opt_scope_compatible(a.request_id, b.request_id) || !opt_scope_compatible(a.job_id, b.job_id)
+        || !opt_scope_compatible(a.verification_id, b.verification_id)
+        || !opt_scope_compatible(a.checkpoint_id, b.checkpoint_id)
+        || !opt_scope_compatible(a.scenario_id, b.scenario_id)
+    {
+        return .None
+    }
+    .Some(fill_identity(a, b))
 }
 
 // Unknown fields cannot prove a contradiction or authorize positive lineage.
@@ -1720,16 +1806,7 @@ priv fn evaluate_causal_link(
             need_scenario = need_scenario && target.ids.scenario_id.is_none()
             need_checkpoint = need_checkpoint && target.ids.checkpoint_id.is_none()
             if need_trace || need_span || need_request || need_job || need_verification || need_scenario || need_checkpoint {
-                identity = .Some(bdev.contract.EventLink {
-                    kind: link.kind,
-                    trace_id: opt_or_str(link.trace_id, trace),
-                    span_id: opt_or_str(link.span_id, target.trace.span_id),
-                    request_id: opt_or_str(link.request_id, request),
-                    job_id: opt_or_str(link.job_id, target.ids.job_id),
-                    verification_id: opt_or_str(link.verification_id, target.ids.verification_id),
-                    scenario_id: opt_or_str(link.scenario_id, target.ids.scenario_id),
-                    checkpoint_id: opt_or_str(link.checkpoint_id, target.ids.checkpoint_id),
-                })
+                identity = .Some(fill_identity(link, report_identity(target, trace, request)))
             }
         }
         let grp = eval_link_field_join(
@@ -1768,9 +1845,11 @@ priv fn evaluate_causal_link(
         identity = .Some(link.clone())
     }
 
-    // A supplied trace and span form a mandatory pair, even when the index misses.
-    if need_span && link.span_id is .Some(lsid) {
-        if need_trace && link.trace_id is .Some(ltid) {
+    // A named report and the link may each supply one half of a mandatory pair.
+    let pair_trace = if identity is .Some(key) { key.trace_id.clone() } else { link.trace_id.clone() }
+    let pair_span = if identity is .Some(key) { key.span_id.clone() } else { link.span_id.clone() }
+    if (need_span || need_trace) && pair_span is .Some(lsid) {
+        if pair_trace is .Some(ltid) {
             let skey = make_span_key(ltid, lsid)
             let pair_idxs: Vec<u64> = match state.span_index.get_cloned_str(skey) {
                 .Some(raw_sidxs) => sort_indices_by_event_id(state, raw_sidxs),
