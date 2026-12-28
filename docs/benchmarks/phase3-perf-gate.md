@@ -8,7 +8,9 @@ Candidate commit `93bf2900d8f47aad4aab6b4f8b4a8b1ff5c7503d` passes all mandatory
 - **Large-database startup open latency:** PASS. Restart open on 49,000 single-event units dropped from `27,226.0 ms` median (range `27,054.7 to 27,500.6 ms`, `N = 5`) on `9a0ff14` to `145.8 ms` median (range `140.9 to 146.2 ms`, `N = 5`), a `186.7x` speedup. Restart open on 115,200 rows (11,520 units) dropped from `2,061.5 ms` to `53.8 ms` median (`38.3x` faster), and 49,000 rows (4,900 units) dropped from `408.9 ms` to `33.5 ms` median (`12.2x` faster).
 - **Sustained burst ingestion (N = 5 alternating A/B, 10s warmup plus 60s measured):** Faster by `2.00x` against same-hardware baseline `9a0ff14` (`5,888.2 ev/s` median, range `4,835.3 to 6,166.1 ev/s` vs `2,940.6 ev/s` median, range `2,706.2 to 3,103.5 ev/s`), and `3.99x` faster than the Phase 2 baseline (`1,474.7 ev/s` on `cf90387`). Zero errors, zero duplicates, zero sequence gaps, and exact conservation (`retained == accepted == sent`) across all repetitions.
 - **Residual gap to provisional 10,000 ev/s objective:** Sustained 60-second multi-producer burst across ~440,000 retained rows reaches `5,888.2 ev/s` median (`58.9%` of the provisional `10,000 ev/s` target, leaving a `4,111.8 ev/s` or `1.70x` gap). At small working-set depth (`0 to 10,000` rows), ingest reaches `10,078.3 ev/s`. Separate non-reported `pidstat` and `strace -c` profiles show the single-writer `StoreActor` thread is bound by `77.6%` user-space SQLite B-tree and JSON CPU plus `18.7%` `fdatasync`/`fsync` wait (`5.37 ms/call` under `PRAGMA synchronous = FULL`).
-- **Concurrent workload gate:** PASS. Over 20 seconds of simultaneous load from 2 `sdk/node` producers, 2 HTTP batch producers, 4 concurrent `run_view` readers, 16 scoped deletions (including copy-compaction swaps), and proactive WAL truncate checkpoints every 128 frames, the collector ingested `75,910` events (`51,960` via `sdk/node`) with zero SDK drops, zero HTTP 500 responses, zero reader `503` rejections, zero unexpected errors across `10,565` concurrent reads (`p50 = 3.56 ms`, `p95 = 9.31 ms`), zero sequence gaps, and exact conservation (`75,510 retained + 0 evicted + 400 deleted == 75,910 accepted == 75,910 sent`).
+- **Concurrent workload gate:** PASS. Over 20 seconds of simultaneous load from 2 `sdk/node` producers, 2 HTTP batch producers, 4 concurrent `run_view` readers, 16 scoped deletions (four requesting physical compaction), and a 128-frame proactive WAL checkpoint threshold, the collector ingested `75,910` events (`51,960` via `sdk/node`) with zero SDK drops, zero HTTP 500 responses, zero reader `503` rejections, zero unexpected errors across `10,565` concurrent reads (`p50 = 3.56 ms`, `p95 = 9.31 ms`), zero sequence gaps, and exact conservation (`75,510 retained + 0 evicted + 400 deleted == 75,910 accepted == 75,910 sent`).
+
+**Saturation limit.** Two later full runs on `869d044` exhausted a producer queue during a compacting delete. Two consecutive runs under lower load passed all seven suites. See [concurrent workload follow-up](#7-concurrent-workload-follow-up) for failure evidence and a separate timing probe.
 
 ## Test environment and provenance
 
@@ -141,7 +143,7 @@ Instrumented Node HTTP server handling `1,000` requests per round (concurrency 4
 
 ### Concurrent workload gate (20 seconds simultaneous mixed load)
 
-Workload: 2 `sdk/node` producers (`maxBatchEvents: 100`, `maxQueueEvents: 8192`, `requestTimeoutMs: 5000`, `maxRetries: 5`), 2 HTTP batch producers, 4 concurrent `GET /v1/admin/runs/<run_id>` readers, 16 scoped `POST /v1/admin/delete` operations (4 with `compact_storage: true`), and proactive WAL truncate checkpoints every `128` frames.
+Workload: 2 `sdk/node` producers (`maxBatchEvents: 100`, `maxQueueEvents: 8192`, `requestTimeoutMs: 5000`, `maxRetries: 5`), 2 HTTP batch producers, 4 concurrent `GET /v1/admin/runs/<run_id>` readers, 16 scoped `POST /v1/admin/delete` operations (4 with `compact_storage: true`), and a proactive WAL checkpoint threshold of `128` frames.
 
 | Metric | Measured result | Gate |
 | --- | ---: | --- |
@@ -153,7 +155,7 @@ Workload: 2 `sdk/node` producers (`maxBatchEvents: 100`, `maxQueueEvents: 8192`,
 | Concurrent `run_view` reads OK | `10,565` (`p50 = 3.56 ms`, `p95 = 9.31 ms`, `p99 = 10.89 ms`) | PASS |
 | Concurrent reader `503` / unexpected errors | `0 / 0` | `0` PASS |
 
-The single `1,999.5 ms` max reader tail spike occurred during one of the 4 copy-compaction swap barriers where the writer-preferring `ReadGate` briefly paused new readers to complete the atomic file swap without starving deletion or writers.
+The longest read took `1,999.5 ms`. The original run recorded four requests for physical compaction. It did not record which compaction path ran or establish the cause of that read delay.
 
 ## 6. Query-plan and differential correctness proofs
 
@@ -162,3 +164,59 @@ Unit and formal proofs committed alongside these benchmarks ensure performance o
 - **Zero full table scans (`pkg/store/store_tests.blood`):** `inspect_run_view_query_plans` inspects `bsqlite`'s engine-native `RowSet.outcome.plan` (`bsqlite.plan_text`) across all 15 `run_view`, paged-record, tombstone, ledger, and scoped-delete queries (after `probe_explain_query_plan_support` confirms `EXPLAIN QUERY PLAN` is unsupported in `bsqlite 0.1.0`), failing tests if any query chooses `.TableScan`. `query_run_view_with_diagnostics_ro` asserts `sql_rows_fetched <= 300`, `sql_query_count <= 32`, `generic_sql_query_count == 0`, and `bfs_hops_executed <= 2` on a 100-event, 10-trace, 10-tx run inside multi-run history.
 - **Differential equivalence (`pkg/store/store_tests.blood`):** Proves `query_run_view_with_ledger_ro` produces identical `RunView` (`RunView.semantic_eq`) and `LossLedger` results to the full in-memory `bdev.linkage.query_run_scoped` reducer across initial and late carrier conflicts, 3-hop trace/link/`tx_journal` chains, `observed_during_run`, missing vs evicted parent spans, immediate deletion visibility across pre-existing RO handles (`db_generation` refresh), hop-truncated slices (`Inconclusive` row proof), and immediate `checkpoint_wal_truncate` (`busy == 0`) proving zero lingering WAL readers.
 - **Formal verification (`pkg/formal/`):** All 21 uncached formal tests (16 exhaustive models covering 2,776 states and 9,056 conformed edges, 32 planted mutants, and 9 on-disk SQLite parity suites) pass after every store optimization.
+
+## 7. Concurrent workload follow-up
+
+Code and runner commit `869d044fdbcb06442c6685021a4f59d9056894ab` retains the 20-second offer window, two SDK producers offering 20 events every 15 ms each, 8,192 queue slots per producer, 100-event batches, two direct HTTP producers, four readers, 16 deletes and the 128-frame WAL threshold. Readers can pin a WAL above the threshold. After a busy checkpoint the store retries when the WAL doubles, after 32 checks, or at the safety ceiling. Explicit deletion and shutdown checkpoints bypass that delay. The collector still acknowledges writes only after commit.
+
+An isolated release run accepted all 78,430 events, including 50,880 SDK events. It served 7,659 reads and deleted 400 records, leaving 78,030 retained with zero drops, rejections or sequence gaps. Peak queue depths were 5,020 and 5,040. Both subsequent full attempts below passed the first six suites and failed the seventh. The runner stopped on the first refused offer in each case.
+
+| Full attempt | Host one-minute load on 16 vCPUs | First refusal in workload | Queue depths at failure | Time into compacting delete | WAL bytes at refusal |
+| --- | --- | --- | --- | --- | ---: |
+| Shared host | 12.41 at start, 20.07 near failure | 12.928 s, producer 1, sequence 16,233 | 8,100 / 8,192 | 1.818 s into delete 8 | 52,130,392 |
+| Four-CPU affinity | 6.26 at start, 16.19–18.00 sampled during concurrency | 19.985 s, producer 0, sequence 24,733 | 8,192 / 7,960 | 2.078 s into delete 12 | 137,945,872 |
+
+At each failure, both SDK producers reported zero retries and zero transport errors. The rejecting queue held 4,225,113 and 4,227,072 bytes respectively. Each refusal was local `queue_full`, with one dropped event. All recorded HTTP responses were 200, so no `Retry-After` applied. All four reads were in flight. Health and status returned 200 and the WAL had shrunk to zero by the end of the health probe. These observations do not identify the exact checkpoint phase or prove that host load alone caused either failure. The earlier, uninstrumented rejection remains unclassified.
+
+### Separate diagnostic run
+
+A temporary instrumented release build timed exclusive reader drain, logical deletion, `VACUUM MAIN` and the following checkpoint. The driver sampled both SDK queues at phase boundaries and every 100 ms, and measured SDK request start to HTTP response. This single probe ran on four CPUs and accepted all 82,750 events. Its timings include instrumentation overhead. All four physical deletions reported successful vacuum and WAL truncation with no copy swap.
+
+| Delete | Queues before HTTP request | Queues after response | Reader drain (ms) | Vacuum (ms) | Following checkpoint (ms) | Longest overlapping SDK HTTP request (ms) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 4 | 0 / 20 | 600 / 620 | 0.02 | 447.09 | 0.07 | 497.5 |
+| 8 | 80 / 60 | 1,760 / 1,700 | 0.01 | 1,306.17 | 0.07 | 1,385.5 |
+| 12 | 2,360 / 2,420 | 5,140 / 5,200 | 6.86 | 2,149.86 | 0.07 | 2,278.2 |
+| 16 | 1,000 / 1,040 | 900 / 940 | 0.01 | 2,491.82 | 0.08 | 2,581.0 |
+
+Between samples near 10 and 16 seconds, each producer enqueued 7,720 events and sent 5,540. The queues already held thousands of events before delete 12. Its logical delete took 10.92 ms and the full HTTP operation took 2,206.3 ms. Synchronous vacuum occupied most of that time while each queue grew by another 2,780 events. Offers ended at 20 seconds, before delete 16. Both queues drained by the end of the 27.13-second suite.
+
+**Remaining risk.** A sustained shortfall in delivery rate combined with synchronous compaction can still exhaust the fixed SDK queue. Checkpoint backoff limits repeated attempts against a pinned WAL. It cannot guarantee sufficient ingest capacity during a long vacuum.
+
+### Consecutive full release runs
+
+Running `node bench/phase3-perf-gate.mjs --full --binary <release>` with the same binary and runner completed all seven suites twice in sequence on the Linux ARM64 host. Both runs used Node.js 22.24.0 and four-CPU affinity for the runner and its children. The four CPUs averaged 78.8–85.9% idle over the minute before launch. Other processes could still use them. The host one-minute load average was 5.18 at launch. A separate observer sampled load every two seconds and concurrent WAL size every 100 ms once it detected the mixed workload. The observed WAL peaks are lower bounds.
+
+Each run included five independent cold starts, 30 warm reads, five sustained repetitions with 10 seconds of warmup and 60 seconds of measurement, and six rounds per SDK mode. Both mixed workloads finished all 16 deletes with zero SDK refusals, drops, rejected events, sequence gaps, writer errors, reader failures or reader 503s. The separate saturation test intentionally provoked 503s.
+
+| Metric | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Total elapsed (s) | 453.85 | 454.15 |
+| Host load, min / median / max | 1.40 / 2.255 / 5.60 | 2.02 / 2.75 / 4.14 |
+| Load during mixed workload, sampled range | 2.37–3.51 | 2.49–2.91 |
+| Cold / warm run-view p95 (ms) | 4.937 / 4.238 | 4.820 / 4.295 |
+| Startup median (ms), 49k single-event units / 115.2k rows | 145.783 / 58.726 | 145.124 / 58.715 |
+| Sustained events/s, median (range) | 6,268.3 (5,937.6–6,283.9) | 6,205.3 (6,130.8–6,285.0) |
+| Completion to visible, median (ms) | 27.247 | 26.759 |
+| Saturation test, valid Retry-After / 503 responses | 152 / 152 | 150 / 150 |
+| Producer history, retained after 100 disjoint deletes | 21,200 | 21,200 |
+| Churn, retained + evicted = accepted | 13,050 + 51,750 = 64,800 | 13,050 + 54,850 = 67,900 |
+| SDK full mode, retained / p50 added per request (ms) | 18,360 / 0.527 | 18,360 / 0.523 |
+| Mixed workload, retained + deleted = sent and accepted | 85,340 + 400 = 85,740 | 84,750 + 400 = 85,150 |
+| SDK offers accepted in mixed workload | 51,040 | 51,000 |
+| Peak queue depth by producer | 3,080 / 3,100 | 4,660 / 4,660 |
+| Successful reads / read p95 (ms) | 7,230 / 13.778 | 7,365 / 13.225 |
+| Longest delete (ms) | 2,895.8 | 2,688.4 |
+| Peak sampled WAL in mixed workload (MiB) | 238.99 | 156.23 |
+
+Across the ten sustained repetitions the median was 6,249.6 events/s (range 5,937.6–6,285.0). These are repeatability checks on the updated candidate. The paired runs did not include a baseline binary, so the earlier A/B speedup applies only to the original comparison.
