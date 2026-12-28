@@ -869,6 +869,11 @@ priv fn resolve_link_target_indices(state: State, link: bdev.contract.EventLink)
         if state.event_index.get_cloned_str(eid) is .Some(idx) {
             out.push(idx)
         }
+        // A span on a named causal edge qualifies that event. It does not
+        // name additional sources for propagation or snapshot promotion.
+        if link.kind is .CausedBy | .JobOrigin {
+            return out
+        }
     }
     if link.trace_id is .Some(tid) {
         if link.span_id is .Some(sid) {
@@ -1506,6 +1511,28 @@ priv fn eval_link_field_join(
     )
 }
 
+// Unknown fields cannot prove a contradiction or authorize positive lineage.
+priv fn link_field_matches(expected: Option<str>, actual: Option<str>, allow_unknown: bool) -> bool {
+    expected.is_none() || expected == actual || (allow_unknown && actual.is_none())
+}
+
+// Scope and run disagreements have their own conflict handling.
+priv fn link_identity_matches(
+    link: bdev.contract.EventLink,
+    ev: bdev.contract.ValidatedEvent,
+    trace: Option<str>,
+    request: Option<str>,
+    allow_unknown: bool,
+) -> bool {
+    link_field_matches(link.trace_id, trace, allow_unknown)
+        && link_field_matches(link.span_id, ev.trace.span_id, allow_unknown)
+        && link_field_matches(link.request_id, request, allow_unknown)
+        && link_field_matches(link.job_id, ev.ids.job_id, allow_unknown)
+        && link_field_matches(link.checkpoint_id, ev.ids.checkpoint_id, allow_unknown)
+        && link_field_matches(link.verification_id, ev.ids.verification_id, allow_unknown)
+        && link_field_matches(link.scenario_id, ev.ids.scenario_id, allow_unknown)
+}
+
 /// Shared conjunctive coherent-tuple causal-link evaluator used across run propagation,
 /// well-founded writer grounding, snapshot solo-check promotion, and scoped `JobOrigin` queries.
 /// Joins EVERY supplied identifier field on `link` (`event_id`, `(trace_id, span_id)`,
@@ -1518,6 +1545,7 @@ priv fn eval_link_field_join(
 /// - ALL surviving conflicting run claims (3+, never capped at 2!) are preserved in `RunId` conflicts.
 priv fn evaluate_causal_link(
     state: State,
+    tx_inherited: Vec<EventTxInheritance>,
     sorted_all_idxs: Vec<u64>,
     src_idx: u64,
     link: bdev.contract.EventLink,
@@ -1533,7 +1561,7 @@ priv fn evaluate_causal_link(
     cand_fork: Vec<Option<str>>,
     cand_run: Vec<Option<str>>,
 ) -> CausalLinkEval {
-    if !(link.kind is .JobOrigin | .ReplayOf | .CausedBy) {
+    if !(link.kind is .JobOrigin | .CausedBy) {
         return causal_link_rejected()
     }
     let has_concrete_target = link.event_id.is_some()
@@ -1564,10 +1592,36 @@ priv fn evaluate_causal_link(
     ]
     let acc_mismatches: Vec<ScopedRunMismatch> = []
 
-    // Field 1: `event_id` (if supplied, MUST resolve to an eligible distinct stored event!).
+    // Validate a named event before reducing it to a scope/run tuple. Once
+    // confirmed on that event, a qualifier must not pull in other owners.
+    // Unknown fields still take part in the ordinary scope and run joins.
+    let need_trace = link.trace_id.is_some()
+    let need_span = link.span_id.is_some()
+    let need_request = link.request_id.is_some()
+    let need_job = link.job_id.is_some()
+    let need_verification = link.verification_id.is_some()
+    let need_scenario = link.scenario_id.is_some()
+    let need_checkpoint = link.checkpoint_id.is_some()
     if link.event_id is .Some(leid) {
         let .Some(tidx) = state.event_index.get_cloned_str(leid) else {
             return causal_link_rejected()
+        }
+        if need_trace || need_span || need_request || need_job || need_verification || need_scenario || need_checkpoint {
+            let target = state.events[tidx].event
+            let trace = opt_or_str(target.trace.trace_id, tx_inherited[tidx].inherited_trace_id)
+            let request = opt_or_str(target.ids.request_id, tx_inherited[tidx].inherited_request_id)
+            if !link_identity_matches(link, target, trace, request, true) {
+                return causal_link_rejected()
+            }
+            if (!need_trace || trace.is_some()) && (!need_span || target.trace.span_id.is_some()) {
+                need_trace = false
+                need_span = false
+            }
+            need_request = need_request && request.is_none()
+            need_job = need_job && target.ids.job_id.is_none()
+            need_verification = need_verification && target.ids.verification_id.is_none()
+            need_scenario = need_scenario && target.ids.scenario_id.is_none()
+            need_checkpoint = need_checkpoint && target.ids.checkpoint_id.is_none()
         }
         let grp = eval_link_field_join(
             state,
@@ -1600,8 +1654,8 @@ priv fn evaluate_causal_link(
     }
 
     // A supplied trace and span form a mandatory pair, even when the index misses.
-    if link.span_id is .Some(lsid) {
-        if link.trace_id is .Some(ltid) {
+    if need_span && link.span_id is .Some(lsid) {
+        if need_trace && link.trace_id is .Some(ltid) {
             let skey = make_span_key(ltid, lsid)
             let pair_idxs: Vec<u64> = match state.span_index.get_cloned_str(skey) {
                 .Some(raw_sidxs) => sort_indices_by_event_id(state, raw_sidxs),
@@ -1620,6 +1674,20 @@ priv fn evaluate_causal_link(
                 }
                 return causal_link_rejected()
             }
+            // A precise span, like a named event, cannot acquire a different
+            // request or job from an unrelated record of the same run.
+            if need_request || need_job || need_verification || need_scenario || need_checkpoint {
+                let compatible: Vec<u64> = []
+                for idx in pair_idxs {
+                    let target = state.events[idx].event
+                    let request = opt_or_str(target.ids.request_id, tx_inherited[idx].inherited_request_id)
+                    if link_identity_matches(link, target, target.trace.trace_id, request, true) {
+                        compatible.push(idx)
+                    }
+                }
+                pair_idxs = compatible
+            }
+            need_trace = false
             let grp = eval_link_field_join(
                 state,
                 src_idx,
@@ -1689,7 +1757,7 @@ priv fn evaluate_causal_link(
     }
 
     // Field 3: `trace_id`.
-    if link.trace_id is .Some(ltid) {
+    if need_trace && link.trace_id is .Some(ltid) {
         let tidxs: Vec<u64> = []
         for j in sorted_all_idxs {
             if state.events[j].event.trace.trace_id == .Some(ltid.clone()) {
@@ -1729,7 +1797,7 @@ priv fn evaluate_causal_link(
     }
 
     // Field 4: `request_id`.
-    if link.request_id is .Some(lrq) {
+    if need_request && link.request_id is .Some(lrq) {
         let ridxs: Vec<u64> = []
         for j in sorted_all_idxs {
             if state.events[j].event.ids.request_id == .Some(lrq.clone()) {
@@ -1769,7 +1837,7 @@ priv fn evaluate_causal_link(
     }
 
     // Field 5: `job_id`.
-    if link.job_id is .Some(ljid) {
+    if need_job && link.job_id is .Some(ljid) {
         let jidxs: Vec<u64> = []
         for j in sorted_all_idxs {
             if state.events[j].event.ids.job_id == .Some(ljid.clone()) {
@@ -1920,7 +1988,7 @@ priv fn evaluate_causal_link(
 
     // Field 7: `verification_id` (validates auxiliary verification_id conjunctively so foreign
     // verification IDs are rejected and never disclosed in scoped JobOrigin summaries).
-    if link.verification_id is .Some(lvid) {
+    if need_verification && link.verification_id is .Some(lvid) {
         let vidxs: Vec<u64> = []
         for j in sorted_all_idxs {
             if j != src_idx && state.events[j].event.ids.verification_id == .Some(lvid.clone()) {
@@ -1960,7 +2028,7 @@ priv fn evaluate_causal_link(
     }
 
     // Field 8: `scenario_id`.
-    if link.scenario_id is .Some(lscid) {
+    if need_scenario && link.scenario_id is .Some(lscid) {
         let scidxs: Vec<u64> = []
         for j in sorted_all_idxs {
             if j != src_idx && state.events[j].event.ids.scenario_id == .Some(lscid.clone()) {
@@ -2000,7 +2068,7 @@ priv fn evaluate_causal_link(
     }
 
     // Field 9: `checkpoint_id`.
-    if link.checkpoint_id is .Some(lckid) {
+    if need_checkpoint && link.checkpoint_id is .Some(lckid) {
         let ckidxs: Vec<u64> = []
         for j in sorted_all_idxs {
             if j != src_idx && state.events[j].event.ids.checkpoint_id == .Some(lckid.clone()) {
@@ -2181,6 +2249,7 @@ priv fn evaluate_causal_link(
 /// raw scope contradicts its provenance scope.
 priv fn compute_writer_grounded(
     state: State,
+    tx_inherited: Vec<EventTxInheritance>,
     use_mask: bool,
     allowed_mask: Vec<bool>,
     writer_disqualified: Vec<bool>,
@@ -2300,12 +2369,13 @@ priv fn compute_writer_grounded(
                 }
             }
 
-            // 3. Conjunctive causal link (`JobOrigin`, `ReplayOf`, `CausedBy`).
+            // 3. Conjunctive causal link (`JobOrigin` or `CausedBy`).
             if !becomes_grounded {
                 let sorted_links = sort_and_dedup_links(ev.links)
                 for link in sorted_links {
                     let ev_res = evaluate_causal_link(
                         state,
+                        tx_inherited,
                         sorted_all_idxs,
                         i,
                         link,
@@ -2829,10 +2899,16 @@ priv fn run_causal_fixed_point(
             let link_scope_conflicted = false
             let sorted_links = sort_and_dedup_links(ev.links)
             for link in sorted_links {
+                // Replay references form one target across all links and the
+                // envelope. The isolation pass checks its project as a whole.
+                if link.kind == .ReplayOf {
+                    continue
+                }
                 let is_causal = link.kind is .JobOrigin | .CausedBy
                 let targets = resolve_link_target_indices(state, link)
                 let link_eval = evaluate_causal_link(
                     state,
+                    tx_inherited,
                     sorted_all_idxs,
                     i,
                     link,
@@ -3101,11 +3177,6 @@ priv struct ReplayOwner {
     pub eligible: bool,
 }
 
-// A missing owner field cannot authorize a match or prove a contradiction.
-priv fn replay_field_matches(expected: Option<str>, actual: Option<str>, allow_unknown: bool) -> bool {
-    expected.is_none() || expected == actual || (allow_unknown && actual.is_none())
-}
-
 priv fn replay_target_matches(
     link: bdev.contract.EventLink,
     ev: bdev.contract.ValidatedEvent,
@@ -3113,15 +3184,9 @@ priv fn replay_target_matches(
     allow_unknown: bool,
 ) -> bool {
     (link.event_id.is_none() || link.event_id == .Some(ev.event_id.clone()))
-        && replay_field_matches(link.run_id, owner.run, allow_unknown)
-        && replay_field_matches(link.trace_id, owner.trace, allow_unknown)
-        && replay_field_matches(link.span_id, ev.trace.span_id, allow_unknown)
-        && replay_field_matches(link.request_id, owner.request, allow_unknown)
-        && replay_field_matches(link.job_id, ev.ids.job_id, allow_unknown)
-        && replay_field_matches(link.checkpoint_id, ev.ids.checkpoint_id, allow_unknown)
-        && replay_field_matches(link.fork_id, owner.fork, allow_unknown)
-        && replay_field_matches(link.verification_id, ev.ids.verification_id, allow_unknown)
-        && replay_field_matches(link.scenario_id, ev.ids.scenario_id, allow_unknown)
+        && link_field_matches(link.run_id, owner.run, allow_unknown)
+        && link_field_matches(link.fork_id, owner.fork, allow_unknown)
+        && link_identity_matches(link, ev, owner.trace, owner.request, allow_unknown)
 }
 
 priv fn find_matching_replay_originals(
@@ -3940,6 +4005,7 @@ priv fn check_invariant_passes(ev: bdev.contract.ValidatedEvent) -> bool {
 /// - multiple distinct linked checks disagree on `verification_id`, `run_id`, `fork_id`, or `project_id`.
 priv fn collect_valid_solo_check_targets(
     state: State,
+    tx_inherited: Vec<EventTxInheritance>,
     sorted_all_idxs: Vec<u64>,
     resolved_all: Vec<ResolvedAttribution>,
     writer_disqualified: Vec<bool>,
@@ -3968,6 +4034,7 @@ priv fn collect_valid_solo_check_targets(
         if link.kind == .CausedBy {
             let link_eval = evaluate_causal_link(
                 state,
+                tx_inherited,
                 sorted_all_idxs,
                 event_idx,
                 link,
@@ -4067,6 +4134,7 @@ priv fn collect_valid_solo_check_targets(
 /// link (used to distinguish solo check snapshots from unattributed snapshot diffs).
 priv fn snapshot_has_clean_check_link(
     state: State,
+    tx_inherited: Vec<EventTxInheritance>,
     sorted_all_idxs: Vec<u64>,
     resolved_all: Vec<ResolvedAttribution>,
     writer_disqualified: Vec<bool>,
@@ -4079,6 +4147,7 @@ priv fn snapshot_has_clean_check_link(
 ) -> bool {
     collect_valid_solo_check_targets(
         state,
+        tx_inherited,
         sorted_all_idxs,
         resolved_all,
         writer_disqualified,
@@ -4097,6 +4166,7 @@ priv fn snapshot_has_clean_check_link(
 /// conflict claims) the snapshot's run/process/connection/scope as a competing writer.
 priv fn is_competing_db_writer_for_snapshot(
     state: State,
+    tx_inherited: Vec<EventTxInheritance>,
     sorted_all_idxs: Vec<u64>,
     resolved_all: Vec<ResolvedAttribution>,
     writer_disqualified: Vec<bool>,
@@ -4153,6 +4223,7 @@ priv fn is_competing_db_writer_for_snapshot(
         if other_res.attribution != .Conflicting
             && snapshot_has_clean_check_link(
                 state,
+                tx_inherited,
                 sorted_all_idxs,
                 resolved_all,
                 writer_disqualified,
@@ -4279,6 +4350,7 @@ priv fn is_competing_db_writer_for_snapshot(
 /// non-conflicting `check.invariant` with zero competing unlinked/observed/conflicted DB writers.
 priv fn check_snapshot_diff_solo_isolated_check(
     state: State,
+    tx_inherited: Vec<EventTxInheritance>,
     sorted_all_idxs: Vec<u64>,
     resolved_all: Vec<ResolvedAttribution>,
     writer_disqualified: Vec<bool>,
@@ -4329,6 +4401,7 @@ priv fn check_snapshot_diff_solo_isolated_check(
     // Require an unambiguous set of passing, non-conflicting, matching in-scope check.invariant targets.
     let .Some(valid_check_idxs) = collect_valid_solo_check_targets(
         state,
+        tx_inherited,
         sorted_all_idxs,
         resolved_all,
         writer_disqualified,
@@ -4357,6 +4430,7 @@ priv fn check_snapshot_diff_solo_isolated_check(
         }
         if is_competing_db_writer_for_snapshot(
             state,
+            tx_inherited,
             sorted_all_idxs,
             resolved_all,
             writer_disqualified,
@@ -5160,6 +5234,7 @@ priv fn resolve_store_core(
     let sorted_all_idxs_stage5 = sort_indices_by_event_id(state, all_idxs_for_stage5)
     let grounding = compute_writer_grounded(
         state,
+        tx_inherited,
         use_mask,
         allowed_mask,
         writer_disqualified,
@@ -5327,6 +5402,7 @@ priv fn resolve_store_core(
             if global_allows
                 && check_snapshot_diff_solo_isolated_check(
                     state,
+                    tx_inherited,
                     sorted_all_idxs_stage5,
                     resolved,
                     writer_disqualified,
@@ -5369,6 +5445,7 @@ priv fn resolve_store_core(
             }
             let jeval = evaluate_causal_link(
                 state,
+                tx_inherited,
                 sorted_all_idxs_stage5,
                 i,
                 link,
@@ -5791,6 +5868,63 @@ priv fn job_origin_matches_scope_filters(
     resolved_fork_ok && link_fork_ok && resolved_proj_ok
 }
 
+// Input is the visible history of one job, ordered by event ID. Register
+// explicit IDs first. An ID-less status uses its attempt number only when
+// no named attempt or exactly one named attempt has that number in scope.
+priv fn job_execution_attempts(
+    state: State,
+    resolved_all: Vec<ResolvedAttribution>,
+    sorted_idxs: Vec<u64>,
+) -> Vec<AttemptSummary> {
+    let attempts: Vec<AttemptSummary> = []
+    let by_id: std.SecureMap<str, u64> = std.SecureMap.with_key(state.sip_key)
+    let by_number: std.SecureMap<str, Option<u64>> = std.SecureMap.with_key(state.sip_key)
+    for named in [true, false] {
+        for idx in sorted_idxs {
+            let ev = state.events[idx].event
+            let .JobExecution(job) = ev.payload else { continue }
+            if ev.ids.attempt_id.is_some() != named {
+                continue
+            }
+            let number = "${job.attempt_number}"
+            let slot = attempts.len()
+            if ev.ids.attempt_id is .Some(id) {
+                if by_id.get_cloned_str(id) is .Some(existing) {
+                    slot = existing
+                } else {
+                    by_id.insert(id.clone(), slot)
+                }
+                if by_number.get_cloned_str(number) is .Some(prior) {
+                    if prior != .Some(slot) {
+                        by_number.insert(number.clone(), .None)
+                    }
+                } else {
+                    by_number.insert(number.clone(), .Some(slot))
+                }
+            } else if by_number.get_cloned_str(number) is .Some(prior) {
+                // Several IDs share this number. Keep the update in event_ids
+                // without assigning it to an arbitrary attempt or adding one.
+                let .Some(existing) = prior else { continue }
+                slot = existing
+            } else {
+                by_number.insert(number.clone(), .Some(slot))
+            }
+            let res = resolved_all[idx]
+            if slot == attempts.len() {
+                attempts.push(make_attempt_summary(ev, res))
+            } else if res.attribution == .Conflicting && attempts[slot].attribution != .Conflicting {
+                // Preserve conflicting evidence even if another status was clean.
+                let id = attempts[slot].attempt_id.clone()
+                attempts[slot] = AttemptSummary { attempt_id: id, ..make_attempt_summary(ev, res) }
+            }
+        }
+    }
+    attempts.sort_by { (a: AttemptSummary, b: AttemptSummary) -> Ordering =>
+        cmp_attempt_summary(a, b)
+    }
+    attempts
+}
+
 priv fn build_job_summary_from_indices(
     state: State,
     resolved_all: Vec<ResolvedAttribution>,
@@ -5804,7 +5938,6 @@ priv fn build_job_summary_from_indices(
     let queue: Option<str> = .None
     let job_name: Option<str> = .None
     let origins: Vec<bdev.contract.EventLink> = []
-    let attempts: Vec<AttemptSummary> = []
     let event_ids: Vec<str> = []
     let is_orphan = true
     let has_conflict = false
@@ -5842,13 +5975,10 @@ priv fn build_job_summary_from_indices(
                 }
             }
         }
-        attempts.push(make_attempt_summary(ev, res))
     }
 
     let dedup_origins = sort_and_dedup_links(origins)
-    attempts.sort_by { (a: AttemptSummary, b: AttemptSummary) -> Ordering =>
-        cmp_attempt_summary(a, b)
-    }
+    let attempts = job_execution_attempts(state, resolved_all, sorted_idxs)
 
     JobSummary {
         job_id: job_id.clone(),

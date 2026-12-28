@@ -15146,3 +15146,348 @@ test "89. An exact match preserves a transaction-inherited request without expos
         assert lineage.replay_of_trace_id.is_none() && lineage.replay_of_request_id.is_none()
     }
 }
+
+priv fn causal_owner_fixture(
+    id: str, run: Option<str>, trace: str, span: str,
+) -> Result<bdev.contract.ValidatedEvent, bdev.contract.ValidationError> {
+    checked_fixture(make_http_event(
+        "event_$id", "producer_$id", 1, 100,
+        bdev.contract.TraceContext { trace_id: .Some(trace.clone()), span_id: .Some(span.clone()) },
+        bdev.contract.CorrelationIds {
+            project_id: .Some("project_73"), fork_id: .Some("fork-73"), run_id: run.clone(),
+            request_id: .Some("request_$id"), verification_id: .Some("verification_$id"),
+            scenario_id: .Some("scenario_$id"), checkpoint_id: .Some("checkpoint_$id"),
+        }, .Get, "/test", .None,
+    ))
+}
+
+priv fn check_contradictory_causal_target(
+    event_id: Option<str>,
+    constraints: Vec<bdev.contract.EventLink>,
+) -> () fails { std.NotFound, bdev.contract.ValidationError } {
+    let a = causal_owner_fixture("a", .None, "90909090909090909090909090909090", "9000000000000001")?
+    let b = causal_owner_fixture("b", .Some("run_b"), "91919191919191919191919191919191", "9100000000000001")?
+    let ids = bdev.contract.CorrelationIds {
+        project_id: .Some("project_73"), fork_id: .Some("fork-73"),
+        process_run_id: .Some("process_90"), run_id: .Some("run_b"), verification_id: .Some("proof_90"),
+    }
+    let proof = checked_fixture(make_check_invariant_event(
+        "check_90", "producer_check", 1, 100, ids, .RowUnchanged, "item", .Passed, true, true, .None, .None,
+    ))?
+    let snap = checked_fixture(make_snapshot_diff_event(
+        "snapshot_90", "producer_snap", 1, 100, ids,
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("check_90") }], "orders",
+    ))?
+    for fields in constraints {
+        let link = bdev.contract.EventLink { event_id: event_id.clone(), ..fields.clone() }
+        let d = checked_fixture(bdev.contract.ValidatedEvent {
+            links: [link.clone()],
+            ..make_db_change_event(
+                "event_d", "producer_d", 1, 100, .SqliteChangeset, bdev.contract.TraceContext {},
+                bdev.contract.CorrelationIds {
+                    connection_id: .Some("conn_90"), tx_id: .Some("tx_90"),
+                    run_id: .None, verification_id: .None, ..ids.clone()
+                }, "orders",
+            )
+        })?
+        let j = checked_fixture(make_job_event(
+            "event_j", "producer_j", 1, 100, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {
+                project_id: .Some("project_73"), fork_id: .Some("fork-73"),
+                run_id: .Some("run_j"), job_id: .Some("job_90"),
+            }, [bdev.contract.EventLink { kind: .JobOrigin, ..link }], 1, .Succeeded,
+        ))?
+        let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+            [a.clone(), b.clone(), proof.clone(), snap.clone(), j.clone(), d.clone()],
+            [d, j, snap.clone(), proof.clone(), b.clone(), a.clone()],
+        ]
+        for seq in orders {
+            let s = State.new()
+            for e in seq {
+                assert ingest_event(mut s, e) is .Accepted { .. }
+            }
+            let writer = expect_some(resolve_event(s, "event_d"))?
+            assert !writer.writer_known && writer.effective_run_id.is_none()
+            assert expect_some(resolve_event(s, "snapshot_90"))?.attribution == .ObservedDuringRun
+            let history = expect_some(query_job(s, "job_90"))?
+            assert history.is_orphan && history.origins.len() == 1
+            let scoped = query_run_scoped(s, "run_b", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+            assert !sorted_resolved_ids(scoped.attributed_events).contains("event_d")
+            assert scoped.jobs.len() == 0 && scoped.snapshot_diffs.len() == 1
+            assert scoped.snapshot_diffs[0].attribution == .ObservedDuringRun && !scoped.snapshot_diffs[0].writer_known
+            let own = query_run_scoped(s, "run_j", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+            assert own.jobs.len() == 1 && own.jobs[0].origins.len() == 0 && own.jobs[0].is_orphan
+        }
+    }
+}
+
+test "90a. A named causal target cannot borrow a different request or span to ground a writer or job" {
+    check_contradictory_causal_target(.Some("event_a"), [
+        bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("request_b") },
+        bdev.contract.EventLink { kind: .CausedBy, trace_id: .Some("91919191919191919191919191919191") },
+        bdev.contract.EventLink { kind: .CausedBy, span_id: .Some("9100000000000001") },
+        bdev.contract.EventLink {
+            kind: .CausedBy, trace_id: .Some("91919191919191919191919191919191"), span_id: .Some("9100000000000001"),
+        },
+    ])?
+}
+
+test "90b. A named causal target keeps its own verification, checkpoint and scenario constraints" {
+    check_contradictory_causal_target(.Some("event_a"), [
+        bdev.contract.EventLink { kind: .CausedBy, verification_id: .Some("verification_b") },
+        bdev.contract.EventLink { kind: .CausedBy, checkpoint_id: .Some("checkpoint_b") },
+        bdev.contract.EventLink { kind: .CausedBy, scenario_id: .Some("scenario_b") },
+        bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("unknown_request") },
+    ])?
+}
+
+test "90c. Independent job origins remain valid and a matching runless owner grounds its writer" {
+    let a = causal_owner_fixture("a", .None, "90909090909090909090909090909090", "9000000000000001")?
+    let b = causal_owner_fixture("b", .Some("run_b"), "91919191919191919191919191919191", "9100000000000001")?
+    let first = bdev.contract.EventLink {
+        kind: .JobOrigin, event_id: .Some("event_a"), request_id: .Some("request_a"),
+    }
+    let second = bdev.contract.EventLink {
+        kind: .JobOrigin, event_id: .Some("event_b"), trace_id: b.trace.trace_id.clone(), span_id: b.trace.span_id.clone(),
+    }
+    let j = checked_fixture(make_job_event(
+        "event_j", "producer_j", 1, 100, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            project_id: .Some("project_73"), fork_id: .Some("fork-73"),
+            job_id: .Some("job_90"), run_id: .Some("run_j"),
+        }, [
+            first.clone(), second,
+            bdev.contract.EventLink { kind: .JobOrigin, event_id: .Some("event_a"), request_id: .Some("request_b") },
+        ], 1, .Succeeded,
+    ))?
+    let base = replay_changeset_fixture()?
+    let d = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, ..first }], ..base
+    })?
+    let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [[a.clone(), b.clone(), j.clone(), d.clone()], [d, j, b, a]]
+    for seq in orders {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        let writer = expect_some(resolve_event(s, "event_d"))?
+        assert writer.writer_known && writer.effective_run_id.is_none()
+        let view = query_run_scoped(s, "run_b", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+        assert view.jobs.len() == 1 && !view.jobs[0].is_orphan && view.jobs[0].origins.len() == 2
+        assert expect_some(query_job(s, "job_90"))?.origins.len() == 3
+        for origin in view.jobs[0].origins {
+            assert origin.request_id != .Some("request_b")
+        }
+        assert !sorted_resolved_ids(view.attributed_events).contains("event_d")
+        assert expect_some(resolve_event(s, "event_j"))?.effective_run_id == .Some("run_j")
+    }
+}
+
+test "90d. A transaction-inherited request constrains links to a named journal event" {
+    let ids = bdev.contract.CorrelationIds {
+        project_id: .Some("project_73"), fork_id: .Some("fork-73"), run_id: .Some("run_a"),
+        connection_id: .Some("connection_a"), tx_id: .Some("tx_a"),
+    }
+    let query = checked_fixture(make_db_query_event(
+        "query_a", "producer_query", 1, 100, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("request_a"), ..ids.clone() }, "orders",
+    ))?
+    let a = checked_fixture(make_db_change_event(
+        "event_a", "producer_a", 1, 100, .SqliteChangeset, bdev.contract.TraceContext {}, ids, "orders",
+    ))?
+    let b = causal_owner_fixture("b", .Some("run_a"), "91919191919191919191919191919191", "9100000000000001")?
+    let base = replay_changeset_fixture()?
+    let d = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("event_a"), request_id: .Some("request_b") }],
+        ..base
+    })?
+    let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [query.clone(), a.clone(), b.clone(), d.clone()], [d, b, a, query],
+    ]
+    for seq in orders {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        assert expect_some(resolve_event(s, "event_a"))?.effective_request_id == .Some("request_a")
+        let writer = expect_some(resolve_event(s, "event_d"))?
+        assert !writer.writer_known && writer.effective_run_id.is_none()
+        let view = query_run_scoped(s, "run_a", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+        assert !sorted_resolved_ids(view.attributed_events).contains("event_d")
+    }
+}
+
+test "90e. An exact span cannot take its request from another owner" {
+    check_contradictory_causal_target(.None, [
+        bdev.contract.EventLink {
+            kind: .CausedBy, request_id: .Some("request_b"),
+            trace_id: .Some("90909090909090909090909090909090"), span_id: .Some("9000000000000001"),
+        },
+    ])?
+}
+
+test "91. A named replay stays pending across combined and split references to an unrelated foreign span" {
+    let base = causal_owner_fixture("a", .Some("run_a"), "91919191919191919191919191919191", "9100000000000001")?
+    let a = checked_fixture(bdev.contract.ValidatedEvent {
+        ids: bdev.contract.CorrelationIds { project_id: .Some("project_other"), ..base.ids.clone() }, ..base
+    })?
+    let b = checked_fixture(bdev.contract.ValidatedEvent {
+        event_id: "event_b", producer_id: "producer_b", ..a.clone()
+    })?
+    let named = bdev.contract.EventLink { kind: .ReplayOf, event_id: .Some("event_b") }
+    let pair = bdev.contract.EventLink {
+        kind: .ReplayOf, trace_id: a.trace.trace_id.clone(), span_id: a.trace.span_id.clone(),
+    }
+    let plain = bdev.contract.ReplayLink { replay_id: .Some("replay_91") }
+    let variants: Vec<(bdev.contract.ReplayLink, Vec<bdev.contract.EventLink>)> = [
+        (plain.clone(), [bdev.contract.EventLink { event_id: .Some("event_b"), ..pair.clone() }]),
+        (plain.clone(), [pair.clone(), named.clone()]),
+        (bdev.contract.ReplayLink { replay_of_event_id: .Some("event_b"), ..plain.clone() }, [pair]),
+        (bdev.contract.ReplayLink { replay_of_trace_id: a.trace.trace_id.clone(), ..plain }, [
+            named, bdev.contract.EventLink { kind: .ReplayOf, span_id: a.trace.span_id.clone() },
+        ]),
+    ]
+    let d = replay_changeset_fixture()?
+    for variant in variants {
+        let x = span_replay_fixture(variant.0, variant.1)?
+        let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [[a.clone(), x.clone(), d.clone()], [d.clone(), x, a.clone()]]
+        for seq in orders {
+            let s = State.new()
+            for e in seq {
+                assert ingest_event(mut s, e) is .Accepted { .. }
+            }
+            check_replay_writer(s, "run_x", .None)?
+            assert query_replay_lineage(s, "event_a").len() == 0 && query_replay_lineage(s, "event_b").len() == 0
+            let pending = expect_some(expect_some(resolve_event(s, "event_x"))?.replay_lineage)?
+            assert pending.replay_of_event_id == .Some("event_b") && pending.replay_of_run_id.is_none()
+            let scoped = query_run_scoped(s, "run_x", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+            assert scoped.replays[0].replay_of_event_id.is_none() && scoped.replays[0].replay_of_trace_id.is_none()
+            assert ingest_event(mut s, b) is .Accepted { .. }
+            // A real project conflict excludes the replay from both project buckets.
+            let rejected = expect_some(resolve_event(s, "event_x"))?
+            assert rejected.attribution == .Conflicting && !expect_some(rejected.replay_lineage)?.isolated
+            assert has_conflict_for_field(rejected.attribution_conflicts, .ProjectId)
+            let writer = expect_some(resolve_event(s, "event_d"))?
+            assert !writer.writer_known && writer.effective_run_id.is_none()
+            let after = query_run_scoped(s, "run_x", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+            assert after.attributed_events.len() == 0 && after.replays.len() == 0
+            assert !sorted_resolved_ids(after.conflicting_events).contains("event_x")
+            assert query_replay_lineage(s, "event_a").len() == 0 && query_replay_lineage(s, "event_b").len() == 0
+        }
+    }
+}
+
+priv fn job_status_fixture(
+    id: str, attempt: Option<str>, number: u64, status: bdev.contract.JobStatus,
+) -> Result<bdev.contract.ValidatedEvent, bdev.contract.ValidationError> {
+    checked_fixture(make_job_event(
+        id, "producer_$id", 1, 100, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            project_id: .Some("project_73"), fork_id: .Some("fork-73"), run_id: .Some("run_j"),
+            job_id: .Some("job_92"), attempt_id: attempt.clone(), action_id: .Some("action_92"),
+        }, [], number, status,
+    ))
+}
+
+test "92a. Job status updates retain event history and count each execution once with or without attempt IDs" {
+    let variants: Vec<(Option<str>, Option<str>)> = [
+        (.Some("try1"), .Some("try1")), (.Some("try1"), .None), (.None, .Some("try1")), (.None, .None),
+    ]
+    for variant in variants {
+        let a = job_status_fixture("a", variant.0, 1, .Started)?
+        let b = job_status_fixture("b", variant.1, 1, .Retrying)?
+        let c = job_status_fixture("c", .Some("try2"), 2, .Succeeded)?
+        let other = checked_fixture(make_http_event(
+            "d", "producer_d", 1, 100, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { attempt_id: .Some("request_try"), request_id: .Some("request"), ..c.ids.clone() },
+            .Get, "/test", .None,
+        ))?
+        let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+            [a.clone(), b.clone(), c.clone(), other.clone()], [other, c, b, a],
+        ]
+        for seq in orders {
+            let s = State.new()
+            for e in seq {
+                assert ingest_event(mut s, e) is .Accepted { .. }
+            }
+            let job = expect_some(query_job(s, "job_92"))?
+            assert job.event_ids == ["a", "b", "c", "d"] && !job.has_conflict
+            assert job.attempts.len() == 2
+            assert job.attempts[0].attempt_number == .Some(1) && job.attempts[1].attempt_number == .Some(2)
+            if variant.0.is_none() && variant.1.is_none() {
+                assert job.attempts[0].attempt_id.is_none()
+            } else {
+                assert job.attempts[0].attempt_id == .Some("try1")
+            }
+            assert job.attempts[1].attempt_id == .Some("try2")
+            let view = query_run_scoped(s, "run_j", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+            assert view.jobs.len() == 1 && view.jobs[0] == job
+            assert view.actions.len() == 1 && view.actions[0].attempts.len() == 4
+        }
+    }
+}
+
+test "92b. Distinct attempt IDs sharing a number survive scope filtering and conflicting updates" {
+    let a = job_status_fixture("a", .Some("try1"), 1, .Started)?
+    let b = job_status_fixture("b", .Some("try1"), 1, .Retrying)?
+    let c = job_status_fixture("c", .Some("try2"), 1, .Succeeded)?
+    let foreign = checked_fixture(bdev.contract.ValidatedEvent {
+        event_id: "d", producer_id: "producer_d",
+        ids: bdev.contract.CorrelationIds { fork_id: .Some("fork-92"), attempt_id: .Some("try3"), ..c.ids.clone() },
+        ..c.clone()
+    })?
+    let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [a.clone(), b.clone(), c.clone(), foreign.clone()], [foreign, c, b, a],
+    ]
+    for seq in orders {
+        let s = State.new()
+        for e in seq {
+            assert ingest_event(mut s, e) is .Accepted { .. }
+        }
+        record_carrier_conflict(mut s, "b", .RunId, [
+            bdev.contract.CarrierClaim { carrier: "first", value: "run_j" },
+            bdev.contract.CarrierClaim { carrier: "other", value: "run_other" },
+        ])
+        let job = expect_some(query_job(s, "job_92"))?
+        assert job.event_ids == ["a", "b", "c", "d"] && job.attempts.len() == 3 && job.has_conflict
+        let view = query_run_scoped(s, "run_j", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+        let scoped = view.jobs[0]
+        assert scoped.event_ids == ["a", "b", "c"] && scoped.attempts.len() == 2 && scoped.has_conflict
+        assert scoped.attempts[0].attempt_id == .Some("try1") && scoped.attempts[0].attribution == .Conflicting
+        assert scoped.attempts[1].attempt_id == .Some("try2") && scoped.attempts[1].event_id == "c"
+        assert scoped.attempts[0] == job.attempts[0] && scoped.attempts[1] == job.attempts[1]
+    }
+}
+
+test "92c. An ambiguous status adds no attempt and an excluded ID cannot label a visible status" {
+    let a = job_status_fixture("a", .Some("try1"), 1, .Started)?
+    let b = job_status_fixture("b", .Some("try2"), 1, .Started)?
+    let c = job_status_fixture("c", .None, 1, .Failed)?
+    let d = job_status_fixture("d", .None, 2, .Started)?
+    let e = job_status_fixture("e", .Some("hidden"), 2, .Succeeded)?
+    let foreign = checked_fixture(bdev.contract.ValidatedEvent {
+        ids: bdev.contract.CorrelationIds { fork_id: .Some("fork-92"), ..e.ids.clone() }, ..e
+    })?
+    let orders: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [a.clone(), b.clone(), c.clone(), d.clone(), foreign.clone()], [foreign, d, c, b, a],
+    ]
+    for seq in orders {
+        let s = State.new()
+        for event in seq {
+            assert ingest_event(mut s, event) is .Accepted { .. }
+        }
+        record_carrier_conflict(mut s, "c", .RunId, [
+            bdev.contract.CarrierClaim { carrier: "first", value: "run_j" },
+            bdev.contract.CarrierClaim { carrier: "other", value: "run_other" },
+        ])
+        let all = expect_some(query_job(s, "job_92"))?
+        assert all.has_conflict && all.event_ids == ["a", "b", "c", "d", "e"]
+        assert all.attempts.len() == 3 && all.attempts[2].attempt_id == .Some("hidden")
+        let view = query_run_scoped(s, "run_j", .OnlyFork("fork-73"), .OnlyProject("project_73"))
+        let job = view.jobs[0]
+        assert job.has_conflict && job.event_ids == ["a", "b", "c", "d"]
+        assert job.attempts.len() == 3 && job.attempts[0].event_id == "a" && job.attempts[1].event_id == "b"
+        assert job.attempts[2].event_id == "d" && job.attempts[2].attempt_id.is_none()
+        assert sorted_resolved_ids(view.conflicting_events).contains("c")
+    }
+}
