@@ -58,7 +58,7 @@ This does not make attribution depend on arrival order. The same stored events a
 
 ## Known limit
 
-A few request splits still create a link, or gain a run, outside the three cases under priority 3. Generated tests find about one to three in 3 million. The checks report them as failures. The known shapes are:
+A few request splits still create a link, or gain a run, outside the three cases under priority 3. Generated tests find about one to three in 3 million. The checks report them as failures. Trying every split of the 9 million graphs with up to four reports finds 502 in 127 million request splits, all of the first or third shape below. None of 60 million span splits does. The known shapes are:
 
 - A value leaves a conflicted span for a report that the link does not select.
 - A checkpoint leaves a report that sits beside a different checkpoint on the same request.
