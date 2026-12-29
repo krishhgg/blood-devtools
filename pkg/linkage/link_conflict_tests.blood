@@ -98,3 +98,127 @@ test "Every run that carriers state counts against a link, in any order" {
     let control = l_event(l_store([one, l_writer(link)], false), "w")
     assert control.writer_known && control.effective_run_id == .Some("run_3")
 }
+
+// Two reports of one span with runs from their own links. The first one is in a
+// transaction that ended in two ways, or in two projects.
+priv fn l_span_pair(second_run: str, by_project: bool) -> Vec<bdev.contract.ValidatedEvent> {
+    let other = l_in_tx(bdev.contract.CorrelationIds {
+        project_id: if by_project { .Some("p9") } else { .Some("p1") }, fork_id: .Some("f1"),
+    })
+    let a = bdev.contract.ValidatedEvent {
+        durability: if by_project { .Some(.Committed) } else { .Some(.RolledBack) },
+        ..make_db_query_event("a", "pa", 1, 10, l_on("01"), l_in_tx(l_ids("")), "orders")
+    }
+    [
+        make_db_query_event("tx", "pt", 1, 10, bdev.contract.TraceContext {}, other, "orders"),
+        l_linked(a, l_by_run("run_1")),
+        l_linked(make_http_event("b", "pb", 1, 10, l_on("01"), l_ids(""), .Get, "/b", .None), l_by_run(second_run)),
+    ]
+}
+
+test "A span conflict reaches a report that already has another conflict" {
+    for by_project in [false, true] {
+        for reverse in [false, true] {
+            let state = l_store(l_span_pair("run_2", by_project), reverse)
+            let whole = resolve_store(state)
+            for id in ["a", "b"] {
+                let ev = l_event(state, id)
+                assert ev.attribution == .Conflicting && ev.effective_run_id.is_none()
+                assert l_values(ev, .RunId) == ["run_1", "run_2"]
+                assert l_conflicts_in(state, "run_1", id) && l_conflicts_in(state, "run_2", id)
+            }
+            // The project conflict stays beside it.
+            assert (l_values(l_event(state, "a"), .ProjectId).len() > 1) == by_project
+            // A view does not turn the conflict into a run, and adds none.
+            let view = resolve_store_scoped_from_global(state, whole, .OnlyFork("f1"), .OnlyProject("p1"))
+            for id in ["a", "b"] {
+                let at = state.event_index.get_cloned_str(id) ?? 0
+                assert view.resolved[at].effective_run_id.is_none()
+                assert !view.in_scope_mask[at] || view.resolved[at].attribution == .Conflicting
+            }
+            // Control: both reports have the same run, so nothing is added.
+            let same = l_store(l_span_pair("run_1", by_project), reverse)
+            assert l_event(same, "b").effective_run_id == .Some("run_1") && l_event(same, "b").attribution != .Conflicting
+            assert l_values(l_event(same, "a"), .RunId) == []
+        }
+    }
+}
+
+// `t` states the trace of the transaction, `u` states the span, and `j` is on
+// that span only through the transaction.
+priv fn l_joined(tx_run: str, j_run: str) -> Vec<bdev.contract.ValidatedEvent> {
+    [
+        make_db_query_event("t", "pt", 1, 10, l_on("09"), l_in_tx(l_ids(tx_run)), "orders"),
+        make_http_event("u", "pu", 1, 10, l_on("01"), l_ids("run_1"), .Get, "/u", .None),
+        make_db_change_event("j", "pj", 1, 10, .SqliteChangeset,
+            bdev.contract.TraceContext { span_id: l_on("01").span_id }, l_in_tx(l_ids(j_run)), "orders"),
+        l_writer(bdev.contract.EventLink { kind: .CausedBy, trace_id: .Some(L_TRACE.clone()), span_id: l_on("01").span_id }),
+    ]
+}
+
+test "A report that inherits its trace is compared by the values it ends up with" {
+    for reverse in [false, true] {
+        // The run is inherited too, or is not known at all. Neither disagrees.
+        for run in ["run_1", ""] {
+            let state = l_store(l_joined(run, ""), reverse)
+            let w = l_event(state, "w")
+            assert w.writer_known && w.effective_run_id == .Some("run_1")
+            assert l_event(state, "u").attribution != .Conflicting && l_event(state, "j").attribution != .Conflicting
+        }
+        // Another run is a conflict for the whole span.
+        let state = l_store(l_joined("", "run_2"), reverse)
+        for id in ["u", "j", "w"] {
+            let ev = l_event(state, id)
+            assert ev.attribution == .Conflicting && ev.effective_run_id.is_none()
+            assert l_values(ev, .RunId) == ["run_1", "run_2"]
+        }
+    }
+}
+
+test "Projects and forks that two reports of a span get from their links must agree" {
+    for by_fork in [false, true] {
+        for differs in [false, true] {
+            let events: Vec<bdev.contract.ValidatedEvent> = []
+            for n in 1..3u64 {
+                let k = if differs { n } else { 1 }
+                let ids = bdev.contract.CorrelationIds {
+                    project_id: .Some(if by_fork { "p1" } else { "p$k" }), fork_id: if by_fork { .Some("f$k") } else { .None },
+                    request_id: .Some("q$n"), run_id: .Some("run_1"),
+                }
+                events.push(make_http_event("e$n", "pe$n", 1, 10, bdev.contract.TraceContext {}, ids, .Get, "/e", .None))
+                events.push(l_linked(
+                    make_http_event("s$n", "ps$n", 1, 10, l_on("01"), bdev.contract.CorrelationIds {}, .Get, "/s", .None), l_by_request("q$n"),
+                ))
+            }
+            for reverse in [false, true] {
+                let state = l_store(events, reverse)
+                for id in ["s1", "s2"] {
+                    let ev = l_event(state, id)
+                    if differs {
+                        assert ev.attribution == .Conflicting
+                        assert l_values(ev, if by_fork { .ForkId } else { .ProjectId }).len() == 2
+                    } else {
+                        assert ev.attribution != .Conflicting && ev.effective_run_id == .Some("run_1")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "A link waits for the trace that a transaction supplies" {
+    // `j` has the job but another trace, so it says nothing about this link. Its
+    // trace comes from the transaction, and must be known in the first pass.
+    let events: Vec<bdev.contract.ValidatedEvent> = [
+        make_db_query_event("t", "pt", 1, 10, l_on("09"), l_in_tx(l_ids("")), "orders"),
+        make_db_change_event("j", "pj", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            l_in_tx(bdev.contract.CorrelationIds { job_id: .Some("j1"), ..l_ids("run_1") }), "orders"),
+        l_writer(bdev.contract.EventLink {
+            kind: .CausedBy, trace_id: .Some("7272727272727272727272727272727e"), job_id: .Some("j1"), run_id: .Some("run_3"),
+        }),
+    ]
+    for reverse in [false, true] {
+        let w = l_event(l_store(events, reverse), "w")
+        assert w.attribution != .Conflicting && w.attribution_conflicts == [] && !w.writer_known
+    }
+}

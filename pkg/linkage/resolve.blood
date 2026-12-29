@@ -871,18 +871,59 @@ priv fn visible_span_groups(state: State, facts: LinkFacts, use_mask: bool, allo
     out
 }
 
-/// Conflicts between the values that were derived for the reports of one exact span.
-priv fn derived_span_conflicts(state: State, group: Vec<u64>, ctx: Vec<EventCausalCtx>) -> Vec<bdev.contract.DerivedConflict> {
+/// The exact spans that a report joins through the trace of its transaction,
+/// each with all its visible reports in `event_id` order.
+priv fn inherited_span_groups(
+    state: State, tx_inherited: Vec<EventTxInheritance>, use_mask: bool, allowed_mask: Vec<bool>,
+) -> Vec<Vec<u64>> {
+    let keys: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..tx_inherited.len() {
+        let trace = state.events[i].event.trace
+        if trace.trace_id.is_some() || (use_mask && !allowed_mask[i]) { continue }
+        if tx_inherited[i].inherited_trace_id is .Some(tid) && trace.span_id is .Some(sid) {
+            let key = make_span_key(tid, sid)
+            let at = for g in 0..keys.len() {
+                if keys[g] == key { break g }
+            } else {
+                keys.len()
+            }
+            if at == keys.len() {
+                let direct: Vec<u64> = []
+                for k in state.span_index.get_cloned_str(key) ?? [] {
+                    if !use_mask || allowed_mask[k] { direct.push(k) }
+                }
+                keys.push(move key)
+                groups.push(move direct)
+            }
+            groups[at].push(i)
+        }
+    }
+    let out: Vec<Vec<u64>> = []
+    for group in groups {
+        if group.len() > 1 { out.push(sort_indices_by_event_id(state, group)) }
+    }
+    out
+}
+
+/// Conflicts between the values that the reports of one exact span ended up with.
+priv fn derived_span_conflicts(
+    state: State, group: Vec<u64>, ctx: Vec<EventCausalCtx>, fields: Vec<bdev.contract.CarrierField>,
+    tx_inherited: Vec<EventTxInheritance>,
+) -> Vec<bdev.contract.DerivedConflict> {
     let out: Vec<bdev.contract.DerivedConflict> = []
-    let fields: Vec<bdev.contract.CarrierField> = [.ProjectId, .ForkId, .RunId]
     for field in fields {
         let claims: Vec<bdev.contract.DerivedConflictClaim> = []
         let differs = false
         for i in group {
-            let value = match field {
-                .ProjectId => ctx[i].proj_val.clone(),
-                .ForkId => ctx[i].fork_ctx_val.clone(),
-                _ => ctx[i].run_val.clone(),
+            let ids = state.events[i].event.ids
+            // A project or fork can also come from the cause that a link found.
+            let value: Option<str> = match field {
+                .ProjectId => if ctx[i].proj_conflicted { .None } else { opt_or_str(ctx[i].proj_val, ctx[i].run_src_proj) },
+                .ForkId => if ctx[i].fork_conflicted { .None } else { opt_or_str(ctx[i].fork_ctx_val, ctx[i].run_src_fork) },
+                .RunId => ctx[i].run_val.clone(),
+                .RequestId => opt_or_str(ids.request_id, tx_inherited[i].inherited_request_id),
+                _ => event_carrier_field_value(state.events[i].event, field),
             }
             if value is .Some(v) {
                 differs = differs || (claims.len() > 0 && claims[0].value != v)
@@ -1813,8 +1854,10 @@ priv fn run_causal_fixed_point(
                                 push_conflicts_for_field(mut conflicts, latched_event_conflicts[tidx], .ForkId)
                                 fork_conf = true
                             }
-                        } else if !source_disqualified[tidx] {
-                            if tctx.fork_ctx_val is .Some(tf) {
+                        } else {
+                            // Like another project, another fork shows whatever else is
+                            // wrong with the target.
+                            if opt_or_str(tctx.fork_ctx_val, tev.ids.fork_id) is .Some(tf) {
                                 let fork_disagrees = match ev.ids.fork_id {
                                     .Some(ef) => ef != tf,
                                     .None => false,
@@ -3273,6 +3316,10 @@ priv fn resolve_store_core(
 
     // A carrier conflict on one report of an exact span affects all of them.
     let span_groups = visible_span_groups(state, facts, use_mask, allowed_mask)
+    let owner_fields: Vec<bdev.contract.CarrierField> = [.ProjectId, .ForkId, .RunId, .RequestId]
+    let all_fields: Vec<bdev.contract.CarrierField> = [
+        .ProjectId, .ForkId, .RunId, .RequestId, .WorktreeId, .PreviewId, .GroupId, .ServiceId, .ScenarioId, .CheckpointId, .VerificationId,
+    ]
     for group in span_groups {
         let found: Vec<bdev.contract.DerivedConflict> = []
         for i in group {
@@ -3369,20 +3416,26 @@ priv fn resolve_store_core(
         }
 
         // Step 2: Run the inner propagation fixed-point strictly skipping every `disqualified[i]` source.
-        cur_ctx = run_causal_fixed_point(
-            state,
-            facts,
-            l1_conflicts,
-            parent_walks,
-            tx_inherited,
-            disqualified,
-            replay_violated_latch,
-            replay_conflicts_latch,
-            latched_event_conflicts,
-            use_mask,
-            allowed_mask,
-            hints,
-        )
+        // With transactions, the first pass already needs the IDs that they supply. A link decided
+        // without them could take a conflict into its own transaction, which would then keep it.
+        cur_ctx = if has_any_tx {
+            Vec.filled(n, empty_causal_ctx())
+        } else {
+            run_causal_fixed_point(
+                state,
+                facts,
+                l1_conflicts,
+                parent_walks,
+                tx_inherited,
+                disqualified,
+                replay_violated_latch,
+                replay_conflicts_latch,
+                latched_event_conflicts,
+                use_mask,
+                allowed_mask,
+                hints,
+            )
+        }
 
         if has_any_tx {
             let max_inner_iters = saturating_add_u64(n, 2)
@@ -3485,7 +3538,7 @@ priv fn resolve_store_core(
                 tx_groups = next_tx_groups
                 tx_inherited = next_txi
 
-                if !txi_changed {
+                if !txi_changed && inner_iter > 0 {
                     break
                 }
 
@@ -3510,7 +3563,7 @@ priv fn resolve_store_core(
                     }
                 }
                 cur_ctx = next_ctx
-                if !ctx_changed {
+                if !ctx_changed && inner_iter > 0 {
                     break
                 }
                 inner_iter = saturating_add_u64(inner_iter, 1)
@@ -3690,15 +3743,33 @@ priv fn resolve_store_core(
 
         // Reports of one exact span cannot end up with different runs, projects or forks.
         let any_new_span_disq = false
-        for group in span_groups {
-            let found = derived_span_conflicts(state, group, cur_ctx)
-            if found.len() == 0 { continue }
+        let joined = if has_any_tx { inherited_span_groups(state, tx_inherited, use_mask, allowed_mask) } else { [] }
+        for g in 0..joined.len() + span_groups.len() {
+            let inherited = g < joined.len()
+            let group = if inherited { joined[g].clone() } else { span_groups[g - joined.len()].clone() }
+            let found = derived_span_conflicts(state, group, cur_ctx, if inherited { all_fields } else { owner_fields }, tx_inherited)
+            if inherited {
+                for i in group { push_all_conflicts(mut found, l1_conflicts[i]) }
+                found = merge_derived_conflicts_uncapped(found)
+            }
             for i in group {
-                if disqualified[i] || (hints.active && !hints.event_conflicted[i]) { continue }
-                disqualified[i] = true
-                push_all_conflicts(mut latched_event_conflicts[i], found)
-                latched_event_conflicts[i] = merge_derived_conflicts_uncapped(latched_event_conflicts[i])
-                any_new_span_disq = true
+                for c in found {
+                    // A view shows a conflict only where the whole store has it. An
+                    // event that has the conflict already keeps its own claims.
+                    if (hints.active && !(hints.event_conflicted[i] && hints.event_conflict_fields[i].contains(c.field)))
+                        || has_conflict_for_field(l1_conflicts[i], c.field)
+                        || has_conflict_for_field(latched_event_conflicts[i], c.field)
+                        || has_conflict_for_field(replay_conflicts_latch[i], c.field)
+                    {
+                        continue
+                    }
+                    disqualified[i] = true
+                    latched_event_conflicts[i].push(c.clone())
+                    any_new_span_disq = true
+                }
+                if any_new_span_disq {
+                    latched_event_conflicts[i] = merge_derived_conflicts_uncapped(latched_event_conflicts[i])
+                }
             }
         }
         if any_new_span_disq {
