@@ -492,8 +492,8 @@ priv fn find_login_end(input: str, at: u64) -> u64 {
 ///    disallowed RFC 3986 bytes (`"`, `\`, `<`, `>`, `{`, `}`, `|`, `` ` ``),
 ///    tracking paren/bracket counts separately for each URL component
 ///    (authority/path, `?query`, `#fragment`) so unmatched opens in the path
-///    never misbalance trailing wrappers after `?` or `#`. JSON writes `&` and
-///    `/` as `\u0026` and `\/`, which go on. So do `|`, `{`, `}` and a backtick
+///    never misbalance trailing wrappers after `?` or `#`. JSON writes `&`,
+///    `=` and `/` as `\u0026`, `\u003d` and `\/`, which go on. So do `|`, `{`, `}` and a backtick
 ///    in a login, a query or a fragment, unless a space or a quote follows.
 /// 2. Single O(1)-per-step right-edge trim pass removing trailing sentence
 ///    punctuation (`,`, `;`, `.`, `:`), a closing `'` matching an opening `'`,
@@ -546,7 +546,7 @@ priv fn scan_embedded_url_end(
         let ch = input.byte(p)
         if is_disallowed_url_byte(ch) {
             if matches_exact_at(input, p, "\\/") { p = p + 2u64; continue }
-            if matches_exact_at(input, p, "\\u0026") { p = p + 6u64; continue }
+            if matches_exact_at(input, p, "\\u0026") || matches_ascii_icase_at(input, p, "\\u003d") { p = p + 6u64; continue }
             if ch != '|' && ch != '{' && ch != '}' && ch != '`' { break }
             let closes = ch == '}' && open_c > close_c
             let next: u8 = if p + 1u64 < n { input.byte(p + 1u64) } else { ' ' }
@@ -3020,22 +3020,39 @@ priv fn scan_scheme_token_end(input: str, start: u64) -> u64 {
     end_taken_value(input, token, .Auth)
 }
 
-/// The end of the value at `start` when it is a URL, or 0. Its query holds `&`,
-/// `,` and `;`, which end any other value. A user name in it can have spaces.
-priv fn scan_url_value_end(input: str, start: u64) -> u64 {
+/// The end of the value at `start` when it is a URL, or a path with a query, or
+/// 0. The query holds `&`, `,` and `;`, which end any other value. A user name in
+/// it can have spaces. No path that starts before `no_query` has a query.
+priv fn scan_url_value_end(input: str, start: u64, mut no_query: u64) -> u64 {
     let n = input.len()
     let p = start
-    while p < n && p - start < 64u64 && is_url_scheme_char(input.byte(p)) { p = p + 1u64 }
-    // `jdbc:mysql://...`
-    if p < n && input.byte(p) == ':' && match_scheme_separator_len(input, p) == 0u64 {
-        p = p + 1u64
-        while p < n && p - start < 64u64 && is_url_scheme_char(input.byte(p)) { p = p + 1u64 }
-    }
+    // More than one name can stand before `://`, as in `jdbc:oracle:thin://`.
+    while p < n && p - start < 64u64 && (is_url_scheme_char(input.byte(p)) || (input.byte(p) == ':' && match_scheme_separator_len(input, p) == 0u64)) { p = p + 1u64 }
     let sep_len = match_scheme_separator_len(input, p)
-    if p == start || sep_len == 0u64 { return 0u64 }
     let url_start = p + sep_len
+    if p == start || sep_len == 0u64 {
+        let slash_len = if matches_exact_at(input, start, "\\/") { 2u64 } else if input.byte(start) == '/' { 1u64 } else { return 0u64 }
+        if start < no_query { return 0u64 }
+        // `//host/cb?code=x` and `//u:x@host` have a host.
+        let second = start + slash_len
+        let in_host = matches_exact_at(input, second, "/") || matches_exact_at(input, second, "\\/")
+        p = if in_host { second + slash_len } else { second }
+        while p < n && input.byte(p) != '?' && !(in_host && input.byte(p) == '@') && !stops_path(input, p) {
+            if input.byte(p) == '/' { in_host = false }
+            p = p + 1u64
+        }
+        if p >= n || stops_path(input, p) || (input.byte(p) == '?' && !starts_query(input, p + 1u64)) {
+            no_query = p
+            return 0u64
+        }
+        url_start = start
+    }
     let url_end = scan_embedded_url_end(input, url_start, false)
     extend_over_home_paths(input, url_start, url_end, extend_over_query_values(input, url_start, url_end, true))
+}
+
+priv fn stops_path(input: str, at: u64) -> bool {
+    is_disallowed_url_byte(input.byte(at)) && !matches_exact_at(input, at, "\\/")
 }
 
 /// `end`, or the end of the last word of a user name that starts in the part
@@ -3167,8 +3184,37 @@ priv fn starts_hidden_text(input: str, at: u64) -> bool {
     starts_unread_secret(input, at, word)
 }
 
-/// The start of the path from the root before the `?` at `at`, as in `GET /cb?code=x`.
+/// Whether a query with a value starts at `at`: a name and `=`, also after other
+/// names, as in `debug&token=x`, or a sensitive name and `:`. JSON can write `=` as `\u003d`. A `?` in a
+/// regular expression or a file pattern, as in `/a+?/`, has none.
+priv fn starts_query(input: str, at: u64) -> bool {
+    if matches_exact_at(input, at, REDACTED_MARKER) { return true }
+    let n = input.len()
+    let p = at
+    let name = at
+    while p < n {
+        let b = input.byte(p)
+        let amp_len: u64 = if b == '&' || b == ';' { 1u64 } else if matches_exact_at(input, p, "\\u0026") { 6u64 } else { 0u64 }
+        if amp_len > 0u64 {
+            p = p + amp_len
+            name = p
+            continue
+        }
+        // SQL text has `?` for a number, so `%3D` is `%?D` there.
+        if p > name && (b == '=' || matches_ascii_icase_at(input, p, "%3d") || matches_exact_at(input, p, "%?D") || matches_ascii_icase_at(input, p, "\\u003d")) { return true }
+        if b == ':' && p > name && is_sensitive_name(input, name, p) { return true }
+        // A name can hold these, but does not start with them.
+        let inside = p > name && (b == '.' || b == '[' || b == ']' || b == ':' || b == '~' || b == '+' || b == '@')
+        if !is_key_char(b) && b != '$' && b != '%' && b < 0x80u8 && !inside { return false }
+        p = p + 1u64
+    }
+    false
+}
+
+/// The start of the path from the root before the `?` at `at`, as in
+/// `GET /cb?code=x`, when a query follows it.
 priv fn match_absolute_path_start(input: str, at: u64) -> Option<u64> {
+    if !starts_query(input, at + 1u64) { return .None }
     let p = at
     while p > 0u64 {
         let b = input.byte(p - 1u64)
@@ -3389,6 +3435,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
     let hidden_from = n
     let done: Option<std.bytes.Bytes> = .None
     let took_more = false
+    let no_query: u64 = 0
     let i: u64 = 0
 
     while i < n {
@@ -3976,7 +4023,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                             i = next
                                             continue
                                         }
-                                        let url_end = scan_url_value_end(input, val_start)
+                                        let url_end = scan_url_value_end(input, val_start, mut no_query)
                                         let call_end = scan_call_value_end(input, val_start)
                                         let val_end = if url_end > 0u64 { url_end } else if call_end > 0u64 { call_end } else { scan_scheme_token_end(input, val_start) }
                                         out.push_str_range(input, i, val_start - i)
