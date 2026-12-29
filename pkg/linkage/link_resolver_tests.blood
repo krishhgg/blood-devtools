@@ -17,7 +17,9 @@ priv fn r_span(value: u64) -> Option<str> {
 
 priv fn r_report(i: u64, r: MReport) -> bdev.contract.ValidatedEvent {
     let conflicts: Vec<bdev.contract.CarrierConflict> = []
-    if r.conflicted {
+    // Half of the conflicts are a transaction with two outcomes instead.
+    let by_tx = r.conflicted && r.other_runs.len() == 0 && i % 2 == 0
+    if r.conflicted && !by_tx {
         conflicts.push(bdev.contract.CarrierConflict {
             field: .ServiceId,
             claims: [bdev.contract.CarrierClaim { carrier: "a", value: "s1" }, bdev.contract.CarrierClaim { carrier: "b", value: "s2" }],
@@ -34,17 +36,49 @@ priv fn r_report(i: u64, r: MReport) -> bdev.contract.ValidatedEvent {
         }
         conflicts.push(bdev.contract.CarrierConflict { field: .RunId, claims: move claims })
     }
-    bdev.contract.ValidatedEvent {
-        carrier_conflicts: move conflicts,
-        ..make_http_event("e$i", "p$i", 1, 10,
-            bdev.contract.TraceContext { trace_id: r_trace(r.ids[M_TRACE]), span_id: r_span(r.ids[M_SPAN]) },
-            bdev.contract.CorrelationIds {
-                project_id: r_id("p", r.own_project), fork_id: r_id("f", r.own_fork), run_id: r_id("r", r.own_run),
-                request_id: r_id("q", r.ids[M_REQUEST]), job_id: r_id("j", r.ids[M_JOB]),
-                verification_id: r_id("v", r.ids[M_VERIFICATION]), checkpoint_id: r_id("c", r.ids[M_CHECKPOINT]),
-                scenario_id: r_id("n", r.ids[M_SCENARIO]),
-            }, .Get, "/x", .None)
+    let trace = bdev.contract.TraceContext {
+        trace_id: if r.inherited_trace { .None } else { r_trace(r.ids[M_TRACE]) }, span_id: r_span(r.ids[M_SPAN]),
     }
+    // `r_joined` numbers the span of a trace's other report after the transaction.
+    let supplies = r.ids[M_SPAN] > 3
+    let in_tx = by_tx || r.inherited_trace || supplies
+    let tx = if supplies { r.ids[M_SPAN] - 3 } else { i }
+    let ids = bdev.contract.CorrelationIds {
+        project_id: r_id("p", r.own_project), fork_id: r_id("f", r.own_fork), run_id: r_id("r", r.own_run),
+        request_id: r_id("q", r.ids[M_REQUEST]), job_id: r_id("j", r.ids[M_JOB]),
+        verification_id: r_id("v", r.ids[M_VERIFICATION]), checkpoint_id: r_id("c", r.ids[M_CHECKPOINT]),
+        scenario_id: r_id("n", r.ids[M_SCENARIO]),
+        connection_id: if in_tx { .Some("conn$tx") } else { .None }, tx_id: if in_tx { .Some("tx$tx") } else { .None },
+    }
+    let made = if r.inherited_trace {
+        make_db_change_event("e$i", "p$i", 1, 10, .SqliteChangeset, trace, ids, "items")
+    } else if by_tx || supplies {
+        r_query("e$i", "p$i", trace, ids, if supplies { .Committed } else { .RolledBack })
+    } else {
+        make_http_event("e$i", "p$i", 1, 10, trace, ids, .Get, "/x", .None)
+    }
+    // A run that the event itself does not state comes from its own link.
+    let links: Vec<bdev.contract.EventLink> = if r.run != 0 && r.own_run == 0 {
+        [bdev.contract.EventLink { kind: .CausedBy, run_id: r_id("r", r.run) }]
+    } else {
+        []
+    }
+    bdev.contract.ValidatedEvent { carrier_conflicts: move conflicts, links: move links, ..made }
+}
+
+priv fn r_query(
+    id: str, producer: str, trace: bdev.contract.TraceContext, ids: bdev.contract.CorrelationIds, end: bdev.contract.Durability,
+) -> bdev.contract.ValidatedEvent {
+    bdev.contract.ValidatedEvent { durability: .Some(end), ..make_db_query_event(id, producer, 1, 10, trace, ids, "items") }
+}
+
+// The other event of a transaction that report `i` needs, if any. It says
+// nothing about a cause itself: it only ends the transaction another way.
+priv fn r_companion(i: u64, r: MReport) -> Option<bdev.contract.ValidatedEvent> {
+    if !r.conflicted || r.other_runs.len() > 0 || i % 2 != 0 { return .None }
+    .Some(r_query("tx_e$i", "px$i", bdev.contract.TraceContext {}, bdev.contract.CorrelationIds {
+        project_id: r_id("p", r.own_project), fork_id: r_id("f", r.own_fork), connection_id: .Some("conn$i"), tx_id: .Some("tx$i"),
+    }, .Committed))
 }
 
 priv fn r_source(c: MCase) -> bdev.contract.ValidatedEvent {
@@ -70,6 +104,7 @@ priv fn r_store(c: MCase, reverse: bool) -> State {
     let events: Vec<bdev.contract.ValidatedEvent> = []
     for i in 0..c.reports.len() {
         events.push(r_report(i + 1, c.reports[i]))
+        if r_companion(i + 1, c.reports[i]) is .Some(ev) { events.push(ev) }
     }
     events.push(r_source(c))
     let state = State.new()
@@ -124,10 +159,45 @@ priv fn r_scoped(c: MCase, mut seed: u64) -> MCase {
     d
 }
 
+// Reports whose run or trace is not their own, on spans that they share.
+priv fn r_joined(c: MCase, mut seed: u64) -> MCase {
+    let d = c.clone()
+    let n = d.reports.len()
+    for i in 0..n {
+        let r = d.reports[i].clone()
+        if i > 0 && r.ids[M_TRACE] == 0 && m_next(mut seed, 3) == 0 {
+            r.ids[M_TRACE] = d.reports[i - 1].ids[M_TRACE]
+            r.ids[M_SPAN] = d.reports[i - 1].ids[M_SPAN]
+        }
+        r = m_stated(r)
+        r.conflicted = m_next(mut seed, 6) == 0
+        // Its own link gives it a run that no other report states, because a
+        // conflicted report of that run would leave the link without support.
+        if r.run != 0 && r.ids[M_SPAN] != 0 && m_next(mut seed, 2) == 0 {
+            r.run += 4
+            r.own_run = 0
+            r.claims = [r.run]
+        }
+        // Another report of the transaction states the trace, on a span of its own.
+        // The two share their run, as a transaction does.
+        if r.ids[M_TRACE] != 0 && r.ids[M_REQUEST] == 0 && !r.conflicted && i < 6 && m_next(mut seed, 3) == 0 {
+            r.inherited_trace = true
+            let other = MReport { run: r.run, project: r.project, fork: r.fork }
+            other.ids[M_TRACE] = r.ids[M_TRACE]
+            other.ids[M_SPAN] = i + 4
+            d.reports.push(m_stated(other))
+        }
+        d.reports[i] = r
+    }
+    d
+}
+
 priv struct RCounts {
     pub linked: u64 = 0,
     pub conflicting: u64 = 0,
     pub hidden: u64 = 0,
+    // Reports on a span whose runs, projects or forks differ.
+    pub spans: u64 = 0,
     pub failed: u64 = 0,
     pub failures: str = "",
 }
@@ -137,6 +207,29 @@ priv fn r_fail(mut n: RCounts, what: str, c: MCase) {
     if n.failed <= 6 { n.failures.push("$what: ${m_text(c)}. ") }
 }
 
+// Whether the reports that state this span themselves already disagree on their
+// own runs. That conflict stays as it is, without the runs from links.
+priv fn r_own_runs_differ(rs: Vec<MReport>, i: u64) -> bool {
+    for a in rs {
+        for b in rs {
+            if m_same_span(rs[i], a) && m_same_span(a, b) && !a.inherited_trace && !b.inherited_trace && a.own_run != b.own_run {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn r_names_run(own: ResolvedAttribution, run: u64) -> bool {
+    for conflict in own.attribution_conflicts {
+        if conflict.field != .RunId { continue }
+        for claim in conflict.claims {
+            if claim.value == "r$run" { return true }
+        }
+    }
+    false
+}
+
 priv fn r_check(mut n: RCounts, c: MCase, reverse: bool) {
     let state = r_store(c, reverse)
     let whole = resolve_store(state)
@@ -144,21 +237,75 @@ priv fn r_check(mut n: RCounts, c: MCase, reverse: bool) {
     let want = r_expected(c)
     if want.starts_with("run") { n.linked += 1 }
     if want == "conflicting" { n.conflicting += 1 }
-    if shown != want { r_fail(mut n, "$shown, want $want", c) }
+    // A report whose derived run is in conflict no longer has that run, so the
+    // model, which still sees it, cannot decide a link to that report.
+    let lost = false
+    for i in 0..c.reports.len() {
+        lost = lost || (c.reports[i].own_run == 0 && c.reports[i].run != 0 && m_owner_conflict(c.reports, i))
+    }
+    if shown != want && !lost { r_fail(mut n, "$shown, want $want", c) }
+    // A run conflict names every run of the reports that it is about.
+    let w = whole.resolved[state.event_index.get_cloned_str("w") ?? 0]
+    if has_conflict_for_field(w.attribution_conflicts, .RunId) && !lost {
+        let rs = m_whole_spans(c.reports)
+        for k in m_run_reports(rs, c.src, m_with_pair(rs, c.link), c.link.ids[M_SPAN] == 0, false) {
+            if rs[k].project != c.src.project || rs[k].fork != c.src.fork { continue }
+            for run in rs[k].other_runs {
+                if !r_names_run(w, run) { r_fail(mut n, "run $run not shown", c) }
+            }
+        }
+    }
+    // Each report of a conflicted span shows that conflict itself.
+    for i in 0..c.reports.len() {
+        if !m_owner_conflict(c.reports, i) { continue }
+        n.spans += 1
+        let own = whole.resolved[state.event_index.get_cloned_str("e${i + 1}") ?? 0]
+        if own.attribution != .Conflicting { r_fail(mut n, "clean report ${i + 1}", c) }
+        for k in 0..c.reports.len() {
+            if m_same_span(c.reports[i], c.reports[k]) && m_differs(c.reports[i].run, c.reports[k].run)
+                && !r_own_runs_differ(c.reports, i)
+                && (own.effective_run_id.is_some() || !r_names_run(own, c.reports[k].run))
+            {
+                r_fail(mut n, "report ${i + 1} hides run ${c.reports[k].run}", c)
+            }
+        }
+    }
     if c.src.fork != 0 {
-        let view = r_shown(resolve_store_scoped_from_global(state, whole, .OnlyFork("f${c.src.fork}"), .All), state)
+        let part = resolve_store_scoped_from_global(state, whole, .OnlyFork("f${c.src.fork}"), .All)
+        for i in 0..state.events.len() {
+            let clean = whole.resolved[i].attribution != .Conflicting
+            let run = part.resolved[i].effective_run_id.clone()
+            if part.in_scope_mask[i] && ((clean && part.resolved[i].attribution == .Conflicting)
+                || (run.is_some() && run != whole.resolved[i].effective_run_id))
+            {
+                r_fail(mut n, "view of ${state.events[i].event.event_id}", c)
+            }
+        }
+        let view = r_shown(part, state)
         if view != shown { n.hidden += 1 }
         if !r_view_keeps(view, shown) { r_fail(mut n, "view $view, whole $shown", c) }
     }
 }
 
-priv fn r_compare(start: u64, count: u64) -> RCounts {
+// With `joined`, also larger graphs, reports that share spans through links and
+// transactions, and links that name a fork.
+priv fn r_compare(start: u64, count: u64, joined: bool) -> RCounts {
     let seed = start
     let n = RCounts {}
     for _ in 0..count {
-        let c = m_graph(mut seed, m_next(mut seed, 2) == 0)
-        let scopes = m_next(mut seed, 3)
-        if scopes == 0 { c = r_scoped(c, mut seed) }
+        if !joined {
+            let c = m_graph(mut seed, m_next(mut seed, 2) == 0)
+            let scopes = m_next(mut seed, 3)
+            if scopes == 0 { c = r_scoped(c, mut seed) }
+            r_check(mut n, c, m_next(mut seed, 2) == 0)
+            continue
+        }
+        let kind = m_next(mut seed, 6)
+        let c = if kind == 5 { m_attempts(mut seed) } else if kind == 4 { m_large(mut seed) } else { m_graph(mut seed, kind % 2 == 1) }
+        let more = m_next(mut seed, 4)
+        if more == 0 { c = r_scoped(c, mut seed) }
+        if more == 1 && kind < 4 { c = r_joined(c, mut seed) }
+        if m_next(mut seed, 12) == 0 { c.link.fork = 1 + m_next(mut seed, 2) }
         r_check(mut n, c, m_next(mut seed, 2) == 0)
     }
     n
@@ -179,16 +326,29 @@ test "The resolver gives every written case its required result" (seed: u64) {
 // A test with a seed runs once for each of the seeds 0 to 7. On the VM each run
 // has its own memory cap, which leaves room for about 80 graphs.
 test "The resolver agrees with the reference model on generated graphs" (seed: u64) {
-    let n = r_compare(6000 + seed, 75)
+    let n = r_compare(6000 + seed, 75, false)
     assert n.failures == ""
     assert n.linked > 5 && n.conflicting > 2
 }
 
 @tag("native")
 test "The resolver agrees with the reference model on six thousand graphs" (seed: u64) {
-    let n = r_compare(6100 + seed, 750)
+    let n = r_compare(6100 + seed, 750, false)
     assert n.failures == ""
     assert n.linked > 60 && n.conflicting > 25 && n.hidden > 0
+}
+
+test "The resolver agrees with the reference model on joined and larger graphs" (seed: u64) {
+    let n = r_compare(6200 + seed, 40, true)
+    assert n.failures == ""
+    assert n.linked > 0 && n.conflicting > 2 && n.spans > 0
+}
+
+@tag("native")
+test "The resolver agrees with the reference model on six thousand joined and larger graphs" (seed: u64) {
+    let n = r_compare(6300 + seed, 750, true)
+    assert n.failures == ""
+    assert n.linked > 60 && n.conflicting > 100 && n.hidden > 0 && n.spans > 100
 }
 
 // ---- Links to a cause that is not stored ----

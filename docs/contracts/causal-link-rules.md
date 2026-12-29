@@ -11,6 +11,11 @@ A `caused_by` or `job_origin` link names its cause by some set of IDs. This page
 - A **selector** is one part of the link: the named event, an exact span (`trace_id` with `span_id`), a trace alone, a request, a job, a verification, a checkpoint, a scenario, or a run. Rule 12 says which of them must match a stored report.
 - The **component** of a report is every report reachable from it through exact spans and request IDs.
 - A **verdict** is linked with a run, linked without a run, unknown, or conflicting.
+- A report can **anchor** its transaction when it states a trace or request, and it is no snapshot diff. If it is not from a transaction journal or SQLite changeset, an action, a job, or a run on an instrumented span or localhost request is enough too.
+- A report is **grounded** when the evidence shows what it belongs to. A report with a conflict, a broken replay isolation or an invalid parent is never grounded, and neither is a snapshot diff. Any other report is grounded when one of these holds:
+  - It states a trace or request itself. For a report that is not from a transaction journal or SQLite changeset, an action, job, attempt, model call or verification is enough too. So is a run on an explicit invariant check, a replay, an instrumented span or a localhost request.
+  - Its parent span, or the event that anchors its transaction, is grounded and not of another project or fork.
+  - One of its own causal links is linked with grounded reports as the only support.
 
 ## Priorities
 
@@ -44,11 +49,17 @@ When two rules pull in different directions, the earlier line wins.
    - Reports selected only by verification, checkpoint or scenario supply the run when nothing above does, and only if they all agree. Such a report cannot supply the run if it states a value for a field on which the component of a report selected by event, span or request holds several values, because it may describe another attempt. If one of these reports has a component that states every ID in the link, differing runs conflict even when none of them can supply the run.
    - If an unscoped report supplies the run while a scoped report shares the request, any other run on the trace conflicts, whatever its request.
    - A link without support is conflicting when the reports it names state two runs, or another run than the link, and unknown otherwise. Those are the reports on its request, span or trace, the event it names, and the reports on its job. The named event and the reports on the job do not count when they contradict an ID in the link. Replays and reports of a foreign scope never count.
-9. **Span conflicts.** A carrier conflict, or two values for run, project, fork, request, verification, checkpoint or scenario, affects every report of that exact span, even one that already has another conflict. A project or fork that a report has only through its own link is compared too. For run, project and fork, a report that states the trace itself also disagrees by leaving out what another one states. A report that inherits its trace from a transaction is compared only by the values it has. The conflict does not reach reports off that span through their request.
+9. **Span conflicts.** A carrier conflict, or two values for run, project, fork, request, verification, checkpoint or scenario, affects every report of that exact span, even one that already has another conflict. A project or fork that a report has only through its own link is compared too. For run, project and fork, a report that states the trace itself also disagrees by leaving out what another one states. A report that inherits its trace from a transaction is compared only by the values it has. The conflict does not reach reports off that span through their request. A run, project or fork conflict of one report also affects the other reports of its transaction. So does any other conflict of a report that can anchor the transaction. The transaction then supplies no run, project, fork, trace or request. A report that is already on a span through the transaction's trace stays on that span.
 10. **Named events.** A job, verification, checkpoint or scenario that the named event or its exact span states does not bring in a run from other reports, even when the event has no run. Rule 8 still applies to every request, trace or span the link names.
 11. **Run-only links.** A run ID claimed by two projects supports no link, whatever the fork.
 12. **What a link must name.** A named event or exact span must be stored. Any other link needs a run it names, or at least one ID that a stored report states. IDs that no report states are otherwise ignored. A link that names only verifications, checkpoints or scenarios supports nothing.
 13. **Unknown stays unknown.** Timestamps, ports and arrival order never affect a verdict.
+
+## What a writer's record shows
+
+The shared verdict of rule 1 counts ungrounded reports as support. It decides the run and the conflict that the source shows. The writer is known only when the grounded reports alone also link it. If both verdicts name a run, it must be the same run. Otherwise the writer is unknown, without a run, even where the grounded reports alone would be conflicting. An ungrounded report cannot make a writer known, but it may state the run when the grounded reports alone give none. An HTTP source needs no grounded report.
+
+A run conflict on the source names every run stated by the reports that the link names. This also holds when the conflict comes from the named event and the link itself has no support.
 
 ## Links to a cause that is not stored
 
@@ -58,8 +69,17 @@ This does not make attribution depend on arrival order. The same stored events a
 
 ## Known limit
 
-A few request splits still create a link, or gain a run, outside the three cases under priority 3. Generated tests find about one to three in 3 million. The checks report them as failures. Trying every split of the 9 million graphs with up to four reports finds 502 in 127 million request splits, all of the first or third shape below. None of 60 million span splits does. The known shapes are:
+A few request splits still create a link, or gain a run, outside the three cases under priority 3. The checks report them as failures. Trying every split of the 9 million graphs with up to four reports finds 1,058 in 127 million request splits. Of these, 706 gain a run, and in 556 of them the result was a link without a run before. None of 60 million span splits creates a link or gains a run. The known shapes are:
 
 - A value leaves a conflicted span for a report that the link does not select.
 - A checkpoint leaves a report that sits beside a different checkpoint on the same request.
 - The named report leaves a span on which another report states a different verification.
+- A report on the link's request states the run, and the run leaves a verification, or a span with a verification, that another report on that request contradicts.
+
+One more kind is counted on its own, 102,998 times in the same splits. An ID of the link leaves the named event, so rule 10 no longer holds back the run of another report that states this ID. A link without a run then gains that run.
+
+A stored conflict keeps its first 64 claims, in the order of their carriers, and sets `claims_truncated` when it leaves some out. With more than 64 reports on one span, a run that only a later report states can be missing from the conflict. The verdict itself uses all of them.
+
+A writer can stay unknown because of another writer that is refused in the same step. The last check refuses both and does not try the first again without the second. No writer becomes known this way.
+
+Two kinds of chain cost time that grows with the square of their length. In one, each event links to the event before it. In the other, each writer is refused only after the writer before it, which starts the grounding again every time. At 2,000 events a native run takes about 0.7 seconds for the first and 0.8 seconds for the second, without start-up. The same number of ordinary linked events takes less than 0.2 seconds.
