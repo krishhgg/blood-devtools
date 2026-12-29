@@ -96,4 +96,6 @@ A stored conflict keeps its first 64 claims, in the order of their carriers, and
 
 A writer can stay unknown because of another writer that is refused in the same step. The last check refuses both and does not try the first again without the second. No writer becomes known this way.
 
-Two kinds of chain cost time that grows with the square of their length. In one, each event links to the event before it. In the other, each writer is refused only after the writer before it, which starts the grounding again every time. At 2,000 events a native run takes about 0.7 seconds for the first and 0.8 seconds for the second, without start-up. The same number of ordinary linked events takes less than 0.2 seconds.
+Two kinds of chain cost time that grows with the square of their length. In one, each event links to the event before it, and a run passes along the whole chain. In the other, each writer is refused only after the writer before it, which starts the grounding again every time. At 2,000 events, one resolution takes about 6.5 seconds for the first and 0.9 seconds for the second. This is a native `--release` run on one core of a shared 16-core ARM server (Neoverse V2) that was busy with other work. The first takes about 1.5 seconds at 1,000 events. 2,000 ordinary linked events take less than 0.2 seconds.
+
+The VM stops a test after 64 MiB of allocations in total. One chain of 64 linked events fits in that, and one of 96 does not. Long chains can only be tested natively.
