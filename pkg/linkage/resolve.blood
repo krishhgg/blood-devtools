@@ -62,6 +62,8 @@ priv struct EventTxInheritance {
     pub inherited_project_id: Option<str>,
     pub inherited_run_id: Option<str>,
     pub inherited_trace_id: Option<str>,
+    // Whether the trace only says on which exact span the event is.
+    pub trace_for_span_only: bool = false,
     pub inherited_request_id: Option<str>,
     pub inherited_prov_proj: Option<str>,
     pub inherited_prov_fork: Option<str>,
@@ -86,9 +88,9 @@ priv struct Latches {
     pub tx_disqualified: std.SecureMap<str, bool>,
     pub tx_durability: std.SecureMap<str, bool>,
     pub tx_conflicts: std.SecureMap<str, Vec<bdev.contract.DerivedConflict>>,
-    // The trace and request of a transaction that put a report on a span in conflict.
-    // The conflict reaches the transaction, but the report stays on that span.
-    pub kept_ids: Vec<EventTxInheritance>,
+    // The trace of a transaction that put a report on a span in conflict. The conflict
+    // reaches the transaction, but the report stays on that span.
+    pub kept_traces: Vec<Option<str>>,
 }
 
 /// The events of each transaction that a pass can see, and what the transaction gives them.
@@ -371,6 +373,7 @@ priv fn tx_inheritance_eq(a: EventTxInheritance, b: EventTxInheritance) -> bool 
         && a.inherited_project_id == b.inherited_project_id
         && a.inherited_run_id == b.inherited_run_id
         && a.inherited_trace_id == b.inherited_trace_id
+        && a.trace_for_span_only == b.trace_for_span_only
         && a.inherited_request_id == b.inherited_request_id
         && a.inherited_prov_proj == b.inherited_prov_proj
         && a.inherited_prov_fork == b.inherited_prov_fork
@@ -2774,9 +2777,9 @@ priv fn inherit_from_transactions(
                     }
                 }
             }
-            if entry.inherited_trace_id.is_none() && latches.kept_ids[idx].inherited_trace_id.is_some() {
-                entry.inherited_trace_id = latches.kept_ids[idx].inherited_trace_id.clone()
-                entry.inherited_request_id = latches.kept_ids[idx].inherited_request_id.clone()
+            if entry.inherited_trace_id.is_none() && latches.kept_traces[idx].is_some() {
+                entry.inherited_trace_id = latches.kept_traces[idx].clone()
+                entry.trace_for_span_only = true
             }
             if !tx_inheritance_eq(tx.inherited[idx], entry) {
                 out[idx] = true
@@ -3787,7 +3790,7 @@ priv fn resolve_store_core(
         replay_is_child: if hints.active { hints.event_replay_is_child.clone() } else { Vec.filled(n, false) },
         run_reassigned: Vec.filled(n, false), tx_disqualified: std.SecureMap.with_key(state.sip_key),
         tx_durability: std.SecureMap.with_key(state.sip_key), tx_conflicts: std.SecureMap.with_key(state.sip_key),
-        kept_ids: Vec.filled(n, empty_tx_inheritance()),
+        kept_traces: Vec.filled(n, .None),
     }
 
     let span_conflicts = collect_span_conflicts(state, facts, use_mask, allowed_mask)
@@ -3936,6 +3939,40 @@ priv fn resolve_store_core(
             continue
         }
 
+        // Reports of one exact span cannot end up with different runs, projects or forks.
+        // This comes before the conflicts of links, because a transaction in conflict takes
+        // evidence away from them, and a conflict that a link found is never taken back.
+        let any_new_span_disq = false
+        let joined = inherited_span_groups(state, tx_inherited, use_mask, allowed_mask)
+        for g in 0..joined.len() + span_groups.len() {
+            let inherited = g < joined.len()
+            let group = if inherited { joined[g].clone() } else { span_groups[g - joined.len()].clone() }
+            let found = derived_span_conflicts(state, group, cur_ctx, if inherited { all_fields } else { owner_fields }, tx_inherited)
+            if inherited {
+                for i in group { push_all_conflicts(mut found, l1_conflicts[i]) }
+                found = merge_derived_conflicts_uncapped(found)
+            }
+            for i in group {
+                if found.len() > 0 && state.events[i].event.trace.trace_id.is_none() { latches.kept_traces[i] = tx_inherited[i].inherited_trace_id.clone() }
+                let missing: Vec<bdev.contract.DerivedConflict> = []
+                for c in found {
+                    // A view shows a conflict only where the whole store has it. An
+                    // event that has the conflict already keeps its own claims.
+                    if (hints.active && !(hints.event_conflicted[i] && hints.event_conflict_fields[i].contains(c.field)))
+                        || is_in_conflict(l1_conflicts, latches, i, c.field)
+                    {
+                        continue
+                    }
+                    missing.push(c.clone())
+                }
+                if add_conflicts(mut latches.event_conflicts[i], missing) {
+                    latches.disqualified[i] = true
+                    any_new_span_disq = true
+                }
+            }
+        }
+        if any_new_span_disq { continue }
+
         // Tier 2: transactions in conflict, now also through the links of their events.
         let agreed = TxRound { groups: std.SecureMap.with_key(state.sip_key), inherited: tx_inherited.clone() }
         inherit_from_transactions(
@@ -3956,38 +3993,6 @@ priv fn resolve_store_core(
             if add_conflicts(mut latches.event_conflicts[i], tx_inherited[i].conflicts) { any_new_ev_disq = true }
         }
         if any_new_ev_disq { continue }
-
-        // Reports of one exact span cannot end up with different runs, projects or forks.
-        let any_new_span_disq = false
-        let joined = inherited_span_groups(state, tx_inherited, use_mask, allowed_mask)
-        for g in 0..joined.len() + span_groups.len() {
-            let inherited = g < joined.len()
-            let group = if inherited { joined[g].clone() } else { span_groups[g - joined.len()].clone() }
-            let found = derived_span_conflicts(state, group, cur_ctx, if inherited { all_fields } else { owner_fields }, tx_inherited)
-            if inherited {
-                for i in group { push_all_conflicts(mut found, l1_conflicts[i]) }
-                found = merge_derived_conflicts_uncapped(found)
-            }
-            for i in group {
-                if found.len() > 0 && state.events[i].event.trace.trace_id.is_none() { latches.kept_ids[i] = tx_inherited[i].clone() }
-                let missing: Vec<bdev.contract.DerivedConflict> = []
-                for c in found {
-                    // A view shows a conflict only where the whole store has it. An
-                    // event that has the conflict already keeps its own claims.
-                    if (hints.active && !(hints.event_conflicted[i] && hints.event_conflict_fields[i].contains(c.field)))
-                        || is_in_conflict(l1_conflicts, latches, i, c.field)
-                    {
-                        continue
-                    }
-                    missing.push(c.clone())
-                }
-                if add_conflicts(mut latches.event_conflicts[i], missing) {
-                    latches.disqualified[i] = true
-                    any_new_span_disq = true
-                }
-            }
-        }
-        if any_new_span_disq { continue }
 
         // Tier 4: In scoped mode, once all purely in-scope conflicts have converged,
         // apply any remaining cross-scope global disqualifications without disclosing excluded IDs,
