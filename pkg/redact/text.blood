@@ -1137,30 +1137,62 @@ priv struct SqlSpan {
     end: u64,
 }
 
+/// Whether a reading can be the right one. SQL has nothing stuck to the outside of a
+/// quote, and a reading with the quotes the wrong way round nearly always has.
+@derive(Copy)
+priv enum SqlFit {
+    Fits,
+    /// It fails before its first literal in doubt ends, so it is not the right one.
+    Wrong,
+    /// It fails later, where text that is no SQL can stand.
+    Unclear,
+}
+
 /// What one reading finds in SQL text.
 priv struct SqlRead {
     /// Its literals, in order. The rules for sure text need none.
     spans: Vec<SqlSpan>,
     /// Where the statement ends.
     end: u64,
-    /// It counts before this. A reading fails at an open quote, and at a backslash
-    /// outside quotes and comments. Then it counts to its last `;`, and to its last line
-    /// end in error text: the statement can have ended there.
-    counts_to: u64,
+    fit: SqlFit,
+    /// Whether the text ends in a quote or a comment.
+    is_open: bool,
     /// The first literal with a backslash before a quote of its own kind.
     doubt: Option<u64>,
 }
 
+/// Whether the text at `at` can stand right after a closing `quote` in SQL.
+priv fn can_follow_sql_quote(sql: str, at: u64, quote: u8) -> bool {
+    let b = sql.byte(at)
+    match b {
+        ',' | ')' | ';' | '=' | '<' | '>' | '|' | '!' | '+' | '*' | ']' | '}' | '.' | '\'' | '"' => true,
+        // A name can have arguments or an index after it.
+        '(' | '[' => quote != '\'',
+        // In JSON a value follows it.
+        ':' => matches_exact_at(sql, at, "::") || matches_exact_at(sql, at, ":\"") || at + 1u64 >= sql.len() || sql.byte(at + 1u64) <= ' ',
+        '/' => matches_exact_at(sql, at, "/*"),
+        '-' => matches_exact_at(sql, at, "--") || matches_exact_at(sql, at, "->") || matches_exact_at(sql, at, "- "),
+        _ => b <= ' ',
+    }
+}
+
+/// How a reading fits that fails now, when `doubt` is its first literal in doubt.
+priv fn fail_sql_read(fit: SqlFit, doubt: Option<u64>) -> SqlFit {
+    if !(fit is .Fits) { fit } else if doubt.is_some() { SqlFit.Unclear } else { SqlFit.Wrong }
+}
+
 priv fn is_sql_name_byte(b: u8, reading: SqlReading) -> bool { is_sql_ident_char(b) || (b >= 128u8 && !reading.is_today) }
 
-/// Reads the literals of the SQL text at `start`. With `by_statement` it stops at the
+/// Reads the literals of the SQL text at `start`. A reading fails at a quote with a word or
+/// a backslash stuck to it, at a backslash outside quotes and comments, and at a quote or
+/// comment that never closes. With `by_statement` it stops at the
 /// end of the statement: strings, dollar quotes, block comments, parentheses, indented
 /// lines and lines with SQL clauses belong to it, and a log or header line does not.
 priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) -> SqlRead {
     let n = raw.len()
     let spans: Vec<SqlSpan> = []
     let doubt: Option<u64> = .None
-    let (last_end, counts_to) = (start, SQL_ALL)
+    let (fit, is_open) = (SqlFit.Fits, false)
     let i = start
     let line_start = start
     let paren_depth: u64 = 0
@@ -1174,6 +1206,7 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
         let is_comment = if reading.is_mysql { b == '#' || (b == '-' && next == '-' && (i + 2u64 >= n || raw.byte(i + 2u64) <= ' ')) } else { b == '-' && next == '-' }
         if is_comment {
             while i < n && raw.byte(i) != '\n' && raw.byte(i) != '\r' { i = i + 1u64 }
+            is_open = i >= n
             continue
         }
 
@@ -1181,7 +1214,7 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
         if b == '/' && next == '*' {
             let close = i + 2u64
             while close + 1u64 < n && !(raw.byte(close) == '*' && raw.byte(close + 1u64) == '/') { close = close + 1u64 }
-            if close + 1u64 >= n { return SqlRead { spans, end: n, counts_to: if reading.may_be_cut { counts_to } else { last_end }, doubt } }
+            if close + 1u64 >= n { return SqlRead { spans, end: n, fit: if reading.may_be_cut { fit } else { fail_sql_read(fit, doubt) }, is_open: true, doubt } }
             i = close + 2u64
             continue
         }
@@ -1194,9 +1227,15 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
             let is_e = has_prefix && (b == 'E' || b == 'e')
             let escapes = is_e || (b != '`' && if b == '"' { reading.escapes_double } else { reading.escapes_single })
             let end = find_closed_quote(raw, quote_at, escapes) ?? 0u64
-            if end == 0u64 && !reading.may_be_cut { return SqlRead { spans, end: n, counts_to: last_end, doubt } }
+            let is_stuck = !reading.is_today && ((i > start && (raw.byte(i - 1u64) == '\\' || is_sql_name_byte(raw.byte(i - 1u64), reading)))
+                || (end > 0u64 && end < n && !can_follow_sql_quote(raw, end, b)))
+            if is_stuck || (end == 0u64 && !reading.may_be_cut) {
+                fit = fail_sql_read(fit, doubt)
+                if !reading.may_be_cut { return SqlRead { spans, end: n, fit, is_open: true, doubt } }
+            }
             if doubt.is_none() && !is_e && b != '`' && has_backslash_quote(raw, quote_at + 1u64, end, raw.byte(quote_at)) { doubt = .Some(i) }
             if !reading.is_today && (b != '`' || end == 0u64) { spans.push(SqlSpan { start: i, end: if end == 0u64 { n } else { end } }) }
+            is_open = end == 0u64
             i = if end == 0u64 { n } else { end }
             ended_with_semi = false
             continue
@@ -1205,8 +1244,9 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
         // A literal in dollar quotes can have more lines.
         if b == '$' && reading.has_dollar_quotes && (reading.is_today || !after_name) {
             if scan_dollar_quoted_sql_literal(raw, i) is .Some(end) {
-                if end == n && !reading.may_be_cut && !closes_dollar_quote(raw, i, end) { return SqlRead { spans, end: n, counts_to: last_end, doubt } }
+                if end == n && !reading.may_be_cut && !closes_dollar_quote(raw, i, end) { return SqlRead { spans, end: n, fit: fail_sql_read(fit, doubt), is_open: true, doubt } }
                 if !reading.is_today { spans.push(SqlSpan { start: i, end }) }
+                is_open = end == n && !closes_dollar_quote(raw, i, end)
                 i = end
                 ended_with_semi = false
                 continue
@@ -1231,13 +1271,11 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
 
         if b == ';' {
             ended_with_semi = true
-            last_end = i + 1u64
             i = i + 1u64
             continue
         }
 
         if by_statement && (b == '\n' || b == '\r') {
-            last_end = i
             let nl_end = if b == '\r' && i + 1u64 < n && raw.byte(i + 1u64) == '\n' {
                 i + 2u64
             } else {
@@ -1302,12 +1340,13 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
             ended_with_semi = false
         }
         if b == '\\' && !reading.is_today {
-            if !reading.may_be_cut { return SqlRead { spans, end: n, counts_to: last_end, doubt } }
-            if counts_to == SQL_ALL { counts_to = last_end }
+            // Before a quote, it shows that the quotes are the wrong way round.
+            fit = if fit is .Fits && (next == '\'' || next == '"') { SqlFit.Wrong } else { fail_sql_read(fit, doubt) }
+            if !reading.may_be_cut { return SqlRead { spans, end: n, fit, is_open: true, doubt } }
         }
         i = i + 1u64
     }
-    SqlRead { spans, end: i, counts_to, doubt }
+    SqlRead { spans, end: i, fit, is_open, doubt }
 }
 
 /// Whether a backslash stands before a `quote` in `sql[from..end]`, or up to the end of
@@ -1343,7 +1382,7 @@ priv struct SqlPlan {
     spans: Vec<SqlSpan>,
     /// Where the statement ends.
     end: u64,
-    /// From here on, no reading counts.
+    /// From here on, it is not clear which reading is right.
     cut: u64,
     /// The first literal that is the quoted name of a secret with a value after it.
     label: u64,
@@ -1353,7 +1392,7 @@ priv struct SqlPlan {
 
 /// Reads SQL text at `start` as PostgreSQL. A backslash before a quote in a literal is an
 /// ordinary byte there, and an escape in other settings and in MySQL. Then the other two
-/// readings count as well, or there is no plan and the rules for sure text apply. All
+/// readings that fit count as well, or there is no plan and the rules for sure text apply. All
 /// offsets of a plan are from `start` on.
 priv fn plan_sql(sql: str, start: u64, by_statement: bool) -> Option<SqlPlan> {
     if !may_escape_quote(sql, start, sql.len()) { return .None }
@@ -1361,29 +1400,34 @@ priv fn plan_sql(sql: str, start: u64, by_statement: bool) -> Option<SqlPlan> {
     let .Some(doubt) = first.doubt else { return .None }
     let reads: Vec<SqlRead> = [move first]
     for other in SQL_OTHERS { reads.push(read_sql(sql, start, other, by_statement)) }
-    let (end, counts_to, label, is_sure) = (start, start, SQL_ALL, true)
+    // The text after the doubt stays when a reading fits that has the doubt in a literal:
+    // MySQL can read it as part of a comment, which says nothing about the rest. PostgreSQL
+    // may not be unclear then, and no other either when the text ends in an open quote or
+    // a comment of the reading that fits.
+    let (is_clear, explains, is_whole, cut) = (true, false, false, doubt)
     for read in reads {
-        counts_to = max_u64(counts_to, read.counts_to)
-        if read.counts_to == SQL_ALL { end = max_u64(end, read.end) }
-        let first_spans = reads[0].spans
-        for at in 0..read.spans.len() {
-            let span = read.spans[at]
-            if span.start >= read.counts_to { break }
-            if at >= first_spans.len() || first_spans[at].start != span.start || first_spans[at].end != span.end { is_sure = false }
-            let quote_at = if is_sql_str_prefix(sql.byte(span.start)) { span.start + 1u64 } else { span.start }
-            if span.start < label && is_quoted_secret_label(sql, quote_at, span.end) { label = span.start }
-        }
-        if read.counts_to == SQL_ALL && read.spans.len() != first_spans.len() { is_sure = false }
+        if read.fit is .Unclear { is_clear = false }
+        if read.doubt is .Some(at) { cut = min_u64(cut, at) }
+        if !(read.fit is .Fits) { continue }
+        for span in read.spans { if span.start <= doubt && doubt < span.end {
+            explains = true
+            if !read.is_open { is_whole = true }
+        } }
     }
-    if reads[0].counts_to != SQL_ALL { is_sure = false }
-    let cut = counts_to
-    if cut != SQL_ALL {
-        end = sql.len()
-        let statement = cut
-        while statement > start && sql.byte(statement - 1u64) != ';' { statement = statement - 1u64 }
-        if doubt >= statement { cut = min_u64(cut, doubt) }
-        // All readings are the same up to the first quote or comment.
-        while cut < end && !may_start_sql_quote(sql, cut) { cut = cut + 1u64 }
+    if (is_whole && !(reads[0].fit is .Unclear)) || (is_clear && explains) { cut = SQL_ALL }
+    let (end, label, is_sure) = (if cut == SQL_ALL { start } else { sql.len() }, SQL_ALL, cut == SQL_ALL)
+    let counts = [false, false, false]
+    for r in 0..3u64 {
+        counts[r] = reads[r].fit is .Fits || (r == 0u64 && cut != SQL_ALL)
+        if !counts[r] { continue }
+        end = max_u64(end, reads[r].end)
+        if reads[r].spans.len() != reads[0].spans.len() { is_sure = false }
+        for at in 0..reads[r].spans.len() {
+            let span = reads[r].spans[at]
+            if at >= reads[0].spans.len() || reads[0].spans[at].start != span.start || reads[0].spans[at].end != span.end { is_sure = false }
+            let quote_at = if is_sql_str_prefix(sql.byte(span.start)) { span.start + 1u64 } else { span.start }
+            if span.start < min_u64(label, cut) && is_quoted_secret_label(sql, quote_at, span.end) { label = span.start }
+        }
     }
     // The three lists are in order.
     let spans: Vec<SqlSpan> = []
@@ -1391,9 +1435,9 @@ priv fn plan_sql(sql: str, start: u64, by_statement: bool) -> Option<SqlPlan> {
     loop {
         let (from, first_start) = (3u64, SQL_ALL)
         for r in 0..3u64 {
-            if at[r] >= reads[r].spans.len() { continue }
+            if !counts[r] || at[r] >= reads[r].spans.len() { continue }
             let span = reads[r].spans[at[r]]
-            if span.start < reads[r].counts_to && span.start < cut && span.start < first_start {
+            if span.start < cut && span.start < first_start {
                 from = r
                 first_start = span.start
             }
@@ -1410,12 +1454,6 @@ priv fn plan_sql(sql: str, start: u64, by_statement: bool) -> Option<SqlPlan> {
         }
     }
     .Some(SqlPlan { spans, end: end - start, cut: if cut == SQL_ALL { cut } else { cut - start }, label: if label == SQL_ALL { label } else { label - start }, is_sure })
-}
-
-/// Whether a literal, a name in quotes or a comment can start at `at` in any reading.
-priv fn may_start_sql_quote(sql: str, at: u64) -> bool {
-    let b = sql.byte(at)
-    b == '\'' || b == '"' || b == '`' || b == '$' || b == '#' || matches_exact_at(sql, at, "--") || matches_exact_at(sql, at, "/*")
 }
 
 /// The end of the statement at `start`, and its plan when it has one.
@@ -1436,10 +1474,11 @@ priv fn read_sql_statement(raw: str, start: u64) -> (u64, Option<SqlPlan>) {
 /// A backslash before a quote is an ordinary byte in PostgreSQL and SQLite, and
 /// escapes the quote in MySQL and in old PostgreSQL settings. Such a text is read in all
 /// three ways, and what any reading that fits has in quotes becomes `?`. A reading does
-/// not fit when a quote or comment never closes, which is fine only for PostgreSQL. When
-/// none fits, the rest of the text becomes one `?`. So the end of a statement can go, as
-/// in `'C:\' AS a FROM t WHERE b = $$can't$$`, and a single MySQL statement that is cut
-/// off can show a part of its last value: `'say \' X`.
+/// not fit when a word or a backslash is stuck to a quote, as in `'it\'s'` for PostgreSQL,
+/// or when a quote or comment never closes, which is fine only for PostgreSQL. When it is
+/// not clear which one fits, all text from that quote on becomes one `?`. So the end of a
+/// statement can go, as in `'x\'AND b = 1` or with `(don't retry)` after it. A single MySQL
+/// statement that is cut off can show a part of its last value: `'say \' X`.
 ///
 /// Without such a backslash it reads PostgreSQL and SQLite text. It does not know Oracle
 /// quotes `q'[it's X]'`, a MySQL comment `# it's`, a comment in a comment
