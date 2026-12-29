@@ -2848,10 +2848,11 @@ priv fn extend_over_split_secret(input: str, query_start: u64, query_end: u64) -
     if find_open_secret_quote(input, start, end) is .Some(open) {
         return keep_last_label(input, open, scan_split_value_end(input, open))
     }
-    // A label in quotes, as in `"password":"x"`, or with its separator.
+    // A label in quotes, as in `"password":"x"`, with or without its separator.
     let word_end = end
     let has_sep = end > start && input.byte(end - 1u64) == '='
-    if has_sep || (end > start && (input.byte(end - 1u64) == '"' || input.byte(end - 1u64) == '\'')) { word_end = end - 1u64 }
+    if has_sep { word_end = end - 1u64 }
+    if word_end > start && (input.byte(word_end - 1u64) == '"' || input.byte(word_end - 1u64) == '\'') { word_end = word_end - 1u64 }
     let word = word_end
     while word > start && (is_namespaced_key_char(input.byte(word - 1u64)) && input.byte(word - 1u64) != '/') {
         word = word - 1u64
@@ -2873,25 +2874,91 @@ priv fn extend_over_split_secret(input: str, query_start: u64, query_end: u64) -
     }
     if value >= n { return end }
     if to_eol { return keep_last_label(input, value, scan_auth_or_cookie_eol_end(input, value)) }
-    let value_end = scan_split_value_end(input, value)
-    if input.byte(value) == '"' || input.byte(value) == '\'' { return keep_last_label(input, value, value_end) }
-    end_taken_text(input, value, value_end)
+    if input.byte(value) == '"' || input.byte(value) == '\'' {
+        return keep_last_label(input, value, scan_split_value_end(input, value))
+    }
+    end_taken_value(input, value, .Space)
 }
 
-/// The end of the value `input[start..end]` of a sensitive key. A value that is
-/// only a scheme, as in `x-auth-token: Bearer <token>`, takes the token as well.
-priv fn scan_scheme_token_end(input: str, start: u64, end: u64) -> u64 {
+/// What ends a value: the stop bytes of a token, of a `key=value` pair, or a space.
+@derive(Copy)
+priv enum ValueStop {
+    Auth,
+    Pair,
+    Space,
+}
+
+priv fn scan_value_stop(input: str, start: u64, stop: ValueStop) -> u64 {
+    let p = start
+    while p < input.len() && !stops_value(input.byte(p), stop) { p = p + 1u64 }
+    p
+}
+
+priv fn stops_value(b: u8, stop: ValueStop) -> bool {
+    match stop {
+        .Auth => is_auth_value_stop(b),
+        .Pair => is_kv_value_stop(b),
+        .Space => is_ascii_ws(b),
+    }
+}
+
+/// The end of the unquoted value at `start` of a sensitive key. A value that is
+/// only a scheme, as in `x-auth-token: Bearer <token>`, takes the token as well,
+/// also when it is in quotes or on a folded line.
+priv fn scan_scheme_token_end(input: str, start: u64) -> u64 {
     let n = input.len()
     let scheme_len = match_auth_scheme_len(input, start)
-    if scheme_len == 0u64 || start + scheme_len != end { return end_taken_text(input, start, end) }
-    if end >= n || !is_horiz_ws(input.byte(end)) { return end }
+    let end = start + scheme_len
+    if scheme_len == 0u64 || (end < n && !is_kv_value_stop(input.byte(end))) { return end_taken_value(input, start, .Pair) }
     let token = end
-    while token < n && is_horiz_ws(input.byte(token)) { token = token + 1u64 }
-    if token >= n || is_auth_value_stop(input.byte(token)) { return end }
+    let folded = false
+    while token < n && is_ascii_ws(input.byte(token)) {
+        if !is_horiz_ws(input.byte(token)) { folded = true }
+        token = token + 1u64
+    }
+    if token == end || token >= n || (folded && !is_horiz_ws(input.byte(token - 1u64))) { return end }
+    let first = input.byte(token)
+    let quote_at = if first == '\\' && token + 1u64 < n { token + 1u64 } else { token }
+    let quote = input.byte(quote_at)
+    if quote == '"' || quote == '\'' {
+        if is_quoted_name(input, quote_at) { return end }
+        let p = quote_at + 1u64
+        while p < n && input.byte(p) != '\n' && input.byte(p) != '\r' {
+            if input.byte(p) == quote { return p + 1u64 }
+            p = p + if input.byte(p) == '\\' && quote_at == token && p + 1u64 < n { 2u64 } else { 1u64 }
+        }
+        return p
+    }
+    if is_auth_value_stop(first) { return end }
     if scheme_len == 16u64 { return keep_last_label(input, token, scan_auth_or_cookie_eol_end(input, token)) }
-    let p = token
-    while p < n && !is_auth_value_stop(input.byte(p)) { p = p + 1u64 }
-    end_taken_text(input, token, p)
+    end_taken_value(input, token, .Auth)
+}
+
+/// The end of the value at `start` when it is a URL, or 0. Its query holds `&`,
+/// `,` and `;`, which end any other value. A user name in it can have spaces.
+priv fn scan_url_value_end(input: str, start: u64) -> u64 {
+    let n = input.len()
+    let p = start
+    while p < n && p - start < 64u64 && is_url_scheme_char(input.byte(p)) { p = p + 1u64 }
+    // `jdbc:mysql://...`
+    if p < n && input.byte(p) == ':' && !matches_exact_at(input, p, "://") {
+        p = p + 1u64
+        while p < n && p - start < 64u64 && is_url_scheme_char(input.byte(p)) { p = p + 1u64 }
+    }
+    if p == start || !matches_exact_at(input, p, "://") { return 0u64 }
+    let url_end = scan_embedded_url_end(input, p + 3u64, false)
+    let end = extend_over_split_secret(input, start, url_end)
+    let to = end
+    for i in p + 3u64..url_end {
+        let b = input.byte(i)
+        if b == '/' || b == '\\' {
+            to = take_path(input, match_unc_home_path_end(input, i) ?? match_posix_home_user_end(input, i) ?? 0u64, to)
+        } else if is_drive_root(input, i) && !is_ascii_alnum(input.byte(i - 1u64)) {
+            to = take_path(input, match_drive_home_user_end(input, i), to)
+        }
+    }
+    // The rest of the name can hold the label of the next secret.
+    if to > end { end_taken_text(input, end, to) } else { end }
 }
 
 /// Where to stop when `input[start..end]` is removed with the secret before it.
@@ -2900,12 +2967,24 @@ priv fn scan_scheme_token_end(input: str, start: u64, end: u64) -> u64 {
 /// result is removed as well. A pair that is already redacted and a local path
 /// are removed whole.
 priv fn end_taken_text(input: str, start: u64, end: u64) -> u64 {
+    end_taken(input, start, .Some(end), .Space)
+}
+
+/// The same for a value that goes on until `stop`. It looks for the stop only as
+/// far as it reads, because a long value can hold many labels.
+priv fn end_taken_value(input: str, start: u64, stop: ValueStop) -> u64 {
+    end_taken(input, start, .None, stop)
+}
+
+priv fn end_taken(input: str, start: u64, known_end: Option<u64>, stop: ValueStop) -> u64 {
     let n = input.len()
-    let to = end
+    let known = known_end.is_some()
+    let to = known_end ?? n
     let i = start
     while i < to {
         let b = input.byte(i)
-        if is_ascii_alpha(b) && (i == start || !is_key_char(input.byte(i - 1u64))) {
+        if !known && stops_value(b, stop) { return i }
+        if is_ascii_alpha(b) && (i == start || starts_name(input, i)) {
             let word = i + 1u64
             while word < to && is_key_char(input.byte(word)) { word = word + 1u64 }
             if starts_unread_secret(input, i, word) {
@@ -2915,28 +2994,99 @@ priv fn end_taken_text(input: str, start: u64, end: u64) -> u64 {
                     let quoted = i > start && (input.byte(i - 1u64) == '"' || input.byte(i - 1u64) == '\'')
                     return if quoted { i - 1u64 } else { i }
                 }
+                if !known { to = scan_value_stop(input, word, stop) }
+                known = true
                 word = clean
                 if word > to { to = word }
                 while to < n && !is_ascii_ws(input.byte(to)) { to = to + 1u64 }
             } else if is_drive_root(input, i) {
-                to = take_path(input, match_drive_home_user_end(input, i), to)
+                let path_end = match_drive_home_user_end(input, i)
+                if path_end > 0u64 {
+                    if !known { to = scan_value_stop(input, i, stop) }
+                    known = true
+                    to = take_path(input, path_end, to)
+                }
             }
             i = word
             continue
         }
         if b == '-' && match_pem_private_key_end(input, i) is .Some(_) { return i }
         if b == '/' || b == '\\' {
-            to = take_path(input, match_unc_home_path_end(input, i) ?? match_posix_home_user_end(input, i) ?? 0u64, to)
+            let path_end = match_unc_home_path_end(input, i) ?? match_posix_home_user_end(input, i) ?? 0u64
+            if path_end > 0u64 {
+                if !known { to = scan_value_stop(input, i, stop) }
+                known = true
+                to = take_path(input, path_end, to)
+            }
         }
         i = i + 1u64
     }
     to
 }
 
-/// Whether removed text ends inside a word: `end_taken_text` stopped there.
+/// Whether the removed text ends where another secret starts.
 priv fn starts_hidden_text(input: str, at: u64) -> bool {
-    at > 0u64 && at < input.len() && !is_key_char(input.byte(at - 1u64)) && !is_drive_root(input, at)
-        && (is_ascii_alpha(input.byte(at)) || input.byte(at) == '-')
+    if at == 0u64 || at >= input.len() || is_key_char(input.byte(at - 1u64)) && !starts_name(input, at) { return false }
+    if input.byte(at) == '-' { return match_pem_private_key_end(input, at).is_some() }
+    if !is_ascii_alpha(input.byte(at)) { return false }
+    let word = at + 1u64
+    while word < input.len() && is_key_char(input.byte(word)) { word = word + 1u64 }
+    starts_unread_secret(input, at, word)
+}
+
+/// Whether a name can start at `at`: after no letter or digit, apart from the
+/// `-`, `--` or `_` in front of a flag or a private name.
+priv fn starts_name(input: str, at: u64) -> bool {
+    let p = at
+    while p > 0u64 && (input.byte(p - 1u64) == '-' || input.byte(p - 1u64) == '_') { p = p - 1u64 }
+    p == 0u64 || !is_ascii_alnum(input.byte(p - 1u64))
+}
+
+/// Whether the text in quotes at `at` is the name of what follows, as in
+/// `Bearer "password": x`.
+priv fn is_quoted_name(input: str, at: u64) -> bool {
+    let n = input.len()
+    let quote = input.byte(at)
+    if quote != '"' && quote != '\'' { return false }
+    let p = at + 1u64
+    while p < n && input.byte(p) != quote && input.byte(p) != '\n' { p = p + 1u64 }
+    if p >= n || input.byte(p) != quote { return false }
+    p = p + 1u64
+    while p < n && is_horiz_ws(input.byte(p)) { p = p + 1u64 }
+    p < n && (input.byte(p) == ':' || input.byte(p) == '=')
+}
+
+/// Whether a long flag has its name at `at`, as in `--password`.
+priv fn is_long_flag(input: str, at: u64) -> bool {
+    at >= 2u64 && matches_exact_at(input, at - 2u64, "--") && (at == 2u64 || !is_key_char(input.byte(at - 3u64)))
+}
+
+/// Whether `input[at..end]` is a long flag that counts, or that names a file or a
+/// setting, as in `--password-file`. It has no secret after it.
+priv fn is_setting_flag(input: str, at: u64, end: u64) -> bool {
+    if !is_long_flag(input, at) { return false }
+    let flag = to_ascii_lower(input[at..end].clone())
+    for prefix in ["no-", "max-", "min-", "num-"] { if matches_exact_at(flag, 0u64, prefix) { return true } }
+    for word in ["count", "file", "path", "dir", "stdin", "name", "type", "mode", "method", "format", "algorithm", "length", "size", "limit", "ttl", "timeout", "expiry", "env"] {
+        if ends_with_ascii_icase(flag, "-$word") { return true }
+    }
+    false
+}
+
+/// Where the value of the long flag `input[at..end]` starts, as in
+/// `--password <value>`, or 0.
+priv fn match_flag_value_start(input: str, at: u64, end: u64) -> u64 {
+    let n = input.len()
+    if !is_long_flag(input, at) { return 0u64 }
+    let p = end
+    while p < n && (is_horiz_ws(input.byte(p)) || matches_exact_at(input, p, "\\\n") || (input.byte(p) == '\n' && input.byte(p - 1u64) == '\\')) {
+        p = p + 1u64
+    }
+    if p == end || p >= n { return 0u64 }
+    let first = input.byte(p)
+    if first == '-' || first == '|' || first == '=' || first == ':'
+        || (is_kv_value_stop(first) && first != '"' && first != '\'') || is_quoted_name(input, p) { return 0u64 }
+    p
 }
 
 /// A user name can have spaces. The rest of the last word goes with it.
@@ -2951,7 +3101,12 @@ priv fn take_path(input: str, path_end: u64, end: u64) -> u64 {
 /// with a token.
 priv fn starts_unread_secret(input: str, at: u64, word: u64) -> bool {
     if word < input.len() && is_ascii_ws(input.byte(word)) && at + match_auth_scheme_len(input, at) == word { return true }
-    word - at >= 3u64 && may_assign_value(input, word) && is_sensitive_key(input[at..word].clone())
+    if word - at < 3u64 || !may_assign_value(input, word) || !is_sensitive_key(input[at..word].clone()) || is_setting_flag(input, at, word) { return false }
+    // A comma separates a name from its value only in a pair, as in `("token", x)`.
+    let sep = word
+    while input.byte(sep) != '=' && input.byte(sep) != ':' && input.byte(sep) != ',' { sep = sep + 1u64 }
+    input.byte(sep) != ',' || (at > 0u64 && !is_namespaced_key_char(input.byte(at - 1u64)) && input.byte(at - 1u64) != ':'
+        && pair_container_close_delim(input, at).is_some())
 }
 
 /// The end of `label: [REDACTED]` or `Bearer [REDACTED]` at `at`, or 0.
@@ -2997,9 +3152,12 @@ priv fn find_open_secret_quote(input: str, start: u64, end: u64) -> Option<u64> 
         let q = input.byte(p)
         let sep = input.byte(p - 1u64)
         if (q != '\'' && q != '"') || (sep != '=' && sep != ':') { continue }
-        let key = p - 1u64
+        // The name can be in quotes too, as in `'token':'two words'`.
+        let key_end = p - 1u64
+        if key_end > start && (input.byte(key_end - 1u64) == '\'' || input.byte(key_end - 1u64) == '"') { key_end = key_end - 1u64 }
+        let key = key_end
         while key > start && is_key_char(input.byte(key - 1u64)) { key = key - 1u64 }
-        if !is_sensitive_key(input[key..p - 1u64].clone()) { continue }
+        if !is_sensitive_key(input[key..key_end].clone()) { continue }
         let close = p + 1u64
         while close < end && input.byte(close) != q { close = close + 1u64 }
         if close >= end { return .Some(p) }
@@ -3171,9 +3329,10 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
 
         let at_word_boundary = i == 0 || !is_key_char(input.byte(i - 1u64))
 
-        if at_word_boundary {
+        // A name can also follow the dashes of a flag or an underscore.
+        if at_word_boundary || (is_ascii_alpha(b) && starts_name(input, i)) {
             // 3. JWT compact tokens.
-            if b == 'e' {
+            if at_word_boundary && b == 'e' {
                 let jwt_end = match_jwt_end(input, i)
                 if jwt_end is .Some(end_idx) {
                     out.push_str(REDACTED_MARKER)
@@ -3185,7 +3344,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
             }
 
             // 4. Known API secret token prefixes (`sk-...`, `ghp_...`, `AKIA...`, etc.).
-            let tok_end = match_prefixed_secret_end(input, i)
+            let tok_end: Option<u64> = if at_word_boundary { match_prefixed_secret_end(input, i) } else { .None }
             if tok_end is .Some(end_idx) {
                 out.push_str(REDACTED_MARKER)
                 redacted = true
@@ -3195,7 +3354,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
             }
 
             // 5. Authorization schemes (`Bearer <tok>`, `Basic <tok>`, folded `Bearer\n  <tok>`, etc.).
-            let scheme_len = match_auth_scheme_len(input, i)
+            let scheme_len = if at_word_boundary { match_auth_scheme_len(input, i) } else { 0u64 }
             if scheme_len > 0u64 {
                 let after_scheme = i + scheme_len
                 if after_scheme < n && is_ascii_ws(input.byte(after_scheme)) {
@@ -3216,26 +3375,18 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                 i = end_mark
                                 continue
                             }
-                            let scan_v = end_mark
-                            while scan_v < n && !is_auth_value_stop(input.byte(scan_v)) {
-                                scan_v = scan_v + 1u64
-                            }
                             out.push_str_range(input, i, scheme_len)
                             out.push_byte(' ')
                             out.push_str(REDACTED_MARKER)
                             redacted = true
-                            i = end_taken_text(input, end_mark, scan_v)
+                            i = end_taken_value(input, end_mark, .Auth)
                             took_more = true
                             continue
                         }
                         let val_end = if scheme_len == 16u64 {
                             scan_auth_or_cookie_eol_end(input, ws_end)
                         } else {
-                            let scan_v = ws_end
-                            while scan_v < n && !is_auth_value_stop(input.byte(scan_v)) {
-                                scan_v = scan_v + 1u64
-                            }
-                            end_taken_text(input, ws_end, scan_v)
+                            end_taken_value(input, ws_end, .Auth)
                         }
                         out.push_str_range(input, i, scheme_len)
                         out.push_byte(' ')
@@ -3260,7 +3411,8 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                     key_end = key_end - 1u64
                 }
                 let key_len = key_end - i
-                if key_len >= 3u64 && may_assign_value(input, key_end) {
+                let flag_value = if key_len >= 3u64 { match_flag_value_start(input, i, key_end) } else { 0u64 }
+                if key_len >= 3u64 && (flag_value > 0u64 || may_assign_value(input, key_end)) && !is_setting_flag(input, i, key_end) {
                     let key_buf = std.bytes.Bytes.with_capacity(key_len)
                     key_buf.push_str_range(input, i, key_len)
                     let key_str = key_buf.into_str_lossy()
@@ -3363,8 +3515,10 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                 || (sep_b == ':'
                                     && !matches_exact_at(input, sep_pos, "://")
                                     && !matches_exact_at(input, sep_pos, "::"))
-                            if is_valid_sep {
-                                let val_start = sep_pos + 1u64
+                            if is_valid_sep || flag_value > 0u64 {
+                                let val_start = if flag_value > 0u64 { flag_value }
+                                    else if matches_exact_at(input, sep_pos, "=>") { sep_pos + 2u64 }
+                                    else { sep_pos + 1u64 }
                                 while val_start < n && is_ascii_ws(input.byte(val_start)) {
                                     val_start = val_start + 1u64
                                 }
@@ -3386,7 +3540,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                     // Fail-closed handler for Authorization / Proxy-Authorization /
                                     // WWW-Authenticate / Proxy-Authenticate / Cookie / Set-Cookie
                                     // (including namespaced suffixes and list/container/punctuated values).
-                                    if is_cookie_like_key(key_str) || is_auth_header_like_key(key_str) {
+                                    if flag_value == 0u64 && (is_cookie_like_key(key_str) || is_auth_header_like_key(key_str)) {
                                         // 1. Backslash-escaped quoted value (`cookie=\"sid=...\"`).
                                         if first_v == '\\'
                                             && val_start + 1u64 < n
@@ -3589,14 +3743,10 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                             i = end_mark
                                             continue
                                         }
-                                        let val_end = end_mark
-                                        while val_end < n && !is_kv_value_stop(input.byte(val_end)) {
-                                            val_end = val_end + 1u64
-                                        }
                                         out.push_str_range(input, i, val_start - i)
                                         out.push_str(REDACTED_MARKER)
                                         redacted = true
-                                        i = end_taken_text(input, end_mark, val_end)
+                                        i = end_taken_value(input, end_mark, .Pair)
                                         took_more = true
                                         continue
                                     }
@@ -3627,18 +3777,16 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
 
                                     // Unquoted token value.
                                     if !is_kv_value_stop(first_v) {
-                                        let val_end = val_start
-                                        while val_end < n && !is_kv_value_stop(input.byte(val_end)) {
-                                            val_end = val_end + 1u64
-                                        }
                                         // Preserve an already-normalized bare SQL placeholder `?`
                                         // (e.g. `password = ?`) without corrupting SQL syntax.
-                                        if val_end == val_start + 1u64 && first_v == '?' {
-                                            out.push_str_range(input, i, val_end - i)
-                                            i = val_end
+                                        let next = val_start + 1u64
+                                        if first_v == '?' && (next >= n || is_kv_value_stop(input.byte(next))) {
+                                            out.push_str_range(input, i, next - i)
+                                            i = next
                                             continue
                                         }
-                                        val_end = scan_scheme_token_end(input, val_start, val_end)
+                                        let url_end = scan_url_value_end(input, val_start)
+                                        let val_end = if url_end > 0u64 { url_end } else { scan_scheme_token_end(input, val_start) }
                                         out.push_str_range(input, i, val_start - i)
                                         out.push_str(REDACTED_MARKER)
                                         redacted = true
@@ -3655,9 +3803,10 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
         }
 
         // Copy the rest of a word at once. No rule above starts inside one,
-        // apart from those that begin with `-`, `:`, `?` or `#`.
+        // apart from those that begin with `-`, `:`, `?` or `#`, and a name after
+        // `-` or `_`.
         let run = i + 1u64
-        while run < n && is_key_char(input.byte(run - 1u64)) && is_ascii_alnum(input.byte(run)) {
+        while run < n && is_ascii_alnum(input.byte(run - 1u64)) && is_ascii_alnum(input.byte(run)) {
             run = run + 1u64
         }
         out.push_str_range(input, i, run - i)
