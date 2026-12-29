@@ -2,7 +2,7 @@
 
 ## Scope of the measurements
 
-[Section 10](#10-results-with-the-corrected-runner) reports the latest pair at `5c3b4a9`. Both runs passed the cold and warm latency gate. Median sustained ingestion across ten repetitions was 6,302.7 events/s, below the provisional 10,000 events/s objective. Sections 1–9 describe earlier revisions. Their pass results apply only to the checks each revision ran.
+[Section 10](#10-results-with-the-corrected-runner) reports the latest valid pair, measured at `5c3b4a9`. The later sequence-zero correction has no undisturbed pair. [Section 11](#11-timed-runs-of-the-sequence-zero-correction) lists every attempt to measure it. Both `5c3b4a9` runs passed the cold and warm latency gate. Median sustained ingestion across their ten repetitions was 6,302.7 events/s, below the provisional 10,000 events/s objective. Sections 1–9 describe earlier revisions. Their pass results apply only to the checks each revision ran.
 
 Sections 1–5 record the original comparison at `93bf2900d8f47aad4aab6b4f8b4a8b1ff5c7503d`. Section 7 preserves two later queue failures and two successful runs at `869d044`. Both versions counted HTTP successes without requiring each concurrent read and delete to return the expected data. Their throughput and latency measurements stand, but their concurrency checks could pass with empty persistent reads and ineffective deletes. Section 8 covers the first correction to the concurrent checks. Sections 1–8 predate the association, crash and retention checks in section 9. Those earlier runs compared event, trace and transaction IDs as independent sets and did not verify transaction durability or membership. The runner requested a forced termination, measured WAL size before exit and reported final live bytes without enforcing the cap.
 
@@ -398,4 +398,35 @@ These measurements belong to `5c3b4a9`. The runner used for them had two gaps, a
 - The saturation check could pass if every batch received a 503. It now requires at least one admitted batch and full acceptance of every HTTP 200 batch. The pair above admitted 8 and 15 full batches.
 - The row check accepted null, negative and string values. It now requires an integer from 100 to 300. Both reports contain the number 240.
 
-A later store change also affects native sequence zero. If zero was rejected, corrected and accepted, its old rejection marker stayed behind. Deleting or evicting that event could then store two intervals at a limit of one, or three at a limit of two. Accepting zero now clears the old marker and keeps the cumulative rejection count. Opening an older database for writing removes the marker only when the same window explicitly lists zero as stored, deleted or evicted. The timings above do not cover this change.
+A later store change also affects native sequence zero. If zero was rejected, corrected and accepted, its old rejection marker stayed behind. Deleting or evicting that event could then store two intervals at a limit of one, or three at a limit of two. Accepting zero now clears the old marker and keeps the cumulative rejection count. Opening an older database for writing removes the marker only when the same window explicitly lists zero as stored, deleted or evicted. The timings above do not cover this change. Section 11 describes the attempts to time it.
+
+## 11. Timed runs of the sequence-zero correction
+
+**There is no undisturbed pair for this code.** The machine did not stay quiet long enough, so the pair in section 10 remains the latest valid measurement. Its median of 6,302.7 events/s is 63.0% of the provisional 10,000 events/s objective, which is still missed.
+
+The attempts used the release and runner from `91c35c8958bb7f6788443c1a4fecf14f73b3ca00`, which contains the store correction and both checks described at the end of section 10. Release SHA-256 was `cc962de2aebb750e6fda995f750ec219d9e357ef4848dedd16631dbdbf582be5`.
+
+They took place on a second machine with the same CPU model, core count and memory as the section 10 host. Any difference from section 10 combines the code change with the change of machine, so it shows neither a speedup nor a slowdown caused by the code. The settings, seven suites and four-CPU limit match section 10.
+
+### When a run counts
+
+The machine was shared, so the rule for discarding a run was written before the first start. A pair starts only after three quiet minutes with one-minute load below 1.5, no other heavy job and less than half a core of outside CPU use. A sample is taken every five seconds. A run is disturbed if any 30-second window averages more than:
+
+- 1.0 core of outside CPU use on the whole machine,
+- 0.25 core of outside CPU use on the four measured CPUs, or
+- 0.2 core of steal time.
+
+A gap of more than 15 seconds in the load record also disqualifies a run. The verdict uses only the load record and is stored before the results are read. A disturbed first run ends the attempt. At most three attempts were allowed. Waiting was first limited to two hours and later extended to a fixed end time. The rule itself did not change.
+
+### Attempts
+
+| Attempt | Run | Start (UTC) | Worst 30 s outside CPU, machine / measured CPUs (cores) | Verdict |
+| --- | --- | --- | ---: | --- |
+| 1 | 1 | 2026-12-28 22:06 | 4.55 / 0.80 | Disturbed by another project's compile |
+| 1 | 2 | Not started | – | – |
+| 2 | – | Not started | – | No quiet window |
+| 3 | – | Not started | – | Not reached |
+
+The wait for attempt 2 ran from 22:14 to 00:10 UTC and from 00:13 to 07:44 UTC. The longest quiet stretches were 140 and 30 seconds, short of the required 180. Median one-minute load was 3.77 in the first period and 23.92 in the second.
+
+The disturbed run passed all seven suites in 455.89 seconds. Its five sustained repetitions measured 6,421.9, 6,342.8, 6,229.0, 5,916.3 and 6,294.0 events/s, with a median of 6,294.0. Cold and warm GET p95 were 4.989 ms and 4.362 ms. It admitted 12 full batches and returned 148 503s, all with `Retry-After: 1`. The longest mixed read took 2,862.4 ms and the longest scoped delete 2,860.8 ms. These figures are listed for completeness and are not a valid measurement.
