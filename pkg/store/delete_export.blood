@@ -1,5 +1,7 @@
 namespace bdev.store
 
+priv const SQL_DELETE_FORK_ROWS: str = "SELECT ingest_seq, event_id, record_kind, evidence_source, producer_id, producer_seq FROM telemetry_records INDEXED BY idx_records_fork_id WHERE fork_id IS NOT NULL AND fork_id = ?"
+
 /// Deletes records matching `req.scope` atomically in SQLite and `RetentionState`,
 /// bumps `db_generation`, and physically scrubs deleted bytes using `VACUUM MAIN`
 /// + `wal_checkpoint(TRUNCATE)` and/or copy-compaction to a fresh SQLite DB file
@@ -167,7 +169,14 @@ priv fn delete_scope_rows_in_tx(
             store.late_carrier_conflicts_count = 0u64
             store.late_carrier_conflicts_bytes = 0u64
             store.producer_windows_count = 0u64
-            flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+            store.oldest_live_unix_ns = .None
+            store.earliest_tombstone_expires_ns = .None
+            store.evicted_meta_count = 0u64
+            store.evicted_meta_units = std.SecureMap.with_key(store.sip_key)
+            store.evicted_meta_runs = std.SecureMap.with_key(store.sip_key)
+            store.oldest_accepted_batch_ns = .None
+            store.oldest_producer_window_ns = .None
+            flush_store_meta_and_ledger_in_tx(mut tx, mut store, now_unix_ns)?
             return (total_rows, del_units)
         },
         .ByRunId(rid) => {
@@ -288,7 +297,7 @@ priv fn delete_scope_rows_in_tx(
             deleted_target_ids.push(fid.clone())
             let rs = try {
                 tx.query_params(
-                    "SELECT ingest_seq, event_id, record_kind, evidence_source, producer_id, producer_seq FROM telemetry_records WHERE fork_id = ?",
+                    SQL_DELETE_FORK_ROWS,
                     [sql_text(fid)],
                 )?
             } catch {
@@ -604,17 +613,31 @@ priv fn delete_scope_rows_in_tx(
         } catch {
             e => fail Error.Sqlite(e)
         }
-        let prow = ensure_touched_producer_row(mut tx, sr.producer_id, mut touched_producers)?
-        record_terminal_deleted_seq(mut prow, sr.producer_seq)
-        touched_producers.insert(sr.producer_id.clone(), move prow)
+        if !touched_producers.contains_str(sr.producer_id) {
+            let loaded = load_producer_persist_row(mut tx, sr.producer_id)?
+            touched_producers.insert(sr.producer_id.clone(), move loaded)
+        }
+        if touched_producers.index_of_str_opt(sr.producer_id) is .Some(slot) {
+            touched_producers.with_value_mut(slot) { mut prow =>
+                record_terminal_deleted_seq(mut prow, sr.producer_seq)
+            }
+        }
     }
-    let prod_keys = touched_producers.keys_view()
+    let prod_keys: Vec<str> = []
+    for k in touched_producers.keys_view() {
+        prod_keys.push(k.clone())
+    }
     for pid in prod_keys {
-        if touched_producers.get_cloned_str(pid) is .Some(prow) {
-            compact_producer_history_ranges(mut prow, store.max_history_seqs_per_producer)
-            let gaps_cnt = recompute_producer_row_stats(mut prow)
+        if touched_producers.index_of_str_opt(pid) is .Some(slot) {
+            let gaps_cnt: u64 = 0u64
+            touched_producers.with_value_mut(slot) { mut prow =>
+                compact_producer_history_ranges(mut prow, store.max_history_seqs_per_producer)
+                gaps_cnt = recompute_producer_row_stats(mut prow)
+            }
             set_producer_gap_count(mut store, pid, gaps_cnt)
-            save_producer_persist_row(mut tx, prow, now_unix_ns)?
+            if touched_producers.get_view_str(pid) is .Some(prow_view) {
+                save_producer_persist_row(mut tx, prow_view, now_unix_ns)?
+            }
         }
     }
 
@@ -623,8 +646,17 @@ priv fn delete_scope_rows_in_tx(
     refresh_accepted_batches_stats_in_tx(mut tx, mut store)?
     refresh_duplicate_conflicts_stats_in_tx(mut tx, mut store)?
     refresh_late_carrier_conflicts_stats_in_tx(mut tx, mut store)?
+    store.oldest_live_unix_ns = query_oldest_live_unix_ns(mut tx)?
+    store.earliest_tombstone_expires_ns = query_earliest_tombstone_expires(mut tx)?
+    let (ev_cnt, ev_units, ev_runs) = refresh_evicted_meta_cache_in_tx(mut tx, store.sip_key)?
+    store.evicted_meta_count = ev_cnt
+    store.evicted_meta_units = ev_units
+    store.evicted_meta_runs = ev_runs
+    store.oldest_accepted_batch_ns = query_oldest_accepted_batch_ns(mut tx)?
+    store.oldest_producer_window_ns = query_oldest_inactive_producer_window_ns(mut tx)?
+    store.producer_windows_count = query_producer_windows_count(mut tx)?
     prune_inactive_producer_windows_in_tx(mut tx, mut store, now_unix_ns)?
-    flush_store_meta_and_ledger_in_tx(mut tx, store, now_unix_ns)?
+    flush_store_meta_and_ledger_in_tx(mut tx, mut store, now_unix_ns)?
 
     (matched_seqs.len(), del_units)
 }
@@ -717,7 +749,7 @@ priv fn copy_compact_and_swap(
     //    to zero WAL frames, and verify truncation succeeded before closing.
     let copy_res = try {
         let dst_db = try {
-            bsqlite.Database.open_writer_with_key(staging_path, staging_scratch, store.sip_key)?
+            bsqlite.Database.open_writer_trusted_with_key(staging_path, staging_scratch, store.sip_key)?
         } catch {
             e => fail Error.Sqlite(e)
         }
@@ -769,7 +801,7 @@ priv fn copy_compact_and_swap(
     if marker_res is .Err(e) {
         remove_file_if_exists(ready_marker)
         remove_file_if_exists(staging_path)
-        if (try bsqlite.Database.open_writer_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
+        if (try bsqlite.Database.open_writer_trusted_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
             store.writer.push_linear(move re_w)
         }
         fail Error.Io { message: "failed to write compaction ready marker: $e" }
@@ -782,7 +814,7 @@ priv fn copy_compact_and_swap(
         restore_db_set_from_backup(backup_path, store.db_path)
         remove_file_if_exists(ready_marker)
         remove_file_if_exists(staging_path)
-        if (try bsqlite.Database.open_writer_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
+        if (try bsqlite.Database.open_writer_trusted_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
             store.writer.push_linear(move re_w)
         }
         fail e
@@ -798,7 +830,7 @@ priv fn copy_compact_and_swap(
         restore_db_set_from_backup(backup_path, store.db_path)
         remove_file_if_exists(ready_marker)
         remove_file_if_exists(staging_path)
-        if (try bsqlite.Database.open_writer_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
+        if (try bsqlite.Database.open_writer_trusted_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
             store.writer.push_linear(move re_w)
         }
         fail Error.Io { message: "atomic swap rename failed: $e" }
@@ -807,7 +839,7 @@ priv fn copy_compact_and_swap(
     // 6. Open and verify the newly installed DB BEFORE removing the backup set.
     let open_res = try {
         let cand_w = try {
-            bsqlite.Database.open_writer_with_key(store.db_path, store.scratch_dir, store.sip_key)?
+            bsqlite.Database.open_writer_trusted_with_key(store.db_path, store.scratch_dir, store.sip_key)?
         } catch {
             e => fail Error.Sqlite(e)
         }
@@ -842,7 +874,7 @@ priv fn copy_compact_and_swap(
             remove_file_if_exists("${store.db_path}-journal")
             restore_db_set_from_backup(backup_path, store.db_path)
             remove_file_if_exists(ready_marker)
-            if (try bsqlite.Database.open_writer_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
+            if (try bsqlite.Database.open_writer_trusted_with_key(store.db_path, store.scratch_dir, store.sip_key)) is .Ok(re_w) {
                 store.writer.push_linear(move re_w)
             }
             fail e

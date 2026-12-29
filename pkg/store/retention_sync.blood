@@ -1,5 +1,9 @@
 namespace bdev.store
 
+priv const SQL_LOSS_LEDGER: str = "SELECT sdk_reported_drops, sequence_gaps, rejected_events, truncated_fields, evicted_events, evicted_runs, evicted_traces, foreign_otlp_unknown FROM loss_ledger WHERE id = 1"
+
+priv const SQL_PRODUCER_WINDOW: str = "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count, highest_seq, has_any_seq, known_gaps_json, reported_drops FROM producer_windows WHERE producer_id = ?"
+
 /// Helper wrapping `RetentionAction.IngestUnit` with explicit collector timestamp.
 priv fn make_ingest_unit_action(
     unit: bdev.store_api.RetentionUnit,
@@ -64,6 +68,14 @@ priv struct HydratedStoreMeta {
     pub late_carrier_conflicts_count: u64,
     pub late_carrier_conflicts_bytes: u64,
     pub producer_windows_count: u64,
+    pub last_collector_unix_ns: u64,
+    pub oldest_live_unix_ns: Option<u64>,
+    pub earliest_tombstone_expires_ns: Option<u64>,
+    pub evicted_meta_count: u64,
+    pub evicted_meta_units: std.SecureMap<str, bool>,
+    pub evicted_meta_runs: std.SecureMap<str, bool>,
+    pub oldest_accepted_batch_ns: Option<u64>,
+    pub oldest_producer_window_ns: Option<u64>,
 }
 
 /// Reads a single `store_meta` u64 value with default fallback when missing.
@@ -139,7 +151,7 @@ priv fn read_persisted_loss_ledger(
 ) -> bdev.store_api.LossLedger needs { std.sys.Fs } fails { Error } {
     let rs = try {
         db.query(
-            "SELECT sdk_reported_drops, sequence_gaps, rejected_events, truncated_fields, evicted_events, evicted_runs, evicted_traces, foreign_otlp_unknown FROM loss_ledger WHERE id = 1",
+            SQL_LOSS_LEDGER,
         )?
     } catch {
         e => fail Error.Sqlite(e)
@@ -211,6 +223,35 @@ priv fn upsert_retention_unit_row(
                 sql_u64_ord(now_unix_ns),
             ],
         )?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+}
+
+/// Upserts one live `RetentionUnit` using a pre-prepared statement inside a group commit.
+priv fn upsert_retention_unit_stmt(
+    mut tx: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    unit: bdev.store_api.RetentionUnit,
+    now_val: bsqlite.OwnedVal,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        st.bind(1u32, sql_text(unit.unit_id))?
+        st.bind(2u32, sql_opt_text(unit.project_id))?
+        st.bind(3u32, sql_opt_text(unit.fork_id))?
+        st.bind(4u32, sql_opt_text(unit.run_id))?
+        st.bind(5u32, sql_opt_text(unit.trace_id))?
+        st.bind(6u32, sql_u64_ord(unit.oldest_unix_ns))?
+        st.bind(7u32, sql_u64_ord(unit.newest_unix_ns))?
+        st.bind(8u32, sql_u64_ord(unit.byte_size))?
+        st.bind(9u32, sql_u64_ord(unit.record_count))?
+        st.bind(10u32, sql_bool(unit.pinned_active_run))?
+        st.bind(11u32, sql_bool(unit.pinned_replay_original))?
+        st.bind(12u32, sql_text(encode_str_vec_json(unit.span_ids)))?
+        st.bind(13u32, sql_text(encode_seq_refs_json(unit.seq_refs)))?
+        st.bind(14u32, now_val)?
+        let _ = st.step(mut tx)?
+        st.reset(mut tx)?
     } catch {
         e => fail Error.Sqlite(e)
     }
@@ -344,7 +385,7 @@ priv fn load_producer_persist_row(
 ) -> ProducerPersistRow needs { std.sys.Fs } fails { Error } {
     let rs = try {
         db.query_params(
-            "SELECT stored_seqs_json, evicted_seqs_json, deleted_seqs_json, rejected_seqs_json, terminal_watermark_seq, sealed_gap_count, highest_seq, has_any_seq, known_gaps_json, reported_drops FROM producer_windows WHERE producer_id = ?",
+            SQL_PRODUCER_WINDOW,
             [sql_text(producer_id)],
         )?
     } catch {
@@ -541,6 +582,7 @@ priv fn hydrate_store_state(
 ) -> HydratedStoreMeta needs { std.sys.Fs } fails { Error } {
     let db_generation = read_meta_u64(mut db, "db_generation", 1u64)?
     let next_ingest_seq = read_meta_u64(mut db, "next_ingest_seq", 1u64)?
+    let last_collector_unix_ns = read_meta_u64(mut db, "last_collector_unix_ns", 0u64)?
     let pending_del_str = read_meta_str(mut db, "pending_deletion", "0")?
     let pending_deletion = pending_del_str == "1"
     let persisted_refused = read_meta_u64(mut db, "refused_resurrections", 0u64)?
@@ -583,6 +625,24 @@ priv fn hydrate_store_state(
             "producer_windows.rejected_seqs_json",
             MAX_DECODED_RANGES_PER_PRODUCER_FIELD,
         )?
+        // Older windows can retain a rejected zero alongside an admitted one.
+        // Repair only explicit overlaps. A positive watermark says nothing about
+        // zero. Updating just this field preserves the window age and loss ledger.
+        if seq_ranges_contains(rejected_r, 0u64)
+            && (seq_ranges_contains(stored_r, 0u64)
+                || seq_ranges_contains(evicted_r, 0u64)
+                || seq_ranges_contains(deleted_r, 0u64))
+        {
+            let _ = seq_ranges_remove_one(mut rejected_r, 0u64)
+            try {
+                let _ = db.exec_params(
+                    "UPDATE producer_windows SET rejected_seqs_json = ? WHERE producer_id = ?",
+                    [sql_text(encode_seq_ranges_json(rejected_r)), sql_text(pid)],
+                )?
+            } catch {
+                e => fail Error.Sqlite(e)
+            }
+        }
         let term_w = row_u64_ord(pw_rs, i, 5u64, "producer_windows.terminal_watermark_seq")?
         let sealed_gaps = row_u64_ord(pw_rs, i, 6u64, "producer_windows.sealed_gap_count")?
         let (_, missing, _, _) = compute_producer_window_stats(
@@ -600,12 +660,16 @@ priv fn hydrate_store_state(
         }
     }
 
-    // 2. Hydrate live retention units FIRST (temporarily pinned so replaying
-    //    evicted units never evicts live units AND `any_live_unit_has_run` /
-    //    `any_live_unit_has_trace` match exact pre-restart reality!).
-    //    `seq_refs` stays empty inside `RetentionState` because `SqliteStore`
-    //    enforces exact O(R) sequence accounting and eviction refusal via
-    //    coalesced `SeqRange` intervals in `producer_windows`.
+    // 2. Load live retention units and active evicted-unit metadata first so
+    //    we avoid O(U^2) pin/unpin scans when hydrating large live stores.
+    //    - When `evicted_units_meta` is empty (common case), ingest all live
+    //      units directly in O(U) with zero temporary pins.
+    //    - When `evicted_units_meta` is non-empty, only live units sharing a
+    //      `run_id` or `trace_id` with an evicted unit (`conflict_live`) are
+    //      ingested and temporarily pinned during Stage 3; standalone evicted
+    //      units replay individually while shared evicted groups use two-stage
+    //      staging, keeping `state.units` minimal before ingesting the remaining
+    //      non-conflicting live units in O(U).
     let unit_rs = try {
         db.query(
             "SELECT unit_id, project_id, fork_id, run_id, trace_id, oldest_unix_ns, newest_unix_ns, byte_size, record_count, pinned_active_run, pinned_replay_original, span_ids_json, seq_refs_json FROM retention_units ORDER BY oldest_unix_ns ASC, unit_id ASC",
@@ -613,183 +677,373 @@ priv fn hydrate_store_state(
     } catch {
         e => fail Error.Sqlite(e)
     }
-    let live_unit_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(config.sip_key())
-    let temp_pinned_unit_ids: Vec<str> = []
-    for i in 0..unit_rs.len() {
-        let u = parse_retention_unit_row(unit_rs, i)?
-        let uid = u.unit_id.clone()
-        live_unit_ids.insert(uid.clone(), true)
-        let base_u = bdev.store_api.RetentionUnit {
-            unit_id: u.unit_id,
-            project_id: u.project_id,
-            fork_id: u.fork_id,
-            run_id: u.run_id,
-            trace_id: u.trace_id,
-            oldest_unix_ns: u.oldest_unix_ns,
-            newest_unix_ns: u.newest_unix_ns,
-            byte_size: u.byte_size,
-            record_count: u.record_count,
-            pinned_active_run: false,
-            pinned_replay_original: false,
-            span_ids: u.span_ids,
-            seq_refs: [],
-        }
-        let live_res = bdev.store_api.apply_retention_action(
-            mut state,
-            make_ingest_unit_action(base_u, 0u64),
-        )
-        if !(live_res is .UnitIngested { .. }) {
-            fail Error.CorruptData {
-                field: "retention_units",
-                message: "failed to hydrate live unit $uid",
-            }
-        }
-        let _ = bdev.store_api.apply_retention_action(
-            mut state,
-            .PinReplayOriginal { target_id: uid.clone() },
-        )
-        temp_pinned_unit_ids.push(move uid)
-    }
-
-    // 3. Hydrate active evicted units using two-stage staging:
-    //    Stage 3a ingests and temporarily pins ALL historical evicted units before
-    //    any tombstones exist so multiple evicted units sharing a `run_id` or
-    //    `trace_id` with overlapping tombstone lifetimes can never block each other.
-    //    Stage 3b unpins and evicts each unit one by one in `evicted_at_unix_ns ASC`
-    //    order, asserting every stage succeeds without silent drops.
     let ev_rs = try {
         db.query(
-            "SELECT unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, evicted_at_unix_ns, reason FROM evicted_units_meta ORDER BY evicted_at_unix_ns ASC, unit_id ASC",
+            "SELECT unit_id, project_id, fork_id, run_id, trace_id, byte_size, record_count, span_ids_json, evicted_at_unix_ns, expires_at_unix_ns, reason FROM evicted_units_meta ORDER BY evicted_at_unix_ns ASC, unit_id ASC",
         )?
     } catch {
         e => fail Error.Sqlite(e)
     }
-    let staged_units: Vec<bdev.store_api.RetentionUnit> = []
-    let staged_evicted_at: Vec<u64> = []
-    let staged_use_age_cap: Vec<bool> = []
-    let last_size_cap_idx: Option<u64> = .None
 
-    for i in 0..ev_rs.len() {
-        let uid = row_str(ev_rs, i, 0u64, "evicted_units_meta.unit_id")?
-        if live_unit_ids.contains_str(uid) {
-            continue
-        }
-        let proj = row_opt_str(ev_rs, i, 1u64, "evicted_units_meta.project_id")?
-        let fork = row_opt_str(ev_rs, i, 2u64, "evicted_units_meta.fork_id")?
-        let run = row_opt_str(ev_rs, i, 3u64, "evicted_units_meta.run_id")?
-        let trace = row_opt_str(ev_rs, i, 4u64, "evicted_units_meta.trace_id")?
-        let rec_count = row_u64_ord(ev_rs, i, 6u64, "evicted_units_meta.record_count")?
-        let span_ids = decode_str_vec_json(
-            row_str(ev_rs, i, 7u64, "evicted_units_meta.span_ids_json")?,
-            "evicted_units_meta.span_ids_json",
-        )?
-        let evicted_at = row_u64_ord(ev_rs, i, 8u64, "evicted_units_meta.evicted_at_unix_ns")?
-        let reason = eviction_reason_from_str(row_str(ev_rs, i, 9u64, "evicted_units_meta.reason")?)
-        let use_age = reason == .AgeCap && evicted_at > config.max_age_ns
-        let idx = staged_units.len()
-        if !use_age {
-            last_size_cap_idx = .Some(idx)
-        }
-        staged_units.push(bdev.store_api.RetentionUnit {
-            unit_id: uid,
-            project_id: proj,
-            fork_id: fork,
-            run_id: run,
-            trace_id: trace,
-            oldest_unix_ns: 0u64,
-            newest_unix_ns: 0u64,
-            byte_size: 1u64,
-            record_count: rec_count,
-            span_ids,
-            seq_refs: [],
-        })
-        staged_evicted_at.push(evicted_at)
-        staged_use_age_cap.push(use_age)
-    }
+    let sip_key = config.sip_key()
+    let live_unit_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let evicted_meta_units: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let evicted_meta_runs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let evicted_meta_traces: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let evicted_run_counts: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key)
+    let evicted_trace_counts: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key)
+    let evicted_meta_count: u64 = ev_rs.len()
+    let oldest_live_unix_ns: Option<u64> = .None
+    let earliest_ev_meta_expires_ns: Option<u64> = .None
 
-    // Stage 3a: Ingest and temporarily pin all historical evicted units.
-    // Assign `max_live_bytes + 1` only to the LAST size-cap unit so total
-    // staged `live_bytes` stays above `max_live_bytes` at every size-cap step
-    // without risking `u64` saturation across large histories.
-    for idx in 0..staged_units.len() {
-        let base_u = staged_units[idx]
-        let is_last_size = match last_size_cap_idx {
-            .Some(li) => li == idx,
-            .None => false,
-        }
-        let staged_bytes = if is_last_size {
-            bdev.linkage.saturating_add_u64(config.max_live_bytes, 1u64)
-        } else {
-            1u64
-        }
-        let replay_unit = bdev.store_api.RetentionUnit {
-            unit_id: base_u.unit_id.clone(),
-            project_id: base_u.project_id.clone(),
-            fork_id: base_u.fork_id.clone(),
-            run_id: base_u.run_id.clone(),
-            trace_id: base_u.trace_id.clone(),
-            oldest_unix_ns: 0u64,
-            newest_unix_ns: 0u64,
-            byte_size: staged_bytes,
-            record_count: base_u.record_count,
-            span_ids: base_u.span_ids.clone(),
-            seq_refs: [],
-        }
-        let ing_res = bdev.store_api.apply_retention_action(
-            mut state,
-            make_ingest_unit_action(replay_unit, 0u64),
-        )
-        if !(ing_res is .UnitIngested { .. }) {
-            fail Error.CorruptData {
-                field: "evicted_units_meta",
-                message: "failed to stage evicted unit ${base_u.unit_id} during hydration",
+    if ev_rs.is_empty() {
+        for i in 0..unit_rs.len() {
+            let u = parse_retention_unit_row(unit_rs, i)?
+            let uid = u.unit_id.clone()
+            let u_oldest = if u.oldest_unix_ns <= u.newest_unix_ns { u.oldest_unix_ns } else { u.newest_unix_ns }
+            oldest_live_unix_ns = match oldest_live_unix_ns {
+                .Some(cur) => .Some(if u_oldest < cur { u_oldest } else { cur }),
+                .None => .Some(u_oldest),
+            }
+            live_unit_ids.insert(uid.clone(), true)
+            let base_u = bdev.store_api.RetentionUnit {
+                unit_id: u.unit_id,
+                project_id: u.project_id,
+                fork_id: u.fork_id,
+                run_id: u.run_id,
+                trace_id: u.trace_id,
+                oldest_unix_ns: u.oldest_unix_ns,
+                newest_unix_ns: u.newest_unix_ns,
+                byte_size: u.byte_size,
+                record_count: u.record_count,
+                pinned_active_run: false,
+                pinned_replay_original: false,
+                span_ids: u.span_ids,
+                seq_refs: [],
+            }
+            let live_res = bdev.store_api.apply_retention_action(
+                mut state,
+                make_ingest_unit_action(base_u, 0u64),
+            )
+            if !(live_res is .UnitIngested { .. }) {
+                fail Error.CorruptData {
+                    field: "retention_units",
+                    message: "failed to hydrate live unit $uid",
+                }
             }
         }
-        let _ = bdev.store_api.apply_retention_action(
-            mut state,
-            .PinReplayOriginal { target_id: base_u.unit_id.clone() },
-        )
-    }
+    } else {
+        // Parse live units first to build `live_unit_ids` and track `oldest_live_unix_ns`.
+        let parsed_live: Vec<bdev.store_api.RetentionUnit> = []
+        for i in 0..unit_rs.len() {
+            let u = parse_retention_unit_row(unit_rs, i)?
+            let u_oldest = if u.oldest_unix_ns <= u.newest_unix_ns { u.oldest_unix_ns } else { u.newest_unix_ns }
+            oldest_live_unix_ns = match oldest_live_unix_ns {
+                .Some(cur) => .Some(if u_oldest < cur { u_oldest } else { cur }),
+                .None => .Some(u_oldest),
+            }
+            live_unit_ids.insert(u.unit_id.clone(), true)
+            parsed_live.push(bdev.store_api.RetentionUnit {
+                unit_id: u.unit_id,
+                project_id: u.project_id,
+                fork_id: u.fork_id,
+                run_id: u.run_id,
+                trace_id: u.trace_id,
+                oldest_unix_ns: u.oldest_unix_ns,
+                newest_unix_ns: u.newest_unix_ns,
+                byte_size: u.byte_size,
+                record_count: u.record_count,
+                pinned_active_run: false,
+                pinned_replay_original: false,
+                span_ids: u.span_ids,
+                seq_refs: [],
+            })
+        }
 
-    // Stage 3b: Unpin and evict each staged historical unit in timestamp order.
-    for idx in 0..staged_units.len() {
-        let uid = staged_units[idx].unit_id
-        let evicted_at = staged_evicted_at[idx]
-        let use_age = staged_use_age_cap[idx]
-        let _ = bdev.store_api.apply_retention_action(
-            mut state,
-            .UnpinReplayOriginal { target_id: uid.clone() },
-        )
-        let ev_res = if use_age {
-            bdev.store_api.apply_retention_action(
+        // Parse evicted units and record run/trace overlap counts.
+        let all_ev_units: Vec<bdev.store_api.RetentionUnit> = []
+        let all_ev_at: Vec<u64> = []
+        let all_ev_age: Vec<bool> = []
+        for i in 0..ev_rs.len() {
+            let uid = row_str(ev_rs, i, 0u64, "evicted_units_meta.unit_id")?
+            let proj = row_opt_str(ev_rs, i, 1u64, "evicted_units_meta.project_id")?
+            let fork = row_opt_str(ev_rs, i, 2u64, "evicted_units_meta.fork_id")?
+            let run = row_opt_str(ev_rs, i, 3u64, "evicted_units_meta.run_id")?
+            let trace = row_opt_str(ev_rs, i, 4u64, "evicted_units_meta.trace_id")?
+            let rec_count = row_u64_ord(ev_rs, i, 6u64, "evicted_units_meta.record_count")?
+            let span_ids = decode_str_vec_json(
+                row_str(ev_rs, i, 7u64, "evicted_units_meta.span_ids_json")?,
+                "evicted_units_meta.span_ids_json",
+            )?
+            let evicted_at = row_u64_ord(ev_rs, i, 8u64, "evicted_units_meta.evicted_at_unix_ns")?
+            let expires_at = row_u64_ord(ev_rs, i, 9u64, "evicted_units_meta.expires_at_unix_ns")?
+            let reason = eviction_reason_from_str(row_str(ev_rs, i, 10u64, "evicted_units_meta.reason")?)
+            earliest_ev_meta_expires_ns = match earliest_ev_meta_expires_ns {
+                .Some(cur) => .Some(if expires_at < cur { expires_at } else { cur }),
+                .None => .Some(expires_at),
+            }
+            evicted_meta_units.insert(uid.clone(), true)
+            if run is .Some(rid) {
+                evicted_meta_runs.insert(rid.clone(), true)
+            }
+            if live_unit_ids.contains_str(uid) {
+                continue
+            }
+            if run is .Some(rid) {
+                let prev = match evicted_run_counts.get_cloned_str(rid) {
+                    .Some(c) => c,
+                    .None => 0u64,
+                }
+                evicted_run_counts.insert(rid.clone(), bdev.linkage.saturating_add_u64(prev, 1u64))
+            }
+            if trace is .Some(tid) {
+                evicted_meta_traces.insert(tid.clone(), true)
+                let prev = match evicted_trace_counts.get_cloned_str(tid) {
+                    .Some(c) => c,
+                    .None => 0u64,
+                }
+                evicted_trace_counts.insert(tid.clone(), bdev.linkage.saturating_add_u64(prev, 1u64))
+            }
+            let use_age = reason == .AgeCap && evicted_at > config.max_age_ns
+            all_ev_units.push(bdev.store_api.RetentionUnit {
+                unit_id: uid,
+                project_id: proj,
+                fork_id: fork,
+                run_id: run,
+                trace_id: trace,
+                oldest_unix_ns: 0u64,
+                newest_unix_ns: 0u64,
+                byte_size: 1u64,
+                record_count: rec_count,
+                span_ids,
+                seq_refs: [],
+            })
+            all_ev_at.push(evicted_at)
+            all_ev_age.push(use_age)
+        }
+
+        // Ingest and temporarily pin ONLY live units that share a run_id or trace_id
+        // with an evicted unit so `any_live_unit_has_run` / `any_live_unit_has_trace`
+        // match pre-restart reality without inflating `state.units` during eviction replay.
+        let deferred_live: Vec<bdev.store_api.RetentionUnit> = []
+        let temp_pinned_unit_ids: Vec<str> = []
+        for base_u in parsed_live {
+            let shares_run = match base_u.run_id {
+                .Some(rid) => evicted_meta_runs.contains_str(rid),
+                .None => false,
+            }
+            let shares_trace = match base_u.trace_id {
+                .Some(tid) => evicted_meta_traces.contains_str(tid),
+                .None => false,
+            }
+            if shares_run || shares_trace {
+                let uid = base_u.unit_id.clone()
+                let live_res = bdev.store_api.apply_retention_action(
+                    mut state,
+                    make_ingest_unit_action(base_u, 0u64),
+                )
+                if !(live_res is .UnitIngested { .. }) {
+                    fail Error.CorruptData {
+                        field: "retention_units",
+                        message: "failed to hydrate live unit $uid",
+                    }
+                }
+                let _ = bdev.store_api.apply_retention_action(
+                    mut state,
+                    .PinReplayOriginal { target_id: uid.clone() },
+                )
+                temp_pinned_unit_ids.push(move uid)
+            } else {
+                deferred_live.push(base_u.clone())
+            }
+        }
+
+        // Partition evicted units into standalone (no shared run_id/trace_id across
+        // evicted units) vs shared (requires two-stage pinning).
+        let shared_units: Vec<bdev.store_api.RetentionUnit> = []
+        let shared_evicted_at: Vec<u64> = []
+        let shared_use_age_cap: Vec<bool> = []
+        let last_shared_size_cap_idx: Option<u64> = .None
+
+        for idx in 0..all_ev_units.len() {
+            let base_u = all_ev_units[idx]
+            let evicted_at = all_ev_at[idx]
+            let use_age = all_ev_age[idx]
+            let run_shared = match base_u.run_id {
+                .Some(rid) => match evicted_run_counts.get_cloned_str(rid) {
+                    .Some(c) => c > 1u64,
+                    .None => false,
+                },
+                .None => false,
+            }
+            let trace_shared = match base_u.trace_id {
+                .Some(tid) => match evicted_trace_counts.get_cloned_str(tid) {
+                    .Some(c) => c > 1u64,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if run_shared || trace_shared {
+                let sidx = shared_units.len()
+                if !use_age {
+                    last_shared_size_cap_idx = .Some(sidx)
+                }
+                shared_units.push(base_u.clone())
+                shared_evicted_at.push(evicted_at)
+                shared_use_age_cap.push(use_age)
+            } else {
+                // Standalone evicted unit: ingest and evict immediately in O(1) with zero pins.
+                let solo_bytes = if use_age {
+                    1u64
+                } else {
+                    bdev.linkage.saturating_add_u64(config.max_live_bytes, 1u64)
+                }
+                let replay_unit = bdev.store_api.RetentionUnit {
+                    unit_id: base_u.unit_id.clone(),
+                    project_id: base_u.project_id.clone(),
+                    fork_id: base_u.fork_id.clone(),
+                    run_id: base_u.run_id.clone(),
+                    trace_id: base_u.trace_id.clone(),
+                    oldest_unix_ns: 0u64,
+                    newest_unix_ns: 0u64,
+                    byte_size: solo_bytes,
+                    record_count: base_u.record_count,
+                    span_ids: base_u.span_ids.clone(),
+                    seq_refs: [],
+                }
+                let ing_res = bdev.store_api.apply_retention_action(
+                    mut state,
+                    make_ingest_unit_action(replay_unit, 0u64),
+                )
+                if !(ing_res is .UnitIngested { .. }) {
+                    fail Error.CorruptData {
+                        field: "evicted_units_meta",
+                        message: "failed to stage evicted unit ${base_u.unit_id} during hydration",
+                    }
+                }
+                let ev_res = if use_age {
+                    bdev.store_api.apply_retention_action(
+                        mut state,
+                        .EnforceAgeCap { now_unix_ns: evicted_at },
+                    )
+                } else {
+                    bdev.store_api.apply_retention_action(
+                        mut state,
+                        .EnforceSizeCap { now_unix_ns: evicted_at },
+                    )
+                }
+                let evicted_ok = match ev_res {
+                    .EvictionApplied { evicted_unit_ids, .. } => vec_has_str(evicted_unit_ids, base_u.unit_id),
+                    _ => false,
+                }
+                if !evicted_ok {
+                    fail Error.CorruptData {
+                        field: "evicted_units_meta",
+                        message: "failed to evict staged historical unit ${base_u.unit_id} during hydration",
+                    }
+                }
+            }
+        }
+
+        // Stage 3a (shared evicted units only): ingest and temporarily pin.
+        for idx in 0..shared_units.len() {
+            let base_u = shared_units[idx]
+            let is_last_size = match last_shared_size_cap_idx {
+                .Some(li) => li == idx,
+                .None => false,
+            }
+            let staged_bytes = if is_last_size {
+                bdev.linkage.saturating_add_u64(config.max_live_bytes, 1u64)
+            } else {
+                1u64
+            }
+            let replay_unit = bdev.store_api.RetentionUnit {
+                unit_id: base_u.unit_id.clone(),
+                project_id: base_u.project_id.clone(),
+                fork_id: base_u.fork_id.clone(),
+                run_id: base_u.run_id.clone(),
+                trace_id: base_u.trace_id.clone(),
+                oldest_unix_ns: 0u64,
+                newest_unix_ns: 0u64,
+                byte_size: staged_bytes,
+                record_count: base_u.record_count,
+                span_ids: base_u.span_ids.clone(),
+                seq_refs: [],
+            }
+            let ing_res = bdev.store_api.apply_retention_action(
                 mut state,
-                .EnforceAgeCap { now_unix_ns: evicted_at },
+                make_ingest_unit_action(replay_unit, 0u64),
             )
-        } else {
-            bdev.store_api.apply_retention_action(
+            if !(ing_res is .UnitIngested { .. }) {
+                fail Error.CorruptData {
+                    field: "evicted_units_meta",
+                    message: "failed to stage evicted unit ${base_u.unit_id} during hydration",
+                }
+            }
+            let _ = bdev.store_api.apply_retention_action(
                 mut state,
-                .EnforceSizeCap { now_unix_ns: evicted_at },
+                .PinReplayOriginal { target_id: base_u.unit_id.clone() },
             )
         }
-        let evicted_ok = match ev_res {
-            .EvictionApplied { evicted_unit_ids, .. } => vec_has_str(evicted_unit_ids, uid),
-            _ => false,
+
+        // Stage 3b (shared evicted units only): unpin and evict in timestamp order.
+        for idx in 0..shared_units.len() {
+            let uid = shared_units[idx].unit_id
+            let evicted_at = shared_evicted_at[idx]
+            let use_age = shared_use_age_cap[idx]
+            let _ = bdev.store_api.apply_retention_action(
+                mut state,
+                .UnpinReplayOriginal { target_id: uid.clone() },
+            )
+            let ev_res = if use_age {
+                bdev.store_api.apply_retention_action(
+                    mut state,
+                    .EnforceAgeCap { now_unix_ns: evicted_at },
+                )
+            } else {
+                bdev.store_api.apply_retention_action(
+                    mut state,
+                    .EnforceSizeCap { now_unix_ns: evicted_at },
+                )
+            }
+            let evicted_ok = match ev_res {
+                .EvictionApplied { evicted_unit_ids, .. } => vec_has_str(evicted_unit_ids, uid),
+                _ => false,
+            }
+            if !evicted_ok {
+                fail Error.CorruptData {
+                    field: "evicted_units_meta",
+                    message: "failed to evict staged historical unit $uid during hydration",
+                }
+            }
         }
-        if !evicted_ok {
-            fail Error.CorruptData {
-                field: "evicted_units_meta",
-                message: "failed to evict staged historical unit $uid during hydration",
+
+        // Remove temporary pins from conflict_live BEFORE ingesting deferred_live
+        // so `UnpinReplayOriginal` only scans `conflict_live`.
+        for uid in temp_pinned_unit_ids {
+            let _ = bdev.store_api.apply_retention_action(
+                mut state,
+                .UnpinReplayOriginal { target_id: uid.clone() },
+            )
+        }
+
+        // Ingest all non-conflicting live units in O(U) with zero pins.
+        for base_u in deferred_live {
+            let uid = base_u.unit_id.clone()
+            let live_res = bdev.store_api.apply_retention_action(
+                mut state,
+                make_ingest_unit_action(base_u, 0u64),
+            )
+            if !(live_res is .UnitIngested { .. }) {
+                fail Error.CorruptData {
+                    field: "retention_units",
+                    message: "failed to hydrate live unit $uid",
+                }
             }
         }
     }
 
-    // 4. Remove temporary hydration pins and apply the exact persisted `retention_pins`.
-    for uid in temp_pinned_unit_ids {
-        let _ = bdev.store_api.apply_retention_action(
-            mut state,
-            .UnpinReplayOriginal { target_id: uid.clone() },
-        )
-    }
+    // 4. Apply the exact persisted `retention_pins`.
     let pin_rs = try {
         db.query("SELECT pin_kind, target_id FROM retention_pins ORDER BY pin_kind ASC, target_id ASC")?
     } catch {
@@ -821,6 +1075,10 @@ priv fn hydrate_store_state(
     let (dc_count, dc_bytes) = query_duplicate_conflicts_stats(mut db)?
     let (lc_count, lc_bytes) = query_late_carrier_conflicts_stats(mut db)?
     let pw_count = query_producer_windows_count(mut db)?
+    let earliest_tomb_rs = query_earliest_tombstone_expires(mut db)?
+    let earliest_tombstone_expires_ns = min_opt_u64(earliest_tomb_rs, earliest_ev_meta_expires_ns)
+    let oldest_accepted_batch_ns = query_oldest_accepted_batch_ns(mut db)?
+    let oldest_producer_window_ns = query_oldest_inactive_producer_window_ns(mut db)?
 
     HydratedStoreMeta {
         db_generation,
@@ -847,7 +1105,113 @@ priv fn hydrate_store_state(
         late_carrier_conflicts_count: lc_count,
         late_carrier_conflicts_bytes: lc_bytes,
         producer_windows_count: pw_count,
+        last_collector_unix_ns,
+        oldest_live_unix_ns,
+        earliest_tombstone_expires_ns,
+        evicted_meta_count,
+        evicted_meta_units,
+        evicted_meta_runs,
+        oldest_accepted_batch_ns,
+        oldest_producer_window_ns,
     }
+}
+
+priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn query_oldest_live_unix_ns(
+    mut db: bsqlite.Database,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query("SELECT oldest_unix_ns FROM retention_units ORDER BY oldest_unix_ns ASC LIMIT 1")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(row_u64_ord(rs, 0u64, 0u64, "retention_units.oldest_unix_ns")?)
+}
+
+priv fn query_earliest_tombstone_expires(
+    mut db: bsqlite.Database,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let t_rs = try {
+        db.query("SELECT expires_at_unix_ns FROM eviction_tombstones ORDER BY expires_at_unix_ns ASC LIMIT 1")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let e_rs = try {
+        db.query("SELECT expires_at_unix_ns FROM evicted_units_meta ORDER BY expires_at_unix_ns ASC LIMIT 1")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let t_min: Option<u64> = if t_rs.is_empty() {
+        .None
+    } else {
+        .Some(row_u64_ord(t_rs, 0u64, 0u64, "eviction_tombstones.expires_at_unix_ns")?)
+    }
+    let e_min: Option<u64> = if e_rs.is_empty() {
+        .None
+    } else {
+        .Some(row_u64_ord(e_rs, 0u64, 0u64, "evicted_units_meta.expires_at_unix_ns")?)
+    }
+    min_opt_u64(t_min, e_min)
+}
+
+priv fn query_oldest_accepted_batch_ns(
+    mut db: bsqlite.Database,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query("SELECT committed_unix_ns FROM accepted_batches ORDER BY committed_unix_ns ASC LIMIT 1")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(row_u64_ord(rs, 0u64, 0u64, "accepted_batches.committed_unix_ns")?)
+}
+
+priv fn query_oldest_inactive_producer_window_ns(
+    mut db: bsqlite.Database,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        db.query("SELECT updated_unix_ns FROM producer_windows WHERE stored_seqs_json = '[]' ORDER BY updated_unix_ns ASC LIMIT 1")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(row_u64_ord(rs, 0u64, 0u64, "producer_windows.updated_unix_ns")?)
+}
+
+priv fn refresh_evicted_meta_cache_in_tx(
+    mut tx: bsqlite.Database,
+    sip_key: std.crypto.SipKey,
+) -> (u64, std.SecureMap<str, bool>, std.SecureMap<str, bool>) needs { std.sys.Fs } fails { Error } {
+    let rs = try {
+        tx.query("SELECT unit_id, run_id FROM evicted_units_meta")?
+    } catch {
+        e => fail Error.Sqlite(e)
+    }
+    let units: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let runs: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    for i in 0..rs.len() {
+        let uid = row_str(rs, i, 0u64, "evicted_units_meta.unit_id")?
+        units.insert(uid, true)
+        if row_opt_str(rs, i, 1u64, "evicted_units_meta.run_id")? is .Some(rid) {
+            runs.insert(rid, true)
+        }
+    }
+    (rs.len(), units, runs)
 }
 
 priv fn query_accepted_batches_stats(
@@ -919,12 +1283,25 @@ priv fn query_producer_windows_count(
     if cnt_i > 0i64 { cnt_i.to_u64() } else { 0u64 }
 }
 
+/// The watermark seals only positive sequences. Keep explicit native zero
+/// evidence in its original bucket, even when coalesced with sequence one.
+/// Neither a positive watermark nor an unsequenced OTLP record proves that
+/// zero was ever present. Older windows that lost this evidence are ambiguous.
+priv fn compact_terminal_ranges(ranges: Vec<SeqRange>, watermark: u64) -> Vec<SeqRange> {
+    let remaining = seq_ranges_after(ranges, watermark)
+    if seq_ranges_contains(ranges, 0u64) {
+        let _ = seq_ranges_insert_one(mut remaining, 0u64)
+    }
+    remaining
+}
+
 /// Compacts durable per-producer terminal history (`evicted_ranges`,
 /// `deleted_ranges`, `rejected_ranges`) into a monotonic watermark whenever
 /// disjoint interval count exceeds `max_history_ranges`.
 ///
 /// Invariants preserved across compaction:
-/// - Terminal interval count stays `<= max_history_ranges` (compacting to `<= max_history_ranges / 2`).
+/// - At most floor(limit / 2) intervals above the watermark plus one explicit
+///   zero (either deleted or evicted) fit every valid limit, including one.
 /// - Exact genuinely missing sequences in `[old_w + 1 ..= new_w]` are counted from
 ///   `stored ∪ evicted ∪ deleted ∪ rejected` BEFORE trimming and accumulated into
 ///   `sealed_gap_count` so zero phantom gaps are introduced and zero real gaps are lost.
@@ -1002,8 +1379,8 @@ priv fn compact_producer_history_ranges(mut row: ProducerPersistRow, max_history
             row.terminal_watermark_seq = new_w
         }
         if row.terminal_watermark_seq > 0u64 {
-            row.evicted_ranges = seq_ranges_after(row.evicted_ranges, row.terminal_watermark_seq)
-            row.deleted_ranges = seq_ranges_after(row.deleted_ranges, row.terminal_watermark_seq)
+            row.evicted_ranges = compact_terminal_ranges(row.evicted_ranges, row.terminal_watermark_seq)
+            row.deleted_ranges = compact_terminal_ranges(row.deleted_ranges, row.terminal_watermark_seq)
             row.rejected_ranges = seq_ranges_after(row.rejected_ranges, row.terminal_watermark_seq)
         }
     }
