@@ -1,0 +1,272 @@
+namespace bdev.redact
+
+// One group for each finding of an independent review, with nearby forms. The
+// table in `table_tests.blood` searches around them.
+
+priv fn at_all(raw: str, p: RedactionPolicy, call: (str, RedactionPolicy, RedactionBoundary) -> str) -> str needs { std.test.Asserts } {
+    let out = call(raw, p, .PrePersistence)
+    for b in ALL_BOUNDARIES {
+        let got = call(raw, p, b)
+        if got != out { std.test.fail_msg("raw=$raw at=${b.as_str()} got=$got other=$out") }
+        if call(got, p, b) != got { std.test.fail_msg("raw=$raw at=${b.as_str()} first=$got second=${call(got, p, b)}") }
+    }
+    out
+}
+
+priv fn json_of(raw: str, p: RedactionPolicy, b: RedactionBoundary) -> str { redact_json_payload_at(raw, p, b).json }
+priv fn route_of(raw: str, p: RedactionPolicy, b: RedactionBoundary) -> str { redact_url_at(raw, p, b).route }
+priv fn url_of(raw: str, p: RedactionPolicy, b: RedactionBoundary) -> str { redact_url_at(raw, p, b).url }
+
+priv fn check_or(ok: bool, message: str) needs { std.test.Asserts } {
+    if !ok { std.test.fail_msg(message) }
+}
+
+// ---- 1. A document that is one value
+
+test "a document may be a single value" {
+    for raw in ["null", "true", "false", "0", "-1.5", "\"hello\"", " null "] {
+        for b in ALL_BOUNDARIES {
+            let r = redact_json_payload_at(raw, RedactionPolicy.default(), b)
+            assert r.valid_json && r.json == raw.trim()
+            assert redact_json_payload_for_project(raw, RedactionPolicy.default(), b, .Some("p")).json == raw.trim()
+        }
+        let e = sanitize_for_export(raw, RedactionPolicy.default())
+        assert e.valid_json && e.json == raw.trim()
+    }
+    for raw in ["", "nul", "null null", "true,", "\"a", "0 1"] {
+        assert !redact_json_payload_at(raw, RedactionPolicy.default(), .PreExport).valid_json
+    }
+}
+
+test "a single text value is still scrubbed" {
+    let p = RedactionPolicy.default()
+    assert at_all("\"password=BLUE\"", p, json_of) == "\"password=[REDACTED]\""
+    assert at_all("\"db.internal\"", p, json_of) == "\"redacted-host.invalid\""
+}
+
+test "the null fallback of a small document cap stays null" {
+    for cap in 4..60u64 {
+        let p = RedactionPolicy.default().with_caps(cap, 65536)
+        for raw in ["{\"a\":1} trailing", "{\"message\":\"${"x".repeat(80)}\"}", "null"] {
+            let first = redact_json_payload_at(raw, p, .PreExport)
+            let second = redact_json_payload_at(first.json, p, .PreExport)
+            assert first.json.len() <= cap && second.json == first.json && second.valid_json
+        }
+    }
+}
+
+// ---- 2. and 8. The slashes in front of a route
+
+test "a private host after the first slashes of a route is scrubbed" {
+    for host in ["db.internal", "db.corp", "10.20.30.4", "[fd00::1]"] {
+        for slashes in ["//", "///", "/////"] {
+            let raw = "https://example.org$slashes$host"
+            assert at_all(raw, RedactionPolicy.default(), route_of) == "/redacted-host.invalid"
+            assert at_all("$raw/v1", RedactionPolicy.default(), route_of) == "/redacted-host.invalid/v1"
+        }
+    }
+    assert at_all("https://example.org/db.internal", RedactionPolicy.default(), route_of) == "/db.internal"
+}
+
+test "a small cap keeps one slash of a route and reports a cut" {
+    for cap in 1..5u64 {
+        let r = redact_url_at("https://example.com/////v1/orders", default_cap(cap), .PreExport)
+        assert r.route == "/"
+        assert r.report.truncated && vec_contains_str(r.report.truncated_fields, "url.route")
+        assert !vec_contains_str(r.report.redacted_fields, "url.route")
+    }
+    assert redact_url_at("https://example.com/////v1/orders", default_cap(0), .PreExport).route == ""
+    // Four dropped slashes still count: seven bytes leave three.
+    assert redact_url_at("https://example.com/////v1/orders", default_cap(7), .PreExport).route == "/v1"
+}
+
+// ---- 3. Short secrets in a project id
+
+test "a project id of any length is checked for a secret" {
+    for secret in ["sk-12345678", "hf_12345678", "ghp_12345678", "npm_12345678", "glpat-12345678", "xoxb-12345678"] {
+        assert at_all("{\"project_id\":\"$secret\"}", RedactionPolicy.default(), json_of) == r#"{"project_id":"[REDACTED]"}"#
+    }
+    for id in ["p", "proj_1", "sk-1", "hf_demo", "my-project"] {
+        assert at_all("{\"project_id\":\"$id\"}", RedactionPolicy.default(), json_of) == "{\"project_id\":\"$id\"}"
+    }
+}
+
+// ---- 4. Secrets in query names
+
+test "a query name with a secret becomes the marker" {
+    let p = RedactionPolicy.default().with_keep_query_param_names(true)
+    let long = "a".repeat(60)
+    for name in ["sk-12345678", "ghp_12345678", "x.sk-12345678", "$long.sk-12345678", "${long}aaaa.sk-12345678", "db.internal", "10.20.30.4"] {
+        for b in [RedactionBoundary.PrePersistence, .PreIndexing] {
+            let url = url_of("https://example.com/orders?$name=1", p, b)
+            if url != "https://example.com/orders?[REDACTED]=[REDACTED]" { std.test.fail_msg("name=$name url=$url") }
+            assert url_of(url, p, b) == url
+        }
+    }
+    assert url_of("https://example.com/orders?page=1", p, .PrePersistence) == "https://example.com/orders?page=[REDACTED]"
+}
+
+// ---- 5. SQL text after a removed secret
+
+test "SQL text with a secret loses every literal" {
+    for (raw, want) in [
+        ("ghp_1234567890abcdef-- a'BLUE'", "[REDACTED] a?"),
+        ("/* password=x */ SELECT 'BLUE', 7", "/* password=[REDACTED] */ SELECT ?, ?"),
+        ("SELECT a FROM t WHERE b='BLUE' -- sk-12345678", "SELECT a FROM t WHERE b=? -- [REDACTED]"),
+    ] {
+        let out = redact_sql_credential_literals(raw).text
+        if out != want { std.test.fail_msg("raw=$raw out=$out want=$want") }
+        assert redact_sql_credential_literals(out).text == out
+    }
+    assert redact_sql_credential_literals("SELECT a FROM t WHERE b='BLUE'").text == "SELECT a FROM t WHERE b='BLUE'"
+}
+
+// ---- 6. Every scrubber is settled
+
+test "a second user name or path inside a path is removed at once" {
+    for raw in [
+        r"C:\Users\alice\dir\Users\BLUE\f", r"C:\Users\alice\Users\BLUE", "/Users/alice/Users/BLUE/f", "/home/alice//home/BLUE/f",
+        r"C:\Users\alice\Users\C:\Users\BLUE\f", r"C:\Users\alice\{C:\Users\BLUE\f}", r"C:\Users\alice\Users\/home/BLUE/f",
+        "/Users//home/BLUE/f", r"\\\\host\share\Users\BLUE\f",
+    ] {
+        for out in [scrub_local_paths(raw).text, scrub_report_path(raw)] {
+            if out.contains("BLUE") { std.test.fail_msg("raw=$raw out=$out") }
+            assert scrub_local_paths(out).text == out && scrub_report_path(out) == out
+        }
+    }
+}
+
+test "an unclosed private key after an Authorization label is removed at once" {
+    for raw in ["Authorization: -----BEGIN PRIVATE KEY-----BLUE", "Authorization: -----BEGIN BLUE", "Cookie: -----BEGIN RSA PRIVATE KEY-----\nBLUE"] {
+        let out = scrub_inline_secrets(raw)
+        if out.text.contains("BLUE") { std.test.fail_msg("raw=$raw out=${out.text}") }
+        assert out.redacted && scrub_inline_secrets(out.text).text == out.text
+    }
+}
+
+// ---- 7. Header names
+
+priv fn refused_name(name: str, cap: u64, b: RedactionBoundary) -> str needs { std.test.Asserts } {
+    let h = redact_header_entries_at([HeaderEntry { name: name.clone(), value: "BLUE" }], default_cap(cap), b)
+    assert h.len() == 0u64 && h.redacted_header_names.len() == 1u64
+    h.redacted_header_names[0].clone()
+}
+
+test "the name of a refused header is never an accepted one" {
+    for name in ["accept-foo", "accept_foo", "Accept foo", "host-", "date\u{e9}", "via-x", "content-type-x", "x-request-id2", "a-c-c-e-p-t"] {
+        for cap in 0..20u64 {
+            for b in ALL_BOUNDARIES {
+                let got = refused_name(name, cap, b)
+                if is_safe_header(got) { std.test.fail_msg("name=$name cap=$cap got=$got") }
+                let json = redact_json_payload_at("{\"redacted_header_names\":[${table_json(name)}]}", default_cap(cap), b).json
+                if json.contains("\"accept\"") || json.contains("\"host\"") || json.contains("\"date\"") || json.contains("\"via\"") { std.test.fail_msg("name=$name cap=$cap json=$json") }
+            }
+        }
+    }
+}
+
+test "a safe header with a secret value reports its own name" {
+    for name in ["accept", "Accept", "content-type", "x_request_id"] {
+        let h = redact_header_entries_at([HeaderEntry { name: name.clone(), value: "password=BLUE" }], RedactionPolicy.default(), .PreExport)
+        assert h.redacted_header_names.len() == 1u64
+        assert strip_alnum_lower(h.redacted_header_names[0]) == strip_alnum_lower(name)
+    }
+}
+
+test "a safe header has three spellings" {
+    for name in ["content-type", "content_type", "contenttype", "contentType", "Content-Type", "CONTENT_TYPE", "accept", "Accept", "x-bdev-run-id", "x_bdev_run_id", "xBdevRunId"] {
+        if !is_safe_header(name) { std.test.fail_msg("refused $name") }
+    }
+    for name in [
+        "a-c-c-e-p-t", "accept-", "accept---", "-accept", "_accept", "content--type", "content-_type", "conte-nttype",
+        "x-requestid", "x-request_id", "x_request-id", "content.type", "content type", "accept\u{e9}", "", "-", "x-bdev-other-id",
+    ] {
+        if is_safe_header(name) { std.test.fail_msg("accepted $name") }
+    }
+    for name in ["a-c-c-e-p-t", "accept---", "x-requestid"] {
+        assert redact_header_entries_at([HeaderEntry { name: name.clone(), value: "BLUE" }], RedactionPolicy.default(), .PreExport).len() == 0u64
+    }
+}
+
+// ---- 9. The length in a placeholder
+
+test "a placeholder states the length of the caller's document" {
+    let long = "password=x -- ${"/Users/sam/f ".repeat(12)}"
+    for raw in ["{\"message\":\"$long\"}", "[\"$long\",\"db.internal\"]", "{\"a\":\"db.internal\"} trailing", "{\"a\":"] {
+        for cap in [54u64, 60, 70, 80, 100] {
+            let p = RedactionPolicy.default().with_caps(cap, 65536)
+            for json in [redact_json_payload_at(raw, p, .PreExport).json, sanitize_for_export(raw, p).json] {
+                let stated = !json.contains("original_byte_len") || json.contains("\"original_byte_len\":${raw.len()}")
+                check_or(stated, "cap=$cap raw=${raw.len()} json=$json")
+            }
+        }
+    }
+}
+
+test "a pass that makes a document grow states the first length" {
+    // The first pass drops 64 spaces, and the second adds a field of the contract.
+    let event = "{${" ".repeat(64)}${table_event_json(0, "/orders")[1..]}".replace("\"body_omitted\":true", "\"body_omitted\":true,\"redacted_header_names\":[\"Authorization\"]")
+    let full = sanitize_for_export(event, RedactionPolicy.default()).json
+    let seen: u64 = 0
+    for cap in [full.len() - 28u64, full.len() - 10u64, full.len() - 1u64] {
+        let json = sanitize_for_export(event, RedactionPolicy.default().with_caps(cap, 65536)).json
+        if json.starts_with("{\"truncated\"") {
+            seen = seen + 1u64
+            if !json.contains("\"original_byte_len\":${event.len()},") { std.test.fail_msg("cap=$cap len=${event.len()} json=$json") }
+        }
+    }
+    assert seen > 0u64
+}
+
+// ---- Found by the table: what follows a redacted query
+
+test "a secret that a URL query or fragment cuts in two is removed whole" {
+    for tail in [
+        "Bearer BLUE", "token: BLUE", "api_key: BLUE", "Authorization: BLUE BLUE", "Cookie: a=BLUE; b=BLUE", "password='BLUE BLUE'",
+        "\"password\":\"BLUE\"", r"C:\Users\BLUE", r"C:\Users\BLUE\Bearer BLUE", "-----BEGIN PRIVATE KEY-----BLUE-----END PRIVATE KEY-----",
+    ] {
+        for url in ["https://e.com/a?$tail", "https://e.com/a?k=$tail", "https://e.com/a#$tail", "see https://e.com/a?k=1&j=$tail"] {
+            for out in [scrub_inline_secrets(url).text, scrub_report_path(url), redact_error_text(url, RedactionPolicy.default()).text] {
+                check_or(!out.contains("BLUE"), "url=$url out=$out")
+            }
+        }
+    }
+}
+
+test "text after an ordinary query stays" {
+    assert scrub_inline_secrets("GET https://e.com/a?q=1 took 7 ms").text == "GET https://e.com/a?[REDACTED] took 7 ms"
+    assert scrub_inline_secrets("https://e.com/a?q='two words' ok").text == "https://e.com/a?[REDACTED] words' ok"
+    assert scrub_inline_secrets("https://e.com/a#top: next").text == "https://e.com/a#[REDACTED]: next"
+}
+
+test "a login after a local path is removed" {
+    for raw in [r"C:\Users\bob https://u:BLUE@e.com/", r"C:\Users\bob redis://:BLUE@e.com", r"\\https://u:BLUE@e.com/"] {
+        assert !scrub_report_path(raw).contains("BLUE")
+        for b in ALL_BOUNDARIES { assert !refused_name(raw, 65536, b).contains("blue") }
+        let key = redact_json_payload_at("{${table_json(raw)}:1}", RedactionPolicy.default(), .PreExport).json
+        assert !key.contains("BLUE")
+    }
+}
+
+test "a name loses the secret or host that follows a local path" {
+    for raw in [r"C:\Users\bob\db.internal", r"//C:\Users\bob\token: BLUE", r"https://e.com//C:\Users\bob\Bearer BLUE"] {
+        for out in [scrub_report_path(raw), refused_name(raw, 65536, .PreExport)] {
+            check_or(!out.contains("BLUE") && !out.contains("blue") && !out.contains("db"), "raw=$raw out=$out")
+        }
+    }
+}
+
+test "a private IPv6 address after a label is removed" {
+    for raw in ["host:fd00::1", "k:fe80::9", "peer=fd00::1", "at fe80::9, retry"] {
+        let out = scrub_private_hosts(raw).text
+        check_or(!out.contains("fd00") && !out.contains("fe80"), "raw=$raw out=$out")
+    }
+}
+
+test "a one-word Redis command is scrubbed" {
+    for raw in ["password=BLUE", "sk-BLUE5678", "blue.internal", "/Users/blue/f", "https://u:BLUE@e.com/"] {
+        let out = scrub_redis_command_string(raw).text
+        if out.contains("BLUE") || out.contains("blue") { std.test.fail_msg("raw=$raw out=$out") }
+    }
+    assert scrub_redis_command_string("PING").text == "PING"
+}

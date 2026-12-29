@@ -16,8 +16,6 @@ priv struct JsonWalkState {
     pub explicit_project_id: Option<str>,
     pub max_depth: u64,
     pub depth_exceeded: bool,
-    /// Whether the next pass may choose other rules than this one: an object
-    /// key was cut or scrubbed, or a denied field kept an earlier marker.
     pub report: RedactionReport,
 }
 
@@ -68,7 +66,7 @@ priv fn redact_json_payload_impl(
     use_explicit: bool,
 ) -> RedactedJson {
     settle_document(raw_json, policy.max_body_bytes) { s =>
-        redact_json_payload_once(s, policy, boundary, explicit_project_id, use_explicit)
+        redact_json_payload_once(s, raw_json.len(), policy, boundary, explicit_project_id, use_explicit)
     }
 }
 
@@ -96,9 +94,11 @@ priv fn settle_document(raw_json: str, max_bytes: u64, pass: str -> RedactedJson
     out
 }
 
-/// One unsettled pass, for use inside `settle_document` only.
+/// One unsettled pass, for use inside `settle_document` only. `raw_len` is the
+/// length of the document the caller passed in, which a later pass no longer has.
 priv fn redact_json_payload_once(
     raw_json: str,
+    raw_len: u64,
     policy: RedactionPolicy,
     boundary: RedactionBoundary,
     explicit_project_id: Option<str>,
@@ -106,7 +106,6 @@ priv fn redact_json_payload_once(
 ) -> RedactedJson {
     let eff = policy.for_boundary(boundary)
     let max_depth = eff.effective_max_json_depth()
-    let raw_len = raw_json.len()
     let report = RedactionReport.new(raw_len)
 
     // Pre-check against extreme nesting deeper than std.json.MAX_DEPTH so
@@ -145,6 +144,7 @@ priv fn redact_json_payload_once(
     let cursor = std.json.Cursor.new(std.bytes.of_str(raw_json))
 
     let walked = try {
+        let is_scalar = !(cursor.kind()? is .Object | .Array)
         let out_val = sanitize_json_value(
             mut cursor,
             mut state,
@@ -158,6 +158,8 @@ priv fn redact_json_payload_once(
             false,
             false,
         )?
+        // Reading a scalar leaves the cursor in front of it.
+        if is_scalar { cursor.skip_value()? }
         // Reject trailing non-whitespace tokens after root value.
         if !cursor.at_end() {
             fail std.json.Bad {
@@ -1234,7 +1236,10 @@ priv fn project_header_lines_once(raw: str, boundary: RedactionBoundary, cap: u6
         }
         let line_buf = std.bytes.Bytes.with_capacity(line_end - line_start)
         line_buf.push_str_range(raw, line_start, line_end - line_start)
-        let line = line_buf.into_str_lossy()
+        // An IPv6 address holds colons, so find hosts before the name ends at one.
+        let hosts = scrub_private_hosts_once(line_buf.into_str_lossy())
+        redacted = redacted || hosts.redacted
+        let line = hosts.text
         let trimmed = line.trim()
         if trimmed.is_empty() {
             prev_header_allowed = false
@@ -1271,7 +1276,7 @@ priv fn project_header_lines_once(raw: str, boundary: RedactionBoundary, cap: u6
                 out.push_str(trimmed)
             } else {
                 redacted = true
-                if is_sensitive_key(trimmed) || scrub_inline_secrets(trimmed).redacted {
+                if is_sensitive_key(trimmed) || scrub_inline_secrets_once(trimmed).redacted {
                     out.push_str(REDACTED_MARKER)
                 } else {
                     out.push_str("[OMITTED]")
@@ -1299,7 +1304,7 @@ priv fn project_header_lines_once(raw: str, boundary: RedactionBoundary, cap: u6
             if emitted_lines > 0u64 {
                 out.push_byte('\n')
             }
-            if scrub_inline_secrets(raw_val).redacted {
+            if scrub_inline_secrets_once(raw_val).redacted {
                 out.push_str(REDACTED_MARKER)
             } else {
                 out.push_str("[OMITTED]")
@@ -1470,13 +1475,7 @@ priv fn project_header_name(trimmed_name: str, lower_name: str, cap: u64) -> Pro
     if is_safe_header(lower_name) || is_exact_sensitive_key(lower_name) {
         return ProjectedText { text: lower_name.clone(), redacted: false, truncated: false }
     }
-    let name = project_json_name(trimmed_name, cap, true)
-    // A name cut to an allowlisted one must not gain that header's permissions
-    // or take its place.
-    if is_safe_header(name.text) {
-        return ProjectedText { text: truncate_utf8_bytes("[redacted]", cap).text, redacted: true, truncated: true }
-    }
-    name
+    keep_own_header_name(trimmed_name, project_json_name(trimmed_name, cap, true), "[redacted]", cap)
 }
 
 priv fn sanitize_json_object(
@@ -2472,12 +2471,12 @@ priv fn plain_json_string_once(raw: str, boundary: RedactionBoundary, max_bytes:
         return ProjectedText { text: raw.clone(), redacted: false, truncated: false }
     }
     let pg = strip_postgres_detail_and_statement(raw)
-    let scrubbed = scrub_inline_secrets(pg.text)
-    let host = scrub_private_hosts(scrubbed.text)
+    let scrubbed = scrub_inline_secrets_once(pg.text)
+    let host = scrub_private_hosts_once(scrubbed.text)
     let redacted = pg.stripped_detail || pg.redacted_statement || scrubbed.redacted || host.redacted
     let current = host.text
     if boundary is .PreExport | .PreDiagnosticLogging {
-        let paths = scrub_local_paths(current)
+        let paths = scrub_local_paths_once(current)
         current = paths.text
         redacted = redacted || paths.redacted
     }
@@ -2490,13 +2489,12 @@ priv fn plain_json_string_once(raw: str, boundary: RedactionBoundary, max_bytes:
 priv fn project_json_name(raw: str, cap: u64, is_header: bool) -> ProjectedText {
     settle_projection(raw, if is_header { "[redacted]" } else { REDACTED_MARKER }, cap) { s =>
         // Header names are read without surrounding space, which a cut can expose.
-        let paths = scrub_local_paths(if is_header { s.trim() } else { s })
-        let secrets = scrub_inline_secrets(paths.text)
-        let hosts = scrub_private_hosts(secrets.text)
-        let capped = truncate_utf8_bytes(if is_header { to_ascii_lower(hosts.text) } else { hosts.text }, cap)
+        // Lowercasing hides a path from the next pass, so settle it first.
+        let clean = scrub_name(if is_header { s.trim() } else { s })
+        let capped = truncate_utf8_bytes(if is_header { to_ascii_lower(clean.text) } else { clean.text }, cap)
         ProjectedText {
             text: capped.text,
-            redacted: paths.redacted || secrets.redacted || hosts.redacted,
+            redacted: clean.redacted,
             truncated: capped.truncated,
         }
     }
@@ -2542,10 +2540,10 @@ priv fn project_json_sql(raw: str, boundary: RedactionBoundary, cap: u64, allow_
         }
     }
     settle_projection(raw, REDACTED_MARKER, cap) { s =>
-        let sql = redact_sql_credential_literals_once(s)
+        let sql = redact_sql_credential_literals(s)
         let pg = strip_postgres_detail_only(sql.text)
-        let scrubbed = scrub_inline_secrets(pg.text)
-        let host = scrub_private_hosts(scrubbed.text)
+        let scrubbed = scrub_inline_secrets_once(pg.text)
+        let host = scrub_private_hosts_once(scrubbed.text)
         let capped = truncate_utf8_bytes(host.text, cap)
         ProjectedText {
             text: capped.text,
@@ -2939,18 +2937,12 @@ priv fn is_clean_valid_project_id(pid: str) -> bool {
     if (try bdev.contract.validate_opaque_id(pid, "project_id")).is_err() {
         return false
     }
-    let has_special = has_project_id_special_byte(pid)
-    if has_special {
-        if scrub_private_hosts(pid).redacted || scrub_local_paths(pid).redacted {
+    if has_project_id_special_byte(pid) {
+        if scrub_private_hosts_once(pid).redacted || scrub_local_paths_once(pid).redacted {
             return false
         }
     }
-    if has_special || pid.len() >= 16u64 {
-        if scrub_inline_secrets(pid).redacted {
-            return false
-        }
-    }
-    true
+    !scrub_inline_secrets_once(pid).redacted
 }
 
 priv struct TopLevelProjectIdScan {
