@@ -1,0 +1,204 @@
+namespace bdev.redact
+
+// SQL text with a backslash before a quote: PostgreSQL and SQLite read it as an ordinary
+// byte, MySQL and old PostgreSQL settings as an escape. `X` stands for the private value.
+
+/// No row shows its `X`, and `redact_sql_literal` gives exactly this.
+priv fn sql_check(rows: Vec<(str, str)>) needs { std.test.Asserts } {
+    let failed = ""
+    for (row, expected) in rows {
+        let raw = row.replace("X", QUOTE_CANARY)
+        let text = redact_sql_literal(raw).text
+        if text != expected || redact_sql_literal(text).text != text { failed.push("\n  $raw\n  -> $text") }
+        let json = redact_json_payload("{\"sql\":${encode_json_string(raw)}}", RedactionPolicy.default()).json
+        if json != "{\"sql\":${encode_json_string(expected)}}" { failed.push("\n  $raw\n  JSON -> $json") }
+        for error in [redact_error_text(raw, RedactionPolicy.default()).text, quote_error("$raw\nHINT: try again")] {
+            if error.contains(QUOTE_CANARY) { failed.push("\n  $raw\n  error -> $error") }
+        }
+        let kept = redact_sql_credential_literals(raw).text
+        if kept != raw && kept.contains(QUOTE_CANARY) { failed.push("\n  $raw\n  credentials -> $kept") }
+    }
+    if failed != "" { std.test.fail_msg("not as expected:$failed") }
+}
+
+test "SQL quotes: text that only PostgreSQL reads whole keeps its structure" {
+    sql_check([
+        ("SELECT 'C:\\', '/a', E'x\\'y' FROM t WHERE id = 1", "SELECT ?, ?, ? FROM t WHERE id = ?"),
+        ("SELECT 'C:\\' FROM t WHERE a = 1 AND b = 'X'", "SELECT ? FROM t WHERE a = ? AND b = ?"),
+        ("SELECT id FROM a WHERE dir = 'C:\\'; SELECT id FROM b WHERE note = 'X'", "SELECT id FROM a WHERE dir = ?; SELECT id FROM b WHERE note = ?"),
+        ("SELECT E'it\\'s', $$§$$ don't $$§$$, 'X' FROM t", "SELECT ?, ?, ? FROM t"),
+        // The backslash stands in dollar quotes.
+        ("SELECT $$t$$ 'a\\' $$t$$ || col || $$t$$ ' $$t$$ FROM t", "SELECT ? || col || ? FROM t"),
+        ("SELECT \\ 'X' , 'X'", "SELECT \\ ? , ?"),
+        ("SELECT doc['X'] FROM t", "SELECT doc[?] FROM t"),
+        ("SELECT 'a\\\\', \"password\", 'X' FROM items", "SELECT ?, ?, ? FROM items"),
+    ])
+}
+
+test "SQL quotes: text that only MySQL or old settings read whole keeps its structure" {
+    sql_check([
+        ("VALUES (\"{\\\"password\\\":\\\"X\\\"}\")", "VALUES (?)"),
+        ("SELECT * FROM t WHERE name = 'say \\' X \\' 'AND active = 1", "SELECT * FROM t WHERE name = ?AND active = ?"),
+        ("UPDATE t SET j = '{\\'a\\':\\'X\\',\\'b\\':1}' WHERE id = 3", "UPDATE t SET j = ? WHERE id = ?"),
+    ])
+}
+
+test "SQL quotes: text with more than one reading hides the literals of all" {
+    sql_check([
+        ("SELECT 'it\\'s' FROM t WHERE a = 1", "SELECT ?"),
+        ("VALUES ('\\'', 'X')", "VALUES (?"),
+        ("SELECT 'C:\\', 'X', 'trunc", "SELECT ?"),
+        ("SELECT 'say \\' X \\' ok' FROM t WHERE a LIKE '%\\_%' ESCAPE '\\'", "SELECT ?"),
+        ("SELECT 'it\\'s', 'X' FROM t WHERE x = 1--'a", "SELECT ?a"),
+        ("SELECT 'it\\'s', 'X' FROM t WHERE x = 1--'a\nb'", "SELECT ?"),
+        // A statement before the one that is cut off counts for MySQL.
+        ("SELECT 'it\\'s', 'X' FROM t; SELECT 'trunc", "SELECT ?trunc"),
+        ("SELECT 'it\\'s', 'X' FROM t; SELECT /* trunc", "SELECT ?"),
+        ("SELECT \"it\\\"s\", \"X\" FROM t; SELECT \"trunc", "SELECT ?trunc"),
+        // MySQL reads `# x` as a comment.
+        ("SELECT 'it\\'s', 'X' FROM t # don't", "SELECT ?t"),
+        ("SELECT 'it\\'s', 'X' FROM t # /* open", "SELECT ?"),
+        ("SELECT \"it\\\"s\", \"X\" FROM t # say \"hi", "SELECT ?hi"),
+        // Old settings of PostgreSQL have dollar quotes and names in `"..."`.
+        ("SELECT $$$$C:\\dir$$$$, 'it\\'s', 'X' FROM t", "SELECT ?, ?"),
+        ("SELECT 'it\\'s', 'X', $$$$don't$$$$ FROM t", "SELECT ? FROM t"),
+        ("SELECT \"dir\\\", 'it\\'s', 'X' FROM t", "SELECT ?, ?"),
+        ("SET standard_conforming_strings = off; SELECT $$$$C:\\dir$$$$, 'it\\'s', 'X' FROM t", "SET standard_conforming_strings = off; SELECT ?, ?"),
+    ])
+}
+
+test "SQL quotes: text that no reading explains goes from its first quote on" {
+    sql_check([
+        ("SELECT id FROM t WHERE role = 'X'; SELECT /* /* */ \\ */ 'C:\\' FROM t", "SELECT id FROM t WHERE role = ?; SELECT ?"),
+        ("SELECT $$$$X$$$$, /* /* */ \\ */ 'C:\\' FROM t", "SELECT ?"),
+        ("SELECT $$$$X$$$$, \\ 'C:\\', 'X' FROM t", "SELECT ?"),
+        ("SELECT 1 FROM a WHERE x = 'y'; SELECT \\ 'C:\\', 'X'", "SELECT ? FROM a WHERE x = ?; SELECT \\ ?"),
+    ])
+}
+
+// In error text, a line after the statement can have a quote that never closes.
+test "SQL quotes: the text after a statement does not undo a reading of it" {
+    let failed = ""
+    for statement in [
+        "SELECT 'it\\'s', 'X' FROM t", "SELECT 'it\\'s',\n 'X' FROM t WHERE a = 1", "INSERT INTO t VALUES ('it\\'s', 'X')", "SELECT 'it\\'s', 'X' FROM t;",
+        "SELECT \"say \\\" a\", 'X' FROM t", "SELECT $$$$C:\\dir$$$$, 'it\\'s', 'X' FROM t",
+    ] {
+        for after in ["level=INFO it's fine", "  at it's fine", "level=INFO msg=\"it's fine", "status=1 don\"t", "C:\\a it's", "HINT: it's", "SELECT 'a\\'b"] {
+            let raw = "$statement\n$after".replace("X", QUOTE_CANARY)
+            for out in [redact_error_text(raw, RedactionPolicy.default()).text, quote_error(raw), quote_error("ERROR: x\n$raw")] {
+                if out.contains(QUOTE_CANARY) { failed.push("\n  $raw\n  -> $out") }
+            }
+        }
+    }
+    check_or(failed == "", "shown by redact_error_text:$failed")
+}
+
+// The end of these statements is lost, and no private value shows.
+test "SQL quotes: a listed limit loses the rest of the statement" {
+    sql_check([
+        ("SELECT 'C:\\' AS dir, id, name FROM files WHERE note = $$$$can't open$$$$", "SELECT ?"),
+        ("SELECT \"col\\\" AS a, id, name FROM files WHERE note = $$$$say \"hi$$$$", "SELECT ?"),
+        ("SELECT U&'C:\\' UESCAPE '!' AS dir, id, name FROM files WHERE note = $$$$can't$$$$", "SELECT U&?"),
+        ("SELECT id FROM a WHERE dir = 'C:\\'; SELECT id FROM b WHERE note = $$$$it's$$$$", "SELECT id FROM a WHERE dir = ?"),
+        ("SELECT [a\\b], id, name FROM t WHERE role = 'admin' AND dir = 'C:\\'", "SELECT [a\\b], id, name FROM t WHERE role = ?"),
+        ("SELECT 'C:\\' AS dir, id, name FROM t WHERE [it's] = 1", "SELECT ?"),
+        ("SELECT id, name FROM t WHERE x = 'ok' /* /* */ \\ */ AND y = 'C:\\'", "SELECT id, name FROM t WHERE x = ?"),
+    ])
+}
+
+test "SQL quotes: a name in quotes still protects the values beside it" {
+    let raw = "SELECT 'a\\\\', \"password\", 'X' FROM items"
+    assert sql_statement_touches_credentials(raw)
+    assert redact_sql_credential_literals(raw).text == "SELECT ?, ?, ? FROM items"
+    // Text with more than one reading is not kept.
+    assert sql_statement_touches_credentials("SELECT 'it\\'s', 'X' FROM items")
+    assert redact_sql_credential_literals("SELECT 'it\\'s', 'X' FROM items").text == "SELECT ?"
+    // One reading is sure here.
+    let sure = "SELECT 'C:\\' FROM items WHERE a = 1"
+    assert !sql_statement_touches_credentials(sure) && redact_sql_credential_literals(sure).text == sure
+}
+
+// Statements with a known truth: private values, written with the escapes of a database.
+
+@derive(Copy, Eq, Show)
+priv enum SqlWriter {
+    Postgres,
+    /// The text ends anywhere.
+    PostgresCut,
+    OldPostgres,
+    MySql,
+    /// A complete statement and the start of another one.
+    MySqlMore,
+}
+
+const SQL_VALUES: [str; 21] = [
+    "X\\", "\\X", "X'X", "'X", "X'", "X\\'X", "X", "X\\\\", "X, X", "' X '", "\\", "'", "X\"X", "X -- X", "X /* X", "X $$$$ X", "; X", "X; #X", "C:\\Users\\X\\", "https://h/a?q=O'X&p=1", "it's X # '",
+]
+const SQL_CUTS: [str; 4] = ["'tr", "/* x", "\"tr", "'"]
+
+/// The next line in a log.
+const SQL_AFTER: [str; 5] = ["HINT: try again", "level=INFO it's fine", "  at it's fine", "level=INFO msg=\"it's fine", "C:\\a don\"t"]
+
+priv fn sql_random_literal(mut random: QuoteRandom, writer: SqlWriter) -> str {
+    let value = SQL_VALUES[quote_next(mut random, 21)].clone()
+    match quote_next(mut random, 3) {
+        0 => value.push(" "),
+        1 => value.push(SQL_VALUES[quote_next(mut random, 21)]),
+        _ => {}
+    }
+    let kind = quote_next(mut random, 20)
+    if writer is .MySql | .MySqlMore {
+        let quote = if kind < 7u64 { "\"" } else { "'" }
+        let doubled = quote_next(mut random, 5) < 2u64
+        return "$quote${value.replace("\\", "\\\\").replace(quote, if doubled { "$quote$quote" } else { "\\$quote" })}$quote"
+    }
+    let escaped = value.replace("\\", "\\\\").replace("'", if kind % 2u64 == 0u64 { "\\'" } else { "''" })
+    if kind < 4u64 { return "E'$escaped'" }
+    if kind < 7u64 { return "$$t$$$value$$t$$" }
+    if writer is .OldPostgres { "'$escaped'" } else { "'${value.replace("'", "''")}'" }
+}
+
+priv fn sql_random_statement(mut random: QuoteRandom, writer: SqlWriter) -> str {
+    let out = "SELECT a FROM t WHERE "
+    let joint = [" AND ", "AND ", ", "][quote_next(mut random, 3)].clone()
+    for at in 0..1u64 + quote_next(mut random, 5) {
+        if at > 0u64 { out.push(joint) }
+        out.push(["a = ", "b=", "x LIKE "][quote_next(mut random, 3)])
+        out.push(sql_random_literal(mut random, writer))
+    }
+    out.push(" LIMIT 9")
+    out
+}
+
+/// No value of a statement shows in SQL text and in error text.
+priv fn sql_check_random(from: u64, count: u64, writer: SqlWriter) needs { std.test.Asserts } {
+    let bad: u64 = 0
+    let failed = ""
+    for seed in from..from + count {
+        let random = QuoteRandom { state: seed * 7919u64 + 5u64 }
+        let raw = sql_random_statement(mut random, writer).replace("X", QUOTE_CANARY)
+        if writer is .MySqlMore {
+            let next = sql_random_statement(mut random, writer)
+            let cut = min_u64(22, 1u64 + quote_next(mut random, 22))
+            raw.push("; ${next[0u64..cut]}${SQL_CUTS[quote_next(mut random, 4)]}")
+        }
+        // The text ends in its last value at the earliest: less is no statement.
+        if writer is .PostgresCut { raw = truncate_utf8_bytes(raw, 22u64 + quote_next(mut random, raw.len() - 22u64)).text }
+        let text = redact_sql_literal(raw).text
+        let after = SQL_AFTER[quote_next(mut random, 5)]
+        let error = quote_error("$raw\n$after")
+        // A complete text of PostgreSQL keeps its last clause.
+        let is_lost = writer is .Postgres && !text.ends_with(" LIMIT ?")
+        if text.contains(QUOTE_CANARY) || error.contains(QUOTE_CANARY) || is_lost {
+            bad = bad + 1u64
+            if bad <= 4u64 { failed.push("\n  $raw\n  SQL -> $text\n  error -> $error") }
+        }
+    }
+    if bad > 0u64 { std.test.fail_msg("count=$bad of $count for $writer$failed") }
+}
+
+test "SQL quotes: random statements of PostgreSQL" { sql_check_random(0, 150, .Postgres) }
+test "SQL quotes: random statements of PostgreSQL that are cut off" { sql_check_random(1000, 150, .PostgresCut) }
+test "SQL quotes: random statements of old PostgreSQL settings" { sql_check_random(2000, 150, .OldPostgres) }
+test "SQL quotes: random statements of MySQL" { sql_check_random(3000, 150, .MySql) }
+test "SQL quotes: random statements of MySQL before one that is cut off" { sql_check_random(4000, 150, .MySqlMore) }

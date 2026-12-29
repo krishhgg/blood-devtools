@@ -344,61 +344,74 @@ priv fn strip_postgres_detail_and_statement_traced(raw: str, mut copies: CopyMap
     let stripped_detail = false
     let redacted_statement = false
     let i: u64 = 0
+    // The input before this is written.
+    let copied: u64 = 0
 
     while i < n {
-        let at_clause_boundary = i == 0 || is_pg_clause_boundary(raw.byte(i - 1u64))
+        let at_clause_boundary = (i == 0 || is_pg_clause_boundary(raw.byte(i - 1u64))) && may_start_pg_clause(raw.byte(i))
 
         if at_clause_boundary && matches_ascii_icase_at(raw, i, "detail:") {
+            push_copy(mut out, mut copies, raw, copied, i)
             out.push_str("DETAIL: ")
             out.push_str(REDACTED_MARKER)
             if !is_already_redacted_tail(raw, i + 7u64) {
                 stripped_detail = true
             }
             i = n
+            copied = n
             break
         }
 
         if at_clause_boundary && matches_ascii_icase_at(raw, i, "context:") {
+            push_copy(mut out, mut copies, raw, copied, i)
             out.push_str("CONTEXT: ")
             out.push_str(REDACTED_MARKER)
             if !is_already_redacted_tail(raw, i + 8u64) {
                 stripped_detail = true
             }
             i = n
+            copied = n
             break
         }
 
         if at_clause_boundary && matches_ascii_icase_at(raw, i, "statement:") {
+            push_copy(mut out, mut copies, raw, copied, i)
             out.push_str("STATEMENT: ")
             out.push_str(REDACTED_MARKER)
             if !is_already_redacted_tail(raw, i + 10u64) {
                 redacted_statement = true
             }
             i = n
+            copied = n
             break
         }
 
         if at_clause_boundary && matches_ascii_icase_at(raw, i, "query:") {
+            push_copy(mut out, mut copies, raw, copied, i)
             out.push_str("QUERY: ")
             out.push_str(REDACTED_MARKER)
             if !is_already_redacted_tail(raw, i + 6u64) {
                 redacted_statement = true
             }
             i = n
+            copied = n
             break
         }
 
         if at_clause_boundary && matches_ascii_icase_at(raw, i, "where:") {
+            push_copy(mut out, mut copies, raw, copied, i)
             out.push_str("WHERE: ")
             out.push_str(REDACTED_MARKER)
             if !is_already_redacted_tail(raw, i + 6u64) {
                 stripped_detail = true
             }
             i = n
+            copied = n
             break
         }
 
         if at_clause_boundary && match_pg_line_label_end(raw, i) is .Some(after_colon) {
+            push_copy(mut out, mut copies, raw, copied, i)
             out.push_str_range(raw, i, after_colon - i)
             out.push_byte(' ')
             out.push_str(REDACTED_MARKER)
@@ -406,41 +419,51 @@ priv fn strip_postgres_detail_and_statement_traced(raw: str, mut copies: CopyMap
                 redacted_statement = true
             }
             i = n
+            copied = n
             break
         }
 
         if at_clause_boundary && is_standalone_sql_start(raw, i) {
-            let stmt_end = extend_over_private_key(raw, i, scan_multiline_sql_end(raw, i))
+            let (read_end, plan) = read_sql_statement(raw, i)
+            let stmt_end = extend_over_private_key(raw, i, read_end)
             if stmt_end > i && looks_like_dml_sql_span(raw, i, stmt_end) {
                 let stmt_buf = std.bytes.Bytes.with_capacity(stmt_end - i)
                 stmt_buf.push_str_range(raw, i, stmt_end - i)
                 // Its own rules read the quotes in a statement: no copy of it is noted.
-                let (red_stmt, cut) = redact_sql_literal_pass(stmt_buf.into_str_lossy())
+                let (red_stmt, cut) = redact_sql_literal_pass(stmt_buf.into_str_lossy(), plan)
+                push_copy(mut out, mut copies, raw, copied, i)
                 out.push_str(red_stmt.text)
                 if red_stmt.report.has_redactions() {
                     redacted_statement = true
                 }
                 // The value of a secret label can go on after the statement.
                 i = if cut { n } else { stmt_end }
+                copied = i
                 continue
             }
         }
 
-        // Every rule above needs a clause boundary, so copy up to the next one.
+        // Every rule above needs a clause boundary, so go on at the next one.
         let run = i + 1u64
         while run < n && !is_pg_clause_boundary(raw.byte(run - 1u64)) {
             run = run + 1u64
         }
-        if copies.on { copies.spans.push(CopySpan { from: i, to: out.len(), len: run - i }) }
-        out.push_str_range(raw, i, run - i)
         i = run
     }
+    push_copy(mut out, mut copies, raw, copied, i)
 
     PgStripResult {
         text: out.into_str_lossy(),
         stripped_detail,
         redacted_statement,
     }
+}
+
+/// Whether a label (`DETAIL:`, `CONTEXT:`, `QUERY:`, `LINE 1:`) or the first word of a
+/// statement can begin with `b`.
+priv fn may_start_pg_clause(b: u8) -> bool {
+    let small = b | 0x20u8
+    (small >= 'c' && small <= 'e') || small == 'i' || small == 'l' || small == 'm' || (small >= 'p' && small <= 's') || (small >= 'u' && small <= 'w')
 }
 
 priv fn is_pg_clause_boundary(b: u8) -> bool {
@@ -531,11 +554,10 @@ priv fn skip_sql_ident_token(s: str, start: u64, limit: u64) -> u64 {
 
 priv fn span_contains_sql_kw(s: str, start: u64, end: u64, kw: str) -> bool {
     let p = start
-    let quotes = SqlQuotes {}
     while p < end {
         let b = s.byte(p)
         if b == '\'' {
-            p = scan_standard_sql_literal_fail_closed(s, p, mut quotes)
+            p = find_closed_quote(s, p, false) ?? end
             continue
         }
         if match_sql_kw_at(s, p, end, kw) {
@@ -1074,89 +1096,109 @@ priv fn line_ends_with_sql_continuation(raw: str, line_start: u64, line_end: u64
     false
 }
 
-/// Scans the full span of a single-line or multiline SQL statement starting at
-/// `start`, tracking open string literals, dollar quotes, block comments,
-/// parentheses, indented continuations, and SQL clause keywords while stopping
-/// cleanly before subsequent log/header/connection-string lines.
-priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
+/// How a database reads quotes. In standard SQL a backslash in quotes is an ordinary
+/// byte, and `E'...'` has escapes. In MySQL it escapes the next byte in both kinds of
+/// quotes, and in old PostgreSQL settings only in `'...'`.
+@derive(Copy)
+priv struct SqlReading {
+    escapes_single: bool = false,
+    escapes_double: bool = false,
+    has_dollar_quotes: bool = true,
+    /// `# x` is a comment and `--x` is none.
+    is_mysql: bool = false,
+    /// Whether a quote or a comment can stay open at the end of the text.
+    may_be_cut: bool = false,
+    /// The rules of this package for text without a doubt: `a$b$` starts a literal too.
+    is_today: bool = false,
+}
+
+const SQL_POSTGRES: SqlReading = SqlReading { may_be_cut: true }
+const SQL_TODAY: SqlReading = SqlReading { may_be_cut: true, is_today: true }
+const SQL_OTHERS: [SqlReading; 2] = [
+    SqlReading { escapes_single: true, escapes_double: true, has_dollar_quotes: false, is_mysql: true },
+    SqlReading { escapes_single: true },
+]
+
+/// Stands for every byte of a text.
+const SQL_ALL: u64 = 18446744073709551615
+
+@derive(Copy)
+priv struct SqlSpan {
+    start: u64,
+    end: u64,
+}
+
+/// What one reading finds in SQL text.
+priv struct SqlRead {
+    /// Its literals, in order. The rules for sure text need none.
+    spans: Vec<SqlSpan>,
+    /// Where the statement ends.
+    end: u64,
+    /// It counts before this. A reading fails at an open quote, and at a backslash
+    /// outside quotes and comments. Then it counts to its last `;`, and to its last line
+    /// end in error text: the statement can have ended there.
+    counts_to: u64,
+    /// The first literal with a backslash before a quote of its own kind.
+    doubt: Option<u64>,
+}
+
+priv fn is_sql_name_byte(b: u8, reading: SqlReading) -> bool { is_sql_ident_char(b) || (b >= 128u8 && !reading.is_today) }
+
+/// Reads the literals of the SQL text at `start`. With `by_statement` it stops at the
+/// end of the statement: strings, dollar quotes, block comments, parentheses, indented
+/// lines and lines with SQL clauses belong to it, and a log or header line does not.
+priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) -> SqlRead {
     let n = raw.len()
+    let spans: Vec<SqlSpan> = []
+    let doubt: Option<u64> = .None
+    let (last_end, counts_to) = (start, SQL_ALL)
     let i = start
     let line_start = start
     let paren_depth: u64 = 0
     let ended_with_semi = false
-    let quotes = SqlQuotes {}
 
     while i < n {
         let b = raw.byte(i)
+        let next = if i + 1u64 < n { raw.byte(i + 1u64) } else { 0u8 }
 
-        // Single-line SQL comment `-- ...` runs to end of current line.
-        if b == '-' && i + 1u64 < n && raw.byte(i + 1u64) == '-' {
-            i = i + 2u64
-            while i < n && raw.byte(i) != '\n' && raw.byte(i) != '\r' {
-                i = i + 1u64
-            }
+        // A comment to the end of the line.
+        let is_comment = if reading.is_mysql { b == '#' || (b == '-' && next == '-' && (i + 2u64 >= n || raw.byte(i + 2u64) <= ' ')) } else { b == '-' && next == '-' }
+        if is_comment {
+            while i < n && raw.byte(i) != '\n' && raw.byte(i) != '\r' { i = i + 1u64 }
             continue
         }
 
-        // Block SQL comment `/* ... */` can span multiple lines.
-        if b == '/' && i + 1u64 < n && raw.byte(i + 1u64) == '*' {
-            i = i + 2u64
-            let closed = false
-            while i + 1u64 < n {
-                if raw.byte(i) == '*' && raw.byte(i + 1u64) == '/' {
-                    i = i + 2u64
-                    closed = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed {
-                return n
-            }
+        // A block comment can have more lines.
+        if b == '/' && next == '*' {
+            let close = i + 2u64
+            while close + 1u64 < n && !(raw.byte(close) == '*' && raw.byte(close + 1u64) == '/') { close = close + 1u64 }
+            if close + 1u64 >= n { return SqlRead { spans, end: n, counts_to: if reading.may_be_cut { counts_to } else { last_end }, doubt } }
+            i = close + 2u64
             continue
         }
 
-        // Quoted identifier `"..."` or `` `...` ``.
-        if b == '"' || b == '`' {
-            let q = b
-            i = i + 1u64
-            while i < n {
-                let cb = raw.byte(i)
-                i = i + 1u64
-                if cb == q {
-                    if i < n && raw.byte(i) == q {
-                        i = i + 1u64
-                    } else {
-                        break
-                    }
-                }
-            }
+        // A literal in quotes, with its prefix `E`, `N`, `X` or `B`, or a name in backticks.
+        let after_name = i > start && is_sql_name_byte(raw.byte(i - 1u64), reading)
+        let has_prefix = is_sql_str_prefix(b) && next == '\'' && !after_name
+        if has_prefix || b == '\'' || b == '"' || b == '`' {
+            let quote_at = if has_prefix { i + 1u64 } else { i }
+            let is_e = has_prefix && (b == 'E' || b == 'e')
+            let escapes = is_e || (b != '`' && if b == '"' { reading.escapes_double } else { reading.escapes_single })
+            let end = find_closed_quote(raw, quote_at, escapes) ?? 0u64
+            if end == 0u64 && !reading.may_be_cut { return SqlRead { spans, end: n, counts_to: last_end, doubt } }
+            if doubt.is_none() && !is_e && b != '`' && has_backslash_quote(raw, quote_at + 1u64, end, raw.byte(quote_at)) { doubt = .Some(i) }
+            if !reading.is_today && (b != '`' || end == 0u64) { spans.push(SqlSpan { start: i, end: if end == 0u64 { n } else { end } }) }
+            i = if end == 0u64 { n } else { end }
             ended_with_semi = false
             continue
         }
 
-        // Postgres prefixed string literals `E'...'`, `N'...'`, `X'...'`, `B'...'`.
-        if is_sql_str_prefix(b) && i + 1u64 < n && raw.byte(i + 1u64) == '\'' {
-            let prev_ok = i == start || !is_sql_ident_char(raw.byte(i - 1u64))
-            if prev_ok {
-                i = scan_single_quoted_sql_literal(raw, i + 1u64, b == 'E' || b == 'e')
-                ended_with_semi = false
-                continue
-            }
-        }
-
-        // Standard single-quoted string literal (may span multiple lines).
-        if b == '\'' {
-            i = scan_standard_sql_literal_fail_closed(raw, i, mut quotes)
-            ended_with_semi = false
-            continue
-        }
-
-        // Dollar-quoted literal (may span multiple lines).
-        if b == '$' {
-            let dq_end = scan_dollar_quoted_sql_literal(raw, i)
-            if dq_end is .Some(end_pos) {
-                i = end_pos
+        // A literal in dollar quotes can have more lines.
+        if b == '$' && reading.has_dollar_quotes && (reading.is_today || !after_name) {
+            if scan_dollar_quoted_sql_literal(raw, i) is .Some(end) {
+                if end == n && !reading.may_be_cut && !closes_dollar_quote(raw, i, end) { return SqlRead { spans, end: n, counts_to: last_end, doubt } }
+                if !reading.is_today { spans.push(SqlSpan { start: i, end }) }
+                i = end
                 ended_with_semi = false
                 continue
             }
@@ -1180,18 +1222,20 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
 
         if b == ';' {
             ended_with_semi = true
+            last_end = i + 1u64
             i = i + 1u64
             continue
         }
 
-        if b == '\n' || b == '\r' {
+        if by_statement && (b == '\n' || b == '\r') {
+            last_end = i
             let nl_end = if b == '\r' && i + 1u64 < n && raw.byte(i + 1u64) == '\n' {
                 i + 2u64
             } else {
                 i + 1u64
             }
             if nl_end >= n {
-                return i
+                break
             }
             // Skip any intermediate blank lines so multiline SQL separated by `\n\n`
             // continues scrubbing literals cleanly.
@@ -1200,7 +1244,7 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
                 p = p + 1u64
             }
             if p >= n {
-                return i
+                break
             }
             let next_line_start = p
             while next_line_start > nl_end
@@ -1222,13 +1266,13 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
             }
             // Terminated SQL statement ends at the newline after `;`.
             if ended_with_semi {
-                return i
+                break
             }
             if starts_with_non_sql_log_prefix(raw, trimmed) {
-                return i
+                break
             }
             if line_contains_url_scheme(raw, trimmed, next_line_end) {
-                return i
+                break
             }
             let is_indented = trimmed > next_line_start
             let prev_line_open = line_ends_with_sql_continuation(raw, line_start, i)
@@ -1242,16 +1286,136 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
                 line_start = next_line_start
                 continue
             }
-            return i
+            break
         }
 
         if b != ' ' && b != '\t' {
             ended_with_semi = false
         }
+        if b == '\\' && !reading.is_today {
+            if !reading.may_be_cut { return SqlRead { spans, end: n, counts_to: last_end, doubt } }
+            if counts_to == SQL_ALL { counts_to = last_end }
+        }
         i = i + 1u64
     }
+    SqlRead { spans, end: i, counts_to, doubt }
+}
 
-    i
+/// Whether a backslash stands before a `quote` in `sql[from..end]`, or up to the end of
+/// the text when `end` is 0.
+priv fn has_backslash_quote(sql: str, from: u64, end: u64, quote: u8) -> bool {
+    let to = if end == 0u64 { sql.len() } else { end }
+    for p in from + 1u64..to {
+        if sql.byte(p) == quote && sql.byte(p - 1u64) == '\\' { return true }
+    }
+    false
+}
+
+/// Whether a backslash stands before a `'` or a `"` in `sql[from..end]`.
+priv fn may_escape_quote(sql: str, from: u64, end: u64) -> bool {
+    let p = from
+    while p + 1u64 < end {
+        if sql.byte(p) == '\\' && (sql.byte(p + 1u64) == '\'' || sql.byte(p + 1u64) == '"') { return true }
+        p = p + 1u64
+    }
+    false
+}
+
+/// Whether the literal `$tag$...` at `start` ends with its tag at `end`.
+priv fn closes_dollar_quote(sql: str, start: u64, end: u64) -> bool {
+    let tag_len: u64 = 2
+    while sql.byte(start + tag_len - 1u64) != '$' { tag_len = tag_len + 1u64 }
+    end >= start + tag_len * 2u64 && sql_spans_equal(sql, end - tag_len, start, tag_len)
+}
+
+/// The literals of a text that its readings do not agree on.
+priv struct SqlPlan {
+    /// What a reading that counts there has in a literal. Touching ones are one.
+    spans: Vec<SqlSpan>,
+    /// Where the statement ends.
+    end: u64,
+    /// From here on, no reading counts.
+    cut: u64,
+    /// The first literal that is the quoted name of a secret with a value after it.
+    label: u64,
+    /// Whether all readings that count have the same literals.
+    is_sure: bool,
+}
+
+/// Reads SQL text at `start` as PostgreSQL. A backslash before a quote in a literal is an
+/// ordinary byte there, and an escape in other settings and in MySQL. Then the other two
+/// readings count as well, or there is no plan and the rules for sure text apply. All
+/// offsets of a plan are from `start` on.
+priv fn plan_sql(sql: str, start: u64, by_statement: bool) -> Option<SqlPlan> {
+    if !may_escape_quote(sql, start, sql.len()) { return .None }
+    let first = read_sql(sql, start, SQL_POSTGRES, by_statement)
+    let .Some(doubt) = first.doubt else { return .None }
+    let reads: Vec<SqlRead> = [move first]
+    for other in SQL_OTHERS { reads.push(read_sql(sql, start, other, by_statement)) }
+    let (end, counts_to, label, is_sure) = (start, start, SQL_ALL, true)
+    for read in reads {
+        counts_to = max_u64(counts_to, read.counts_to)
+        if read.counts_to == SQL_ALL { end = max_u64(end, read.end) }
+        let first_spans = reads[0].spans
+        for at in 0..read.spans.len() {
+            let span = read.spans[at]
+            if span.start >= read.counts_to { break }
+            if at >= first_spans.len() || first_spans[at].start != span.start || first_spans[at].end != span.end { is_sure = false }
+            let quote_at = if is_sql_str_prefix(sql.byte(span.start)) { span.start + 1u64 } else { span.start }
+            if span.start < label && is_quoted_secret_label(sql, quote_at, span.end) { label = span.start }
+        }
+        if read.counts_to == SQL_ALL && read.spans.len() != first_spans.len() { is_sure = false }
+    }
+    if reads[0].counts_to != SQL_ALL { is_sure = false }
+    let cut = counts_to
+    if cut != SQL_ALL {
+        end = sql.len()
+        let statement = cut
+        while statement > start && sql.byte(statement - 1u64) != ';' { statement = statement - 1u64 }
+        if doubt >= statement { cut = min_u64(cut, doubt) }
+        // All readings are the same up to the first quote or comment.
+        while cut < end && !may_start_sql_quote(sql, cut) { cut = cut + 1u64 }
+    }
+    // The three lists are in order.
+    let spans: Vec<SqlSpan> = []
+    let at = [0u64, 0u64, 0u64]
+    loop {
+        let (from, first_start) = (3u64, SQL_ALL)
+        for r in 0..3u64 {
+            if at[r] >= reads[r].spans.len() { continue }
+            let span = reads[r].spans[at[r]]
+            if span.start < reads[r].counts_to && span.start < cut && span.start < first_start {
+                from = r
+                first_start = span.start
+            }
+        }
+        if from == 3u64 { break }
+        let span = reads[from].spans[at[from]]
+        at[from] = at[from] + 1u64
+        let span_end = min_u64(span.end, cut) - start
+        let count = spans.len()
+        if count > 0u64 && spans[count - 1u64].end >= span.start - start {
+            spans[count - 1u64] = SqlSpan { start: spans[count - 1u64].start, end: max_u64(spans[count - 1u64].end, span_end) }
+        } else {
+            spans.push(SqlSpan { start: span.start - start, end: span_end })
+        }
+    }
+    .Some(SqlPlan { spans, end: end - start, cut: if cut == SQL_ALL { cut } else { cut - start }, label: if label == SQL_ALL { label } else { label - start }, is_sure })
+}
+
+/// Whether a literal, a name in quotes or a comment can start at `at` in any reading.
+priv fn may_start_sql_quote(sql: str, at: u64) -> bool {
+    let b = sql.byte(at)
+    b == '\'' || b == '"' || b == '`' || b == '$' || b == '#' || matches_exact_at(sql, at, "--") || matches_exact_at(sql, at, "/*")
+}
+
+/// The end of the statement at `start`, and its plan when it has one.
+priv fn read_sql_statement(raw: str, start: u64) -> (u64, Option<SqlPlan>) {
+    let end = read_sql(raw, start, SQL_TODAY, true).end
+    if !may_escape_quote(raw, start, end) { return (end, .None) }
+    let plan = plan_sql(raw, start, true)
+    let to = if plan is .Some(found) { start + found.end } else { end }
+    (to, plan)
 }
 
 /// Unconditionally normalizes SQL single-quoted (`'...'`), double-quoted
@@ -1260,15 +1424,20 @@ priv fn scan_multiline_sql_end(raw: str, start: u64) -> u64 {
 /// while preserving unquoted SQL identifiers, keywords, and bind placeholders
 /// (`$1`, `?`).
 ///
-/// A backslash before a quote is an ordinary byte in standard SQL and escapes the
-/// quote in MySQL. When it is not sure that the text is standard SQL, everything
-/// from that quoted text to the end of the statement becomes one `?`.
+/// A backslash before a quote is an ordinary byte in PostgreSQL and SQLite, and
+/// escapes the quote in MySQL and in old PostgreSQL settings. Such a text is read in all
+/// three ways, and what any reading that fits has in quotes becomes `?`. A reading does
+/// not fit when a quote or comment never closes, which is fine only for PostgreSQL. When
+/// none fits, the rest of the text becomes one `?`. So the end of a statement can go, as
+/// in `'C:\' AS a FROM t WHERE b = $$can't$$`, and a single MySQL statement that is cut
+/// off can show a part of its last value: `'say \' X`.
 ///
-/// It reads PostgreSQL and SQLite text. It does not know Oracle quotes
-/// `q'[it's X]'`, a MySQL comment `# it's`, a comment in a comment
-/// `/* /* a */ it's */ 'X'`, or a name in brackets `[it's]`: a quote in one of them
-/// can leave a later value visible. Text in a comment stays, apart from secrets, so
-/// an ordinary value there is visible: `-- WHERE email = 'X'`.
+/// Without such a backslash it reads PostgreSQL and SQLite text. It does not know Oracle
+/// quotes `q'[it's X]'`, a MySQL comment `# it's`, a comment in a comment
+/// `/* /* a */ it's */ 'X'`, `--'X'` without a space in MySQL, or a name in brackets
+/// `[it's]`: a quote in one of them can leave a later value visible. Text in a comment
+/// stays, apart from secrets, so an ordinary value there is visible:
+/// `-- WHERE email = 'X'`.
 pub fn redact_sql_literal(sql: str) -> RedactedText {
     // Removing a secret can remove the comment mark or quote beside it, and the
     // text after it then reads as SQL. Repeat the pass until the text is stable.
@@ -1286,7 +1455,7 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
 
 /// One unsettled pass, for callers that settle the whole field themselves.
 priv fn redact_sql_literal_once(sql: str) -> RedactedText {
-    redact_sql_literal_pass(sql).0
+    redact_sql_literal_pass(sql, plan_sql(sql, 0, false)).0
 }
 
 /// True when the quoted text in `start..end` is a sensitive label with a value:
@@ -1338,8 +1507,9 @@ priv fn scrub_sql_comment(sql: str, start: u64, line: u64, end: u64) -> (ScrubRe
 }
 
 /// The pass itself. The flag is set when it removed a quoted secret label and
-/// everything after it: the end of such a value is not known.
-priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
+/// everything after it: the end of such a value is not known. A text that can be read
+/// in more than one way has a plan with its literals.
+priv fn redact_sql_literal_pass(sql: str, plan: Option<SqlPlan>) -> (RedactedText, bool) {
     let n = sql.len()
     let cut = false
     let out = std.bytes.Bytes.with_capacity(n)
@@ -1348,10 +1518,37 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
     // Numbers before this stay: the scrub below finds the query of a path by its
     // name, as in `/cb?2fa=x`, and removes them with it.
     let query_name_end: u64 = 0
-    let quotes = SqlQuotes {}
+    let literals: Vec<SqlSpan> = []
+    let has_plan = plan.is_some()
+    let limit = n
+    let label = SQL_ALL
+    if plan is .Some(found) {
+        limit = min_u64(n, found.cut)
+        label = found.label
+        literals = found.spans.clone()
+    }
+    let next: u64 = 0
 
-    while i < n {
+    while i < limit {
         let b = sql.byte(i)
+        // The next literal of the plan starts at `stop`.
+        let stop = limit
+        if has_plan {
+            while next < literals.len() && literals[next].end <= i { next = next + 1u64 }
+            if next < literals.len() { stop = literals[next].start }
+        }
+        if has_plan && stop <= i {
+            let start = i
+            i = literals[next].end
+            if label >= stop && label < i {
+                cut = true
+                break
+            }
+            if b == '"' && i < n && cuts_secret_in_quotes(sql, start + 1u64, i) { i = n }
+            out.push_byte('?')
+            report.record_redacted("sql.string_literal")
+            continue
+        }
 
         if b == '?' && match_absolute_path_start(sql, i).is_some() { query_name_end = find_query_value(sql, i + 1u64) }
 
@@ -1364,13 +1561,16 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
             // A private key block starts with `--` as well and has more lines.
             let secret_end = extend_over_flag_value(sql, i, extend_over_private_key(sql, i, line_end))
             secret_end = extend_over_digest(sql, i, secret_end)
+            if secret_end > stop {
+                line_end = min_u64(line_end, stop)
+                secret_end = line_end
+            }
             let (cscrub, comment_end) = scrub_sql_comment(sql, i, line_end, secret_end)
             out.push_str(cscrub.text)
             if cscrub.redacted {
                 report.record_redacted("sql.comment")
             }
             i = comment_end
-            quotes.balanced = false
             continue
         }
 
@@ -1389,6 +1589,7 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
             if !closed {
                 end_pos = n
             }
+            end_pos = min_u64(end_pos, stop)
             let cbuf = std.bytes.Bytes.with_capacity(end_pos - i)
             cbuf.push_str_range(sql, i, end_pos - i)
             let cscrub = scrub_inline_secrets_once(cbuf.into_str_lossy())
@@ -1405,11 +1606,11 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
             let start = i
             i = i + 1u64
             let closed = false
-            while i < n {
+            while i < stop {
                 let cb = sql.byte(i)
                 i = i + 1u64
                 if cb == '`' {
-                    if i < n && sql.byte(i) == '`' {
+                    if i < stop && sql.byte(i) == '`' {
                         i = i + 1u64
                     } else {
                         closed = true
@@ -1432,9 +1633,9 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
 
         // Double-quoted token `"..."`: unconditionally redact to `?` (fail-closed
         // against SQLite double-quoted string literals across every position).
-        if b == '"' {
+        if b == '"' && !has_plan {
             let start = i
-            i = scan_standard_sql_literal_fail_closed(sql, i, mut quotes)
+            i = end_sql_literal(sql, i, false)
             // Then the quotes of the text do not pair up.
             if i < n && cuts_secret_in_quotes(sql, start + 1u64, i) { i = n }
             if is_quoted_secret_label(sql, start, i) {
@@ -1447,7 +1648,7 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
         }
 
         // Postgres prefixed string literals: E'...', N'...', X'...', B'...'
-        if is_sql_str_prefix(b) && i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+        if is_sql_str_prefix(b) && !has_plan && i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
             let prev_ok = i == 0 || !is_sql_ident_char(sql.byte(i - 1u64))
             if prev_ok {
                 let end_lit = scan_single_quoted_sql_literal(sql, i + 1u64, b == 'E' || b == 'e')
@@ -1463,8 +1664,8 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
         }
 
         // Standard single-quoted string literal `'...'`.
-        if b == '\'' {
-            let end_lit = scan_standard_sql_literal_fail_closed(sql, i, mut quotes)
+        if b == '\'' && !has_plan {
+            let end_lit = end_sql_literal(sql, i, false)
             if is_quoted_secret_label(sql, i, end_lit) {
                 cut = true
                 break
@@ -1477,7 +1678,7 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
 
         // Postgres dollar-quoted literal `$$...$$` or `$tag$...$tag$`.
         if b == '$' {
-            let dq_end = scan_dollar_quoted_sql_literal(sql, i)
+            let dq_end: Option<u64> = if has_plan { .None } else { scan_dollar_quoted_sql_literal(sql, i) }
             if dq_end is .Some(end_pos) {
                 if is_quoted_secret_label(sql, i, end_pos) {
                     cut = true
@@ -1509,7 +1710,6 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
                 out.push_str(" ?")
                 report.record_redacted("sql.inline_secret")
                 i = digest_end
-                quotes.balanced = false
                 continue
             }
         }
@@ -1526,13 +1726,23 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
             }
         }
 
-        out.push_byte(b)
-        i = i + 1u64
+        // Copy the rest of a word at once: only a digest can start inside one.
+        let run = i + 1u64
+        if is_sql_ident_char(b) {
+            while run < stop && is_sql_ident_char(sql.byte(run)) && sql.byte(run) != '$' && sql.byte(run) != 'D' && sql.byte(run) != 'd' { run = run + 1u64 }
+        }
+        out.push_str_range(sql, i, run - i)
+        i = run
     }
 
     if cut {
         out.push_byte('?')
         report.record_redacted("sql.quoted_secret_label")
+    } else if limit < n {
+        // No reading explains the rest.
+        cut = true
+        if out.is_empty() || out.byte(out.len() - 1u64) != '?' { out.push_byte('?') }
+        report.record_redacted("sql.string_literal")
     }
 
     // Belt-and-suspenders inline secret scrub over the normalized SQL string.
@@ -1556,140 +1766,11 @@ priv fn is_sql_str_prefix(b: u8) -> bool {
     b == 'E' || b == 'e' || b == 'N' || b == 'n' || b == 'X' || b == 'x' || b == 'B' || b == 'b'
 }
 
-/// What the checks of quotes in one SQL text have read already.
-@derive(Copy)
-priv struct SqlQuotes {
-    /// The bytes read by checks that look ahead.
-    ahead: u64 = 0,
-    /// Whether the quotes balance from here on when `\` is an ordinary byte.
-    balanced: bool = false,
-}
-
-/// The end of the text in quotes at `at`, or the end of the statement when it is
-/// not sure. In standard SQL `\` is an ordinary byte, and in MySQL it escapes a
-/// quote. Where the two disagree, only text that reads well as standard SQL and
-/// not as MySQL ends at its first quote.
-priv fn scan_standard_sql_literal_fail_closed(sql: str, at: u64, mut seen: SqlQuotes) -> u64 {
-    let n = sql.len()
-    let .Some(end) = find_closed_quote(sql, at, false) else { return n }
-    if !has_escaped_quote(sql, at, end) { return end }
-    // The checks stay linear: text that needs too many of them is hidden.
-    if seen.ahead > n * 16u64 { return n }
-    if end < n {
-        if !is_valid_post_sql_literal_byte(sql.byte(end)) { return n }
-        if !seen.balanced {
-            seen.ahead = seen.ahead + n - end
-            if !sql_quotes_balanced_from(sql, end, false) { return n }
-            seen.balanced = true
-        }
-    }
-    let escaped_end = find_closed_quote(sql, at, true) ?? 0u64
-    seen.ahead = seen.ahead + (if escaped_end == 0u64 { n } else { escaped_end }) - at
-    if escaped_end == 0u64 || escaped_end == end { return end }
-    if escaped_end < n {
-        let next = sql.byte(escaped_end)
-        if is_sql_ident_char(next) || next == '\\' { return end }
-        seen.ahead = seen.ahead + n - escaped_end
-        if !sql_quotes_balanced_from(sql, escaped_end, true) { return end }
-    }
-    n
-}
-
-/// Whether a quote inside `sql[at..end]`, or the last one, has an odd number of
-/// backslashes before it.
-priv fn has_escaped_quote(sql: str, at: u64, end: u64) -> bool {
-    let p = at + 1u64
-    while p < end {
-        if sql.byte(p) == '\\' {
-            if p + 1u64 < end && sql.byte(p + 1u64) == sql.byte(at) { return true }
-            p = p + 1u64
-        }
-        p = p + 1u64
-    }
-    false
-}
-
-priv fn is_valid_post_sql_literal_byte(b: u8) -> bool {
-    b == ' '
-        || b == '\t'
-        || b == '\n'
-        || b == '\r'
-        || b == ','
-        || b == ')'
-        || b == ';'
-        || b == '|'
-        || b == '+'
-        || b == '-'
-        || b == '*'
-        || b == '/'
-        || b == '='
-        || b == '<'
-        || b == '>'
-        || b == '!'
-        || b == ':'
-        || b == ']'
-}
-
-/// Whether all quotes and comments from `start` on close. With `escapes`, `\` in
-/// quotes escapes the next byte.
-priv fn sql_quotes_balanced_from(sql: str, start: u64, escapes: bool) -> bool {
-    let n = sql.len()
-    let i = start
-    while i < n {
-        let b = sql.byte(i)
-        // Skip single-line comment `-- ...`
-        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
-            i = i + 2u64
-            while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' {
-                i = i + 1u64
-            }
-            continue
-        }
-        // Skip block comment `/* ... */`
-        if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
-            i = i + 2u64
-            let closed = false
-            while i + 1u64 < n {
-                if sql.byte(i) == '*' && sql.byte(i + 1u64) == '/' {
-                    i = i + 2u64
-                    closed = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed {
-                return false
-            }
-            continue
-        }
-        // Explicit Postgres E'...' escape literal
-        if (b == 'E' || b == 'e') && i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
-            let prev_ok = i == 0 || !is_sql_ident_char(sql.byte(i - 1u64))
-            if prev_ok {
-                let closed_at = find_closed_quote(sql, i + 1u64, true)
-                let .Some(next_i) = closed_at else { return false }
-                i = next_i
-                continue
-            }
-        }
-        // A literal `'...'` or `"..."`, or a name `` `...` ``
-        if b == '\'' || b == '"' || b == '`' {
-            let closed_at = find_closed_quote(sql, i, escapes && b != '`')
-            let .Some(next_i) = closed_at else { return false }
-            i = next_i
-            continue
-        }
-        // Dollar-quoted literal `$$...$$` or `$tag$...$tag$`
-        if b == '$' {
-            let dq_end = scan_dollar_quoted_sql_literal(sql, i)
-            if dq_end is .Some(end_pos) {
-                i = end_pos
-                continue
-            }
-        }
-        i = i + 1u64
-    }
-    true
+/// The end of the literal in quotes at `at`, or the end of the text when it never closes.
+/// So does one with a backslash before a quote, unless a plan of the text `is_sure`.
+priv fn end_sql_literal(sql: str, at: u64, is_sure: bool) -> u64 {
+    let end = find_closed_quote(sql, at, false) ?? 0u64
+    if end == 0u64 || (!is_sure && has_backslash_quote(sql, at + 1u64, end, sql.byte(at))) { sql.len() } else { end }
 }
 
 /// The end of the text in quotes at `quote_pos`, where a doubled quote stands for
@@ -2211,7 +2292,8 @@ priv fn has_ident_word(ident: str, word: str) -> bool {
     let last = n - wn
     let pos: u64 = 0
     while pos <= last {
-        if matches_ascii_icase_at(ident, pos, word) {
+        // Most positions differ in the first letter already.
+        if (ident.byte(pos) | 0x20u8) == word.byte(0) && matches_ascii_icase_at(ident, pos, word) {
             let left_ok = pos == 0u64
                 || is_sql_word_sep(ident.byte(pos - 1u64))
                 || (ident.byte(pos - 1u64) >= 'a'
@@ -2254,7 +2336,10 @@ priv fn is_sql_credential_identifier(ident: str) -> bool {
 priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
     let n = sql.len()
     let toks: Vec<SqlTok> = []
-    let quotes = SqlQuotes {}
+    // Text that can have other literals is not kept.
+    let plan = plan_sql(sql, 0, false)
+    let is_sure = plan is .Some(found) && found.is_sure
+    if plan.is_some() && !is_sure { return [SqlTok { kind: .Other, start: 0, end: n, force_redact: true }] }
     let i: u64 = 0
 
     while i < n {
@@ -2306,7 +2391,7 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
             let start = i
             let q = b
             let end_ansi = find_closed_quote(sql, i, false)
-            i = if q == '"' { scan_standard_sql_literal_fail_closed(sql, i, mut quotes) } else { end_ansi ?? n }
+            i = if q == '"' { end_sql_literal(sql, i, is_sure) } else { end_ansi ?? n }
             let closed = end_ansi == .Some(i)
             toks.push(SqlTok { kind: .QuotedIdent, start, end: i, force_redact: !closed })
             continue
@@ -2340,7 +2425,7 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
         if b == '\'' {
             let start = i
             let end_ansi = find_closed_quote(sql, i, false)
-            let end_lit = scan_standard_sql_literal_fail_closed(sql, i, mut quotes)
+            let end_lit = end_sql_literal(sql, i, is_sure)
             let failed_closed = match end_ansi {
                 .Some(ea) => end_lit != ea,
                 .None => true,
@@ -2359,9 +2444,7 @@ priv fn tokenize_sql_for_credentials(sql: str) -> Vec<SqlTok> {
                 while tag_end < end_pos && sql.byte(tag_end) != '$' {
                     tag_end = tag_end + 1u64
                 }
-                let tag_len = (tag_end - start) + 1u64
-                let unclosed = end_pos < start + tag_len * 2u64
-                    || !sql_spans_equal(sql, end_pos - tag_len, start, tag_len)
+                let unclosed = !closes_dollar_quote(sql, start, end_pos)
                 let tag_sensitive = if tag_end > start + 1u64 {
                     let tbuf = std.bytes.Bytes.with_capacity(tag_end - (start + 1u64))
                     tbuf.push_str_range(sql, start + 1u64, tag_end - (start + 1u64))
