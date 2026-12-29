@@ -2801,6 +2801,7 @@ priv fn may_assign_value(input: str, key_end: u64) -> bool {
 /// A redacted query or fragment ends at a space or a colon, and its last word can
 /// be the label of what follows, as in `?k=Bearer <token>`. Redacting that label
 /// alone would hide what the rest is, so this returns the end of the secret too.
+/// A token, as in `sk-<token>password: x`, can end with a label as well.
 priv fn extend_over_split_secret(input: str, query_start: u64, query_end: u64) -> u64 {
     let n = input.len()
     let start = query_start
@@ -2811,12 +2812,22 @@ priv fn extend_over_split_secret(input: str, query_start: u64, query_end: u64) -
         start = end + 1u64
         end = scan_path_tail_end(input, start, false)
         while end < n && input.byte(end) != ':' && !is_ascii_ws(input.byte(end)) { end = end + 1u64 }
+        let taken = end_taken_text(input, start, end)
+        if taken != end { return taken }
+    }
+    // An earlier pass left this text beside its marker.
+    if end < n && matches_exact_at(input, start, REDACTED_MARKER) {
+        let taken = end_taken_text(input, start + REDACTED_MARKER.len(), end)
+        if taken != end { return taken }
     }
     if end >= n { return end }
-    if find_open_secret_quote(input, start, end) is .Some(open) { return scan_split_value_end(input, open) }
-    // A label in quotes, as in `"password":"x"`.
+    if find_open_secret_quote(input, start, end) is .Some(open) {
+        return keep_last_label(input, open, scan_split_value_end(input, open))
+    }
+    // A label in quotes, as in `"password":"x"`, or with its separator.
     let word_end = end
-    if input.byte(end) == ':' && end > start && (input.byte(end - 1u64) == '"' || input.byte(end - 1u64) == '\'') { word_end = end - 1u64 }
+    let has_sep = end > start && input.byte(end - 1u64) == '='
+    if has_sep || (end > start && (input.byte(end - 1u64) == '"' || input.byte(end - 1u64) == '\'')) { word_end = end - 1u64 }
     let word = word_end
     while word > start && (is_namespaced_key_char(input.byte(word - 1u64)) && input.byte(word - 1u64) != '/') {
         word = word - 1u64
@@ -2824,34 +2835,135 @@ priv fn extend_over_split_secret(input: str, query_start: u64, query_end: u64) -
     if word == word_end { return end }
     if match_pem_private_key_end(input, word) is .Some(pem_end) { return pem_end }
     let value = end
+    if has_sep { value = end - 1u64 }
+    while value < n && is_ascii_ws(input.byte(value)) { value = value + 1u64 }
     let to_eol = false
-    if input.byte(end) == ':' {
+    if value < n && (input.byte(value) == ':' || input.byte(value) == '=') {
         let label = input[word..word_end].clone()
         if !is_sensitive_key(key_leaf_segment(label)) { return end }
         to_eol = is_auth_header_like_key(label) || is_cookie_like_key(label)
-        value = end + 1u64
-    } else if word + match_auth_scheme_len(input, word) != end {
+        value = value + 1u64
+        while value < n && is_ascii_ws(input.byte(value)) { value = value + 1u64 }
+    } else if value == end || word + match_auth_scheme_len(input, word) != end {
         return end
     }
-    while value < n && is_horiz_ws(input.byte(value)) { value = value + 1u64 }
-    if value >= n || is_ascii_ws(input.byte(value)) { return end }
-    if to_eol { return scan_auth_or_cookie_eol_end(input, value) }
-    scan_scheme_token_end(input, value, scan_split_value_end(input, value))
+    if value >= n { return end }
+    if to_eol { return keep_last_label(input, value, scan_auth_or_cookie_eol_end(input, value)) }
+    let value_end = scan_split_value_end(input, value)
+    if input.byte(value) == '"' || input.byte(value) == '\'' { return keep_last_label(input, value, value_end) }
+    end_taken_text(input, value, value_end)
 }
 
 /// The end of the value `input[start..end]` of a sensitive key. A value that is
 /// only a scheme, as in `x-auth-token: Bearer <token>`, takes the token as well.
 priv fn scan_scheme_token_end(input: str, start: u64, end: u64) -> u64 {
     let n = input.len()
-    if end >= n || !is_horiz_ws(input.byte(end)) { return end }
     let scheme_len = match_auth_scheme_len(input, start)
-    if scheme_len == 0u64 || start + scheme_len != end { return end }
-    let p = end
-    while p < n && is_horiz_ws(input.byte(p)) { p = p + 1u64 }
-    if p >= n || is_auth_value_stop(input.byte(p)) { return end }
-    if scheme_len == 16u64 { return scan_auth_or_cookie_eol_end(input, p) }
+    if scheme_len == 0u64 || start + scheme_len != end { return end_taken_text(input, start, end) }
+    if end >= n || !is_horiz_ws(input.byte(end)) { return end }
+    let token = end
+    while token < n && is_horiz_ws(input.byte(token)) { token = token + 1u64 }
+    if token >= n || is_auth_value_stop(input.byte(token)) { return end }
+    if scheme_len == 16u64 { return keep_last_label(input, token, scan_auth_or_cookie_eol_end(input, token)) }
+    let p = token
     while p < n && !is_auth_value_stop(input.byte(p)) { p = p + 1u64 }
-    p
+    end_taken_text(input, token, p)
+}
+
+/// Where to stop when `input[start..end]` is removed with the secret before it.
+/// The removed text can hold the start of another secret that goes on after
+/// `end`. The scan continues from there, so that its own rule reads it, and the
+/// result is removed as well. A pair that is already redacted and a local path
+/// are removed whole.
+priv fn end_taken_text(input: str, start: u64, end: u64) -> u64 {
+    let n = input.len()
+    let to = end
+    let i = start
+    while i < to {
+        let b = input.byte(i)
+        if is_ascii_alpha(b) && (i == start || !is_key_char(input.byte(i - 1u64))) {
+            let word = i + 1u64
+            while word < to && is_key_char(input.byte(word)) { word = word + 1u64 }
+            if starts_unread_secret(input, i, word) {
+                let clean = match_redacted_pair_end(input, i)
+                if clean == 0u64 {
+                    // A label in quotes keeps the first one.
+                    let quoted = i > start && (input.byte(i - 1u64) == '"' || input.byte(i - 1u64) == '\'')
+                    return if quoted { i - 1u64 } else { i }
+                }
+                word = clean
+                if word > to { to = word }
+                while to < n && !is_ascii_ws(input.byte(to)) { to = to + 1u64 }
+            } else if is_drive_root(input, i) {
+                to = take_path(input, match_drive_home_user_end(input, i), to)
+            }
+            i = word
+            continue
+        }
+        if b == '-' && match_pem_private_key_end(input, i) is .Some(_) { return i }
+        if b == '/' || b == '\\' {
+            to = take_path(input, match_unc_home_path_end(input, i) ?? match_posix_home_user_end(input, i) ?? 0u64, to)
+        }
+        i = i + 1u64
+    }
+    to
+}
+
+/// Whether removed text ends inside a word: `end_taken_text` stopped there.
+priv fn starts_hidden_text(input: str, at: u64) -> bool {
+    at > 0u64 && at < input.len() && !is_key_char(input.byte(at - 1u64)) && !is_drive_root(input, at)
+        && (is_ascii_alpha(input.byte(at)) || input.byte(at) == '-')
+}
+
+/// A user name can have spaces. The rest of the last word goes with it.
+priv fn take_path(input: str, path_end: u64, end: u64) -> u64 {
+    if path_end <= end { return end }
+    let to = path_end
+    while to < input.len() && !is_ascii_ws(input.byte(to)) { to = to + 1u64 }
+    to
+}
+
+/// Whether `input[at..word]` is a sensitive label with a value, or a scheme
+/// with a token.
+priv fn starts_unread_secret(input: str, at: u64, word: u64) -> bool {
+    if word < input.len() && is_ascii_ws(input.byte(word)) && at + match_auth_scheme_len(input, at) == word { return true }
+    word - at >= 3u64 && may_assign_value(input, word) && is_sensitive_key(input[at..word].clone())
+}
+
+/// The end of `label: [REDACTED]` or `Bearer [REDACTED]` at `at`, or 0.
+priv fn match_redacted_pair_end(input: str, at: u64) -> u64 {
+    let n = input.len()
+    let p = at
+    while p < n && is_key_char(input.byte(p)) { p = p + 1u64 }
+    let to_eol = false
+    if at + match_auth_scheme_len(input, at) != p {
+        let label = input[at..p].clone()
+        to_eol = is_auth_header_like_key(label) || is_cookie_like_key(label)
+        if p < n && (input.byte(p) == '"' || input.byte(p) == '\'') { p = p + 1u64 }
+        while p < n && is_ascii_ws(input.byte(p)) { p = p + 1u64 }
+        if p >= n || (input.byte(p) != ':' && input.byte(p) != '=') { return 0u64 }
+        p = p + 1u64
+    }
+    while p < n && is_ascii_ws(input.byte(p)) { p = p + 1u64 }
+    let quote: u8 = if p < n && (input.byte(p) == '"' || input.byte(p) == '\'') { input.byte(p) } else { 0u8 }
+    if quote != 0u8 { p = p + 1u64 }
+    let is_key = matches_exact_at(input, p, REDACTED_PRIVATE_KEY)
+    if !is_key && !matches_exact_at(input, p, REDACTED_MARKER) { return 0u64 }
+    p = p + if is_key { REDACTED_PRIVATE_KEY.len() } else { REDACTED_MARKER.len() }
+    if quote != 0u8 {
+        if p >= n || input.byte(p) != quote { return 0u64 }
+        p = p + 1u64
+    }
+    if to_eol && !is_key && p < n && input.byte(p) != '\n' { 0u64 } else { p }
+}
+
+/// Removed text that ends with its line can end with the label of the next one.
+priv fn keep_last_label(input: str, start: u64, end: u64) -> u64 {
+    if end >= input.len() || end <= start || !is_ascii_ws(input.byte(end)) { return end }
+    let word = end
+    while word > start && !is_ascii_ws(input.byte(word - 1u64)) { word = word - 1u64 }
+    if input.byte(end - 1u64) != ':' && input.byte(end - 1u64) != '=' { return end }
+    min_u64(end, end_taken_text(input, word, end))
 }
 
 /// The quote that opens the value of a sensitive key in `input[start..end]` and
@@ -2908,9 +3020,30 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
     let out = std.bytes.Bytes.with_capacity(n)
     let redacted = false
     let embedded_url_end: u64 = 0u64
+    // Where a secret starts inside text that is removed (`n` for none), and the
+    // output before it.
+    let hidden_from = n
+    let done: Option<std.bytes.Bytes> = .None
+    let took_more = false
     let i: u64 = 0
 
     while i < n {
+        if i > hidden_from {
+            out.clear()
+            hidden_from = n
+        }
+        if took_more {
+            took_more = false
+            if starts_hidden_text(input, i) {
+                if hidden_from == n {
+                    let kept = move done ?? std.bytes.Bytes.new()
+                    kept.push_bytes(out)
+                    done = .Some(move kept)
+                }
+                out.clear()
+                hidden_from = i
+            }
+        }
         let b = input.byte(i)
 
         // 1. PEM private key blocks.
@@ -2989,6 +3122,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                     q_end = extend_over_split_secret(input, q_start, q_end)
                 }
                 i = q_end
+                took_more = true
                 continue
             }
             if b == '#' {
@@ -3006,6 +3140,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                     f_end = extend_over_split_secret(input, f_start, f_end)
                 }
                 i = f_end
+                took_more = true
                 continue
             }
         }
@@ -3019,7 +3154,8 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                 if jwt_end is .Some(end_idx) {
                     out.push_str(REDACTED_MARKER)
                     redacted = true
-                    i = end_idx
+                    i = extend_over_split_secret(input, i, end_idx)
+                    took_more = true
                     continue
                 }
             }
@@ -3029,7 +3165,8 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
             if tok_end is .Some(end_idx) {
                 out.push_str(REDACTED_MARKER)
                 redacted = true
-                i = end_idx
+                i = extend_over_split_secret(input, i, end_idx)
+                took_more = true
                 continue
             }
 
@@ -3063,7 +3200,8 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                             out.push_byte(' ')
                             out.push_str(REDACTED_MARKER)
                             redacted = true
-                            i = scan_v
+                            i = end_taken_text(input, end_mark, scan_v)
+                            took_more = true
                             continue
                         }
                         let val_end = if scheme_len == 16u64 {
@@ -3073,13 +3211,14 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                             while scan_v < n && !is_auth_value_stop(input.byte(scan_v)) {
                                 scan_v = scan_v + 1u64
                             }
-                            scan_v
+                            end_taken_text(input, ws_end, scan_v)
                         }
                         out.push_str_range(input, i, scheme_len)
                         out.push_byte(' ')
                         out.push_str(REDACTED_MARKER)
                         redacted = true
                         i = val_end
+                        took_more = true
                         continue
                     }
                 }
@@ -3433,7 +3572,8 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                         out.push_str_range(input, i, val_start - i)
                                         out.push_str(REDACTED_MARKER)
                                         redacted = true
-                                        i = val_end
+                                        i = end_taken_text(input, end_mark, val_end)
+                                        took_more = true
                                         continue
                                     }
 
@@ -3479,6 +3619,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                         out.push_str(REDACTED_MARKER)
                                         redacted = true
                                         i = val_end
+                                        took_more = true
                                         continue
                                     }
                                 }
@@ -3499,10 +3640,12 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
         i = run
     }
 
-    ScrubResult {
-        text: out.into_str_lossy(),
-        redacted,
+    if hidden_from != n { out.clear() }
+    if move done is .Some(kept) {
+        kept.push_bytes(out)
+        out = kept
     }
+    ScrubResult { text: out.into_str_lossy(), redacted }
 }
 
 priv fn is_unc_host_char(b: u8) -> bool {
@@ -3886,6 +4029,21 @@ priv fn match_posix_home_user_start(input: str, start: u64) -> Option<u64> {
     .Some(after_dir)
 }
 
+/// The end of the user name in the home path at the drive letter `at`, or 0.
+priv fn match_drive_home_user_end(input: str, at: u64) -> u64 {
+    let n = input.len()
+    let dir = at + 2u64
+    while dir < n && (input.byte(dir) == '\\' || input.byte(dir) == '/') { dir = dir + 1u64 }
+    let user = if matches_ascii_icase_at(input, dir, "users") { dir + 5u64 }
+        else if matches_ascii_icase_at(input, dir, "documents and settings") { dir + 22u64 }
+        else { return 0u64 }
+    let name = user
+    while name < n && (input.byte(name) == '\\' || input.byte(name) == '/') { name = name + 1u64 }
+    if name == user { return 0u64 }
+    let end = scan_home_username_end(input, name)
+    if end > name { end } else { 0u64 }
+}
+
 /// Scrubs local host home paths (`/+Users/+<name>/...`, `/+private/+Users/+<name>/...`,
 /// `/+home/+<name>/...`, `C:\Users\<name>\...`, `C:/Users/<name>/...`, and Windows
 /// UNC paths `\\host\<share>\...`, `//host/.../Users/<name>/...`) into
@@ -3933,55 +4091,32 @@ priv fn scrub_local_paths_once(input: str) -> ScrubResult {
         // Windows drive paths: C:\Users\<name>\..., C:/Users/<name>/...,
         // C:\Documents and Settings\<name>\... (supporting spaces, apostrophes,
         // commas, repeated slashes, and clean stops before adjacent path roots).
-        if boundary_ok && is_ascii_alpha(b) && n >= 10u64 && i <= n - 10u64 && input.byte(i + 1u64) == ':' {
-            let sep1 = input.byte(i + 2u64)
-            let is_win_slash = sep1 == '\\' || sep1 == '/'
-            if is_win_slash {
-                let after_sep1 = i + 3u64
-                while after_sep1 < n && (input.byte(after_sep1) == '\\' || input.byte(after_sep1) == '/') {
-                    after_sep1 = after_sep1 + 1u64
-                }
-                let dir_len: u64 = 0
-                if matches_ascii_icase_at(input, after_sep1, "users") {
-                    dir_len = 5u64
-                } else if matches_ascii_icase_at(input, after_sep1, "documents and settings") {
-                    dir_len = 22u64
-                }
-                if dir_len > 0u64 {
-                    let sep2_pos = after_sep1 + dir_len
-                    if sep2_pos < n && (input.byte(sep2_pos) == '\\' || input.byte(sep2_pos) == '/') {
-                        let user_start = sep2_pos + 1u64
-                        while user_start < n && (input.byte(user_start) == '\\' || input.byte(user_start) == '/') {
-                            user_start = user_start + 1u64
-                        }
-                        let user_end = scan_home_username_end(input, user_start)
-                        if user_end > user_start {
-                            out.push_str(LOCAL_PATH_PLACEHOLDER)
-                            redacted = true
-                            // Normalize trailing Windows path segments only if immediately
-                            // continuing with `\` or `/`, stopping cleanly before any
-                            // adjacent path root (e.g. `C:\Users\bob\file /Users/alice/secret`).
-                            let p = user_end
-                            if p < n && (input.byte(p) == '\\' || input.byte(p) == '/') {
-                                let tail_end = scan_path_tail_end(input, p, sep1 == '/')
-                                while p < tail_end {
-                                    let pb = input.byte(p)
-                                    if pb == '\\' {
-                                        out.push_byte('/')
-                                        while p < tail_end && input.byte(p) == '\\' {
-                                            p = p + 1u64
-                                        }
-                                    } else {
-                                        out.push_byte(pb)
-                                        p = p + 1u64
-                                    }
-                                }
+        if boundary_ok && is_drive_root(input, i) {
+            let user_end = match_drive_home_user_end(input, i)
+            if user_end > 0u64 {
+                out.push_str(LOCAL_PATH_PLACEHOLDER)
+                redacted = true
+                // Normalize trailing Windows path segments only if immediately
+                // continuing with `\` or `/`, stopping cleanly before any
+                // adjacent path root (e.g. `C:\Users\bob\file /Users/alice/secret`).
+                let p = user_end
+                if p < n && (input.byte(p) == '\\' || input.byte(p) == '/') {
+                    let tail_end = scan_path_tail_end(input, p, input.byte(i + 2u64) == '/')
+                    while p < tail_end {
+                        let pb = input.byte(p)
+                        if pb == '\\' {
+                            out.push_byte('/')
+                            while p < tail_end && input.byte(p) == '\\' {
+                                p = p + 1u64
                             }
-                            i = p
-                            continue
+                        } else {
+                            out.push_byte(pb)
+                            p = p + 1u64
                         }
                     }
                 }
+                i = p
+                continue
             }
         }
 
