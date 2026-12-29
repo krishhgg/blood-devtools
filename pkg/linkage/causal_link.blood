@@ -1,0 +1,1376 @@
+namespace bdev.linkage
+
+// Decides one `caused_by` or `job_origin` link. The rules are written out in
+// docs/contracts/causal-link-rules.md, and `Rn` below names a rule there.
+// Every ID is a small number here, 0 when absent.
+
+// A link that names a trace and a span selects by the exact pair, so BY_SPAN_ID
+// stands for the pair and BY_TRACE for a trace alone.
+priv const BY_EVENT: u64 = 7
+priv const BY_RUN: u64 = 8
+priv const BY_SELECTORS: u64 = 9
+// The extra list in `ReportSet` that joins the reports of one exact span.
+priv const SPAN_GROUP: u64 = 7
+priv const REPORT_LISTS: u64 = 8
+
+/// What the stored evidence says about one event at one stage of a resolve pass.
+priv struct LinkReport {
+    pub ids: [u64; 7] = [0, 0, 0, 0, 0, 0, 0],
+    pub run: u64 = 0,
+    // Every other run that a carrier conflict on the run ID states.
+    pub other_runs: Vec<u64> = [],
+    // What the event states itself, before anything is derived for it.
+    pub own_run: u64 = 0,
+    pub own_project: u64 = 0,
+    pub own_fork: u64 = 0,
+    pub project: u64 = 0,
+    pub fork: u64 = 0,
+    pub conflicted: bool = false,
+    pub grounded: bool = true,
+    pub visible: bool = true,
+    pub replay: bool = false,
+    // Whether the trace comes from the event's transaction.
+    pub inherited_trace: bool = false,
+    // Whether that trace only says on which exact span the report is.
+    pub span_only: bool = false,
+    // Runs that the event's own `caused_by` links name.
+    pub claims: Vec<u64> = [],
+}
+
+priv fn has_run(r: LinkReport) -> bool { r.run != 0 || r.other_runs.len() > 0 }
+
+priv struct LinkQuery {
+    // Position of the named report plus one. Past the end when it is not stored.
+    pub event: u64 = 0,
+    pub ids: [u64; 7] = [0, 0, 0, 0, 0, 0, 0],
+    pub run: u64 = 0,
+    pub fork: u64 = 0,
+    // The scope of the event that carries the link.
+    pub src_project: u64 = 0,
+    pub src_fork: u64 = 0,
+    // A database writer without its own anchor cannot adopt a scope.
+    pub unanchored_writer: bool = false,
+    // Whether only grounded reports can support the link.
+    pub needs_grounded: bool = false,
+    // Whether a link by run ID also selects reports that only derived the run.
+    pub derived_owners: bool = false,
+    // Position plus one of the event that carries the link, which is no evidence for it.
+    pub source: u64 = 0,
+}
+
+@derive(Eq, Copy)
+priv enum LinkState {
+    Unknown,
+    // Unknown because the evidence belongs to another project or fork.
+    OutOfScope,
+    Conflicting,
+    // The run is 0 when the cause is known but states no run.
+    Linked(u64),
+}
+
+priv struct LinkDecision {
+    pub state: LinkState,
+    pub project: u64 = 0,
+    pub fork: u64 = 0,
+    // The chosen reports, and those of them chosen by an exact span.
+    pub used: Vec<u64> = [],
+    pub on_span: Vec<u64> = [],
+    // Without a link, the reports whose runs a conflict on the source names.
+    pub claimants: Vec<u64> = [],
+}
+
+/// Lists that find reports by ID. Their size follows the number of IDs, so the
+/// stages of a pass share one copy and add only what they derive.
+priv struct ReportLists {
+    // The IDs that the lists were built from.
+    pub ids: Vec<[u64; 7]> = [],
+    // Exact spans of several reports, numbered from 1, and 0 for a report alone.
+    pub group: Vec<u64> = [],
+    pub groups: u64 = 0,
+    // Linked lists of report positions plus one, by list and value.
+    pub slots: u64,
+    pub heads: Vec<u64> = [],
+    pub nexts: Vec<u64> = [],
+    // Blank tables for `Components`.
+    pub no_labels: Vec<u64> = [],
+    pub not_walked: Vec<bool> = [],
+}
+
+/// The reports of one stage with the lists that find them by ID.
+priv struct ReportSet {
+    // Reports with the IDs of their whole exact span (R5).
+    pub reports: Vec<LinkReport>,
+    pub lists: ReportLists,
+    // One bit for each field on which the exact span states several values.
+    pub split: Vec<u64>,
+    // What each exact span with several reports states.
+    pub spans: Vec<SpanSummary>,
+}
+
+priv fn ids_differ(a: u64, b: u64) -> bool {
+    a != 0 && b != 0 && a != b
+}
+
+priv fn field_bit(f: u64) -> u64 {
+    let one: u64 = 1
+    one << f
+}
+
+/// `values` is the largest ID in the reports.
+priv fn build_report_lists(reports: Vec<LinkReport>, values: u64) -> ReportLists {
+    let n = reports.len()
+    let slots = (if n > values { n } else { values }) + 1
+    let lists = ReportLists {
+        ids: Vec.with_capacity(n), group: Vec.filled(n, 0), slots, heads: Vec.filled(REPORT_LISTS * slots, 0),
+        nexts: Vec.filled(REPORT_LISTS * n, 0), no_labels: Vec.filled(n, 0), not_walked: Vec.filled(2 * slots, false),
+    }
+    for i in 0..n {
+        lists.ids.push(reports[i].ids)
+        // Only reports listed before this one can share its span so far.
+        if reports[i].ids[BY_TRACE] != 0 { join_span(mut lists, i, reports[i].ids) }
+        for f in 0..BY_FIELDS {
+            list_report(mut lists, f, reports[i].ids[f], i)
+        }
+    }
+    lists
+}
+
+// Puts report `i` in the group of its exact span once another report shares it.
+priv fn join_span(mut lists: ReportLists, i: u64, ids: [u64; 7]) {
+    let at = first_in(lists, BY_SPAN_ID, ids[BY_SPAN_ID])
+    while at != 0 && (at == i + 1 || lists.ids[at - 1][BY_TRACE] != ids[BY_TRACE]) {
+        at = next_in(lists, BY_SPAN_ID, at)
+    }
+    if at == 0 { return }
+    if lists.group[at - 1] == 0 {
+        lists.groups += 1
+        lists.group[at - 1] = lists.groups
+        list_report(mut lists, SPAN_GROUP, lists.groups, at - 1)
+    }
+    lists.group[i] = lists.group[at - 1]
+    list_report(mut lists, SPAN_GROUP, lists.group[i], i)
+}
+
+priv fn list_report(mut lists: ReportLists, list: u64, value: u64, i: u64) {
+    if value != 0 {
+        let head = list * lists.slots + value
+        if lists.heads[head] != 0 { lists.nexts[list * lists.no_labels.len() + i] = lists.heads[head] }
+        lists.heads[head] = i + 1
+    }
+}
+
+priv fn first_in(lists: ReportLists, list: u64, value: u64) -> u64 {
+    if value == 0 || value >= lists.slots { 0 } else { lists.heads[list * lists.slots + value] }
+}
+
+priv fn next_in(lists: ReportLists, list: u64, at: u64) -> u64 {
+    lists.nexts[list * lists.no_labels.len() + at - 1]
+}
+
+/// `lists` holds some or all IDs of the reports. `source` is left out of every
+/// span when it is not 0.
+priv fn build_report_set(reports: Vec<LinkReport>, stated: ReportLists, source: u64) -> ReportSet {
+    let set = ReportSet { reports: reports.clone(), lists: stated.clone(), split: stated.no_labels.clone(), spans: [] }
+    for i in 0..reports.len() {
+        // The transaction supplied the trace of this span.
+        if reports[i].ids[BY_TRACE] != 0 && reports[i].ids[BY_SPAN_ID] != 0 && stated.ids[i][BY_TRACE] == 0 {
+            set.lists.ids[i][BY_TRACE] = reports[i].ids[BY_TRACE]
+            join_span(mut set.lists, i, reports[i].ids)
+            list_report(mut set.lists, BY_TRACE, reports[i].ids[BY_TRACE], i)
+        }
+    }
+    for g in 1..set.lists.groups + 1 {
+        set.spans.push(summarize_span(set, reports, g, source))
+    }
+    for i in 0..reports.len() {
+        let ids = reports[i].ids
+        let g = set.lists.group[i]
+        if g != 0 && i + 1 != source {
+            let whole = whole_span(set, reports, i, source)
+            ids = whole.first
+            if whole.several != 0 { set.split[i] = whole.several }
+        }
+        for f in 0..BY_FIELDS {
+            if ids[f] != 0 && set.lists.ids[i][f] == 0 { list_report(mut set.lists, f, ids[f], i) }
+        }
+        if ids != reports[i].ids { set.reports[i].ids = ids }
+    }
+    set
+}
+
+/// The set without `source`, or none when `set` serves as well: the source is on
+/// no span with other reports, or its span states the same without it. Many
+/// linked events on one span would otherwise each copy the whole set.
+priv fn set_without(set: ReportSet, reports: Vec<LinkReport>, stated: ReportLists, source: u64) -> Option<ReportSet> {
+    let g = set.lists.group[source - 1]
+    if g == 0 { return .None }
+    let whole = set.spans[g - 1]
+    let rest = summarize_span(set, reports, g, source)
+    let same = whole.one_scope && rest.values == whole.values && rest.split == whole.split && rest.dirty == whole.dirty
+        && rest.run == whole.run && rest.project == whole.project && rest.fork == whole.fork
+    if same { .None } else { .Some(build_report_set(reports, stated, source)) }
+}
+
+priv fn is_dirty(set: ReportSet, i: u64) -> bool {
+    let g = set.lists.group[i]
+    set.reports[i].conflicted || set.reports[i].other_runs.len() > 0 || (g != 0 && set.spans[g - 1].dirty)
+}
+
+// What the reports of one exact span state together.
+priv struct SpanSummary {
+    // The first report plus one, which stands for the others while they agree.
+    pub first: u64 = 0,
+    pub values: [u64; 7] = [0, 0, 0, 0, 0, 0, 0],
+    pub split: u64 = 0,
+    pub run: u64 = 0,
+    pub project: u64 = 0,
+    pub fork: u64 = 0,
+    // The first report plus one that states the trace itself.
+    pub stated: u64 = 0,
+    // Whether every report has the same project and fork.
+    pub one_scope: bool = true,
+    pub dirty: bool = false,
+}
+
+priv fn summarize_span(set: ReportSet, reports: Vec<LinkReport>, g: u64, source: u64) -> SpanSummary {
+    let s = SpanSummary {}
+    let at = first_in(set.lists, SPAN_GROUP, g)
+    while at != 0 {
+        let r = reports[at - 1]
+        if at == source {
+            // The event that carries the link says nothing about its cause.
+        } else if s.first == 0 {
+            s = SpanSummary {
+                first: at, values: r.ids, run: r.run, project: r.project, fork: r.fork, dirty: r.conflicted || r.other_runs.len() > 0,
+                stated: if r.inherited_trace { 0 } else { at },
+            }
+        } else {
+            add_to_span(mut s, reports[s.first - 1], r)
+            // R9 a report that only inherits its trace never stated this span, so
+            // what it leaves out disagrees with nobody.
+            if !r.inherited_trace {
+                if s.stated == 0 { s.stated = at }
+                if owners_differ(reports[s.stated - 1], r) { s.dirty = true }
+            }
+        }
+        at = next_in(set.lists, SPAN_GROUP, at)
+    }
+    s
+}
+
+// R5 the IDs of report `i` with every ID on which its exact span has one value,
+// and a bit for each field on which the span has several.
+priv fn whole_span(set: ReportSet, stated: Vec<LinkReport>, i: u64, source: u64) -> FieldValues {
+    let own = stated[i]
+    let g = set.lists.group[i]
+    let span = set.spans[g - 1]
+    let out = FieldValues { first: own.ids, several: if span.one_scope { span.split } else { 0 } }
+    for f in BY_REQUEST..BY_FIELDS {
+        if span.one_scope {
+            if span.split & field_bit(f) == 0 && span.values[f] != own.ids[f] { out.first[f] = span.values[f] }
+            continue
+        }
+        // Reports of another scope do not speak for this one.
+        let value: u64 = 0
+        let several = false
+        let at = first_in(set.lists, SPAN_GROUP, g)
+        while at != 0 {
+            let r = stated[at - 1]
+            if at != source && !ids_differ(own.project, r.project) && !ids_differ(own.fork, r.fork) {
+                if ids_differ(value, r.ids[f]) { several = true }
+                if value == 0 { value = r.ids[f] }
+            }
+            at = next_in(set.lists, SPAN_GROUP, at)
+        }
+        if several { out.several = out.several | field_bit(f) } else { out.first[f] = value }
+    }
+    out
+}
+
+priv fn owners_differ(a: LinkReport, b: LinkReport) -> bool {
+    a.own_run != b.own_run || a.own_project != b.own_project || a.own_fork != b.own_fork
+}
+
+priv fn add_to_span(mut s: SpanSummary, first: LinkReport, r: LinkReport) {
+    let split: u64 = 0
+    for f in BY_REQUEST..BY_FIELDS {
+        if ids_differ(s.values[f], r.ids[f]) { split = split | field_bit(f) }
+        if s.values[f] == 0 && r.ids[f] != 0 { s.values[f] = r.ids[f] }
+    }
+    // Two jobs can share a span. Two of anything else are a conflict.
+    let dirty = split & ~field_bit(BY_JOB) != 0 || r.conflicted || r.other_runs.len() > 0
+        || ids_differ(s.run, r.run) || ids_differ(s.project, r.project) || ids_differ(s.fork, r.fork)
+    if split != 0 { s.split = s.split | split }
+    if dirty { s.dirty = true }
+    if r.project != first.project || r.fork != first.fork { s.one_scope = false }
+    if s.run == 0 && r.run != 0 { s.run = r.run }
+    if s.project == 0 && r.project != 0 { s.project = r.project }
+    if s.fork == 0 && r.fork != 0 { s.fork = r.fork }
+}
+
+// ---- R3 scope ----
+
+priv fn is_foreign(q: LinkQuery, r: LinkReport) -> bool {
+    ids_differ(r.project, q.src_project) || ids_differ(r.fork, q.src_fork) || ids_differ(r.fork, q.fork)
+}
+
+priv fn scope_supports(q: LinkQuery, r: LinkReport) -> bool {
+    !is_foreign(q, r)
+        && (!q.unanchored_writer || ((r.project == 0 || r.project == q.src_project) && (r.fork == 0 || r.fork == q.src_fork)))
+}
+
+priv fn contradicts_query(q: LinkQuery, r: LinkReport) -> bool {
+    for f in 0..BY_FIELDS {
+        if ids_differ(r.ids[f], q.ids[f]) { return true }
+    }
+    false
+}
+
+// ---- R4 components ----
+
+// The values that a set of reports states for each field.
+@derive(Copy)
+priv struct FieldValues {
+    pub first: [u64; 7] = [0, 0, 0, 0, 0, 0, 0],
+    // One bit for each field with several values.
+    pub several: u64 = 0,
+}
+
+priv fn add_value(mut v: FieldValues, f: u64, value: u64) {
+    if ids_differ(v.first[f], value) { v.several = v.several | field_bit(f) }
+    if v.first[f] == 0 && value != 0 { v.first[f] = value }
+}
+
+priv fn add_values(mut v: FieldValues, other: FieldValues) {
+    for f in 0..BY_FIELDS {
+        add_value(mut v, f, other.first[f])
+    }
+    v.several = v.several | other.several
+}
+
+/// Reports joined through exact spans and requests, found when a link needs them.
+priv struct Components {
+    // The component of each report, 0 until it is found.
+    pub label: Vec<u64> = [],
+    // Requests and exact spans whose reports were already added.
+    pub walked: Vec<bool> = [],
+    // Members of every component, one component after another.
+    pub members: Vec<u64> = [],
+    pub starts: Vec<u64> = [],
+    pub ends: Vec<u64> = [],
+    pub values: Vec<FieldValues> = [],
+}
+
+/// The component of report `i`, which must not be foreign or the source.
+priv fn component_of(mut c: Components, set: ReportSet, q: LinkQuery, i: u64) -> u64 {
+    if c.label.len() == 0 {
+        c.label = set.lists.no_labels.clone()
+        c.walked = set.lists.not_walked.clone()
+    }
+    if c.label[i] != 0 {
+        return c.label[i]
+    }
+    let id = c.starts.len() + 1
+    let at = c.members.len()
+    c.starts.push(at)
+    c.label[i] = id
+    c.members.push(i)
+    let found = FieldValues { first: set.reports[i].ids }
+    while at < c.members.len() {
+        let k = c.members[at]
+        at += 1
+        for f in 0..BY_FIELDS {
+            if set.reports[k].ids[f] != found.first[f] { add_value(mut found, f, set.reports[k].ids[f]) }
+        }
+        let request = set.reports[k].ids[BY_REQUEST]
+        if request != 0 && !c.walked[request] {
+            c.walked[request] = true
+            add_members(mut c, set, q, id, BY_REQUEST, request)
+        }
+        let group = set.lists.group[k]
+        if group != 0 && !c.walked[set.lists.slots + group] {
+            c.walked[set.lists.slots + group] = true
+            add_members(mut c, set, q, id, SPAN_GROUP, group)
+        }
+    }
+    c.ends.push(at)
+    c.values.push(found)
+    id
+}
+
+priv fn add_members(mut c: Components, set: ReportSet, q: LinkQuery, id: u64, list: u64, value: u64) {
+    let at = first_in(set.lists, list, value)
+    while at != 0 {
+        if c.label[at - 1] == 0 && at != q.source && !is_foreign(q, set.reports[at - 1]) {
+            c.label[at - 1] = id
+            c.members.push(at - 1)
+        }
+        at = next_in(set.lists, list, at)
+    }
+}
+
+// ---- Selectors ----
+
+// Several unrelated reports can share one of these IDs, so every report that
+// shares it also speaks for the fields that the selected one omits.
+priv fn is_shared_selector(sel: u64) -> bool {
+    sel == BY_TRACE || (sel >= BY_JOB && sel <= BY_SCENARIO)
+}
+
+// An ID that describes many events, so it supplies a run only as a last resort.
+priv fn is_context_selector(sel: u64) -> bool {
+    sel >= BY_VERIFICATION && sel <= BY_SCENARIO
+}
+
+priv fn selects(set: ReportSet, q: LinkQuery, sel: u64, i: u64, whole_view: bool) -> bool {
+    let r = set.reports[i]
+    if sel == BY_EVENT {
+        return q.event == i + 1
+    }
+    if sel == BY_RUN {
+        if q.run == 0 || r.own_run == q.run {
+            return q.run != 0
+        }
+        // A claim elsewhere rules out a local match. A local claim isn't evidence
+        // for another claim, or two of them would support each other.
+        let excluded = !(whole_view || r.visible) || !scope_supports(q, r)
+        return (!r.conflicted && r.run == q.run && (q.derived_owners || excluded))
+            || (excluded && !r.replay && r.claims.contains(q.run))
+    }
+    q.ids[sel] != 0 && r.ids[sel] == q.ids[sel]
+        && (sel != BY_SPAN_ID || q.ids[BY_TRACE] == 0 || r.ids[BY_TRACE] == q.ids[BY_TRACE])
+        && (sel != BY_TRACE || (q.ids[BY_SPAN_ID] == 0 && !r.span_only))
+}
+
+// Whether the link names something that this selector looks for.
+priv fn names_selector(q: LinkQuery, sel: u64) -> bool {
+    if sel == BY_EVENT { q.event != 0 } else if sel == BY_RUN { q.run != 0 } else { q.ids[sel] != 0 }
+}
+
+priv fn selected_by(set: ReportSet, q: LinkQuery, sel: u64, whole_view: bool) -> Vec<u64> {
+    if sel == BY_EVENT {
+        return if q.event == 0 { [] } else { [q.event - 1] }
+    }
+    let out: Vec<u64> = []
+    if sel == BY_RUN {
+        if q.run != 0 {
+            for i in 0..set.reports.len() {
+                if i + 1 != q.source && selects(set, q, sel, i, whole_view) { out.push(i) }
+            }
+        }
+        return out
+    }
+    let at = first_in(set.lists, sel, q.ids[sel])
+    while at != 0 {
+        if at != q.source && selects(set, q, sel, at - 1, whole_view) { out.push(at - 1) }
+        at = next_in(set.lists, sel, at)
+    }
+    out
+}
+
+// R10 a job, verification, checkpoint or scenario that the named event states
+// brings in no run from other reports.
+priv fn event_states(set: ReportSet, q: LinkQuery, sel: u64) -> bool {
+    q.event != 0 && (sel == BY_JOB || is_context_selector(sel)) && selects(set, q, sel, q.event - 1, true)
+}
+
+// ---- R6 and R7 vetoes ----
+
+// A report that can describe the cause, for one selector.
+priv struct Supporter {
+    pub sel: u64,
+    pub report: u64,
+    pub component: u64,
+    // Every eligible report that is interchangeable with it.
+    pub same: Vec<u64>,
+    pub used: bool = false,
+}
+
+// What decides one link: the evidence, the question and what was found so far.
+priv struct LinkSearch {
+    pub whole_view: bool,
+    pub parts: Components = Components {},
+    // Values on the components of all reports that share each selector's ID.
+    pub shared: Vec<FieldValues> = [],
+    // Position plus one in `shared` for each selector that has values there.
+    pub shared_at: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0],
+}
+
+priv fn shared_values(s: LinkSearch, sel: u64) -> FieldValues {
+    if s.shared_at[sel] == 0 { FieldValues {} } else { s.shared[s.shared_at[sel] - 1] }
+}
+
+priv fn is_eligible(set: ReportSet, q: LinkQuery, whole_view: bool, i: u64) -> bool {
+    let r = set.reports[i]
+    (whole_view || r.visible) && (r.grounded || !q.needs_grounded) && !is_dirty(set, i) && scope_supports(q, r)
+}
+
+// Whether one eligible report of the component states every wanted value.
+priv fn settles(set: ReportSet, q: LinkQuery, s: LinkSearch, component: u64, want: [u64; 7]) -> bool {
+    for at in s.parts.starts[component - 1]..s.parts.ends[component - 1] {
+        let k = s.parts.members[at]
+        if states_all(set.reports[k].ids, want) && is_eligible(set, q, s.whole_view, k) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn states_all(ids: [u64; 7], want: [u64; 7]) -> bool {
+    for f in 0..BY_FIELDS {
+        if want[f] != 0 && ids[f] != want[f] { return false }
+    }
+    true
+}
+
+// The link's values that the component of an omitting report disputes.
+priv fn disputed_ids(set: ReportSet, q: LinkQuery, s: LinkSearch, x: Supporter) -> [u64; 7] {
+    let out: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let known = s.parts.values[x.component - 1]
+    for f in 0..BY_FIELDS {
+        if q.ids[f] != 0 && set.reports[x.report].ids[f] == 0
+            && (known.several & field_bit(f) != 0 || ids_differ(known.first[f], q.ids[f]))
+        {
+            out[f] = q.ids[f]
+        }
+    }
+    out
+}
+
+priv fn can_support(set: ReportSet, q: LinkQuery, s: LinkSearch, x: Supporter) -> bool {
+    // R6 a run holds many requests, so its other reports do not contradict the link.
+    if x.sel == BY_RUN {
+        return true
+    }
+    let ids = set.reports[x.report].ids
+    for f in 0..BY_FIELDS {
+        if q.ids[f] == 0 { continue }
+        if ids[f] != 0 {
+            if ids[f] != q.ids[f] { return false }
+            continue
+        }
+        // Several values on its own exact span always include a contrary one.
+        if set.split[x.report] & field_bit(f) != 0 { return false }
+        if is_shared_selector(x.sel)
+            && (shared_values(s, x.sel).several & field_bit(f) != 0 || ids_differ(shared_values(s, x.sel).first[f], q.ids[f]))
+        {
+            return false
+        }
+    }
+    let disputed = disputed_ids(set, q, s, x)
+    disputed == [0, 0, 0, 0, 0, 0, 0] || settles(set, q, s, x.component, disputed)
+}
+
+// The value of a field as seen from one supporter. `several` leaves it open.
+@derive(Copy)
+priv struct SeenValue {
+    pub value: u64 = 0,
+    pub several: bool = false,
+    // Whether nothing can settle the several values.
+    pub fixed: bool = false,
+}
+
+priv fn seen_value(set: ReportSet, s: LinkSearch, x: Supporter, f: u64) -> SeenValue {
+    let own = set.reports[x.report].ids[f]
+    if own != 0 {
+        return SeenValue { value: own }
+    }
+    let shared = is_shared_selector(x.sel)
+    let known = if shared { shared_values(s, x.sel) } else { s.parts.values[x.component - 1] }
+    SeenValue {
+        value: known.first[f], several: known.several & field_bit(f) != 0,
+        fixed: shared || set.split[x.report] & field_bit(f) != 0,
+    }
+}
+
+// Two chosen reports must be able to describe the same cause, including in the
+// fields that the link leaves out.
+priv fn supporters_agree(set: ReportSet, q: LinkQuery, s: LinkSearch, a: Supporter, b: Supporter) -> bool {
+    let ra = set.reports[a.report]
+    let rb = set.reports[b.report]
+    if ids_differ(ra.project, rb.project) || ids_differ(ra.fork, rb.fork) {
+        return false
+    }
+    if a.sel == BY_RUN || b.sel == BY_RUN || same_kind(set, s, a, b) {
+        return true
+    }
+    let want_a: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let want_b = want_a
+    let open: u64 = 0
+    let extra = false
+    for f in 0..BY_FIELDS {
+        if q.ids[f] != 0 { continue }
+        let va = seen_value(set, s, a, f)
+        let vb = seen_value(set, s, b, f)
+        if va.value == 0 || vb.value == 0 { continue }
+        if (va.several && va.fixed) || (vb.several && vb.fixed) { return false }
+        if va.several && vb.several {
+            open = open | field_bit(f)
+        } else if va.several {
+            want_a[f] = vb.value
+            extra = true
+        } else if vb.several {
+            want_b[f] = va.value
+            extra = true
+        } else if va.value != vb.value {
+            return false
+        }
+    }
+    if open == 0 && !extra {
+        return true
+    }
+    // One report settles every disputed field at once, including the link's own.
+    let da = disputed_ids(set, q, s, a)
+    let db = disputed_ids(set, q, s, b)
+    for f in 0..BY_FIELDS {
+        if q.ids[f] != 0 {
+            want_a[f] = da[f]
+            want_b[f] = db[f]
+        }
+    }
+    if open == 0 {
+        return settles_or_empty(set, q, s, a.component, want_a) && settles_or_empty(set, q, s, b.component, want_b)
+    }
+    for at in s.parts.starts[a.component - 1]..s.parts.ends[a.component - 1] {
+        let k = s.parts.members[at]
+        let ids = set.reports[k].ids
+        if !states_all(ids, want_a) || !is_eligible(set, q, s.whole_view, k) { continue }
+        let want = want_b
+        let complete = true
+        for f in 0..BY_FIELDS {
+            if open & field_bit(f) != 0 {
+                want[f] = ids[f]
+                complete = complete && ids[f] != 0
+            }
+        }
+        if complete && settles(set, q, s, b.component, want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn settles_or_empty(set: ReportSet, q: LinkQuery, s: LinkSearch, component: u64, want: [u64; 7]) -> bool {
+    want == [0, 0, 0, 0, 0, 0, 0] || settles(set, q, s, component, want)
+}
+
+// Whether two supporters can be the same report, or reports that differ in
+// nothing a rule looks at.
+priv fn same_kind(set: ReportSet, s: LinkSearch, a: Supporter, b: Supporter) -> bool {
+    if a.report == b.report {
+        return true
+    }
+    let ra = set.reports[a.report]
+    let rb = set.reports[b.report]
+    if ra.ids != rb.ids || ra.run != rb.run || ra.project != rb.project || ra.fork != rb.fork
+        || set.split[a.report] != set.split[b.report]
+    {
+        return false
+    }
+    if a.component == b.component {
+        return true
+    }
+    // Components matter only for what they add to the report.
+    adds_nothing(set, s, a) && adds_nothing(set, s, b)
+}
+
+priv fn adds_nothing(set: ReportSet, s: LinkSearch, x: Supporter) -> bool {
+    let known = s.parts.values[x.component - 1]
+    known.several == 0 && known.first == set.reports[x.report].ids
+}
+
+// Marks every supporter that belongs to some choice of one supporter for each
+// selector in which all agree. False when there is no such choice.
+priv fn choose_supporters(set: ReportSet, q: LinkQuery, s: LinkSearch, mut choices: Vec<Vec<Supporter>>) -> bool {
+    for sel in 0..choices.len() {
+        for i in 0..choices[sel].len() {
+            if !choices[sel][i].used {
+                let chosen: Vec<u64> = []
+                extend_choice(set, q, s, mut choices, sel, i, mut chosen)
+            }
+        }
+    }
+    for list in choices {
+        let any = false
+        for x in list {
+            any = any || x.used
+        }
+        if !any { return false }
+    }
+    choices.len() > 0
+}
+
+// Tries to complete a choice that contains supporter `i` of list `pinned`.
+priv fn extend_choice(
+    set: ReportSet, q: LinkQuery, s: LinkSearch, mut choices: Vec<Vec<Supporter>>, pinned: u64, i: u64, mut chosen: Vec<u64>,
+) -> bool {
+    let at = chosen.len()
+    if at == choices.len() {
+        for sel in 0..at {
+            choices[sel][chosen[sel]].used = true
+        }
+        return true
+    }
+    for pick in 0..choices[at].len() {
+        if at == pinned && pick != i { continue }
+        // The pinned supporter comes first in every comparison, to fail early.
+        let ok = at == pinned || supporters_agree(set, q, s, choices[pinned][i], choices[at][pick])
+        for sel in 0..at {
+            ok = ok && supporters_agree(set, q, s, choices[sel][chosen[sel]], choices[at][pick])
+        }
+        if ok {
+            chosen.push(pick)
+            if at < 2 || all_agree(set, q, s, choices, chosen) {
+                if extend_choice(set, q, s, mut choices, pinned, i, mut chosen) { return true }
+            }
+            chosen.truncate(at)
+        }
+    }
+    false
+}
+
+// R7 one member of a component has to state these values. An open field needs
+// any value, and the same one from every report of the choice.
+priv struct Demand {
+    pub component: u64,
+    pub want: [u64; 7],
+    pub open: u64,
+}
+
+// Whether one set of values, for the fields that the link omits, fits all the
+// chosen reports. Each two of them agree already, which is enough unless some
+// component states several values for a field that two reports speak about.
+priv fn all_agree(set: ReportSet, q: LinkQuery, s: LinkSearch, choices: Vec<Vec<Supporter>>, chosen: Vec<u64>) -> bool {
+    let several = false
+    for sel in 0..chosen.len() {
+        let x = choices[sel][chosen[sel]]
+        several = several || (x.sel != BY_RUN && s.parts.values[x.component - 1].several != 0)
+    }
+    if !several { return true }
+    let values: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    // Fields that at least two different reports speak about, and those with two
+    // values. One report that the link finds by two IDs can see a value through each.
+    let joint: u64 = 0
+    let split: u64 = 0
+    for f in 0..BY_FIELDS {
+        if q.ids[f] != 0 { continue }
+        // The first list plus one whose supporter speaks about the field.
+        let first: u64 = 0
+        for sel in 0..chosen.len() {
+            let x = choices[sel][chosen[sel]]
+            if x.sel == BY_RUN { continue }
+            let seen = seen_value(set, s, x, f)
+            if seen.value == 0 { continue }
+            if first == 0 { first = sel + 1 }
+            if !same_kind(set, s, choices[first - 1][chosen[first - 1]], x) { joint = joint | field_bit(f) }
+            if seen.several { continue }
+            if ids_differ(values[f], seen.value) { split = split | field_bit(f) }
+            values[f] = seen.value
+        }
+    }
+    if joint & split != 0 { return false }
+    let demands: Vec<Demand> = []
+    for sel in 0..chosen.len() {
+        let x = choices[sel][chosen[sel]]
+        if x.sel == BY_RUN { continue }
+        let d = Demand { component: x.component, want: [0, 0, 0, 0, 0, 0, 0], open: 0 }
+        for f in 0..BY_FIELDS {
+            if joint & field_bit(f) == 0 || !seen_value(set, s, x, f).several { continue }
+            if values[f] != 0 { d.want[f] = values[f] } else { d.open = d.open | field_bit(f) }
+        }
+        if d.open == 0 && d.want == [0, 0, 0, 0, 0, 0, 0] { continue }
+        let disputed = disputed_ids(set, q, s, x)
+        for f in 0..BY_FIELDS {
+            if disputed[f] != 0 { d.want[f] = disputed[f] }
+        }
+        demands.push(d)
+    }
+    meets_demands(set, q, s, demands, 0, values)
+}
+
+priv fn meets_demands(set: ReportSet, q: LinkQuery, s: LinkSearch, demands: Vec<Demand>, at: u64, values: [u64; 7]) -> bool {
+    if at == demands.len() { return true }
+    let d = demands[at]
+    for m in s.parts.starts[d.component - 1]..s.parts.ends[d.component - 1] {
+        let k = s.parts.members[m]
+        let ids = set.reports[k].ids
+        if !states_all(ids, d.want) || !is_eligible(set, q, s.whole_view, k) { continue }
+        let next = values
+        let fits = true
+        for f in 0..BY_FIELDS {
+            if d.open & field_bit(f) == 0 { continue }
+            fits = fits && ids[f] != 0 && (values[f] == 0 || values[f] == ids[f])
+            next[f] = ids[f]
+        }
+        if !fits { continue }
+        // Without an open field every member that fits is as good as this one.
+        if meets_demands(set, q, s, demands, at + 1, next) { return true }
+        if d.open == 0 { return false }
+    }
+    false
+}
+
+// ---- R8 runs ----
+
+// Reports whose runs are compared, and the scope that the chosen reports fix.
+priv struct RunVotes {
+    pub project: u64 = 0,
+    pub fork: u64 = 0,
+    pub runs: Vec<u64> = [],
+    pub claimants: Vec<u64> = [],
+}
+
+priv fn add_run(mut v: RunVotes, run: u64) {
+    if run != 0 && !v.runs.contains(run) { v.runs.push(run) }
+}
+
+priv fn add_report_runs(mut v: RunVotes, set: ReportSet, k: u64) {
+    let r = set.reports[k]
+    if has_run(r) && !ids_differ(r.project, v.project) && !ids_differ(r.fork, v.fork) {
+        add_run(mut v, r.run)
+        for run in r.other_runs { add_run(mut v, run) }
+        v.claimants.push(k)
+    }
+}
+
+// A report about something other than what the link names does not dispute it.
+priv fn disputes_runs(q: LinkQuery, r: LinkReport) -> bool {
+    if r.replay {
+        return false
+    }
+    for f in BY_JOB..BY_FIELDS {
+        if ids_differ(r.ids[f], q.ids[f]) { return false }
+    }
+    true
+}
+
+// Reports that state a run on a request, span or trace that the link names.
+// A link that also names a span says nothing about the rest of its trace.
+priv fn run_reports(set: ReportSet, q: LinkQuery, trace_alone: bool, any_request: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for list in [BY_REQUEST, BY_SPAN_ID, BY_TRACE] {
+        if list == BY_SPAN_ID && q.ids[BY_TRACE] == 0 { continue }
+        if list == BY_TRACE && !trace_alone { continue }
+        let at = first_in(set.lists, list, q.ids[list])
+        while at != 0 {
+            let r = set.reports[at - 1]
+            if at != q.source && has_run(r) && !is_foreign(q, r) && disputes_runs(q, r)
+                && (list != BY_SPAN_ID || r.ids[BY_TRACE] == q.ids[BY_TRACE])
+                && (list != BY_TRACE || (!r.span_only && (any_request || !ids_differ(r.ids[BY_REQUEST], q.ids[BY_REQUEST]))))
+            {
+                out.push(at - 1)
+            }
+            at = next_in(set.lists, list, at)
+        }
+    }
+    out
+}
+
+// R8 the reports that a link without support names: also the named event, and
+// every report on the named job, unless they contradict an ID in the link.
+priv fn named_reports(set: ReportSet, q: LinkQuery, trace_alone: bool) -> Vec<u64> {
+    let out = run_reports(set, q, trace_alone, true)
+    for sel in [BY_EVENT, BY_JOB] {
+        // The named event may be missing, or be the source itself.
+        if !names_selector(q, sel) || (sel == BY_EVENT && (q.event > set.reports.len() || q.event == q.source)) { continue }
+        for i in selected_by(set, q, sel, true) {
+            let r = set.reports[i]
+            if has_run(r) && !r.replay && !is_foreign(q, r) && !contradicts_query(q, r) { out.push(i) }
+        }
+    }
+    out
+}
+
+// Those of the reports that state another run than the link or than one of the
+// others. Two reports from explicitly different scopes describe different things,
+// so their runs do not dispute each other.
+priv fn disputing_reports(set: ReportSet, q: LinkQuery, reports: Vec<u64>) -> Vec<u64> {
+    // Two different runs for each scope are enough to compare with, because every
+    // other run of that scope differs from one of them.
+    let kinds: Vec<[u64; 3]> = []
+    for a in reports {
+        let r = set.reports[a]
+        let runs: Vec<u64> = [r.run]
+        for run in r.other_runs { runs.push(run) }
+        for run in runs {
+            let same_scope: u64 = 0
+            let known = run == 0
+            for k in kinds {
+                if k[1] != r.project || k[2] != r.fork { continue }
+                same_scope += 1
+                known = known || same_scope == 2 || k[0] == run
+            }
+            if !known { kinds.push([run, r.project, r.fork]) }
+        }
+    }
+    let out: Vec<u64> = []
+    for a in reports {
+        let r = set.reports[a]
+        let disputes = r.other_runs.len() > 0 || ids_differ(r.run, q.run)
+        for k in kinds {
+            disputes = disputes || (ids_differ(r.run, k[0]) && !ids_differ(r.project, k[1]) && !ids_differ(r.fork, k[2]))
+        }
+        if disputes { out.push(a) }
+    }
+    out
+}
+
+// R8 a link without support is a conflict when the reports it names dispute a run.
+// The same reports then give the runs that the conflict names.
+priv fn unsupported_link(set: ReportSet, q: LinkQuery, trace_alone: bool, disputed: bool, state: LinkState) -> LinkDecision {
+    let named = named_reports(set, q, trace_alone)
+    if disputed {
+        let claimants = disputing_reports(set, q, named)
+        if claimants.len() > 0 { return LinkDecision { state: .Conflicting, claimants } }
+    }
+    if q.event == 0 || q.event > set.reports.len() { return LinkDecision { state, claimants: named } }
+    // R3 a conflict that comes from the named event is about the scope of that event.
+    let e = set.reports[q.event - 1]
+    let near = RunVotes { project: e.project, fork: e.fork }
+    for k in named { add_report_runs(mut near, set, k) }
+    LinkDecision { state, claimants: near.claimants }
+}
+
+// Reports with a run on one ID the link names, unless they contradict the link
+// or the named event already states that ID.
+priv fn runs_on_id(set: ReportSet, q: LinkQuery, sel: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if event_states(set, q, sel) {
+        return out
+    }
+    let at = first_in(set.lists, sel, q.ids[sel])
+    while at != 0 {
+        let r = set.reports[at - 1]
+        if at != q.source && has_run(r) && !r.replay && !is_foreign(q, r) && !contradicts_query(q, r) {
+            out.push(at - 1)
+        }
+        at = next_in(set.lists, sel, at)
+    }
+    out
+}
+
+// Whether the component of report `i` states every ID of the link that some
+// report states.
+priv fn completes_link(set: ReportSet, q: LinkQuery, mut s: LinkSearch, stored: u64, i: u64) -> bool {
+    let component = component_of(mut s.parts, set, q, i)
+    let known = s.parts.values[component - 1]
+    for f in BY_REQUEST..BY_FIELDS {
+        if stored & field_bit(f) == 0 || known.first[f] == q.ids[f] { continue }
+        let found = false
+        if known.several & field_bit(f) != 0 {
+            for at in s.parts.starts[component - 1]..s.parts.ends[component - 1] {
+                found = found || set.reports[s.parts.members[at]].ids[f] == q.ids[f]
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+// The fields of the link whose value some report in scope states.
+priv fn stored_fields(set: ReportSet, q: LinkQuery) -> u64 {
+    let out: u64 = 0
+    for f in BY_REQUEST..BY_FIELDS {
+        let at = first_in(set.lists, f, q.ids[f])
+        while at != 0 {
+            if at != q.source && !is_foreign(q, set.reports[at - 1]) {
+                out = out | field_bit(f)
+                break
+            }
+            at = next_in(set.lists, f, at)
+        }
+    }
+    out
+}
+
+// R8 fields on which the component of a report the link selects by event, span
+// or request holds several values. A context report that states one of them may
+// be about another attempt.
+priv fn contested_fields(set: ReportSet, q: LinkQuery, mut s: LinkSearch) -> u64 {
+    let out: u64 = 0
+    for sel in [BY_EVENT, BY_SPAN_ID, BY_REQUEST] {
+        if !names_selector(q, sel) { continue }
+        for i in selected_by(set, q, sel, s.whole_view) {
+            if !is_foreign(q, set.reports[i]) {
+                let component = component_of(mut s.parts, set, q, i)
+                out = out | s.parts.values[component - 1].several
+            }
+        }
+    }
+    out
+}
+
+priv fn states_any(ids: [u64; 7], fields: u64) -> bool {
+    for f in 0..BY_FIELDS {
+        if ids[f] != 0 && fields & field_bit(f) != 0 { return true }
+    }
+    false
+}
+
+// Runs around selected reports that state none. They can veto, never supply.
+priv fn add_runless_vetoes(mut v: RunVotes, set: ReportSet, q: LinkQuery, mut s: LinkSearch) {
+    let seen: Vec<u64> = []
+    for sel in 0..BY_SELECTORS {
+        if !names_selector(q, sel) { continue }
+        for i in selected_by(set, q, sel, s.whole_view) {
+            let r = set.reports[i]
+            if has_run(r) || is_foreign(q, r) || contradicts_query(q, r) { continue }
+            let component = component_of(mut s.parts, set, q, i)
+            if seen.contains(component) { continue }
+            seen.push(component)
+            for at in s.parts.starts[component - 1]..s.parts.ends[component - 1] {
+                let k = s.parts.members[at]
+                if disputes_runs(q, set.reports[k]) { add_report_runs(mut v, set, k) }
+            }
+        }
+    }
+}
+
+// ---- Scope of the link itself ----
+
+priv fn owners_agree(set: ReportSet, q: LinkQuery) -> bool {
+    // R11 a run claimed by two projects names neither. The source claims it too.
+    if names_only_run(q) {
+        let owner = run_owner(set, q)
+        if owner.several & field_bit(0) != 0 || (q.fork == 0 && owner.several & field_bit(1) != 0) {
+            return false
+        }
+    }
+    // R3 a writer without a project cannot tell whose request is meant.
+    if q.unanchored_writer && q.src_project == 0 && q.ids[BY_REQUEST] != 0 {
+        let project: u64 = 0
+        let at = first_in(set.lists, BY_REQUEST, q.ids[BY_REQUEST])
+        while at != 0 {
+            let r = set.reports[at - 1]
+            if at != q.source && !is_foreign(q, r) {
+                if ids_differ(project, r.project) { return false }
+                if project == 0 { project = r.project }
+            }
+            at = next_in(set.lists, BY_REQUEST, at)
+        }
+    }
+    true
+}
+
+priv fn names_only_run(q: LinkQuery) -> bool {
+    q.run != 0 && q.event == 0 && q.ids == [0, 0, 0, 0, 0, 0, 0]
+}
+
+// The project (first) and fork (second) that own the run a link names.
+priv fn run_owner(set: ReportSet, q: LinkQuery) -> FieldValues {
+    let owner = FieldValues {}
+    add_value(mut owner, 0, q.src_project)
+    add_value(mut owner, 1, q.src_fork)
+    for i in 0..set.reports.len() {
+        let r = set.reports[i]
+        if i + 1 != q.source && (r.own_run == q.run || r.claims.contains(q.run)) && !(r.replay && r.conflicted) {
+            add_value(mut owner, 0, r.own_project)
+            add_value(mut owner, 1, r.own_fork)
+        }
+    }
+    owner
+}
+
+// A named report and the link can each give one half of an exact span.
+priv fn complete_pair(set: ReportSet, stated: LinkQuery) -> LinkQuery {
+    let q = stated.clone()
+    if q.event != 0 && q.event <= set.reports.len() {
+        let named = set.reports[q.event - 1].ids
+        if q.ids[BY_SPAN_ID] != 0 && q.ids[BY_TRACE] == 0 {
+            q.ids[BY_TRACE] = named[BY_TRACE]
+        } else if q.ids[BY_TRACE] != 0 && q.ids[BY_SPAN_ID] == 0 && named[BY_TRACE] == 0 {
+            q.ids[BY_SPAN_ID] = named[BY_SPAN_ID]
+        }
+    }
+    q
+}
+
+// ---- Decision ----
+
+/// Decides a link. With `whole_view`, reports outside the view can support it too.
+priv fn decide_link(set: ReportSet, stated: LinkQuery, whole_view: bool) -> LinkDecision {
+    let q = complete_pair(set, stated)
+    let trace_alone = stated.ids[BY_SPAN_ID] == 0
+    // R12 a verification, checkpoint or scenario never names a cause alone.
+    if q.event == 0 && q.run == 0 && stated.ids[BY_TRACE] == 0 && stated.ids[BY_REQUEST] == 0 && stated.ids[BY_JOB] == 0 {
+        return LinkDecision { state: .Unknown }
+    }
+    if ids_differ(q.fork, q.src_fork) || (q.unanchored_writer && q.fork != 0 && q.src_fork != q.fork) {
+        return unsupported_link(set, q, trace_alone, false, .OutOfScope)
+    }
+    if q.event > set.reports.len() || (q.event != 0 && q.event == q.source) {
+        return unsupported_link(set, q, trace_alone, false, .Unknown)
+    }
+    if !owners_agree(set, q) {
+        return unsupported_link(set, q, trace_alone, false, .OutOfScope)
+    }
+    let s = LinkSearch { whole_view }
+    let choices: Vec<Vec<Supporter>> = []
+    let out_of_scope = false
+    let missing = false
+    for sel in 0..BY_SELECTORS {
+        if !names_selector(q, sel) { continue }
+        let picked = selected_by(set, q, sel, whole_view)
+        if picked.len() == 0 {
+            // R12 an exact span must exist. Other IDs may have no report yet.
+            if sel == BY_SPAN_ID && q.ids[BY_TRACE] != 0 && q.ids[BY_SPAN_ID] != 0 {
+                return unsupported_link(set, q, trace_alone, false, .Unknown)
+            }
+            continue
+        }
+        let found = find_supporters(set, q, mut s, sel, picked)
+        missing = missing || found.list.len() == 0
+        out_of_scope = out_of_scope || found.scope_only
+        choices.push(move found.list)
+    }
+    if choices.len() == 0 && q.run == 0 {
+        return unsupported_link(set, q, trace_alone, false, .Unknown)
+    }
+    if missing || (choices.len() > 0 && !choose_supporters(set, q, s, mut choices)) {
+        // This holds even when the reports are about other requests than the link.
+        let foreign = out_of_scope || !share_a_scope(scopes_found(set, q, whole_view))
+        return unsupported_link(set, q, trace_alone, true, if foreign { .OutOfScope } else { .Unknown })
+    }
+    decide_run(set, q, mut s, trace_alone, choices)
+}
+
+priv struct FoundSupporters {
+    pub list: Vec<Supporter> = [],
+    // Whether only another project or fork stood in the way.
+    pub scope_only: bool = false,
+}
+
+// Which scopes that differ from the source's or the link's own an ID.
+@derive(Copy)
+priv struct ForeignOwners {
+    pub project: bool = false,
+    pub fork: bool = false,
+    // Whether one of them could not support the link.
+    pub any: bool = false,
+}
+
+// R3 an unscoped report cannot stand in for a foreign owner of the ID.
+priv fn shuts_out(owners: ForeignOwners, r: LinkReport) -> bool {
+    (owners.project && r.project == 0) || (owners.fork && r.fork == 0)
+}
+
+priv fn foreign_owners(set: ReportSet, q: LinkQuery, picked: Vec<u64>) -> ForeignOwners {
+    let out = ForeignOwners {}
+    for i in picked {
+        let r = set.reports[i]
+        if ids_differ(r.project, q.src_project) { out.project = true }
+        if ids_differ(r.fork, q.src_fork) || ids_differ(r.fork, q.fork) { out.fork = true }
+        if !scope_supports(q, r) { out.any = true }
+    }
+    out
+}
+
+// The projects with forks of the eligible reports that each selector finds,
+// whatever their other IDs. A foreign owner of the ID shuts out unscoped ones.
+priv fn scopes_found(set: ReportSet, q: LinkQuery, whole_view: bool) -> Vec<Vec<[u64; 2]>> {
+    let out: Vec<Vec<[u64; 2]>> = []
+    for sel in 0..BY_SELECTORS {
+        if !names_selector(q, sel) { continue }
+        let picked = selected_by(set, q, sel, whole_view)
+        let owners = foreign_owners(set, q, picked)
+        let found: Vec<[u64; 2]> = []
+        for i in picked {
+            let r = set.reports[i]
+            if is_eligible(set, q, whole_view, i) && !shuts_out(owners, r) && !found.contains([r.project, r.fork]) {
+                found.push([r.project, r.fork])
+            }
+        }
+        out.push(move found)
+    }
+    out
+}
+
+// Whether each two selectors have reports in one project and fork. Where some
+// of them differ, a report without a scope does not stand in for a match.
+priv fn share_a_scope(scopes: Vec<Vec<[u64; 2]>>) -> bool {
+    for i in 0..scopes.len() {
+        for k in i + 1..scopes.len() {
+            let differ: [bool; 2] = [false, false]
+            for a in scopes[i] {
+                for b in scopes[k] {
+                    for axis in 0..2 {
+                        differ[axis] = differ[axis] || ids_differ(a[axis], b[axis])
+                    }
+                }
+            }
+            let shared = false
+            for a in scopes[i] {
+                for b in scopes[k] {
+                    let fits = true
+                    for axis in 0..2 {
+                        fits = fits && !ids_differ(a[axis], b[axis]) && (!differ[axis] || (a[axis] != 0 && b[axis] != 0))
+                    }
+                    shared = shared || fits
+                }
+            }
+            if !shared && scopes[i].len() > 0 && scopes[k].len() > 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn find_supporters(set: ReportSet, q: LinkQuery, mut s: LinkSearch, sel: u64, picked: Vec<u64>) -> FoundSupporters {
+    let owners = foreign_owners(set, q, picked)
+    if is_shared_selector(sel) {
+        for i in picked {
+            if is_foreign(q, set.reports[i]) { continue }
+            let component = component_of(mut s.parts, set, q, i)
+            if s.shared_at[sel] == 0 {
+                s.shared.push(s.parts.values[component - 1])
+                s.shared_at[sel] = s.shared.len()
+            } else {
+                add_values(mut s.shared[s.shared_at[sel] - 1], s.parts.values[component - 1])
+            }
+        }
+    }
+    let out = FoundSupporters {}
+    let in_scope = false
+    for i in picked {
+        if !is_eligible(set, q, s.whole_view, i) || shuts_out(owners, set.reports[i]) {
+            continue
+        }
+        in_scope = true
+        let x = Supporter { sel, report: i, component: component_of(mut s.parts, set, q, i), same: [i] }
+        let known = for n in 0..out.list.len() {
+            if same_kind(set, s, out.list[n], x) {
+                out.list[n].same.push(i)
+                break true
+            }
+        } else {
+            false
+        }
+        if !known && can_support(set, q, s, x) { out.list.push(x) }
+    }
+    out.scope_only = !in_scope && owners.any
+    out
+}
+
+priv fn decide_run(
+    set: ReportSet, q: LinkQuery, mut s: LinkSearch, trace_alone: bool, choices: Vec<Vec<Supporter>>,
+) -> LinkDecision {
+    let out = LinkDecision { state: .Unknown }
+    let votes = RunVotes {}
+    for list in choices {
+        for x in list {
+            if !x.used { continue }
+            // Complete choices in two scopes do not name one cause.
+            let r = set.reports[x.report]
+            if ids_differ(votes.project, r.project) || ids_differ(votes.fork, r.fork) {
+                return unsupported_link(set, q, trace_alone, false, .OutOfScope)
+            }
+            if votes.project == 0 { votes.project = r.project }
+            if votes.fork == 0 { votes.fork = r.fork }
+            for i in x.same {
+                out.used.push(i)
+                if x.sel == BY_SPAN_ID { out.on_span.push(i) }
+            }
+        }
+    }
+    out.project = votes.project
+    out.fork = votes.fork
+    add_run(mut votes, q.run)
+    let unscoped_supplier = false
+    for list in choices {
+        for x in list {
+            if x.used && !is_context_selector(x.sel) && !event_states(set, q, x.sel) {
+                let r = set.reports[x.report]
+                for i in x.same { add_report_runs(mut votes, set, i) }
+                unscoped_supplier = unscoped_supplier || (r.run != 0 && r.project == 0 && r.fork == 0)
+            }
+        }
+    }
+    let named = run_reports(set, q, trace_alone, false)
+    let stored = stored_fields(set, q)
+    // A conflict also names every run on the link's job, whether or not it counts.
+    let beside = named.clone()
+    for k in runs_on_id(set, q, BY_JOB) { beside.push(k) }
+    // R8 a run on the link's job counts even if its report was not chosen.
+    if q.ids[BY_JOB] != 0 {
+        for k in runs_on_id(set, q, BY_JOB) {
+            if completes_link(set, q, mut s, stored, k) { named.push(k) }
+        }
+    }
+    if votes.runs.len() == 0 && (q.ids[BY_VERIFICATION] != 0 || q.ids[BY_CHECKPOINT] != 0 || q.ids[BY_SCENARIO] != 0) {
+        // R8 context reports supply a run only here, and only if all agree.
+        let shared = RunVotes { project: votes.project, fork: votes.fork }
+        let complete = false
+        for sel in [BY_VERIFICATION, BY_CHECKPOINT, BY_SCENARIO] {
+            for k in runs_on_id(set, q, sel) {
+                // R3 the scope of the chosen reports counts here too.
+                let r = set.reports[k]
+                let in_scope = !ids_differ(r.project, votes.project) && !ids_differ(r.fork, votes.fork)
+                add_report_runs(mut shared, set, k)
+                complete = complete || (in_scope && completes_link(set, q, mut s, stored, k))
+            }
+        }
+        let known = false
+        let contested: u64 = 0
+        for list in choices {
+            for x in list {
+                let r = set.reports[x.report]
+                if !x.used || r.run == 0 || !is_context_selector(x.sel) || event_states(set, q, x.sel) { continue }
+                if !known { contested = contested_fields(set, q, mut s) }
+                known = true
+                if states_any(r.ids, contested) { continue }
+                for i in x.same { add_report_runs(mut votes, set, i) }
+            }
+        }
+        if (votes.runs.len() > 0 || complete) && shared.runs.len() > 1 {
+            for k in beside { add_report_runs(mut shared, set, k) }
+            out.state = .Conflicting
+            out.claimants = shared.claimants
+            return out
+        }
+    }
+    let supplied = votes.runs.len() > 0
+    for k in named {
+        add_report_runs(mut votes, set, k)
+    }
+    if supplied {
+        add_runless_vetoes(mut votes, set, q, mut s)
+        if unscoped_supplier && q.ids[BY_REQUEST] != 0 && has_scoped_mate(set, q) {
+            for k in run_reports(set, q, trace_alone, true) {
+                add_report_runs(mut votes, set, k)
+            }
+        }
+    }
+    if votes.runs.len() > 1 {
+        // R8 a cause that states no run is still disputed by two others.
+        for k in beside { add_report_runs(mut votes, set, k) }
+        out.state = .Conflicting
+        out.claimants = votes.claimants
+    } else {
+        out.state = .Linked(if supplied { votes.runs[0] } else { 0 })
+    }
+    out
+}
+
+priv fn has_scoped_mate(set: ReportSet, q: LinkQuery) -> bool {
+    let at = first_in(set.lists, BY_REQUEST, q.ids[BY_REQUEST])
+    while at != 0 {
+        let r = set.reports[at - 1]
+        if at != q.source && (r.project != 0 || r.fork != 0) && !is_foreign(q, r) { return true }
+        at = next_in(set.lists, BY_REQUEST, at)
+    }
+    false
+}
+
+/// R1 a view keeps the verdict of the whole store unless its support is out of view.
+/// What it still sees must then name the same cause in the same project and fork.
+priv fn decide_link_in_view(set: ReportSet, q: LinkQuery) -> LinkDecision {
+    narrow_decision(decide_link(set, q, true), set, q)
+}
+
+priv fn narrow_decision(whole: LinkDecision, set: ReportSet, q: LinkQuery) -> LinkDecision {
+    if !(whole.state is .Linked(_)) {
+        return whole.clone()
+    }
+    let narrowed = decide_link(set, q, false)
+    let same_scope = narrowed.project == whole.project && narrowed.fork == whole.fork
+    if same_scope && (narrowed.state == whole.state || narrowed.state == .Linked(0)) { narrowed } else { LinkDecision { state: .Unknown } }
+}
