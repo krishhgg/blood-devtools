@@ -301,12 +301,13 @@ priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
             if stmt_end > i && looks_like_dml_sql_span(raw, i, stmt_end) {
                 let stmt_buf = std.bytes.Bytes.with_capacity(stmt_end - i)
                 stmt_buf.push_str_range(raw, i, stmt_end - i)
-                let red_stmt = redact_sql_literal_once(stmt_buf.into_str_lossy())
+                let (red_stmt, cut) = redact_sql_literal_pass(stmt_buf.into_str_lossy())
                 out.push_str(red_stmt.text)
                 if red_stmt.report.has_redactions() {
                     redacted_statement = true
                 }
-                i = stmt_end
+                // The value of a secret label can go on after the statement.
+                i = if cut { n } else { stmt_end }
                 continue
             }
         }
@@ -1112,7 +1113,48 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
 
 /// One unsettled pass, for callers that settle the whole field themselves.
 priv fn redact_sql_literal_once(sql: str) -> RedactedText {
+    redact_sql_literal_pass(sql).0
+}
+
+/// True when the quoted text in `start..end` is a sensitive label with a value:
+/// a single `:` follows it, after optional spaces and comments. That is not SQL
+/// (`::` is a cast). `=` compares two values in SQL, so it does not count.
+priv fn is_quoted_secret_label(sql: str, start: u64, end: u64) -> bool {
     let n = sql.len()
+    let p = end
+    while p < n {
+        let b = sql.byte(p)
+        let next = if p + 1u64 < n { sql.byte(p + 1u64) } else { 0u8 }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p = p + 1u64
+        } else if b == '-' && next == '-' {
+            while p < n && sql.byte(p) != '\n' && sql.byte(p) != '\r' { p = p + 1u64 }
+        } else if b == '/' && next == '*' {
+            p = p + 2u64
+            while p + 1u64 < n && !(sql.byte(p) == '*' && sql.byte(p + 1u64) == '/') { p = p + 1u64 }
+            p = p + 2u64
+        } else {
+            break
+        }
+    }
+    if p >= n || sql.byte(p) != ':' || (p + 1u64 < n && sql.byte(p + 1u64) == ':') { return false }
+    let (from, to) = (start, end)
+    while from < to && is_sql_quote_or_space(sql.byte(from)) { from = from + 1u64 }
+    while to > from && is_sql_quote_or_space(sql.byte(to - 1u64)) { to = to - 1u64 }
+    let label = std.bytes.Bytes.with_capacity(to - from)
+    label.push_str_range(sql, from, to - from)
+    is_sensitive_key(label.into_str_lossy())
+}
+
+priv fn is_sql_quote_or_space(b: u8) -> bool {
+    b == '\'' || b == '"' || b == '`' || b == '$' || b == '\\' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// The pass itself. The flag is set when it removed a quoted secret label and
+/// everything after it: the end of such a value is not known.
+priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
+    let n = sql.len()
+    let cut = false
     let out = std.bytes.Bytes.with_capacity(n)
     let report = RedactionReport.new(n)
     let i: u64 = 0
@@ -1180,6 +1222,10 @@ priv fn redact_sql_literal_once(sql: str) -> RedactedText {
                     }
                 }
             }
+            if is_quoted_secret_label(sql, start, i) {
+                cut = true
+                break
+            }
             if closed {
                 out.push_str_range(sql, start, i - start)
             } else {
@@ -1192,6 +1238,7 @@ priv fn redact_sql_literal_once(sql: str) -> RedactedText {
         // Double-quoted token `"..."`: unconditionally redact to `?` (fail-closed
         // against SQLite double-quoted string literals across every position).
         if b == '"' {
+            let start = i
             i = i + 1u64
             while i < n {
                 let cb = sql.byte(i)
@@ -1204,6 +1251,10 @@ priv fn redact_sql_literal_once(sql: str) -> RedactedText {
                     }
                 }
             }
+            if is_quoted_secret_label(sql, start, i) {
+                cut = true
+                break
+            }
             out.push_byte('?')
             report.record_redacted("sql.double_quoted_literal")
             continue
@@ -1214,6 +1265,10 @@ priv fn redact_sql_literal_once(sql: str) -> RedactedText {
             let prev_ok = i == 0 || !is_sql_ident_char(sql.byte(i - 1u64))
             if prev_ok {
                 let end_lit = scan_single_quoted_sql_literal(sql, i + 1u64, b == 'E' || b == 'e')
+                if is_quoted_secret_label(sql, i + 1u64, end_lit) {
+                    cut = true
+                    break
+                }
                 out.push_byte('?')
                 report.record_redacted("sql.string_literal")
                 i = end_lit
@@ -1224,6 +1279,10 @@ priv fn redact_sql_literal_once(sql: str) -> RedactedText {
         // Standard single-quoted string literal `'...'`.
         if b == '\'' {
             let end_lit = scan_standard_sql_literal_fail_closed(sql, i)
+            if is_quoted_secret_label(sql, i, end_lit) {
+                cut = true
+                break
+            }
             out.push_byte('?')
             report.record_redacted("sql.string_literal")
             i = end_lit
@@ -1234,6 +1293,10 @@ priv fn redact_sql_literal_once(sql: str) -> RedactedText {
         if b == '$' {
             let dq_end = scan_dollar_quoted_sql_literal(sql, i)
             if dq_end is .Some(end_pos) {
+                if is_quoted_secret_label(sql, i, end_pos) {
+                    cut = true
+                    break
+                }
                 out.push_byte('?')
                 report.record_redacted("sql.dollar_literal")
                 i = end_pos
@@ -1265,16 +1328,18 @@ priv fn redact_sql_literal_once(sql: str) -> RedactedText {
         i = i + 1u64
     }
 
+    if cut {
+        out.push_byte('?')
+        report.record_redacted("sql.quoted_secret_label")
+    }
+
     // Belt-and-suspenders inline secret scrub over the normalized SQL string.
     let scrubbed = scrub_inline_secrets_once(out.into_str_lossy())
     if scrubbed.redacted {
         report.record_redacted("sql.inline_secret")
     }
 
-    RedactedText {
-        text: scrubbed.text,
-        report,
-    }
+    (RedactedText { text: scrubbed.text, report }, cut)
 }
 
 priv fn is_sql_digit(b: u8) -> bool {
@@ -1838,7 +1903,7 @@ pub fn sql_statement_touches_credentials(sql: str) -> bool {
             }
         } else if tok.kind is .Literal {
             let inner = unquote_single_sql_literal_token(sql, tok.start, tok.end)
-            if !inner.is_empty() && is_sql_credential_identifier(inner) {
+            if (!inner.is_empty() && is_sql_credential_identifier(inner)) || is_quoted_secret_label(sql, tok.start, tok.end) {
                 return true
             }
             let tlen = tok.end - tok.start
@@ -1892,7 +1957,7 @@ pub fn redact_sql_credential_literals(sql: str) -> RedactedText {
             }
         } else if tok.kind is .Literal {
             let inner = unquote_single_sql_literal_token(sql, tok.start, tok.end)
-            if !inner.is_empty() && is_sql_credential_identifier(inner) {
+            if (!inner.is_empty() && is_sql_credential_identifier(inner)) || is_quoted_secret_label(sql, tok.start, tok.end) {
                 return redact_sql_literal(sql)
             }
             let tlen = tok.end - tok.start
