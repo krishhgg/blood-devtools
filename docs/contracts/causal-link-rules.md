@@ -59,6 +59,8 @@ When two rules pull in different directions, the earlier line wins.
 
 The shared verdict of rule 1 counts ungrounded reports as support. It decides the run and the conflict that the source shows. The writer is known only when the grounded reports alone also link it. If both verdicts name a run, it must be the same run. Otherwise the writer is unknown, without a run, even where the grounded reports alone would be conflicting. An ungrounded report cannot make a writer known, but it may state the run when the grounded reports alone give none. An HTTP source needs no grounded report.
 
+An event without grounded evidence shows no run, project or transaction anchor that it only derived, and it supplies none of them to other events. The evidence behind it is then judged without them.
+
 A run conflict on the source names every run stated by the reports that the link names. This also holds when the conflict comes from the named event and the link itself has no support.
 
 ## Links to a cause that is not stored
