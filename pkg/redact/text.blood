@@ -169,24 +169,42 @@ priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) 
     // Step 1: Strip Postgres `DETAIL:` / `CONTEXT:` / `WHERE:` / `STATEMENT:` /
     // `QUERY:` / `LINE <n>:` clauses fail-closed through end-of-message, and
     // normalize standalone SQL statements.
-    let pg = strip_postgres_detail_and_statement(raw)
+    let has_quotes = contains_either_byte(raw, '"', '\'')
+    let from_raw = CopyMap { on: has_quotes }
+    let pg = strip_postgres_detail_and_statement_traced(raw, mut from_raw)
 
     // Step 2: Scrub inline credentials, connection strings, Bearer/Basic, JWTs, API keys.
-    let secrets = scrub_inline_secrets_once(pg.text)
+    let from_pg = CopyMap { on: has_quotes }
+    let secrets = scrub_inline_secrets_traced(pg.text, mut from_pg)
 
     // Step 3: Always scrub private non-loopback network hosts BEFORE truncation
     // on every boundary so capture-time caps cannot strip private DNS suffixes.
-    let hosts = scrub_private_hosts_once(secrets.text)
+    let from_secrets = CopyMap { on: has_quotes }
+    let hosts = scrub_private_hosts_traced(secrets.text, mut from_secrets)
     let current = hosts.text
 
     // Step 4: Scrub local filesystem paths on export and diagnostic boundaries
     // BEFORE quote scrubbing so paths containing apostrophes (`O'Connor`) are
     // normalized cleanly into `<local-path>/...`.
     let local_path = false
+    let from_hosts = CopyMap { on: has_quotes }
     if boundary is .PreExport | .PreDiagnosticLogging {
-        let paths = scrub_local_paths_once(current)
+        let paths = scrub_local_paths_traced(current, mut from_hosts)
         current = paths.text
         local_path = paths.redacted
+    }
+
+    // What stood in quotes at first must not come out of them because one of these
+    // steps took a quote. An apostrophe in a path opens none. A name can also hide the
+    // letters before an apostrophe, as in `db.internal's`.
+    if has_quotes && (pg.redacted_statement || secrets.redacted || hosts.redacted || local_path) {
+        let hidden = follow_copies(from_pg, follow_copies(from_raw, list_hidden_quotes(raw), false), false)
+        hidden = follow_copies(from_secrets, hidden, false)
+        if local_path { hidden = follow_copies(from_hosts, hidden, true) }
+        if shows_hidden_quote(current, hidden) {
+            current = cut_quotes(current, hidden)
+            secrets.redacted = true
+        }
     }
 
     // Step 5: Fail-closed scrubbing of quoted conversion/type/value error literals
@@ -295,6 +313,11 @@ priv fn strip_postgres_detail_only(raw: str) -> PgStripResult {
 /// `LINE <n>:` appears, strips EVERYTHING from that clause through end-of-message
 /// (never resuming on `HINT:` or any other line prefix).
 priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
+    let copies = CopyMap {}
+    strip_postgres_detail_and_statement_traced(raw, mut copies)
+}
+
+priv fn strip_postgres_detail_and_statement_traced(raw: str, mut copies: CopyMap) -> PgStripResult {
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let stripped_detail = false
@@ -370,6 +393,7 @@ priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
             if stmt_end > i && looks_like_dml_sql_span(raw, i, stmt_end) {
                 let stmt_buf = std.bytes.Bytes.with_capacity(stmt_end - i)
                 stmt_buf.push_str_range(raw, i, stmt_end - i)
+                // Its own rules read the quotes in a statement: no copy of it is noted.
                 let (red_stmt, cut) = redact_sql_literal_pass(stmt_buf.into_str_lossy())
                 out.push_str(red_stmt.text)
                 if red_stmt.report.has_redactions() {
@@ -386,6 +410,7 @@ priv fn strip_postgres_detail_and_statement(raw: str) -> PgStripResult {
         while run < n && !is_pg_clause_boundary(raw.byte(run - 1u64)) {
             run = run + 1u64
         }
+        if copies.on { note_copy(mut copies, i, run, out.len(), out.len() + run - i) }
         out.push_str_range(raw, i, run - i)
         i = run
     }
@@ -687,141 +712,133 @@ priv fn scrub_quoted_error_values(input: str) -> ScrubResult {
     if !contains_either_byte(input, '"', '\'') {
         return ScrubResult { text: input.clone(), redacted: false }
     }
-    let n = input.len()
-    let out = std.bytes.Bytes.with_capacity(n)
+    let out = std.bytes.Bytes.with_capacity(input.len())
     let redacted = false
-    let i: u64 = 0u64
+    let at: u64 = 0
+    while at < input.len() {
+        let .Some(found) = find_quoted_value(input, at) else { break }
+        out.push_str_range(input, at, found.start - at)
+        at = found.end
+        if found.is_marker {
+            out.push_str_range(input, found.start, found.end - found.start)
+            continue
+        }
+        let quote_len: u64 = if input.byte(found.start) == '\\' { 2 } else { 1 }
+        out.push_str_range(input, found.start, quote_len)
+        out.push_str(REDACTED_MARKER)
+        out.push_str_range(input, found.start, quote_len)
+        redacted = true
+    }
+    out.push_str_range(input, at, input.len() - at)
+    ScrubResult { text: out.into_str_lossy(), redacted }
+}
 
+/// Text in quotes, with them. One that never closes goes to the end of the text.
+@derive(Copy)
+priv struct QuotedValue {
+    start: u64,
+    end: u64,
+    /// Whether only a marker stands in the quotes.
+    is_marker: bool,
+}
+
+/// The first text in quotes at `from` or later. `scrub_quoted_error_values` hides it.
+priv fn find_quoted_value(input: str, from: u64) -> Option<QuotedValue> {
+    let n = input.len()
+    let i = from
     while i < n {
         let b = input.byte(i)
-
-        // Backslash-escaped quoted literal (`\"...\"` or `\'...\'`).
-        if b == '\\' && i + 1u64 < n && (input.byte(i + 1u64) == '"' || input.byte(i + 1u64) == '\'') {
-            let q = input.byte(i + 1u64)
-            let inner_start = i + 2u64
-            let p = inner_start
-            let closed = false
-            while p < n {
-                if input.byte(p) == '\\' && p + 1u64 < n && input.byte(p + 1u64) == q {
-                    closed = true
-                    break
+        // Also with escaped quotes: `\"...\"` or `\'...\'`.
+        let escaped = b == '\\' && i + 1u64 < n && (input.byte(i + 1u64) == '"' || input.byte(i + 1u64) == '\'')
+        if !escaped && b != '"' && (b != '\'' || is_contraction(input, i)) {
+            i = i + 1u64
+            continue
+        }
+        let quote = if escaped { input.byte(i + 1u64) } else { b }
+        let text = if escaped { i + 2u64 } else { i + 1u64 }
+        let p = text
+        while p < n {
+            let cb = input.byte(p)
+            if escaped {
+                if cb == '\\' && p + 1u64 < n && input.byte(p + 1u64) == quote {
+                    return .Some(QuotedValue { start: i, end: p + 2u64, is_marker: is_preserved_redacted_inner(input, text, p) })
+                }
+            } else if cb == '\\' && p + 1u64 < n {
+                p = p + 1u64
+            } else if cb == quote {
+                if quote != '\'' || p + 1u64 >= n || input.byte(p + 1u64) != '\'' {
+                    return .Some(QuotedValue { start: i, end: p + 1u64, is_marker: is_preserved_redacted_inner(input, text, p) })
                 }
                 p = p + 1u64
             }
-            if closed && is_preserved_redacted_inner(input, inner_start, p) {
-                out.push_str_range(input, i, (p + 2u64) - i)
-                i = p + 2u64
-                continue
-            }
-            out.push_byte('\\')
-            out.push_byte(q)
-            out.push_str(REDACTED_MARKER)
-            out.push_byte('\\')
-            out.push_byte(q)
-            redacted = true
-            i = if closed { p + 2u64 } else { n }
-            continue
+            p = p + 1u64
         }
-
-        if b == '"' {
-            let start = i
-            let p = i + 1u64
-            let closed = false
-            while p < n {
-                let cb = input.byte(p)
-                if cb == '\\' && p + 1u64 < n {
-                    p = p + 2u64
-                    continue
-                }
-                if cb == '"' {
-                    closed = true
-                    break
-                }
-                p = p + 1u64
-            }
-            if closed && is_preserved_redacted_inner(input, start + 1u64, p) {
-                out.push_str_range(input, start, (p + 1u64) - start)
-                i = p + 1u64
-                continue
-            }
-            out.push_byte('"')
-            out.push_str(REDACTED_MARKER)
-            out.push_byte('"')
-            redacted = true
-            i = if closed { p + 1u64 } else { n }
-            continue
-        }
-
-        if b == '\'' {
-            // Skip genuine English contraction apostrophes (e.g. `don't`, `can't`,
-            // `user's`, `they're`): 2+ letters before `'` and 1-2 lowercase letters
-            // after `'` followed by a non-alnum/non-quote boundary.
-            let is_contraction = false
-            if i >= 2u64
-                && is_ascii_alpha_byte(input.byte(i - 1u64))
-                && is_ascii_alpha_byte(input.byte(i - 2u64))
-                && i + 1u64 < n
-                && input.byte(i + 1u64) >= 'a'
-                && input.byte(i + 1u64) <= 'z'
-            {
-                let after = i + 2u64
-                if after < n && input.byte(after) >= 'a' && input.byte(after) <= 'z' {
-                    after = after + 1u64
-                }
-                if after >= n
-                    || (!is_ascii_alpha_byte(input.byte(after))
-                        && !is_sql_digit(input.byte(after))
-                        && input.byte(after) != '\''
-                        && input.byte(after) != '_')
-                {
-                    is_contraction = true
-                }
-            }
-            if is_contraction {
-                out.push_byte('\'')
-                i = i + 1u64
-                continue
-            }
-            let start = i
-            let p = i + 1u64
-            let closed = false
-            while p < n {
-                let cb = input.byte(p)
-                if cb == '\\' && p + 1u64 < n {
-                    p = p + 2u64
-                    continue
-                }
-                if cb == '\'' {
-                    if p + 1u64 < n && input.byte(p + 1u64) == '\'' {
-                        p = p + 2u64
-                        continue
-                    }
-                    closed = true
-                    break
-                }
-                p = p + 1u64
-            }
-            if closed && is_preserved_redacted_inner(input, start + 1u64, p) {
-                out.push_str_range(input, start, (p + 1u64) - start)
-                i = p + 1u64
-                continue
-            }
-            out.push_byte('\'')
-            out.push_str(REDACTED_MARKER)
-            out.push_byte('\'')
-            redacted = true
-            i = if closed { p + 1u64 } else { n }
-            continue
-        }
-
-        out.push_byte(b)
-        i = i + 1u64
+        return .Some(QuotedValue { start: i, end: n, is_marker: false })
     }
+    .None
+}
 
-    ScrubResult {
-        text: out.into_str_lossy(),
-        redacted,
+/// Whether the `'` at `at` is in an English word (`don't`, `can't`, `user's`,
+/// `they're`): after two letters, and before one or two small letters that end it.
+priv fn is_contraction(input: str, at: u64) -> bool {
+    let n = input.len()
+    if at < 2u64 || at + 1u64 >= n || !is_ascii_alpha_byte(input.byte(at - 1u64)) || !is_ascii_alpha_byte(input.byte(at - 2u64)) { return false }
+    if input.byte(at + 1u64) < 'a' || input.byte(at + 1u64) > 'z' { return false }
+    let after = at + 2u64
+    if after < n && input.byte(after) >= 'a' && input.byte(after) <= 'z' { after = after + 1u64 }
+    after >= n || (!is_ascii_alpha_byte(input.byte(after)) && !is_sql_digit(input.byte(after)) && input.byte(after) != '\'' && input.byte(after) != '_')
+}
+
+/// The parts of `input` that `scrub_quoted_error_values` hides, with their quotes.
+priv fn list_hidden_quotes(input: str) -> Vec<TextSpan> {
+    let spans: Vec<TextSpan> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let .Some(found) = find_quoted_value(input, at) else { break }
+        let quote = if input.byte(found.start) == '\\' { found.start + 1u64 } else { found.start }
+        if !found.is_marker { spans.push(TextSpan { start: found.start, end: found.end, quote: .Some(quote) }) }
+        at = found.end
     }
+    spans
+}
+
+/// Whether a part of `hidden` stands outside the quotes of `text`. Quotes and spaces
+/// alone tell nothing.
+priv fn shows_hidden_quote(text: str, hidden: Vec<TextSpan>) -> bool {
+    let quoted = QuotedValue { start: 0, end: 0, is_marker: false }
+    for span in hidden {
+        for p in span.start..span.end {
+            let b = text.byte(p)
+            if b == '"' || b == '\'' || b == '\\' || is_ascii_ws(b) { continue }
+            while p >= quoted.end {
+                let .Some(found) = find_quoted_value(text, quoted.end) else { return true }
+                quoted = found
+            }
+            if p < quoted.start { return true }
+        }
+    }
+    false
+}
+
+/// `text` with a marker for each part of `hidden` and for each text in quotes. Parts
+/// with nothing or a marker between them get one marker.
+priv fn cut_quotes(text: str, hidden: Vec<TextSpan>) -> str {
+    let quoted = list_hidden_quotes(text)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let (at, h, q) = (0u64, 0u64, 0u64)
+    while h < hidden.len() || q < quoted.len() {
+        let from_hidden = q >= quoted.len() || (h < hidden.len() && hidden[h].start <= quoted[q].start)
+        let span = if from_hidden { hidden[h] } else { quoted[q] }
+        if from_hidden { h = h + 1u64 } else { q = q + 1u64 }
+        if span.end <= at { continue }
+        if at == 0u64 || (span.start > at && !matches_exact_span(text, at, span.start - at, REDACTED_MARKER)) {
+            out.push_str_range(text, at, span.start - at)
+            out.push_str(REDACTED_MARKER)
+        }
+        at = span.end
+    }
+    out.push_str_range(text, at, text.len() - at)
+    out.into_str_lossy()
 }
 
 /// Matches a PostgreSQL `LINE <digits>:` prefix and returns the byte offset
