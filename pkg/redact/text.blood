@@ -165,64 +165,84 @@ priv fn ErrorTextPass.projection(p: ErrorTextPass) -> ProjectedText {
     }
 }
 
-priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) -> ErrorTextPass {
+/// The text of an error before its quotes are read, and what is a copy in it.
+priv struct UnreadQuotes {
+    text: str,
+    copies: CopyMap,
+    pg_detail: bool,
+    pg_statement: bool,
+    inline_secret: bool,
+    private_host: bool,
+    local_path: bool,
+}
+
+priv fn scrub_before_quotes(raw: str, boundary: RedactionBoundary) -> UnreadQuotes {
     // Step 1: Strip Postgres `DETAIL:` / `CONTEXT:` / `WHERE:` / `STATEMENT:` /
     // `QUERY:` / `LINE <n>:` clauses fail-closed through end-of-message, and
     // normalize standalone SQL statements.
     let has_quotes = contains_either_byte(raw, '"', '\'')
-    let from_raw = CopyMap { on: has_quotes }
-    let pg = strip_postgres_detail_and_statement_traced(raw, mut from_raw)
+    let copies = CopyMap { on: has_quotes }
+    let pg = strip_postgres_detail_and_statement_traced(raw, mut copies)
 
     // Step 2: Scrub inline credentials, connection strings, Bearer/Basic, JWTs, API keys.
-    let from_pg = CopyMap { on: has_quotes }
-    let secrets = scrub_inline_secrets_traced(pg.text, mut from_pg)
+    let step = CopyMap { on: has_quotes }
+    let secrets = scrub_inline_secrets_traced(pg.text, mut step)
+    if has_quotes { copies = join_copies(copies, step) }
 
     // Step 3: Always scrub private non-loopback network hosts BEFORE truncation
     // on every boundary so capture-time caps cannot strip private DNS suffixes.
-    let from_secrets = CopyMap { on: has_quotes }
-    let hosts = scrub_private_hosts_traced(secrets.text, mut from_secrets)
-    let current = hosts.text
+    step = CopyMap { on: has_quotes }
+    let hosts = scrub_private_hosts_traced(secrets.text, mut step)
+    if has_quotes { copies = join_copies(copies, step) }
 
     // Step 4: Scrub local filesystem paths on export and diagnostic boundaries
     // BEFORE quote scrubbing so paths containing apostrophes (`O'Connor`) are
     // normalized cleanly into `<local-path>/...`.
-    let local_path = false
-    let from_hosts = CopyMap { on: has_quotes }
+    let paths = ScrubResult { text: hosts.text, redacted: false }
     if boundary is .PreExport | .PreDiagnosticLogging {
-        let paths = scrub_local_paths_traced(current, mut from_hosts)
-        current = paths.text
-        local_path = paths.redacted
+        step = CopyMap { on: has_quotes }
+        paths = scrub_local_paths_traced(paths.text, mut step)
+        if has_quotes { copies = join_copies(copies, step) }
     }
+    UnreadQuotes {
+        text: paths.text,
+        copies,
+        pg_detail: pg.stripped_detail,
+        pg_statement: pg.redacted_statement,
+        inline_secret: secrets.redacted,
+        private_host: hosts.redacted,
+        local_path: paths.redacted,
+    }
+}
+
+priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) -> ErrorTextPass {
+    let before = scrub_before_quotes(raw, boundary)
 
     // What stood in quotes at first must not come out of them because one of these
-    // steps took a quote. An apostrophe in a path opens none. A name can also hide the
-    // letters before an apostrophe, as in `db.internal's`.
-    if has_quotes && (pg.redacted_statement || secrets.redacted || hosts.redacted || local_path) {
-        let hidden = follow_copies(from_pg, follow_copies(from_raw, list_hidden_quotes(raw), false), false)
-        hidden = follow_copies(from_secrets, hidden, false)
-        if local_path { hidden = follow_copies(from_hosts, hidden, true) }
-        if shows_hidden_quote(current, hidden) {
-            current = cut_quotes(current, hidden)
-            secrets.redacted = true
+    // steps took a quote.
+    if before.copies.on && (before.pg_statement || before.inline_secret || before.private_host || before.local_path) {
+        if shows_hidden_quote(raw, before.text, before.copies, list_hidden_quotes(raw, before.copies, false)) {
+            before.text = write_hidden_quotes(before.text, before.copies, list_hidden_quotes(raw, before.copies, true))
+            before.inline_secret = true
         }
     }
 
     // Step 5: Fail-closed scrubbing of quoted conversion/type/value error literals
     // (`"..."` and `'...'`) while preserving existing `[REDACTED]`/`[OMITTED]`
     // markers idempotently.
-    let quoted = scrub_quoted_error_values(current)
+    let quoted = scrub_quoted_error_values(before.text)
 
     // Step 6: Enforce byte cap on UTF-8 boundary without slicing inside
     // `[REDACTED]` markers or leaving destabilizing credential prefixes.
-    let capped = truncate_scrubbed_text_preserving_markers(quoted.text, cap, secrets.redacted)
+    let capped = truncate_scrubbed_text_preserving_markers(quoted.text, cap, before.inline_secret)
 
     ErrorTextPass {
         text: capped.text,
-        pg_detail: pg.stripped_detail,
-        pg_statement: pg.redacted_statement,
-        inline_secret: secrets.redacted,
-        private_host: hosts.redacted,
-        local_path,
+        pg_detail: before.pg_detail,
+        pg_statement: before.pg_statement,
+        inline_secret: before.inline_secret,
+        private_host: before.private_host,
+        local_path: before.local_path,
         quoted_value: quoted.redacted,
         truncated: capped.truncated,
     }
@@ -410,7 +430,7 @@ priv fn strip_postgres_detail_and_statement_traced(raw: str, mut copies: CopyMap
         while run < n && !is_pg_clause_boundary(raw.byte(run - 1u64)) {
             run = run + 1u64
         }
-        if copies.on { note_copy(mut copies, i, run, out.len(), out.len() + run - i) }
+        if copies.on { copies.spans.push(CopySpan { from: i, to: out.len(), len: run - i }) }
         out.push_str_range(raw, i, run - i)
         i = run
     }
@@ -715,18 +735,17 @@ priv fn scrub_quoted_error_values(input: str) -> ScrubResult {
     let out = std.bytes.Bytes.with_capacity(input.len())
     let redacted = false
     let at: u64 = 0
-    while at < input.len() {
-        let .Some(found) = find_quoted_value(input, at) else { break }
+    while find_error_quote(input, at) is .Some(text) {
+        let found = read_quoted_value(input, at, text)
         out.push_str_range(input, at, found.start - at)
         at = found.end
         if found.is_marker {
             out.push_str_range(input, found.start, found.end - found.start)
             continue
         }
-        let quote_len: u64 = if input.byte(found.start) == '\\' { 2 } else { 1 }
-        out.push_str_range(input, found.start, quote_len)
+        out.push_str_range(input, found.start, text - found.start)
         out.push_str(REDACTED_MARKER)
-        out.push_str_range(input, found.start, quote_len)
+        out.push_str_range(input, found.start, text - found.start)
         redacted = true
     }
     out.push_str_range(input, at, input.len() - at)
@@ -742,40 +761,36 @@ priv struct QuotedValue {
     is_marker: bool,
 }
 
-/// The first text in quotes at `from` or later. `scrub_quoted_error_values` hides it.
-priv fn find_quoted_value(input: str, from: u64) -> Option<QuotedValue> {
+/// Where the first text in quotes at `from` or later starts.
+priv fn find_error_quote(input: str, from: u64) -> Option<u64> {
+    for p in from..input.len() {
+        let b = input.byte(p)
+        if b == '"' || (b == '\'' && !is_contraction(input, p)) { return .Some(p + 1u64) }
+    }
+    .None
+}
+
+/// The quoted text that starts at `text`, after its quote with the backslashes of its
+/// own, which stands at `from` or later.
+priv fn read_quoted_value(input: str, from: u64, text: u64) -> QuotedValue {
     let n = input.len()
-    let i = from
-    while i < n {
-        let b = input.byte(i)
-        // Also with escaped quotes: `\"...\"` or `\'...\'`.
-        let escaped = b == '\\' && i + 1u64 < n && (input.byte(i + 1u64) == '"' || input.byte(i + 1u64) == '\'')
-        if !escaped && b != '"' && (b != '\'' || is_contraction(input, i)) {
-            i = i + 1u64
-            continue
-        }
-        let quote = if escaped { input.byte(i + 1u64) } else { b }
-        let text = if escaped { i + 2u64 } else { i + 1u64 }
-        let p = text
-        while p < n {
-            let cb = input.byte(p)
-            if escaped {
-                if cb == '\\' && p + 1u64 < n && input.byte(p + 1u64) == quote {
-                    return .Some(QuotedValue { start: i, end: p + 2u64, is_marker: is_preserved_redacted_inner(input, text, p) })
-                }
-            } else if cb == '\\' && p + 1u64 < n {
-                p = p + 1u64
-            } else if cb == quote {
-                if quote != '\'' || p + 1u64 >= n || input.byte(p + 1u64) != '\'' {
-                    return .Some(QuotedValue { start: i, end: p + 1u64, is_marker: is_preserved_redacted_inner(input, text, p) })
-                }
-                p = p + 1u64
+    let quote = input.byte(text - 1u64)
+    let own = own_backslashes(min_u64(count_backslashes(input, text - 1u64), text - 1u64 - from))
+    let start = text - 1u64 - own
+    let run: u64 = 0
+    let p = text
+    while p < n {
+        let b = input.byte(p)
+        if b == quote && own_backslashes(run) == own && !is_mixed_escape(input, p, run, own) {
+            if quote != '\'' || run > 0u64 || !matches_exact_at(input, p + 1u64, "'") {
+                return QuotedValue { start, end: p + 1u64, is_marker: is_preserved_redacted_inner(input, text, p - own) }
             }
             p = p + 1u64
         }
-        return .Some(QuotedValue { start: i, end: n, is_marker: false })
+        run = if b == '\\' { run + 1u64 } else { 0u64 }
+        p = p + 1u64
     }
-    .None
+    QuotedValue { start, end: n, is_marker: false }
 }
 
 /// Whether the `'` at `at` is in an English word (`don't`, `can't`, `user's`,
@@ -789,56 +804,95 @@ priv fn is_contraction(input: str, at: u64) -> bool {
     after >= n || (!is_ascii_alpha_byte(input.byte(after)) && !is_sql_digit(input.byte(after)) && input.byte(after) != '\'' && input.byte(after) != '_')
 }
 
-/// The parts of `input` that `scrub_quoted_error_values` hides, with their quotes.
-priv fn list_hidden_quotes(input: str) -> Vec<TextSpan> {
+/// The parts of `raw` that `scrub_quoted_error_values` hides, with their quotes. A quote
+/// inside a part that is no copy opens none: it goes with its value, as in `?q=O'Brien`.
+/// One at the start of such a part does, and any quote can close one. With `most`, only
+/// a quote after a letter or digit opens none: a removed part can also hold the start of
+/// the next text in quotes.
+priv fn list_hidden_quotes(raw: str, copies: CopyMap, most: bool) -> Vec<TextSpan> {
     let spans: Vec<TextSpan> = []
-    let at: u64 = 0
-    while at < input.len() {
-        let .Some(found) = find_quoted_value(input, at) else { break }
-        let quote = if input.byte(found.start) == '\\' { found.start + 1u64 } else { found.start }
-        if !found.is_marker { spans.push(TextSpan { start: found.start, end: found.end, quote: .Some(quote) }) }
+    let (at, next) = (0u64, 0u64)
+    while find_error_quote(raw, at) is .Some(text) {
+        let quote = text - 1u64
+        while next < copies.spans.len() && copies.spans[next].from + copies.spans[next].len <= quote { next = next + 1u64 }
+        let copy = if next < copies.spans.len() { copies.spans[next] } else { CopySpan { from: raw.len(), to: 0, len: 0 } }
+        if copy.from > quote && (!most || (quote > 0u64 && is_ascii_alnum(raw.byte(quote - 1u64)))) {
+            let removed = if next == 0u64 { 0u64 } else { copies.spans[next - 1u64].from + copies.spans[next - 1u64].len }
+            while removed < quote && (is_ascii_ws(raw.byte(removed)) || raw.byte(removed) == '\\') { removed = removed + 1u64 }
+            if removed < quote {
+                at = copy.from
+                continue
+            }
+        }
+        let found = read_quoted_value(raw, at, text)
+        if !found.is_marker { spans.push(TextSpan { start: found.start, end: found.end, quote: raw.byte(quote) }) }
         at = found.end
     }
     spans
 }
 
-/// Whether a part of `hidden` stands outside the quotes of `text`. Quotes and spaces
-/// alone tell nothing.
-priv fn shows_hidden_quote(text: str, hidden: Vec<TextSpan>) -> bool {
+/// Whether a copied part of `hidden` stands outside the quotes of `text`. Quotes and
+/// spaces alone tell nothing.
+priv fn shows_hidden_quote(raw: str, text: str, copies: CopyMap, hidden: Vec<TextSpan>) -> bool {
     let quoted = QuotedValue { start: 0, end: 0, is_marker: false }
+    let first: u64 = 0
     for span in hidden {
-        for p in span.start..span.end {
-            let b = text.byte(p)
-            if b == '"' || b == '\'' || b == '\\' || is_ascii_ws(b) { continue }
-            while p >= quoted.end {
-                let .Some(found) = find_quoted_value(text, quoted.end) else { return true }
-                quoted = found
+        while first < copies.spans.len() && copies.spans[first].from + copies.spans[first].len <= span.start { first = first + 1u64 }
+        let next = first
+        while next < copies.spans.len() && copies.spans[next].from < span.end {
+            let copy = copies.spans[next]
+            next = next + 1u64
+            for p in max_u64(span.start, copy.from)..min_u64(span.end, copy.from + copy.len) {
+                let b = raw.byte(p)
+                if b == '"' || b == '\'' || b == '\\' || is_ascii_ws(b) { continue }
+                let at = copy.to + p - copy.from
+                while at >= quoted.end {
+                    let .Some(start) = find_error_quote(text, quoted.end) else { return true }
+                    quoted = read_quoted_value(text, quoted.end, start)
+                }
+                if at < quoted.start { return true }
             }
-            if p < quoted.start { return true }
         }
     }
     false
 }
 
-/// `text` with a marker for each part of `hidden` and for each text in quotes. Parts
-/// with nothing or a marker between them get one marker.
-priv fn cut_quotes(text: str, hidden: Vec<TextSpan>) -> str {
-    let quoted = list_hidden_quotes(text)
+/// `text` with a marker in quotes for each part of `hidden`, and without the other
+/// quotes: no quote is left that `scrub_quoted_error_values` can pair wrongly.
+priv fn write_hidden_quotes(text: str, copies: CopyMap, hidden: Vec<TextSpan>) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
-    let (at, h, q) = (0u64, 0u64, 0u64)
-    while h < hidden.len() || q < quoted.len() {
-        let from_hidden = q >= quoted.len() || (h < hidden.len() && hidden[h].start <= quoted[q].start)
-        let span = if from_hidden { hidden[h] } else { quoted[q] }
-        if from_hidden { h = h + 1u64 } else { q = q + 1u64 }
-        if span.end <= at { continue }
-        if at == 0u64 || (span.start > at && !matches_exact_span(text, at, span.start - at, REDACTED_MARKER)) {
-            out.push_str_range(text, at, span.start - at)
-            out.push_str(REDACTED_MARKER)
-        }
-        at = span.end
+    let (at, next) = (0u64, 0u64)
+    for span in hidden {
+        while next < copies.spans.len() && copies.spans[next].from + copies.spans[next].len <= span.start { next = next + 1u64 }
+        if next >= copies.spans.len() { break }
+        let copy = copies.spans[next]
+        if copy.from >= span.end { continue }
+        // What was written for a removed part at its start or end goes with it.
+        let start = if span.start >= copy.from { copy.to + span.start - copy.from }
+            else if next > 0u64 { copies.spans[next - 1u64].to + copies.spans[next - 1u64].len } else { 0u64 }
+        push_without_quotes(mut out, text, at, max_u64(at, start))
+        while next + 1u64 < copies.spans.len() && copies.spans[next + 1u64].from < span.end { next = next + 1u64 }
+        copy = copies.spans[next]
+        at = if span.end <= copy.from + copy.len { copy.to + span.end - copy.from }
+            else if next + 1u64 < copies.spans.len() { copies.spans[next + 1u64].to } else { text.len() }
+        out.push_byte(span.quote)
+        out.push_str(REDACTED_MARKER)
+        out.push_byte(span.quote)
     }
-    out.push_str_range(text, at, text.len() - at)
+    push_without_quotes(mut out, text, at, text.len())
     out.into_str_lossy()
+}
+
+/// Writes `text[from..end]` without its quotes and the backslashes before them.
+priv fn push_without_quotes(mut out: std.bytes.Bytes, text: str, from: u64, end: u64) -> () {
+    let run = from
+    while run < end {
+        let to = run
+        while to < end && text.byte(to) != '"' && text.byte(to) != '\'' { to = to + 1u64 }
+        let kept = max_u64(run, to - count_backslashes(text, to))
+        out.push_str_range(text, run, kept - run)
+        run = to + 1u64
+    }
 }
 
 /// Matches a PostgreSQL `LINE <digits>:` prefix and returns the byte offset
@@ -1248,19 +1302,18 @@ priv fn is_sql_quote_or_space(b: u8) -> bool {
     b == '\'' || b == '"' || b == '`' || b == '$' || b == '\\' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-/// Removes the secrets of a comment of one line, `comment[..line]`, with the lines
-/// after it that belong to its last secret. Nothing of those stays as it was.
-priv fn scrub_sql_comment(comment: str, line: u64) -> ScrubResult {
-    let copies = CopyMap { on: line < comment.len() }
-    let clean = scrub_inline_secrets_traced(comment, mut copies)
+/// Removes the secrets of the comment `sql[start..line]`, with the lines up to `end`
+/// when they go whole with its last secret. Returns where it ends.
+priv fn scrub_sql_comment(sql: str, start: u64, line: u64, end: u64) -> (ScrubResult, u64) {
+    let copies = CopyMap { on: line < end }
+    let clean = scrub_inline_secrets_traced(sql[start..end].clone(), mut copies)
     for copy in copies.spans {
-        for p in max_u64(line, copy.from)..max_u64(line, copy.from + copy.len) {
-            if is_ascii_ws(comment.byte(p)) { continue }
-            let first = clean.text[0u64..copy.to + p - copy.from].clone()
-            return ScrubResult { text: "$first$REDACTED_MARKER", redacted: true }
+        for p in max_u64(line, start + copy.from)..max_u64(line, start + copy.from + copy.len) {
+            // One of them holds text of its own, which is no part of the comment.
+            if !is_ascii_ws(sql.byte(p)) { return (scrub_inline_secrets_once(sql[start..line].clone()), line) }
         }
     }
-    clean
+    (clean, end)
 }
 
 /// The pass itself. The flag is set when it removed a quoted secret label and
@@ -1290,15 +1343,12 @@ priv fn redact_sql_literal_pass(sql: str) -> (RedactedText, bool) {
             // A private key block starts with `--` as well and has more lines.
             let secret_end = extend_over_flag_value(sql, i, extend_over_private_key(sql, i, line_end))
             secret_end = extend_over_digest(sql, i, secret_end)
-            let cbuf = std.bytes.Bytes.with_capacity(secret_end - i)
-            cbuf.push_str_range(sql, i, secret_end - i)
-            let cscrub = scrub_sql_comment(cbuf.into_str_lossy(), line_end - i)
-            line_end = secret_end
+            let (cscrub, comment_end) = scrub_sql_comment(sql, i, line_end, secret_end)
             out.push_str(cscrub.text)
             if cscrub.redacted {
                 report.record_redacted("sql.comment")
             }
-            i = line_end
+            i = comment_end
             quotes.balanced = false
             continue
         }
