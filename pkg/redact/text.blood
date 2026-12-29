@@ -1148,6 +1148,16 @@ priv enum SqlFit {
     Unclear,
 }
 
+/// How the text ends in a reading.
+@derive(Copy)
+priv enum SqlEnd {
+    Whole,
+    OpenQuote,
+    /// In a comment that starts with `--`, or `#` in MySQL.
+    LineComment,
+    OpenComment,
+}
+
 /// What one reading finds in SQL text.
 priv struct SqlRead {
     /// Its literals, in order. The rules for sure text need none.
@@ -1155,8 +1165,7 @@ priv struct SqlRead {
     /// Where the statement ends.
     end: u64,
     fit: SqlFit,
-    /// Whether the text ends in a quote or a comment.
-    is_open: bool,
+    tail: SqlEnd,
     /// The first literal with a backslash before a quote of its own kind.
     doubt: Option<u64>,
 }
@@ -1192,7 +1201,7 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
     let n = raw.len()
     let spans: Vec<SqlSpan> = []
     let doubt: Option<u64> = .None
-    let (fit, is_open) = (SqlFit.Fits, false)
+    let (fit, tail) = (SqlFit.Fits, SqlEnd.Whole)
     let i = start
     let line_start = start
     let paren_depth: u64 = 0
@@ -1206,7 +1215,7 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
         let is_comment = if reading.is_mysql { b == '#' || (b == '-' && next == '-' && (i + 2u64 >= n || raw.byte(i + 2u64) <= ' ')) } else { b == '-' && next == '-' }
         if is_comment {
             while i < n && raw.byte(i) != '\n' && raw.byte(i) != '\r' { i = i + 1u64 }
-            is_open = i >= n
+            if i >= n { tail = .LineComment }
             continue
         }
 
@@ -1214,7 +1223,7 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
         if b == '/' && next == '*' {
             let close = i + 2u64
             while close + 1u64 < n && !(raw.byte(close) == '*' && raw.byte(close + 1u64) == '/') { close = close + 1u64 }
-            if close + 1u64 >= n { return SqlRead { spans, end: n, fit: if reading.may_be_cut { fit } else { fail_sql_read(fit, doubt) }, is_open: true, doubt } }
+            if close + 1u64 >= n { return SqlRead { spans, end: n, fit: if reading.may_be_cut { fit } else { fail_sql_read(fit, doubt) }, tail: .OpenComment, doubt } }
             i = close + 2u64
             continue
         }
@@ -1231,11 +1240,11 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
                 || (end > 0u64 && end < n && !can_follow_sql_quote(raw, end, b)))
             if is_stuck || (end == 0u64 && !reading.may_be_cut) {
                 fit = fail_sql_read(fit, doubt)
-                if !reading.may_be_cut { return SqlRead { spans, end: n, fit, is_open: true, doubt } }
+                if !reading.may_be_cut { return SqlRead { spans, end: n, fit, tail: .OpenQuote, doubt } }
             }
             if doubt.is_none() && !is_e && b != '`' && has_backslash_quote(raw, quote_at + 1u64, end, raw.byte(quote_at)) { doubt = .Some(i) }
             if !reading.is_today && (b != '`' || end == 0u64) { spans.push(SqlSpan { start: i, end: if end == 0u64 { n } else { end } }) }
-            is_open = end == 0u64
+            if end == 0u64 { tail = .OpenQuote }
             i = if end == 0u64 { n } else { end }
             ended_with_semi = false
             continue
@@ -1244,9 +1253,9 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
         // A literal in dollar quotes can have more lines.
         if b == '$' && reading.has_dollar_quotes && (reading.is_today || !after_name) {
             if scan_dollar_quoted_sql_literal(raw, i) is .Some(end) {
-                if end == n && !reading.may_be_cut && !closes_dollar_quote(raw, i, end) { return SqlRead { spans, end: n, fit: fail_sql_read(fit, doubt), is_open: true, doubt } }
+                if end == n && !reading.may_be_cut && !closes_dollar_quote(raw, i, end) { return SqlRead { spans, end: n, fit: fail_sql_read(fit, doubt), tail: .OpenQuote, doubt } }
                 if !reading.is_today { spans.push(SqlSpan { start: i, end }) }
-                is_open = end == n && !closes_dollar_quote(raw, i, end)
+                if end == n && !closes_dollar_quote(raw, i, end) { tail = .OpenQuote }
                 i = end
                 ended_with_semi = false
                 continue
@@ -1342,11 +1351,11 @@ priv fn read_sql(raw: str, start: u64, reading: SqlReading, by_statement: bool) 
         if b == '\\' && !reading.is_today {
             // Before a quote, it shows that the quotes are the wrong way round.
             fit = if fit is .Fits && (next == '\'' || next == '"') { SqlFit.Wrong } else { fail_sql_read(fit, doubt) }
-            if !reading.may_be_cut { return SqlRead { spans, end: n, fit, is_open: true, doubt } }
+            if !reading.may_be_cut { return SqlRead { spans, end: n, fit, tail: .OpenQuote, doubt } }
         }
         i = i + 1u64
     }
-    SqlRead { spans, end: i, fit, is_open, doubt }
+    SqlRead { spans, end: i, fit, tail, doubt }
 }
 
 /// Whether a backslash stands before a `quote` in `sql[from..end]`, or up to the end of
@@ -1402,16 +1411,17 @@ priv fn plan_sql(sql: str, start: u64, by_statement: bool) -> Option<SqlPlan> {
     for other in SQL_OTHERS { reads.push(read_sql(sql, start, other, by_statement)) }
     // The text after the doubt stays when a reading fits that has the doubt in a literal:
     // MySQL can read it as part of a comment, which says nothing about the rest. PostgreSQL
-    // may not be unclear then, and no other either when the text ends in an open quote or
-    // a comment of the reading that fits.
+    // may not be unclear then, and no other either when the reading that fits ends in an
+    // open quote or in a comment with `--`. Any other comment at the end hides too much.
     let (is_clear, explains, is_whole, cut) = (true, false, false, doubt)
-    for read in reads {
-        if read.fit is .Unclear { is_clear = false }
-        if read.doubt is .Some(at) { cut = min_u64(cut, at) }
-        if !(read.fit is .Fits) { continue }
-        for span in read.spans { if span.start <= doubt && doubt < span.end {
+    for r in 0..3u64 {
+        if reads[r].fit is .Unclear { is_clear = false }
+        if reads[r].doubt is .Some(at) { cut = min_u64(cut, at) }
+        let is_whole_read = reads[r].tail is .Whole
+        if !(reads[r].fit is .Fits) || !(is_whole_read || (r == 0u64 && !(reads[r].tail is .OpenComment))) { continue }
+        for span in reads[r].spans { if span.start <= doubt && doubt < span.end {
             explains = true
-            if !read.is_open { is_whole = true }
+            if is_whole_read { is_whole = true }
         } }
     }
     if (is_whole && !(reads[0].fit is .Unclear)) || (is_clear && explains) { cut = SQL_ALL }
@@ -1477,8 +1487,9 @@ priv fn read_sql_statement(raw: str, start: u64) -> (u64, Option<SqlPlan>) {
 /// not fit when a word or a backslash is stuck to a quote, as in `'it\'s'` for PostgreSQL,
 /// or when a quote or comment never closes, which is fine only for PostgreSQL. When it is
 /// not clear which one fits, all text from that quote on becomes one `?`. So the end of a
-/// statement can go, as in `'x\'AND b = 1` or with `(don't retry)` after it. A single MySQL
-/// statement that is cut off can show a part of its last value: `'say \' X`.
+/// statement can go, as in `'x\'AND b = 1`, before a comment, or with `(don't retry)` after it.
+/// MySQL text that PostgreSQL can read too can show a part of a value: a single statement
+/// that is cut off, `'say \' X`, or a value with `--` before a stuck word, `'\' -- X'AND`.
 ///
 /// Without such a backslash it reads PostgreSQL and SQLite text. It does not know Oracle
 /// quotes `q'[it's X]'`, a MySQL comment `# it's`, a comment in a comment
