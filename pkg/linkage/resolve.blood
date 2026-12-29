@@ -871,36 +871,38 @@ priv fn visible_span_groups(state: State, facts: LinkFacts, use_mask: bool, allo
     out
 }
 
-/// The exact spans that a report joins through the trace of its transaction,
-/// each with all its visible reports in `event_id` order.
-priv fn inherited_span_groups(
+/// The visible reports whose exact span has the trace of their transaction, by span.
+priv fn inherited_span_members(
     state: State, tx_inherited: Vec<EventTxInheritance>, use_mask: bool, allowed_mask: Vec<bool>,
-) -> Vec<Vec<u64>> {
-    let keys: Vec<str> = []
-    let groups: Vec<Vec<u64>> = []
+) -> std.SecureMap<str, Vec<u64>> {
+    let out: std.SecureMap<str, Vec<u64>> = std.SecureMap.with_key(state.sip_key)
     for i in 0..tx_inherited.len() {
         let trace = state.events[i].event.trace
         if trace.trace_id.is_some() || (use_mask && !allowed_mask[i]) { continue }
         if tx_inherited[i].inherited_trace_id is .Some(tid) && trace.span_id is .Some(sid) {
             let key = make_span_key(tid, sid)
-            let at = for g in 0..keys.len() {
-                if keys[g] == key { break g }
-            } else {
-                keys.len()
-            }
-            if at == keys.len() {
-                let direct: Vec<u64> = []
-                for k in state.span_index.get_cloned_str(key) ?? [] {
-                    if !use_mask || allowed_mask[k] { direct.push(k) }
-                }
-                keys.push(move key)
-                groups.push(move direct)
-            }
-            groups[at].push(i)
+            let members = out.get_cloned_str(key) ?? []
+            members.push(i)
+            out.insert(move key, move members)
         }
     }
+    out
+}
+
+/// The exact spans that a report joins through the trace of its transaction,
+/// each with all its visible reports in `event_id` order.
+priv fn inherited_span_groups(
+    state: State, tx_inherited: Vec<EventTxInheritance>, use_mask: bool, allowed_mask: Vec<bool>,
+) -> Vec<Vec<u64>> {
+    let joined = inherited_span_members(state, tx_inherited, use_mask, allowed_mask)
+    let keys: Vec<str> = []
+    joined.for_each { key, _ => keys.push(key.clone()) }
     let out: Vec<Vec<u64>> = []
-    for group in groups {
+    for key in sort_and_dedup_strings(keys) {
+        let group = joined.get_cloned_str(key) ?? []
+        for k in state.span_index.get_cloned_str(key) ?? [] {
+            if !use_mask || allowed_mask[k] { group.push(k) }
+        }
         if group.len() > 1 { out.push(sort_indices_by_event_id(state, group)) }
     }
     out
@@ -1067,6 +1069,23 @@ priv fn causal_target_matches(
         && (link.event_id.is_some() || span_targets.contains(idx))
 }
 
+/// The first link of event `i` that grounded reports support, if any. They may leave out the
+/// run that all reports together give, but not name another one.
+priv fn grounding_link(
+    state: State, facts: LinkFacts, reports: LinkStage, i: u64, src_proj: Option<str>, src_fork: Option<str>, run: Option<str>,
+) -> Option<CausalLinkEval> {
+    for asked in facts.links[i] {
+        let found = evaluate_causal_link(state, facts, reports, i, asked, src_proj, src_fork, true, false, .None)
+        if !found.eligible { continue }
+        if found.resolved_run.is_some() && found.resolved_run != run {
+            let shared = evaluate_causal_link(state, facts, reports, i, asked, src_proj, src_fork, false, false, .None)
+            if shared.resolved_run.is_some() && shared.resolved_run != found.resolved_run { continue }
+        }
+        return .Some(found)
+    }
+    .None
+}
+
 /// Computes well-founded, scope-compatible writer grounding via a synchronous (Jacobi) inductive
 /// least fixed-point over non-disqualified in-scope events using the shared conjunctive
 /// `evaluate_causal_link` evaluator.
@@ -1121,6 +1140,13 @@ priv fn compute_writer_grounded(
         }
     }
 
+    // Writers that only a link made known. More grounded reports can change that link's verdict,
+    // so they are checked again at the end, and those that fail stay out of a new start.
+    let anchored = grounded.clone()
+    let anchored_proj = grounded_proj.clone()
+    let anchored_fork = grounded_fork.clone()
+    let by_link: Vec<bool> = Vec.filled(n, false)
+    let refused: Vec<bool> = Vec.filled(n, false)
     let max_iters = saturating_add_u64(n, 1)
     let iter: u64 = 0
     while iter < max_iters {
@@ -1139,7 +1165,7 @@ priv fn compute_writer_grounded(
 
         let has_open_link = false
         for i in 0..n {
-            has_open_link = has_open_link || (!grounded[i] && !(use_mask && !allowed_mask[i]) && !writer_disqualified[i]
+            has_open_link = has_open_link || by_link[i] || (!grounded[i] && !(use_mask && !allowed_mask[i]) && !writer_disqualified[i]
                 && has_causal_link(state.events[i].event))
         }
         let stage: Option<LinkStage> = if has_open_link {
@@ -1208,15 +1234,12 @@ priv fn compute_writer_grounded(
             }
 
             // 3. Conjunctive causal link (`JobOrigin` or `CausedBy`).
-            if !becomes_grounded && stage is .Some(reports) {
-                for asked in facts.links[i] {
-                    let ev_res = evaluate_causal_link(state, facts, reports, i, asked, src_proj, src_fork, true, false, .None)
-                    if ev_res.eligible {
-                        becomes_grounded = true
-                        win_proj = opt_or_str(src_proj, ev_res.resolved_proj)
-                        win_fork = opt_or_str(src_fork, ev_res.resolved_fork)
-                        break
-                    }
+            if !becomes_grounded && !refused[i] && stage is .Some(reports) {
+                if grounding_link(state, facts, reports, i, src_proj, src_fork, cand_run[i]) is .Some(ev_res) {
+                    becomes_grounded = true
+                    by_link[i] = true
+                    win_proj = opt_or_str(src_proj, ev_res.resolved_proj)
+                    win_fork = opt_or_str(src_fork, ev_res.resolved_fork)
                 }
             }
 
@@ -1232,7 +1255,26 @@ priv fn compute_writer_grounded(
         grounded_proj = next_proj
         grounded_fork = next_fork
         if !changed {
-            break
+            let restarts = false
+            if stage is .Some(reports) {
+                for i in 0..n {
+                    if !by_link[i] { continue }
+                    let ids = state.events[i].event.ids
+                    let src_proj = opt_or_str(eff_projects_all[i], ids.project_id)
+                    let src_fork = opt_or_str(eff_forks_all[i], ids.fork_id)
+                    if grounding_link(state, facts, reports, i, src_proj, src_fork, cand_run[i]).is_none() {
+                        refused[i] = true
+                        restarts = true
+                    }
+                }
+            }
+            if !restarts { break }
+            grounded = anchored.clone()
+            grounded_proj = anchored_proj.clone()
+            grounded_fork = anchored_fork.clone()
+            by_link = Vec.filled(n, false)
+            iter = 0
+            continue
         }
         iter = saturating_add_u64(iter, 1)
     }
@@ -1535,11 +1577,17 @@ priv fn run_causal_fixed_point(
     }
 
     let empty_grounded: Vec<bool> = Vec.filled(n, false)
+    let joined_spans = inherited_span_members(state, tx_inherited, use_mask, allowed_mask)
 
-    // Synchronous Jacobi relaxation (bounded at n + 1 iterations, strictly monotonic on conflicts).
+    // Synchronous Jacobi relaxation. A link can look conflicting before the runs that other
+    // links supply are known, so each round forms its conflicts again. Links that change each
+    // other's result in a circle start over, and then keep every conflict they reach.
+    let base = cur.clone()
     let max_iters = saturating_add_u64(n, 1)
+    let circle = CircleSearch { before: Vec.filled(n, false), moved: Vec.filled(n, false) }
+    let keeps = false
     let iter: u64 = 0
-    while iter < max_iters {
+    while iter < max_iters || !keeps {
         let source_disqualified: Vec<bool> = []
         let cand_proj: Vec<Option<str>> = []
         let cand_fork: Vec<Option<str>> = []
@@ -1582,6 +1630,7 @@ priv fn run_causal_fixed_point(
             let pw = parent_walks[i]
             let txi = tx_inherited[i]
             let prev_self = cur[i]
+            let held = if keeps { cur[i] } else { base[i] }
             let allow_caused_by_run = ev.kind != .JobExecution && !is_replay_event(ev)
 
             if ev.links.len() == 0 && pw.link_state != .Resolved { continue }
@@ -1590,11 +1639,11 @@ priv fn run_causal_fixed_point(
             push_all_conflicts(mut conflicts, pw.conflicts)
             push_all_conflicts(mut conflicts, txi.conflicts)
             push_all_conflicts(mut conflicts, latched_event_conflicts[i])
-            push_all_conflicts(mut conflicts, prev_self.conflicts)
+            push_all_conflicts(mut conflicts, held.conflicts)
 
-            let proj_conf = prev_self.proj_conflicted
-            let run_conf = prev_self.run_conflicted
-            let fork_conf = prev_self.fork_conflicted
+            let proj_conf = held.proj_conflicted
+            let run_conf = held.run_conflicted
+            let fork_conf = held.fork_conflicted
 
             let tx_prov_compatible = opt_scope_compatible(ev.ids.project_id, txi.inherited_prov_proj)
                 && opt_scope_compatible(ev.ids.fork_id, txi.inherited_prov_fork)
@@ -1726,6 +1775,13 @@ priv fn run_causal_fixed_point(
                 }
                 let is_causal = link.kind is .JobOrigin | .CausedBy
                 let targets = resolve_link_target_indices(state, link)
+                if is_causal && link.event_id.is_none() && link.trace_id is .Some(tid) && link.span_id is .Some(sid) {
+                    // A report is on the span too when its transaction supplies the trace.
+                    if joined_spans.get_cloned_str(make_span_key(tid, sid)) is .Some(members) {
+                        for m in members { targets.push(m) }
+                        targets = sort_indices_by_event_id(state, targets)
+                    }
+                }
                 let whole: Option<LinkVerdict> = if hints.active && is_causal {
                     .Some(hints.event_global_link_verdicts[i][link_verdicts.len()].clone())
                 } else {
@@ -1881,6 +1937,12 @@ priv fn run_causal_fixed_point(
                                 push_conflicts_for_field(mut conflicts, tctx.conflicts, .RunId)
                                 push_conflicts_for_field(mut conflicts, replay_conflicts_latch[tidx], .RunId)
                                 push_conflicts_for_field(mut conflicts, latched_event_conflicts[tidx], .RunId)
+                                // Reports on the other IDs of the link can state more runs.
+                                if link_eval.named_runs.len() > 0 {
+                                    conflicts.push(bdev.contract.DerivedConflict {
+                                        field: .RunId, claims: sort_and_dedup_derived_claims(link_eval.named_runs), claims_truncated: .None,
+                                    })
+                                }
                                 run_conf = true
                             }
                         } else if target_coherent {
@@ -1973,6 +2035,7 @@ priv fn run_causal_fixed_point(
             }
             if !causal_ctx_eq(prev_self, updated) {
                 changed = true
+                circle.moved[i] = true
             }
             next[i] = updated
         }
@@ -1982,9 +2045,40 @@ priv fn run_causal_fixed_point(
             break
         }
         iter = saturating_add_u64(iter, 1)
+        if !keeps && (closes_circle(mut circle) || iter >= saturating_add_u64(max_iters, max_iters)) {
+            for i in 0..n {
+                if circle.moved[i] { cur[i] = base[i].clone() }
+            }
+            keeps = true
+            iter = 0
+        }
     }
 
     cur
+}
+
+/// Finds out that only events in a circle, or fed by one, still change. An event changes only
+/// when something it reads changed one round earlier. If two windows of rounds in a row change
+/// the same set, each change in the second window needs a change in that set one round earlier.
+/// So each member reads another member, and all of them lead back to a circle. No event outside
+/// the set changes again unless the set makes it, so everything unrelated has settled.
+priv struct CircleSearch {
+    // Which events changed in the last whole window, and in the one after it.
+    pub before: Vec<bool>,
+    pub moved: Vec<bool>,
+    pub span: u64 = 1,
+    pub left: u64 = 1,
+}
+
+priv fn closes_circle(mut c: CircleSearch) -> bool {
+    c.left -= 1
+    if c.left > 0 { return false }
+    if c.before == c.moved { return true }
+    c.before = c.moved.clone()
+    c.moved = Vec.filled(c.moved.len(), false)
+    c.span = c.span * 2
+    c.left = c.span
+    false
 }
 
 // Isolation uses provisional context, while lineage uses finalized attribution.
@@ -2502,6 +2596,7 @@ priv fn analyze_tx_group_from_contexts(
     tx_durability_disqualified: bool,
     tx_latched_conflicts: Vec<bdev.contract.DerivedConflict>,
     hints: ScopeGlobalHints,
+    settled: bool,
 ) -> Option<TxGroupAnalysis> {
     if active_idxs.len() == 0 {
         return .None
@@ -2547,8 +2642,7 @@ priv fn analyze_tx_group_from_contexts(
             || rep_viol
             || l1_conflicts[idx].len() > 0
             || pw.link_state == .InvalidParent
-            || ctx.conflicts.len() > 0
-            || ctx.prov_scope_conflicted
+            || (settled && (ctx.conflicts.len() > 0 || ctx.prov_scope_conflicted))
             || latched_event_conflicts[idx].len() > 0
         event_ids.push(ev.event_id.clone())
 
@@ -2604,7 +2698,7 @@ priv fn analyze_tx_group_from_contexts(
         if is_tx_anchor_event(ev) {
             anchor_idxs.push(idx)
             push_all_conflicts(mut conflicts, l1_conflicts[idx])
-            push_all_conflicts(mut conflicts, ctx.conflicts)
+            if settled { push_all_conflicts(mut conflicts, ctx.conflicts) }
             push_all_conflicts(mut conflicts, latched_event_conflicts[idx])
             if ev_disq {
                 anchor_invalid = true
@@ -2612,17 +2706,17 @@ priv fn analyze_tx_group_from_contexts(
         } else {
             if ctx.run_conflicted {
                 push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .RunId)
-                push_conflicts_for_field(mut conflicts, ctx.conflicts, .RunId)
+                if settled { push_conflicts_for_field(mut conflicts, ctx.conflicts, .RunId) }
                 push_conflicts_for_field(mut conflicts, latched_event_conflicts[idx], .RunId)
             }
             if ctx.proj_conflicted {
                 push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .ProjectId)
-                push_conflicts_for_field(mut conflicts, ctx.conflicts, .ProjectId)
+                if settled { push_conflicts_for_field(mut conflicts, ctx.conflicts, .ProjectId) }
                 push_conflicts_for_field(mut conflicts, latched_event_conflicts[idx], .ProjectId)
             }
             if ctx.fork_conflicted {
                 push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .ForkId)
-                push_conflicts_for_field(mut conflicts, ctx.conflicts, .ForkId)
+                if settled { push_conflicts_for_field(mut conflicts, ctx.conflicts, .ForkId) }
                 push_conflicts_for_field(mut conflicts, latched_event_conflicts[idx], .ForkId)
             }
         }
@@ -3372,6 +3466,7 @@ priv fn resolve_store_core(
                     tx_durability_latch.contains_str(tkey),
                     [],
                     hints,
+                    true,
                 ) is .Some(txg) {
                     if txg.has_conflict {
                         tx_disqualified.insert(tkey.clone(), true)
@@ -3397,6 +3492,9 @@ priv fn resolve_store_core(
 
     let cur_ctx: Vec<EventCausalCtx> = []
     let tx_inherited = empty_txi.clone()
+    // The trace and request of a transaction that put a report on a span in conflict.
+    // The conflict reaches the transaction, but the report stays on that span.
+    let kept_ids: Vec<EventTxInheritance> = empty_txi.clone()
     let tx_groups: std.SecureMap<str, TxGroupAnalysis> = std.SecureMap.with_key(state.sip_key)
 
     let n2 = saturating_add_u64(n, n)
@@ -3438,9 +3536,13 @@ priv fn resolve_store_core(
         }
 
         if has_any_tx {
+            // A conflict of a link reaches its own transaction only once the passes agree on it.
+            // Events that change each other in a circle start over and then keep their conflicts.
             let max_inner_iters = saturating_add_u64(n, 2)
+            let circle = CircleSearch { before: Vec.filled(n, false), moved: Vec.filled(n, false) }
+            let settled = false
             let inner_iter: u64 = 0
-            while inner_iter < max_inner_iters {
+            while inner_iter < max_inner_iters || !settled {
                 let next_tx_groups: std.SecureMap<str, TxGroupAnalysis> = std.SecureMap.with_key(state.sip_key)
                 let next_txi: Vec<EventTxInheritance> = []
                 for _ in 0..n {
@@ -3479,6 +3581,7 @@ priv fn resolve_store_core(
                             t_dur_disq,
                             t_latched,
                             hints,
+                            settled,
                         ) is .Some(txg) {
                             let sorted_idxs = sort_indices_by_event_id(state, active_idxs)
                             for idx in sorted_idxs {
@@ -3522,6 +3625,10 @@ priv fn resolve_store_core(
                                         }
                                     }
                                 }
+                                if entry.inherited_trace_id.is_none() && kept_ids[idx].inherited_trace_id.is_some() {
+                                    entry.inherited_trace_id = kept_ids[idx].inherited_trace_id.clone()
+                                    entry.inherited_request_id = kept_ids[idx].inherited_request_id.clone()
+                                }
                                 next_txi[idx] = entry
                             }
                             next_tx_groups.insert(tkey.clone(), move txg)
@@ -3539,7 +3646,10 @@ priv fn resolve_store_core(
                 tx_inherited = next_txi
 
                 if !txi_changed && inner_iter > 0 {
-                    break
+                    if settled { break }
+                    settled = true
+                    inner_iter = 1
+                    continue
                 }
 
                 let next_ctx = run_causal_fixed_point(
@@ -3560,13 +3670,23 @@ priv fn resolve_store_core(
                 for i in 0..n {
                     if !causal_ctx_eq(cur_ctx[i], next_ctx[i]) {
                         ctx_changed = true
+                        circle.moved[i] = true
                     }
                 }
                 cur_ctx = next_ctx
                 if !ctx_changed && inner_iter > 0 {
-                    break
+                    if settled { break }
+                    settled = true
+                    inner_iter = 0
                 }
                 inner_iter = saturating_add_u64(inner_iter, 1)
+                if !settled && (closes_circle(mut circle) || inner_iter >= saturating_add_u64(max_inner_iters, max_inner_iters)) {
+                    for i in 0..n {
+                        if circle.moved[i] { cur_ctx[i] = empty_causal_ctx() }
+                    }
+                    settled = true
+                    inner_iter = 0
+                }
             }
         }
 
@@ -3753,6 +3873,7 @@ priv fn resolve_store_core(
                 found = merge_derived_conflicts_uncapped(found)
             }
             for i in group {
+                if found.len() > 0 && state.events[i].event.trace.trace_id.is_none() { kept_ids[i] = tx_inherited[i].clone() }
                 for c in found {
                     // A view shows a conflict only where the whole store has it. An
                     // event that has the conflict already keeps its own claims.
@@ -3909,7 +4030,7 @@ priv fn resolve_store_core(
         if ev.trace.trace_id is .Some(v) {
             trace_claims.push(dclaim("event:${ev.event_id}", v))
         }
-        if txi.inherited_trace_id is .Some(v) {
+        if !txi.tx_has_conflict && txi.inherited_trace_id is .Some(v) {
             trace_claims.push(dclaim(txi.anchor_label, v))
         }
         let trace_res = resolve_field_across_sources(.TraceId, all_conflicts, trace_claims)
@@ -3921,7 +4042,7 @@ priv fn resolve_store_core(
         if ev.ids.request_id is .Some(v) {
             req_claims.push(dclaim("event:${ev.event_id}", v))
         }
-        if txi.inherited_request_id is .Some(v) {
+        if !txi.tx_has_conflict && txi.inherited_request_id is .Some(v) {
             req_claims.push(dclaim(txi.anchor_label, v))
         }
         let req_res = resolve_field_across_sources(.RequestId, all_conflicts, req_claims)

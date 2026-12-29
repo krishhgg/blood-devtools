@@ -41,7 +41,10 @@ priv fn r_report(i: u64, r: MReport) -> bdev.contract.ValidatedEvent {
     }
     // `r_joined` numbers the span of a trace's other report after the transaction.
     let supplies = r.ids[M_SPAN] > 3
-    let in_tx = by_tx || r.inherited_trace || supplies
+    // A changeset without a trace or request shows only a job or verification,
+    // which grounds nothing. Its own link to `root` can.
+    let bare = r.by_link || (!r.grounded && m_http_anchor(r))
+    let in_tx = by_tx || r.inherited_trace || supplies || bare
     let tx = if supplies { r.ids[M_SPAN] - 3 } else { i }
     let ids = bdev.contract.CorrelationIds {
         project_id: r_id("p", r.own_project), fork_id: r_id("f", r.own_fork), run_id: r_id("r", r.own_run),
@@ -50,7 +53,7 @@ priv fn r_report(i: u64, r: MReport) -> bdev.contract.ValidatedEvent {
         scenario_id: r_id("n", r.ids[M_SCENARIO]),
         connection_id: if in_tx { .Some("conn$tx") } else { .None }, tx_id: if in_tx { .Some("tx$tx") } else { .None },
     }
-    let made = if r.inherited_trace {
+    let made = if r.inherited_trace || bare {
         make_db_change_event("e$i", "p$i", 1, 10, .SqliteChangeset, trace, ids, "items")
     } else if by_tx || supplies {
         r_query("e$i", "p$i", trace, ids, if supplies { .Committed } else { .RolledBack })
@@ -60,6 +63,8 @@ priv fn r_report(i: u64, r: MReport) -> bdev.contract.ValidatedEvent {
     // A run that the event itself does not state comes from its own link.
     let links: Vec<bdev.contract.EventLink> = if r.run != 0 && r.own_run == 0 {
         [bdev.contract.EventLink { kind: .CausedBy, run_id: r_id("r", r.run) }]
+    } else if r.by_link {
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("root$i") }]
     } else {
         []
     }
@@ -72,9 +77,15 @@ priv fn r_query(
     bdev.contract.ValidatedEvent { durability: .Some(end), ..make_db_query_event(id, producer, 1, 10, trace, ids, "items") }
 }
 
-// The other event of a transaction that report `i` needs, if any. It says
-// nothing about a cause itself: it only ends the transaction another way.
+// The other event that report `i` needs, if any: the cause of its own link, or
+// one of its transaction that only ends it another way. Neither says anything
+// about the cause of `w`.
 priv fn r_companion(i: u64, r: MReport) -> Option<bdev.contract.ValidatedEvent> {
+    if r.by_link {
+        return .Some(make_http_event("root$i", "pr$i", 1, 10, bdev.contract.TraceContext {}, bdev.contract.CorrelationIds {
+            project_id: r_id("p", r.own_project), fork_id: r_id("f", r.own_fork), action_id: .Some("root$i"),
+        }, .Get, "/r", .None))
+    }
     if !r.conflicted || r.other_runs.len() > 0 || i % 2 != 0 { return .None }
     .Some(r_query("tx_e$i", "px$i", bdev.contract.TraceContext {}, bdev.contract.CorrelationIds {
         project_id: r_id("p", r.own_project), fork_id: r_id("f", r.own_fork), connection_id: .Some("conn$i"), tx_id: .Some("tx$i"),
@@ -126,8 +137,23 @@ priv fn r_shown(store: ResolvedStore, state: State) -> str {
     }
 }
 
+// The reports as the model has to see them. By the transaction part of R9, a
+// conflict in the run, project or fork of a report reaches the others of its
+// transaction, here the one that supplies its trace. The model knows no
+// transactions, only their effect.
+priv fn r_with_tx_conflicts(c: MCase) -> Vec<MReport> {
+    let out = c.reports.clone()
+    for i in 0..c.reports.len() {
+        if !c.reports[i].inherited_trace || !m_owner_conflict(c.reports, i) { continue }
+        for k in 0..out.len() {
+            if out[k].ids[M_SPAN] == i + 4 { out[k].conflicted = true }
+        }
+    }
+    out
+}
+
 priv fn r_expected(c: MCase) -> str {
-    let want = m_verdict_name(m_writer_verdict(c.reports, c.src, c.link))
+    let want = m_verdict_name(m_writer_verdict(r_with_tx_conflicts(c), c.src, c.link))
     // An HTTP source is known without its link, so only its run can show.
     if !c.src.writer && want == "unknown" { "no run" } else { want }
 }
@@ -192,12 +218,30 @@ priv fn r_joined(c: MCase, mut seed: u64) -> MCase {
     d
 }
 
+// Makes some reports changesets that are not grounded, or only through their own
+// link. Reports with a trace or request, or in another transaction, stay as they are.
+priv fn r_bare(c: MCase, mut seed: u64) -> MCase {
+    let d = c.clone()
+    for i in 0..d.reports.len() {
+        let r = d.reports[i].clone()
+        if r.ids[M_TRACE] != 0 || r.ids[M_REQUEST] != 0 || r.conflicted || r.own_run != r.run || !r.grounded { continue }
+        let kind = m_next(mut seed, 3)
+        if kind == 0 { continue }
+        r.by_link = kind == 1
+        r.grounded = r.by_link
+        d.reports[i] = r
+    }
+    d
+}
+
 priv struct RCounts {
     pub linked: u64 = 0,
     pub conflicting: u64 = 0,
     pub hidden: u64 = 0,
     // Reports on a span whose runs, projects or forks differ.
     pub spans: u64 = 0,
+    // Reports that only their own link grounds.
+    pub by_link: u64 = 0,
     pub failed: u64 = 0,
     pub failures: str = "",
 }
@@ -311,6 +355,51 @@ priv fn r_compare(start: u64, count: u64, joined: bool) -> RCounts {
     n
 }
 
+// A link that names a job and a verification. Reports of each state runs or
+// none, so the grounded ones alone can name another run than all of them.
+priv fn m_two_selectors(mut seed: u64) -> MCase {
+    let c = MCase { reports: [], link: MLink {}, src: MSource { project: 1, fork: 1 } }
+    for f in [M_JOB, M_VERIFICATION] {
+        c.link.ids[f] = 1
+        for _ in 0..1 + m_next(mut seed, 3) {
+            let r = MReport { project: 1, fork: 1, run: m_next(mut seed, 3) }
+            r.ids[f] = 1
+            c.reports.push(m_stated(r))
+        }
+    }
+    c
+}
+
+// Graphs with reports that nothing or only their own link grounds.
+priv fn r_compare_bare(start: u64, count: u64) -> RCounts {
+    let seed = start
+    let n = RCounts {}
+    for _ in 0..count {
+        let kind = m_next(mut seed, 8)
+        let c = if kind > 5 { m_two_selectors(mut seed) } else if kind == 5 { m_attempts(mut seed) } else if kind == 4 { m_large(mut seed) } else {
+            m_graph(mut seed, kind != 0)
+        }
+        // Without a request or trace of its own, a report can only be found by these.
+        if kind < 6 && m_next(mut seed, 2) == 0 {
+            for f in [M_JOB, M_VERIFICATION, M_CHECKPOINT] {
+                if m_next(mut seed, 2) == 0 { c.link.ids[f] = 1 }
+                for i in 0..c.reports.len() {
+                    if m_next(mut seed, 3) == 0 { c.reports[i].ids[f] = 1 }
+                }
+            }
+            for i in 0..c.reports.len() {
+                if m_next(mut seed, 2) == 0 { c.reports[i].ids[M_REQUEST] = 0; c.reports[i].ids[M_TRACE] = 0; c.reports[i].ids[M_SPAN] = 0 }
+                c.reports[i] = m_stated(c.reports[i])
+            }
+        }
+        if m_next(mut seed, 4) == 0 { c = r_scoped(c, mut seed) }
+        c = r_bare(c, mut seed)
+        for r in c.reports { if r.by_link { n.by_link += 1 } }
+        r_check(mut n, c, m_next(mut seed, 2) == 0)
+    }
+    n
+}
+
 test "The resolver gives every written case its required result" (seed: u64) {
     let n = RCounts {}
     let rows = m_rows()
@@ -349,6 +438,401 @@ test "The resolver agrees with the reference model on six thousand joined and la
     let n = r_compare(6300 + seed, 750, true)
     assert n.failures == ""
     assert n.linked > 60 && n.conflicting > 100 && n.hidden > 0 && n.spans > 100
+}
+
+test "The resolver agrees with the reference model on reports that their own link grounds" (seed: u64) {
+    let n = r_compare_bare(6500 + seed, 40)
+    assert n.failures == ""
+    assert n.linked > 0 && n.by_link > 5
+}
+
+@tag("native")
+test "The resolver agrees with the reference model on six thousand graphs with such reports" (seed: u64) {
+    let n = r_compare_bare(6800 + seed, 750)
+    assert n.failures == ""
+    assert n.linked > 60 && n.conflicting > 60 && n.by_link > 200
+}
+
+// A graph in which these reports have their run from their own link.
+priv fn r_deriving(graph: str, reports: Vec<u64>) -> MCase {
+    let c = m_case(graph)
+    for n in reports {
+        c.reports[n - 1].own_run = 0
+        c.reports[n - 1].claims = [c.reports[n - 1].run]
+    }
+    c
+}
+
+priv fn r_with(c: MCase, more: Vec<bdev.contract.ValidatedEvent>, reverse: bool) -> State {
+    let state = r_store(c, reverse)
+    for ev in more { assert ingest_event(mut state, ev) is .Accepted { .. } }
+    state
+}
+
+priv fn r_loose(id: str, run: str, tx: str, link: Option<bdev.contract.EventLink>) -> bdev.contract.ValidatedEvent {
+    let ids = bdev.contract.CorrelationIds {
+        run_id: if run == "" { .None } else { .Some(run.clone()) }, connection_id: if tx == "" { .None } else { .Some("c$tx") },
+        tx_id: if tx == "" { .None } else { .Some(tx.clone()) }, action_id: .Some("a$id"),
+    }
+    let links: Vec<bdev.contract.EventLink> = match link { .Some(l) => [l.clone()], .None => [] }
+    bdev.contract.ValidatedEvent { links: move links, ..make_http_event(id, "p$id", 1, 10, bdev.contract.TraceContext {}, ids, .Get, "/x", .None) }
+}
+
+priv fn r_to(id: str, run: Option<str>) -> Option<bdev.contract.EventLink> {
+    .Some(bdev.contract.EventLink { kind: .CausedBy, event_id: .Some(id.clone()), run_id: run.clone() })
+}
+
+// Until the first report has the run of its own link, the runs of the others
+// look like a conflict.
+test "A link waits for the runs that other links supply" {
+    let cases: Vec<MCase> = [
+        r_deriving("q1 r5 ; v1 r2 ; n1 r1 ; > q1 v1 n1", [1]),
+        r_deriving("t1 r5 ; v1 r1 ; v1 r2 ; > t1 v1", [1]),
+        r_deriving("t1 q1 r5 ; q1 r2 ; t1 r5 ; > t1", [1]),
+    ]
+    // Events elsewhere whose links or transaction dispute each other.
+    let elsewhere: Vec<Vec<bdev.contract.ValidatedEvent>> = [
+        [],
+        [r_loose("x", "", "", r_to("y", .Some("r8"))), r_loose("y", "", "", r_to("x", .Some("r9")))],
+        [r_loose("x", "", "tx9", r_to("y", .None)), r_loose("y", "r8", "", .None), r_loose("z", "r9", "tx9", .None)],
+    ]
+    for c in cases {
+        assert r_expected(c) == "run 5"
+        for more in elsewhere {
+            for reverse in [false, true] {
+                let state = r_with(c, more, reverse)
+                let whole = resolve_store(state)
+                assert r_shown(whole, state) == "run 5"
+                // Those events keep the conflict that they have.
+                if more.len() > 0 {
+                    assert whole.resolved[state.event_index.get_cloned_str("x") ?? 0].attribution == .Conflicting
+                }
+            }
+        }
+    }
+    // Control: two runs on the request itself are a conflict.
+    let control = r_store(r_deriving("q1 r5 ; q1 r2 ; > q1", [1]), false)
+    assert r_shown(resolve_store(control), control) == "conflicting"
+}
+
+// Events whose links form a circle. Two of them name different runs, so they
+// never agree, and their results repeat after as many rounds as there are events.
+priv fn r_circle(size: u64) -> Vec<bdev.contract.ValidatedEvent> {
+    let out: Vec<bdev.contract.ValidatedEvent> = []
+    for i in 0..size {
+        let run: Option<str> = if i < 2 { .Some("r${7 + i}") } else { .None }
+        out.push(r_loose("x${size}n$i", "", "", r_to("x${size}n${(i + 1) % size}", run)))
+    }
+    out
+}
+
+// The graph with the run of its first report at the end of a chain of links. With
+// `by_tx`, each link leads to a report that has the run from its transaction.
+priv fn r_chained(c: MCase, length: u64, by_tx: bool, circles: Vec<u64>, reverse: bool) -> State {
+    let events: Vec<bdev.contract.ValidatedEvent> = [r_loose("c0", "r5", "", .None)]
+    for i in 1..length + 1 {
+        if by_tx {
+            events.push(r_loose("a$i", "", "h$i", r_to("c${i - 1}", .None)))
+            events.push(make_db_change_event("c$i", "pc$i", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+                bdev.contract.CorrelationIds { connection_id: .Some("ch$i"), tx_id: .Some("h$i") }, "items"))
+        } else {
+            events.push(r_loose("c$i", "", "", r_to("c${i - 1}", .None)))
+        }
+    }
+    for stored in r_store(c, false).events {
+        let ev = stored.event.clone()
+        if ev.event_id == "e1" { ev.links = [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("c$length") }] }
+        events.push(ev)
+    }
+    for size in circles {
+        for ev in r_circle(size) { events.push(ev.clone()) }
+    }
+    l_store(events, reverse)
+}
+
+// The circles of 2, 3 and 5 repeat together only after 30 rounds. Each seed is
+// one store, which leaves room under the memory cap of the VM.
+test "Circles of links elsewhere do not change a link that waits for a chain" (seed: u64) {
+    let c = r_deriving(["q1 r5 ; v1 r2 ; n1 r1 ; > q1 v1 n1", "t1 r5 ; v1 r1 ; v1 r2 ; > t1 v1"][seed % 2], [1])
+    let by_tx = seed / 4 == 1
+    let state = r_chained(c, 2, by_tx, if by_tx { [2, 3] } else { [2, 3, 5] }, seed / 2 % 2 == 1)
+    let whole = resolve_store(state)
+    assert r_shown(whole, state) == "run 5"
+    // Two events that name each other as the cause, with different runs, stay in conflict.
+    assert whole.resolved[state.event_index.get_cloned_str("x2n0") ?? 0].attribution == .Conflicting
+}
+
+@tag("native")
+test "Circles of links elsewhere do not change a link behind a chain of any length" (seed: u64) {
+    let sets: Vec<Vec<u64>> = [[2], [3], [5], [2, 3], [2, 5], [3, 5], [2, 3, 5], [2, 3, 5, 7]]
+    for graph in ["q1 r5 ; v1 r2 ; n1 r1 ; > q1 v1 n1", "t1 r5 ; v1 r1 ; v1 r2 ; > t1 v1", "t1 q1 r5 ; q1 r2 ; t1 r5 ; > t1"] {
+        for length in [1u64, 3, 6, 14, 15, 16, 30, 31, 32] {
+            for by_tx in [false, true] {
+                if by_tx && length > 16 { continue }
+                let state = r_chained(r_deriving(graph, [1]), length, by_tx, sets[seed], length % 2 == 0)
+                assert r_shown(resolve_store(state), state) == "run 5"
+            }
+        }
+    }
+}
+
+test "A conflict names the same reports in every order" {
+    // The third report gets its run from the second and then equals the first.
+    let c = m_case("j1 r1 ; q1 r1 ; j1 r1 ; > q1 j1 r2")
+    let events: Vec<bdev.contract.ValidatedEvent> = []
+    for i in 0..3u64 { events.push(r_report(i + 1, c.reports[i])) }
+    events[2].ids.run_id = .None
+    events[2].links = [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q1") }]
+    events.push(r_source(c))
+    let want = ""
+    for first in 0..4u64 {
+        for step in [1u64, 3] {
+            let state = State.new()
+            for n in 0..4u64 { assert ingest_event(mut state, events[(first + n * step) % 4].clone()) is .Accepted { .. } }
+            let w = expect_some(resolve_event(state, "w"))?
+            assert w.attribution == .Conflicting
+            let shown = "${w.attribution_conflicts}"
+            assert want == "" || shown == want
+            want = shown
+        }
+    }
+}
+
+// The conflict reaches the transaction, which then supplies no run. Its trace
+// is why there is a conflict, so the report stays on that span.
+test "A span conflict does not take a report off the span it joined" {
+    for reverse in [false, true] {
+        // The fourth report is about another job, and so is its whole span.
+        let c = m_case("; ; t1 s2 r2 ; t1 s2 j2 r1 ; t1 s7 r1 ; > t1 j1")
+        c.reports[3].inherited_trace = true
+        let state = r_store(c, reverse)
+        assert r_expected(c) == "unknown" && r_shown(resolve_store(state), state) == "unknown"
+        // Both reports are on the span only through their transactions.
+        c = m_case("t1 s1 r2 ; t1 s1 n2 r1 ; t1 s4 r2 ; t1 s5 r1 ; > t1 s1 n1")
+        c.reports[0].inherited_trace = true
+        c.reports[1].inherited_trace = true
+        state = r_store(c, reverse)
+        assert r_expected(c) == "conflicting" && r_shown(resolve_store(state), state) == "conflicting"
+        // Control: the same reports with one run.
+        c.reports[0] = MReport { run: 1, own_run: 1, ..c.reports[0].clone() }
+        c.reports[2] = MReport { run: 1, own_run: 1, ..c.reports[2].clone() }
+        c.link.ids[M_SCENARIO] = 0
+        state = r_store(c, reverse)
+        assert r_expected(c) == "run 1" && r_shown(resolve_store(state), state) == "run 1"
+    }
+}
+
+test "A conflict of one report reaches the others of its transaction" {
+    for reverse in [false, true] {
+        let c = m_case("; t1 s2 r1 ; ; t1 s2 r2 ; t1 s7 r2 ; > r2")
+        c.reports[3].inherited_trace = true
+        let state = r_store(c, reverse)
+        let whole = resolve_store(state)
+        assert whole.resolved[state.event_index.get_cloned_str("e5") ?? 0].attribution == .Conflicting
+        // The only report of that run is in conflict, so it supports nothing.
+        assert r_expected(c) == "unknown" && r_shown(whole, state) == "unknown"
+        // Control: without the other run on the span.
+        c.reports[1] = m_stated(MReport { project: 1, fork: 1 })
+        state = r_store(c, reverse)
+        assert r_expected(c) == "run 2" && r_shown(resolve_store(state), state) == "run 2"
+    }
+}
+
+test "A writer is unknown when only an ungrounded report matches an ID of its link" {
+    for reverse in [false, true] {
+        // The last report states a scenario and nothing that shows who it is.
+        let c = m_case("j1 r3 ; j1 r2 ; n1 ; > e2 j1 n1")
+        let state = r_store(c, reverse)
+        assert r_expected(c) == "unknown" && r_shown(resolve_store(state), state) == "unknown"
+        // Control: with a request of its own it is grounded.
+        c.reports[2].ids[M_REQUEST] = 1
+        c.reports[2] = m_stated(c.reports[2])
+        state = r_store(c, reverse)
+        assert r_expected(c) == "run 2" && r_shown(resolve_store(state), state) == "run 2"
+    }
+}
+
+// The span is not stored, so the link itself is unknown. The conflict comes from
+// the named event, and the report on the request states more runs.
+test "A conflict of the named event also names the runs on the request of the link" {
+    for link in ["e1 t1 s1 q1", "e1 q1 v1"] {
+        let c = m_case("r1 x ; q1 r1 x ; q2 r7 ; > $link")
+        c.reports[0].other_runs = [4]
+        c.reports[1].other_runs = [4, 5, 6]
+        for reverse in [false, true] {
+            let state = r_store(c, reverse)
+            let w = resolve_store(state).resolved[state.event_index.get_cloned_str("w") ?? 0].clone()
+            assert w.attribution == .Conflicting && w.effective_run_id.is_none()
+            for run in [1u64, 4, 5, 6] { assert r_names_run(w, run) }
+            // A report on another request has no part in it.
+            assert !r_names_run(w, 7)
+        }
+    }
+    // Control: without a conflict on the named event the runs agree and the link holds.
+    let one = r_store(m_case("r1 ; q1 r1 ; > e1 q1"), false)
+    assert r_shown(resolve_store(one), one) == "run 1"
+}
+
+// A report from a changeset with a job and no trace or request is not grounded.
+priv fn r_ungrounded(id: str, job: str, run: str) -> bdev.contract.ValidatedEvent {
+    make_db_change_event(id, "p$id", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {}, bdev.contract.CorrelationIds {
+        project_id: .Some("p1"), fork_id: .Some("f1"), job_id: if job == "" { .None } else { .Some(job.clone()) }, run_id: .Some(run.clone()),
+        connection_id: .Some("c$id"), tx_id: .Some("tx$id"),
+    }, "items")
+}
+
+// No view shows a run or a known writer that the whole store does not show.
+priv fn r_views_only_weaken(state: State, whole: ResolvedStore) -> bool {
+    let views: Vec<ResolvedStore> = [
+        resolve_store_scoped_from_global(state, whole, .OnlyFork("f1"), .All),
+        resolve_store_scoped_from_global(state, whole, .OnlyFork("f1"), .OnlyProject("p1")),
+        resolve_store_scoped_from_global(state, whole, .ForklessOnly, .All),
+    ]
+    for view in views {
+        for i in 0..whole.resolved.len() {
+            let run = view.resolved[i].effective_run_id.clone()
+            if run.is_some() && run != whole.resolved[i].effective_run_id { return false }
+            if view.resolved[i].writer_known && !whole.resolved[i].writer_known { return false }
+        }
+    }
+    true
+}
+
+test "A writer is unknown when grounded reports alone name another run" {
+    let job = make_http_event("e2", "pe2", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { job_id: .Some("j1"), ..l_ids("") }, .Get, "/j", .None)
+    let link = bdev.contract.EventLink { kind: .CausedBy, job_id: .Some("j1"), verification_id: .Some("v1") }
+    for other in ["run_2", "run_1"] {
+        // In the control the verification has the run of the job.
+        let check = make_http_event("e3", "pe3", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { verification_id: .Some("v1"), ..l_ids(other) }, .Get, "/v", .None)
+        // Hidden from a view of the fork, so that the view sees only part of it.
+        for forkless in [false, true] {
+            let first = r_ungrounded("e1", "j1", "run_1")
+            if forkless { first.ids.fork_id = .None }
+            for reverse in [false, true] {
+                let state = l_store([first.clone(), job.clone(), check.clone(), l_writer(link)], reverse)
+                let whole = resolve_store(state)
+                let w = whole.resolved[state.event_index.get_cloned_str("w") ?? 0].clone()
+                let e1 = whole.resolved[state.event_index.get_cloned_str("e1") ?? 0].clone()
+                assert !e1.writer_known && w.attribution != .Conflicting && w.attribution_conflicts == []
+                if other == "run_1" {
+                    assert w.writer_known && w.effective_run_id == .Some("run_1")
+                } else {
+                    assert !w.writer_known && w.effective_run_id.is_none()
+                }
+                assert r_views_only_weaken(state, whole)
+            }
+        }
+    }
+}
+
+priv fn r_http(id: str, job: str, verification: str) -> bdev.contract.ValidatedEvent {
+    make_http_event(id, "p$id", 1, 10, bdev.contract.TraceContext {}, bdev.contract.CorrelationIds {
+        job_id: if job == "" { .None } else { .Some(job.clone()) },
+        verification_id: if verification == "" { .None } else { .Some(verification.clone()) }, ..l_ids("")
+    }, .Get, "/$id", .None)
+}
+
+priv fn r_needs(job: str, verification: str) -> bdev.contract.EventLink {
+    bdev.contract.EventLink { kind: .CausedBy, job_id: .Some(job.clone()), verification_id: .Some(verification.clone()) }
+}
+
+// A changeset whose only sign of its cause is a verification, and maybe a link.
+priv fn r_verified(id: str, verification: str, run: str, links: Vec<bdev.contract.EventLink>) -> bdev.contract.ValidatedEvent {
+    let ev = r_ungrounded(id, "", run)
+    ev.ids.verification_id = .Some(verification.clone())
+    ev.links = links.clone()
+    ev
+}
+
+test "A writer is unknown when a report that a link grounds later names another run" {
+    let root = make_http_event("e5", "pe5", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q9"), ..l_ids("") }, .Get, "/r", .None)
+    // In the control the report has the run of the job.
+    for run in ["run_2", "run_1"] {
+        for reverse in [false, true] {
+            let state = l_store([r_ungrounded("e1", "j1", "run_1"), r_http("e2", "j1", ""), r_http("e4", "", "v1"), root.clone(),
+                r_verified("e3", "v1", run, [l_by_request("q9")]), l_writer(r_needs("j1", "v1"))], reverse)
+            let whole = resolve_store(state)
+            let w = whole.resolved[state.event_index.get_cloned_str("w") ?? 0].clone()
+            assert whole.resolved[state.event_index.get_cloned_str("e3") ?? 0].writer_known
+            assert w.attribution != .Conflicting && w.attribution_conflicts == []
+            if run == "run_1" {
+                assert w.writer_known && w.effective_run_id == .Some("run_1")
+            } else {
+                assert !w.writer_known && w.effective_run_id.is_none()
+            }
+            assert r_views_only_weaken(state, whole)
+        }
+    }
+}
+
+// The known limit of the last check: it refuses `x` and `w` together, and does
+// not try `w` again without `x`. A writer can stay unknown, but none is invented.
+test "A writer stays unknown when only another writer refused with it names another run" {
+    let root = make_http_event("root", "proot", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q9"), ..l_ids("") }, .Get, "/r", .None)
+    // In the control `x` has no link, so it never counts as grounded.
+    for linked in [true, false] {
+        for reverse in [false, true] {
+            let state = l_store([root.clone(),
+                r_ungrounded("s0", "j0", "run_2"), r_http("a0", "j0", ""), r_http("b0", "", "v0"),
+                r_verified("l0", "v0", "run_1", [l_by_request("q9")]),
+                r_verified("x", "v1", "run_2", if linked { [r_needs("j0", "v0")] } else { [] }),
+                r_ungrounded("s1", "j1", "run_1"), r_http("a1", "j1", ""), r_http("b1", "", "v1"),
+                l_writer(r_needs("j1", "v1"))], reverse)
+            let whole = resolve_store(state)
+            assert !whole.resolved[state.event_index.get_cloned_str("x") ?? 0].writer_known
+            let w = whole.resolved[state.event_index.get_cloned_str("w") ?? 0].clone()
+            assert w.attribution != .Conflicting
+            assert w.writer_known == !linked
+            assert w.effective_run_id == (if linked { .None } else { .Some("run_1") })
+            assert r_views_only_weaken(state, whole)
+        }
+    }
+}
+
+test "An ungrounded report states the run when grounded reports give none" {
+    for reverse in [false, true] {
+        let c = m_case("j1 c1 r3 ; t1 v2 r1 ; t1 q2 v2 ; > t1")
+        c.reports[1].grounded = false
+        if reverse { c = m_turn(c, true) }
+        assert m_writer_verdict(c.reports, c.src, c.link) == .Linked(1)
+        assert m_verdict(c.reports, c.src, c.link) == .Linked(0)
+        // Control: the grounded report states another run, which is a conflict.
+        for i in 0..c.reports.len() {
+            if c.reports[i].ids[M_REQUEST] == 2 { c.reports[i].run = 2; c.reports[i].own_run = 2 }
+        }
+        assert m_writer_verdict(c.reports, c.src, c.link) == .Conflicting
+        // The same in a store. A changeset with a job is not grounded.
+        let job = make_http_event("e2", "pe2", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { job_id: .Some("j1"), ..l_ids("") }, .Get, "/j", .None)
+        let link = bdev.contract.EventLink { kind: .CausedBy, job_id: .Some("j1") }
+        let state = l_store([r_ungrounded("e1", "j1", "run_1"), job, l_writer(link)], reverse)
+        let whole = resolve_store(state)
+        let w = whole.resolved[state.event_index.get_cloned_str("w") ?? 0].clone()
+        assert w.writer_known && w.effective_run_id == .Some("run_1")
+        assert r_views_only_weaken(state, whole)
+    }
+}
+
+@tag("native")
+test "Every record is the same in both orders on six thousand joined and larger graphs" (seed: u64) {
+    let at: u64 = 6400 + seed
+    for _ in 0..750 {
+        let kind = m_next(mut at, 6)
+        let c = if kind == 5 { m_attempts(mut at) } else if kind == 4 { m_large(mut at) } else { m_graph(mut at, kind % 2 == 1) }
+        if kind < 4 { c = r_joined(c, mut at) }
+        let there = r_store(c, false)
+        let back = r_store(c, true)
+        let a = resolve_store(there).resolved
+        let b = resolve_store(back).resolved
+        for i in 0..a.len() {
+            let same = "${ResolvedAttribution { ingest_seq: 0, ..a[i].clone() }}" == "${ResolvedAttribution { ingest_seq: 0, ..b[a.len() - 1 - i].clone() }}"
+            if !same { std.test.fail_msg("${a[i].event_id}: ${m_text(c)}") }
+        }
+    }
 }
 
 // ---- Links to a cause that is not stored ----
