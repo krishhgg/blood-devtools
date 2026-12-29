@@ -69,6 +69,8 @@ A run conflict on the source names the run in the link, if any, and the runs of 
 
 A database writer in such a conflict still keeps the snapshots of those runs from being credited. It does not affect a snapshot of another run, unless the two share a fork, process or connection.
 
+A database writer that no evidence ties to a run, and that states no project, may have written to any database. It keeps the snapshots in every project from being credited until its project is known. A writer that states a run but no project does the same to a snapshot without a run, when the reports around it disagree on its scope.
+
 ## Links to a cause that is not stored
 
 A link whose IDs match no stored report is unknown. It does not make the writer known, and it does not credit a snapshot to a run. The link appears when a report of the cause arrives, and disappears if that report is no longer stored.

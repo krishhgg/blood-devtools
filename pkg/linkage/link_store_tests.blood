@@ -128,6 +128,10 @@ priv struct SCounts {
     pub derived: u64 = 0,
     pub failed: u64 = 0,
     pub failures: str = "",
+    // Stores where a writer of unknown project holds back a snapshot, see `s_check_apart`:
+    // one that is not attributed, or else one that states a run.
+    pub held: u64 = 0,
+    pub held_by_run: u64 = 0,
 }
 
 priv fn s_fail(mut n: SCounts, what: str) {
@@ -142,28 +146,46 @@ priv fn s_ids(list: Vec<ResolvedAttribution>, letter: str) -> str {
     out
 }
 
-/// Every answer about the events of `a` must be the same with and without `b`,
-/// which shares no ID with them: the records, and with `answers` every view and query.
-priv fn s_check_apart(mut n: SCounts, name: str, letter: str, a: Vec<bdev.contract.ValidatedEvent>, b: Vec<bdev.contract.ValidatedEvent>, answers: bool) {
+@derive(Copy)
+priv struct SLost {
+    // Snapshots lose their credit, and no other record, transaction, action or job differs.
+    pub credit_only: bool,
+    pub without_run: bool,
+}
+
+// Whether the only change is that a snapshot is no longer credited.
+priv fn s_loses_credit(alone: ResolvedAttribution, beside: ResolvedAttribution) -> bool {
+    alone.kind == .DbSnapshotDiff && alone.attribution == .Linked && beside.attribution != .Linked
+        && "${ResolvedAttribution { attribution: .Linked, ..beside.clone() }}" == "$alone"
+}
+
+/// Counts every answer about the events of `a` that differs beside `b`: the records, and with
+/// `answers` every view and query.
+priv fn s_differences(mut n: SCounts, name: str, letter: str, a: Vec<bdev.contract.ValidatedEvent>, b: Vec<bdev.contract.ValidatedEvent>, answers: bool) -> SLost {
     let alone = s_state(a, [])
     let both = s_state(a, b)
     let whole_alone = resolve_store(alone)
     let whole_both = resolve_store(both)
-    n.stores += 1
+    let credit = false
+    let other = false
+    let without_run = true
     for i in 0..a.len() {
         if "${whole_alone.resolved[i]}" != "${whole_both.resolved[i]}" {
             s_fail(mut n, "$name ${a[i].event_id}: ${whole_alone.resolved[i]} with others ${whole_both.resolved[i]}")
+            if s_loses_credit(whole_alone.resolved[i], whole_both.resolved[i]) { credit = true } else { other = true }
+            if whole_alone.resolved[i].effective_run_id.is_some() || a[i].ids.run_id.is_some() { without_run = false }
         }
         if whole_alone.resolved[i].attribution == .Linked { n.linked += 1 }
         if whole_alone.resolved[i].attribution == .Conflicting { n.conflicting += 1 }
     }
-    if !answers { return }
+    if !answers { return SLost { credit_only: credit && !other, without_run } }
     for (fork, project) in s_filters(letter) {
         let one = resolve_store_scoped_from_global(alone, whole_alone, fork, project)
         let two = resolve_store_scoped_from_global(both, whole_both, fork, project)
         for i in 0..a.len() {
             if one.in_scope_mask[i] != two.in_scope_mask[i] || "${one.resolved[i]}" != "${two.resolved[i]}" {
                 s_fail(mut n, "$name ${a[i].event_id} $fork $project: ${one.resolved[i]} with others ${two.resolved[i]}")
+                if one.in_scope_mask[i] != two.in_scope_mask[i] || !s_loses_credit(one.resolved[i], two.resolved[i]) { other = true }
             }
         }
         for run in ["${letter}r1", "${letter}r2"] {
@@ -176,16 +198,78 @@ priv fn s_check_apart(mut n: SCounts, name: str, letter: str, a: Vec<bdev.contra
             }
         }
         let scope = ScopeFilter { fork_filter: fork.clone(), project_filter: project.clone() }
+        // What `query_transaction_scoped` gives for this view, without resolving both stores again.
         for tx in ["${letter}t1", "${letter}t2"] {
-            let x = query_transaction_scoped(alone, "${letter}n1", tx, scope)
-            let y = query_transaction_scoped(both, "${letter}n1", tx, scope)
-            if "$x" != "$y" { s_fail(mut n, "$name transaction $tx $fork $project: $x with others $y") }
+            let x = query_transaction_scoped_from_store(alone, one, "${letter}n1", tx, scope)
+            let y = query_transaction_scoped_from_store(both, two, "${letter}n1", tx, scope)
+            if "$x" != "$y" {
+                s_fail(mut n, "$name transaction $tx $fork $project: $x with others $y")
+                other = true
+            }
+        }
+    }
+    for tx in ["${letter}t1", "${letter}t2"] {
+        if "${query_transaction(alone, "${letter}n1", tx)}" != "${query_transaction(both, "${letter}n1", tx)}" {
+            s_fail(mut n, "$name transaction $tx")
+            other = true
         }
     }
     for value in 1..3u64 {
-        if "${query_action(alone, "${letter}a$value")}" != "${query_action(both, "${letter}a$value")}" { s_fail(mut n, "$name action $value") }
-        if "${query_job(alone, "${letter}j$value")}" != "${query_job(both, "${letter}j$value")}" { s_fail(mut n, "$name job $value") }
+        if "${query_action(alone, "${letter}a$value")}" != "${query_action(both, "${letter}a$value")}" {
+            s_fail(mut n, "$name action $value")
+            other = true
+        }
+        if "${query_job(alone, "${letter}j$value")}" != "${query_job(both, "${letter}j$value")}" {
+            s_fail(mut n, "$name job $value")
+            other = true
+        }
     }
+    SLost { credit_only: credit && !other, without_run }
+}
+
+// `b` with a project of its own for every database writer that states none and is not attributed,
+// and with `by_run` also for those that state a run.
+priv fn s_placed(a: Vec<bdev.contract.ValidatedEvent>, b: Vec<bdev.contract.ValidatedEvent>, by_run: bool) -> Vec<bdev.contract.ValidatedEvent> {
+    let store = resolve_store(s_state(a, b))
+    let out: Vec<bdev.contract.ValidatedEvent> = []
+    for i in 0..b.len() {
+        let r = store.resolved[a.len() + i]
+        let attributed = r.writer_known && r.attribution is .Direct | .Propagated | .Linked
+        if is_db_writer_event(b[i]) && b[i].ids.project_id.is_none() && (!attributed || (by_run && b[i].ids.run_id.is_some())) {
+            out.push(bdev.contract.ValidatedEvent { ids: bdev.contract.CorrelationIds { project_id: .Some("elsewhere"), ..b[i].ids.clone() }, ..b[i].clone() })
+        } else {
+            out.push(b[i].clone())
+        }
+    }
+    out
+}
+
+/// `b` shares no ID with `a`, so it must not change any answer about the events of `a`.
+/// The one exception is a database writer in `b` that states no project. It may have written to
+/// the database of `a`, so a snapshot in `a` can lose its credit
+/// - when no evidence ties the writer to a run, or
+/// - when the writer states a run, but the snapshot has none.
+///
+/// Nothing else may differ, and all of it must go when those writers state a project.
+priv fn s_check_apart(mut n: SCounts, name: str, letter: str, a: Vec<bdev.contract.ValidatedEvent>, b: Vec<bdev.contract.ValidatedEvent>, answers: bool) {
+    let found = SCounts {}
+    let lost = s_differences(mut found, name, letter, a, b, answers)
+    n.stores += 1
+    n.linked += found.linked
+    n.conflicting += found.conflicting
+    if found.failed == 0 { return }
+    for by_run in [false, true] {
+        if !lost.credit_only || (by_run && !lost.without_run) { break }
+        let placed = SCounts {}
+        s_differences(mut placed, "$name with projects", letter, a, s_placed(a, b, by_run), answers)
+        if placed.failed == 0 {
+            if by_run { n.held_by_run += 1 } else { n.held += 1 }
+            return
+        }
+        found.failures.push(placed.failures)
+    }
+    n.failed += found.failed
+    if n.failures.len() < 20000 { n.failures.push(found.failures) }
 }
 
 priv fn s_apart(start: u64, count: u64, answers: bool) -> SCounts {
@@ -204,11 +288,77 @@ test "Stores that share no ID do not change each other" (seed: u64) {
     assert s_apart(7000 + seed, 1, false).failures == ""
 }
 
-@tag("native")
-test "Eight hundred pairs of stores that share no ID do not change each other" (seed: u64) {
-    let n = s_apart(7100 + seed, 100, true)
+// Four tests, so that no case comes near the time limit. The least that a case makes is 4 linked
+// and 94 conflicting reports.
+priv fn s_apart_holds(start: u64) {
+    let n = s_apart(start, 25, true)
     assert n.failures == ""
-    assert n.linked > 20 && n.conflicting > 20
+    assert n.linked > 2 && n.conflicting > 40
+}
+
+@tag("native")
+test "The first two hundred pairs of stores that share no ID do not change each other" (seed: u64) { s_apart_holds(7100 + seed) }
+
+@tag("native")
+test "The second two hundred pairs of stores that share no ID do not change each other" (seed: u64) { s_apart_holds(7200 + seed) }
+
+@tag("native")
+test "The third two hundred pairs of stores that share no ID do not change each other" (seed: u64) { s_apart_holds(7300 + seed) }
+
+@tag("native")
+test "The fourth two hundred pairs of stores that share no ID do not change each other" (seed: u64) { s_apart_holds(7400 + seed) }
+
+test "A writer of unknown project holds back a snapshot that shares no ID with it" {
+    let ids = bdev.contract.CorrelationIds { run_id: .Some("ar1"), verification_id: .Some("av1"), ..s_in("ap1", "af1") }
+    let own: Vec<bdev.contract.ValidatedEvent> = [
+        make_check_invariant_event("ae0", "as0", 1, 10, ids, .RowUnchanged, "k", .Passed, true, true, .None, .None),
+        make_snapshot_diff_event("ae1", "as1", 1, 10, ids, [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("ae0") }], "orders"),
+    ]
+    // The two queries put different traces on one transaction, so neither is attributed.
+    for (project, linked, held, failed) in [("", false, true, false), ("bp2", true, false, false), ("ap1", false, false, true)] {
+        let tx = bdev.contract.CorrelationIds { connection_id: .Some("bn1"), tx_id: .Some("bt1"), ..s_in(project, "") }
+        let others: Vec<bdev.contract.ValidatedEvent> = [
+            make_db_query_event("be0", "bs0", 1, 10, bdev.contract.TraceContext { trace_id: s_trace("b", 1), span_id: s_span("b", 1) }, tx, "orders"),
+            make_db_query_event("be1", "bs1", 1, 10, bdev.contract.TraceContext { trace_id: s_trace("b", 2), span_id: s_span("b", 2) },
+                bdev.contract.CorrelationIds { project_id: .Some("bp2"), ..tx }, "orders"),
+        ]
+        assert l_event(s_state(own, []), "ae1").attribution == .Linked
+        assert (l_event(s_state(own, others), "ae1").attribution == .Linked) == linked
+        // The check on random stores accepts the first case only. The last shares a project.
+        let n = SCounts {}
+        s_check_apart(mut n, "fixed", "a", own, others, false)
+        assert (n.held == 1) == held
+        assert (n.failed > 0) == failed
+    }
+}
+
+test "A writer with a run holds back a snapshot without one only when its scope is in dispute" {
+    let ids = s_in("ap1", "af1")
+    let own: Vec<bdev.contract.ValidatedEvent> = [
+        make_check_invariant_event("ae0", "as0", 1, 10, ids, .RowUnchanged, "k", .Passed, true, true, .None, .None),
+        make_snapshot_diff_event("ae1", "as1", 1, 10, ids, [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("ae0") }], "orders"),
+    ]
+    let alone = l_event(s_state(own, []), "ae1")
+    assert alone.attribution == .Linked && alone.effective_run_id.is_none()
+    // `be1` is in the transaction of the writer `be0` and in project bp2, and links to `be2`.
+    for (writer, cause, linked) in [("", "bp1", false), ("", "bp2", true), ("bp2", "bp1", true)] {
+        let tx = bdev.contract.CorrelationIds { connection_id: .Some("bn1"), tx_id: .Some("bt1"), ..s_in(writer, "") }
+        let others: Vec<bdev.contract.ValidatedEvent> = [
+            make_db_query_event("be0", "bs0", 1, 10, bdev.contract.TraceContext { trace_id: s_trace("b", 1), span_id: s_span("b", 1) },
+                bdev.contract.CorrelationIds { run_id: .Some("br2"), ..tx.clone() }, "orders"),
+            l_linked(s_http("be1", bdev.contract.TraceContext {}, bdev.contract.CorrelationIds { project_id: .Some("bp2"), request_id: .Some("bq1"), ..tx.clone() }),
+                bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("bq3") }),
+            s_http("be2", bdev.contract.TraceContext {}, bdev.contract.CorrelationIds { request_id: .Some("bq3"), ..s_in(cause, "") }),
+        ]
+        let state = s_state(own, others)
+        let w = l_event(state, "be0")
+        assert w.attribution == .Direct && w.effective_run_id == .Some("br2")
+        assert (l_event(state, "ae1").attribution == .Linked) == linked
+        let n = SCounts {}
+        s_check_apart(mut n, "fixed", "a", own, others, false)
+        assert n.failed == 0 && n.held == 0
+        assert (n.held_by_run == 1) == !linked
+    }
 }
 
 priv fn s_http(id: str, trace: bdev.contract.TraceContext, ids: bdev.contract.CorrelationIds) -> bdev.contract.ValidatedEvent {
