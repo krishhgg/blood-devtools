@@ -61,7 +61,11 @@ The shared verdict of rule 1 counts ungrounded reports as support. It decides th
 
 An event without grounded evidence shows no run, project or transaction anchor that it only derived, and it supplies none of them to other events. The evidence behind it is then judged without them.
 
-A run conflict on the source names every run stated by the reports that the link names. This also holds when the conflict comes from the named event and the link itself has no support.
+A run conflict on the source names the run in the link, if any, and the runs of these reports:
+
+- When the link has support: every report whose run counted under rule 8, and every report on its job, in the scope of the chosen reports. So it names no run of a foreign scope, and none of another request on the trace, except where rule 8 lets any run on the trace conflict.
+- When the link has no support: the reports that rule 8 finds in dispute.
+- When the conflict comes from the named event: the runs in that conflict, and the reports that the link names in the scope of that event.
 
 ## Links to a cause that is not stored
 
