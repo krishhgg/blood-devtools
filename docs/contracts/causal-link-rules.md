@@ -32,7 +32,7 @@ When two rules pull in different directions, the earlier line wins.
 
 ## Rules
 
-1. **One verdict.** Each source and link has one verdict, taken from all evidence. Every query uses it. A narrower view can only weaken it, including `writer_known`.
+1. **One verdict.** Each source and link has one verdict, taken from all evidence. Every query uses it. A narrower view can only weaken it, including `writer_known`. It keeps a link only while the evidence it still sees names the same cause in the same project and fork.
 2. **Support and contradiction are separate.** A report that is conflicting, ungrounded or outside the view cannot support a link. It can still contradict one.
 3. **Scope.** A report counts unless its project or fork is explicitly different from the source's, or from the fork the link names. If the source has no scope and the chosen reports have one, runs from an explicitly different scope do not count, whichever ID they are found by. A writer without a project gets no link when two projects claim the request it names. An unscoped report cannot stand in for a foreign owner of the same ID, even when that owner is itself conflicting. A link that names a fork other than its source's shows a conflict on the source. So does a named event of another project or fork, whatever else is wrong with that event.
 4. **Identity.** A component follows exact spans and request IDs, and never passes through an explicitly foreign report. It does not follow traces, jobs, verifications, checkpoints or scenarios.
