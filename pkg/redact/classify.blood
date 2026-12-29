@@ -2961,6 +2961,37 @@ priv fn scan_url_value_end(input: str, start: u64) -> u64 {
     if to > end { end_taken_text(input, end, to) } else { end }
 }
 
+/// The end of a value such as `Some("x")` at `start`, or 0. It ends after the
+/// matching `)`, or after the text in quotes when there is none near.
+priv fn scan_call_value_end(input: str, start: u64) -> u64 {
+    let n = input.len()
+    let open = start
+    while open < n && open - start < 64u64 && (is_key_char(input.byte(open)) || input.byte(open) == ':' || input.byte(open) == '.') { open = open + 1u64 }
+    if open == start || open >= n || input.byte(open) != '(' { return 0u64 }
+    let to = min_u64(n, open + 1024u64)
+    let (depth, quote, escaped, first_quote) = (0u64, 0u8, false, 0u64)
+    let p = open
+    while p < to {
+        let b = input.byte(p)
+        let after_slash = input.byte(p - 1u64) == '\\'
+        if quote != 0u8 {
+            if b == quote && (!escaped || (after_slash && input.byte(p - 2u64) != '\\')) { quote = 0u8 }
+            if b == '\\' && !escaped { p = p + 1u64 }
+        } else if (b == '"' || b == '\'') && !is_ascii_alnum(input.byte(p - 1u64)) {
+            if first_quote == 0u64 && p - open < 64u64 { first_quote = p }
+            quote = b
+            escaped = after_slash
+        } else if b == '(' {
+            depth = depth + 1u64
+        } else if b == ')' {
+            depth = depth - 1u64
+            if depth == 0u64 { return extend_over_private_key(input, start, p + 1u64) }
+        }
+        p = p + 1u64
+    }
+    if first_quote == 0u64 { 0u64 } else { extend_over_private_key(input, start, scan_split_value_end(input, first_quote)) }
+}
+
 /// Where to stop when `input[start..end]` is removed with the secret before it.
 /// The removed text can hold the start of another secret that goes on after
 /// `end`. The scan continues from there, so that its own rule reads it, and the
@@ -2984,7 +3015,7 @@ priv fn end_taken(input: str, start: u64, known_end: Option<u64>, stop: ValueSto
     while i < to {
         let b = input.byte(i)
         if !known && stops_value(b, stop) { return i }
-        if is_ascii_alpha(b) && (i == start || starts_name(input, i)) {
+        if is_ascii_alnum(b) && (i == start || starts_name(input, i)) {
             let word = i + 1u64
             while word < to && is_key_char(input.byte(word)) { word = word + 1u64 }
             if starts_unread_secret(input, i, word) {
@@ -3028,10 +3059,23 @@ priv fn end_taken(input: str, start: u64, known_end: Option<u64>, stop: ValueSto
 priv fn starts_hidden_text(input: str, at: u64) -> bool {
     if at == 0u64 || at >= input.len() || is_key_char(input.byte(at - 1u64)) && !starts_name(input, at) { return false }
     if input.byte(at) == '-' { return match_pem_private_key_end(input, at).is_some() }
-    if !is_ascii_alpha(input.byte(at)) { return false }
+    if !is_ascii_alnum(input.byte(at)) { return false }
     let word = at + 1u64
     while word < input.len() && is_key_char(input.byte(word)) { word = word + 1u64 }
     starts_unread_secret(input, at, word)
+}
+
+/// The start of the path from the root before the `?` at `at`, as in `GET /cb?code=x`.
+priv fn match_absolute_path_start(input: str, at: u64) -> Option<u64> {
+    let p = at
+    while p > 0u64 {
+        let b = input.byte(p - 1u64)
+        if b == '?' || b == '\'' || is_disallowed_url_byte(b) { return .None }
+        p = p - 1u64
+        let before = if p == 0u64 { ' ' } else { input.byte(p - 1u64) }
+        if b == '/' && (is_kv_value_stop(before) || before == '=' || before == ':' || before == '(' || before == '[' || before == '{') { return .Some(p) }
+    }
+    .None
 }
 
 /// Whether a name can start at `at`: after no letter or digit, apart from the
@@ -3056,6 +3100,12 @@ priv fn is_quoted_name(input: str, at: u64) -> bool {
     p < n && (input.byte(p) == ':' || input.byte(p) == '=')
 }
 
+/// Whether `input[at..end]` names a secret. `pass` does only as a long flag: in
+/// `pass: 12, fail: 0` it counts tests.
+priv fn is_sensitive_name(input: str, at: u64, end: u64) -> bool {
+    is_sensitive_key(key_leaf_segment(input[at..end].clone())) || (end - at == 4u64 && matches_ascii_icase_at(input, at, "pass") && is_long_flag(input, at))
+}
+
 /// Whether a long flag has its name at `at`, as in `--password`.
 priv fn is_long_flag(input: str, at: u64) -> bool {
     at >= 2u64 && matches_exact_at(input, at - 2u64, "--") && (at == 2u64 || !is_key_char(input.byte(at - 3u64)))
@@ -3074,13 +3124,25 @@ priv fn is_setting_flag(input: str, at: u64, end: u64) -> bool {
 }
 
 /// Where the value of the long flag `input[at..end]` starts, as in
-/// `--password <value>`, or 0.
+/// `--password <value>` or `"--password", "<value>"`, or 0.
 priv fn match_flag_value_start(input: str, at: u64, end: u64) -> u64 {
     let n = input.len()
     if !is_long_flag(input, at) { return 0u64 }
     let p = end
     while p < n && (is_horiz_ws(input.byte(p)) || matches_exact_at(input, p, "\\\n") || (input.byte(p) == '\n' && input.byte(p - 1u64) == '\\')) {
         p = p + 1u64
+    }
+    // The next text in a list of arguments. JSON inside a string has `\"`.
+    let quote = if p == end && matches_exact_at(input, p, "\\") { p + 1u64 } else { p }
+    if p == end && quote < n && (input.byte(quote) == '"' || input.byte(quote) == '\'') {
+        let next = quote + 1u64
+        while next < n && is_ascii_ws(input.byte(next)) { next = next + 1u64 }
+        if next >= n || input.byte(next) != ',' { return 0u64 }
+        next = next + 1u64
+        while next < n && is_ascii_ws(input.byte(next)) { next = next + 1u64 }
+        let text = next + (quote - p)
+        if text + 1u64 >= n || input.byte(text) != input.byte(quote) || input.byte(text + 1u64) == '-' { return 0u64 }
+        return next
     }
     if p == end || p >= n { return 0u64 }
     let first = input.byte(p)
@@ -3101,7 +3163,7 @@ priv fn take_path(input: str, path_end: u64, end: u64) -> u64 {
 /// with a token.
 priv fn starts_unread_secret(input: str, at: u64, word: u64) -> bool {
     if word < input.len() && is_ascii_ws(input.byte(word)) && at + match_auth_scheme_len(input, at) == word { return true }
-    if word - at < 3u64 || !may_assign_value(input, word) || !is_sensitive_key(input[at..word].clone()) || is_setting_flag(input, at, word) { return false }
+    if word - at < 3u64 || !may_assign_value(input, word) || !is_sensitive_name(input, at, word) || is_setting_flag(input, at, word) { return false }
     // A comma separates a name from its value only in a pair, as in `("token", x)`.
     let sep = word
     while input.byte(sep) != '=' && input.byte(sep) != ':' && input.byte(sep) != ',' { sep = sep + 1u64 }
@@ -3289,6 +3351,9 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
         // 2b. Embedded URL query strings (`?k=v&...`) and fragments (`#...`)
         //     across the full RFC 3986 span (preserving canonical `?[REDACTED]`
         //     and `?k=[REDACTED]` emitted by `redact_url` idempotently).
+        if b == '?' && i >= embedded_url_end && match_absolute_path_start(input, i) is .Some(path) {
+            embedded_url_end = scan_embedded_url_end(input, i, path > 0u64 && input.byte(path - 1u64) == '\'')
+        }
         if i < embedded_url_end {
             if b == '?' {
                 let q_start = i + 1u64
@@ -3331,7 +3396,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
         let at_word_boundary = i == 0 || !is_key_char(input.byte(i - 1u64))
 
         // A name can also follow the dashes of a flag or an underscore.
-        if at_word_boundary || (is_ascii_alpha(b) && starts_name(input, i)) {
+        if at_word_boundary || (is_ascii_alnum(b) && starts_name(input, i)) {
             // 3. JWT compact tokens.
             if at_word_boundary && b == 'e' {
                 let jwt_end = match_jwt_end(input, i)
@@ -3403,7 +3468,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
             // 6. Inline sensitive key=value or key: value assignments (including
             //    namespaced keys such as `http.authorization`, `req.headers.cookie`,
             //    `x-service-authorization`, `proxy.authorization`).
-            if is_ascii_alpha(b) {
+            if is_ascii_alnum(b) {
                 let key_end = i
                 while key_end < n && is_namespaced_key_char(input.byte(key_end)) && (key_end - i) < 128u64 {
                     key_end = key_end + 1u64
@@ -3417,8 +3482,7 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                     let key_buf = std.bytes.Bytes.with_capacity(key_len)
                     key_buf.push_str_range(input, i, key_len)
                     let key_str = key_buf.into_str_lossy()
-                    let key_leaf = key_leaf_segment(key_str)
-                    if is_sensitive_key(key_leaf) {
+                    if is_sensitive_name(input, i, key_end) {
                         // Case A: Postgres `Key (password)=(secret)` syntax outside DETAIL.
                         if i > 0u64 && input.byte(i - 1u64) == '(' && matches_exact_at(input, key_end, ")=(") {
                             let val_start = key_end + 3u64
@@ -3787,7 +3851,8 @@ priv fn scrub_inline_secrets_once(input: str) -> ScrubResult {
                                             continue
                                         }
                                         let url_end = scan_url_value_end(input, val_start)
-                                        let val_end = if url_end > 0u64 { url_end } else { scan_scheme_token_end(input, val_start) }
+                                        let call_end = scan_call_value_end(input, val_start)
+                                        let val_end = if url_end > 0u64 { url_end } else if call_end > 0u64 { call_end } else { scan_scheme_token_end(input, val_start) }
                                         out.push_str_range(input, i, val_start - i)
                                         out.push_str(REDACTED_MARKER)
                                         redacted = true
