@@ -1,0 +1,779 @@
+namespace bdev.linkage
+
+// Links that earlier versions of the resolver decided wrongly.
+
+// A report that is already in conflict still counts against a link.
+
+priv fn probe_rc1_fixture(
+    selector_mode: u64,
+    disq_mode: u64,
+    reverse: bool,
+) -> (ResolvedAttribution, JobSummary, ResolvedAttribution, RunView) fails { std.NotFound, bdev.contract.ValidationError } {
+    // selector_mode: 0 = {request_id: q, verification_id: vb}
+    //                1 = {trace_id: T, span_id: S, verification_id: vb}
+    //                2 = {event_id: u, verification_id: vb}
+    //                3 = {job_id: j_u, verification_id: vb}
+    // disq_mode: 0 = clean A (control -> rejects)
+    //            1 = A has ingest-time ServiceId carrier conflict
+    //            2 = A has late record_carrier_conflict on RunId
+    //            3 = A has conflicting CausedBy links (run_x vs run_y)
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc1"), fork_id: .Some("fork_rc1") }
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("31313131313131313131313131313131"),
+        span_id: .Some("3100000000000001"),
+    }
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, span,
+        bdev.contract.CorrelationIds {
+            request_id: if selector_mode == 3 { .None } else { .Some("q") },
+            job_id: if selector_mode == 3 { .Some("j_u") } else { .None },
+            ..scope.clone()
+        }, .Get, "/item", .None))?
+    let a_cc: Vec<bdev.contract.CarrierConflict> = if disq_mode == 1 {
+        [bdev.contract.CarrierConflict {
+            field: .ServiceId,
+            claims: [
+                bdev.contract.CarrierClaim { carrier: "h1", value: "svc1" },
+                bdev.contract.CarrierClaim { carrier: "h2", value: "svc2" },
+            ],
+        }]
+    } else {
+        []
+    }
+    let a_links: Vec<bdev.contract.EventLink> = if disq_mode == 3 {
+        [
+            bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_x") },
+            bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_y") },
+        ]
+    } else {
+        []
+    }
+    let a = checked_fixture(bdev.contract.ValidatedEvent {
+        carrier_conflicts: a_cc,
+        links: a_links,
+        ..make_http_event("a", "pa", 1, 10, span,
+            bdev.contract.CorrelationIds { verification_id: .Some("va"), ..scope.clone() },
+            .Get, "/item", .None)
+    })?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/other", .None))?
+    let link = if selector_mode == 0 {
+        bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }
+    } else if selector_mode == 1 {
+        bdev.contract.EventLink { kind: .CausedBy, trace_id: span.trace_id.clone(), span_id: span.span_id.clone(), verification_id: .Some("vb") }
+    } else if selector_mode == 2 {
+        bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("u"), verification_id: .Some("vb") }
+    } else {
+        bdev.contract.EventLink { kind: .CausedBy, job_id: .Some("j_u"), verification_id: .Some("vb") }
+    }
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [link.clone()],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {
+                process_run_id: .Some("proc_rc1"), connection_id: .Some("conn_rc1"), tx_id: .Some("tx_rc1"),
+                ..scope.clone()
+            }, "orders")
+    })?
+    let j = checked_fixture(make_job_event("j", "pj", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { run_id: .Some("run_j"), job_id: .Some("job_rc1"), ..scope.clone() },
+        [bdev.contract.EventLink { kind: .JobOrigin, ..link }], 1, .Succeeded))?
+    let snap_ids = bdev.contract.CorrelationIds {
+        process_run_id: .Some("proc_rc1"), run_id: .Some("run_b"), verification_id: .Some("proof_rc1"), ..scope.clone()
+    }
+    let chk = checked_fixture(make_check_invariant_event(
+        "chk", "pc", 1, 10, snap_ids, .RowUnchanged, "item", .Passed, true, true, .None, .None,
+    ))?
+    let snap = checked_fixture(make_snapshot_diff_event(
+        "snap", "ps", 1, 10, snap_ids,
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("chk") }], "orders",
+    ))?
+    let st = State.new()
+    let seq: Vec<bdev.contract.ValidatedEvent> = if reverse {
+        [a, snap, chk, j, w, b, u]
+    } else {
+        [u, b, w, j, chk, snap, a]
+    }
+    for e in seq {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    if disq_mode == 2 {
+        record_carrier_conflict(mut st, "a", .RunId, [
+            bdev.contract.CarrierClaim { carrier: "h1", value: "run_1" },
+            bdev.contract.CarrierClaim { carrier: "h2", value: "run_2" },
+        ])
+    }
+    (
+        expect_some(resolve_event(st, "w"))?,
+        expect_some(query_job(st, "job_rc1"))?,
+        expect_some(resolve_event(st, "snap"))?,
+        query_run_scoped(st, "run_b", .OnlyFork("fork_rc1"), .OnlyProject("proj_rc1")),
+    )
+}
+
+test "Probe: control clean a rejects" {
+    for mode in 0..4u64 {
+        for rev in [false, true] {
+            let (wr, job, snap, view) = probe_rc1_fixture(mode, 0, rev)?
+            assert !wr.writer_known && wr.effective_run_id.is_none()
+            assert job.is_orphan && snap.attribution == .ObservedDuringRun
+            assert view.jobs.len() == 0 && !sorted_resolved_ids(view.attributed_events).contains("w")
+        }
+    }
+}
+
+test "Probe: disq service carrier must still reject" {
+    for mode in 0..4u64 {
+        for rev in [false, true] {
+            let (wr, job, snap, view) = probe_rc1_fixture(mode, 1, rev)?
+            assert !wr.writer_known && wr.effective_run_id.is_none()
+            assert job.is_orphan && snap.attribution == .ObservedDuringRun
+            assert view.jobs.len() == 0
+        }
+    }
+}
+
+test "Probe: late run carrier monotonicity" {
+    for mode in 0..4u64 {
+        for rev in [false, true] {
+            let (wr, job, snap, view) = probe_rc1_fixture(mode, 2, rev)?
+            assert !wr.writer_known && wr.effective_run_id.is_none()
+            assert job.is_orphan && snap.attribution == .ObservedDuringRun
+            assert view.jobs.len() == 0
+        }
+    }
+}
+
+test "Probe: disq link peer must still reject" {
+    for mode in 0..4u64 {
+        for rev in [false, true] {
+            let (wr, job, snap, view) = probe_rc1_fixture(mode, 3, rev)?
+            assert !wr.writer_known && wr.effective_run_id.is_none()
+            assert job.is_orphan && snap.attribution == .ObservedDuringRun
+            assert view.jobs.len() == 0
+        }
+    }
+}
+
+test "Probe: empty span peer cannot erase run carrier conflict" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc1b"), fork_id: .Some("fork_rc1b") }
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("32323232323232323232323232323232"),
+        span_id: .Some("3200000000000001"),
+    }
+    let a = checked_fixture(bdev.contract.ValidatedEvent {
+        carrier_conflicts: [bdev.contract.CarrierConflict {
+            field: .RunId,
+            claims: [
+                bdev.contract.CarrierClaim { carrier: "h1", value: "run_1" },
+                bdev.contract.CarrierClaim { carrier: "h2", value: "run_2" },
+            ],
+        }],
+        ..make_http_event("a", "pa", 1, 10, span, scope, .Get, "/item", .None)
+    })?
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, span, scope, .Get, "/item", .None))?
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, trace_id: span.trace_id.clone(), span_id: span.span_id.clone() }],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c"), tx_id: .Some("t"), ..scope.clone() }, "orders")
+    })?
+    let s_before = State.new()
+    assert ingest_event(mut s_before, a) is .Accepted { .. }
+    assert ingest_event(mut s_before, w) is .Accepted { .. }
+    let before_w = expect_some(resolve_event(s_before, "w"))?
+    assert before_w.attribution == .Conflicting && !before_w.writer_known
+
+    assert ingest_event(mut s_before, u) is .Accepted { .. }
+    let after_w = expect_some(resolve_event(s_before, "w"))?
+    assert after_w.attribution == .Conflicting && !after_w.writer_known
+}
+
+// A writer without an anchor still counts against a link.
+
+priv fn probe_rc2_fixture(
+    selector_mode: u64,
+    reverse: bool,
+) -> (ResolvedAttribution, ResolvedAttribution, RunView) fails { std.NotFound, bdev.contract.ValidationError } {
+    // selector_mode: 0 = {request_id: q, verification_id: vb}
+    //                1 = {trace_id: T, span_id: S, verification_id: vb}
+    //                2 = {event_id: u, verification_id: vb}
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc2"), fork_id: .Some("fork_rc2") }
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("33333333333333333333333333333333"),
+        span_id: .Some("3300000000000001"),
+    }
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, span,
+        bdev.contract.CorrelationIds { request_id: .Some("q"), ..scope.clone() }, .Get, "/item", .None))?
+    // A is a valid DbSnapshotDiff on the exact same span (T, S) with contrary verification_id va
+    let a = checked_fixture(bdev.contract.ValidatedEvent {
+        trace: span.clone(),
+        ..make_snapshot_diff_event("a", "pa", 1, 10,
+            bdev.contract.CorrelationIds { verification_id: .Some("va"), ..scope.clone() },
+            [], "audit_table")
+    })?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/other", .None))?
+    let link = if selector_mode == 0 {
+        bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }
+    } else if selector_mode == 1 {
+        bdev.contract.EventLink { kind: .CausedBy, trace_id: span.trace_id.clone(), span_id: span.span_id.clone(), verification_id: .Some("vb") }
+    } else {
+        bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("u"), verification_id: .Some("vb") }
+    }
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [link],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {
+                process_run_id: .Some("proc_rc2"), connection_id: .Some("conn_rc2"), tx_id: .Some("tx_rc2"),
+                ..scope.clone()
+            }, "orders")
+    })?
+    let snap_ids = bdev.contract.CorrelationIds {
+        process_run_id: .Some("proc_rc2"), run_id: .Some("run_b"), verification_id: .Some("proof_rc2"), ..scope.clone()
+    }
+    let chk = checked_fixture(make_check_invariant_event(
+        "chk", "pc", 1, 10, snap_ids, .RowUnchanged, "item", .Passed, true, true, .None, .None,
+    ))?
+    let snap = checked_fixture(make_snapshot_diff_event(
+        "snap", "ps", 1, 10, snap_ids,
+        [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("chk") }], "orders",
+    ))?
+    let st = State.new()
+    let seq: Vec<bdev.contract.ValidatedEvent> = if reverse {
+        [a, snap, chk, w, b, u]
+    } else {
+        [u, b, w, chk, snap, a]
+    }
+    for e in seq {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    (
+        expect_some(resolve_event(st, "w"))?,
+        expect_some(resolve_event(st, "snap"))?,
+        query_run_scoped(st, "run_b", .OnlyFork("fork_rc2"), .OnlyProject("proj_rc2")),
+    )
+}
+
+test "Probe: ungrounded snapshot peer must veto grounding" {
+    for mode in 0..3u64 {
+        for rev in [false, true] {
+            let (wr, snap, view) = probe_rc2_fixture(mode, rev)?
+            assert wr.effective_run_id.is_none()
+            assert !wr.writer_known && wr.attribution != .Linked
+            assert snap.attribution == .ObservedDuringRun
+            assert !sorted_resolved_ids(view.attributed_events).contains("snap")
+        }
+    }
+}
+
+test "Probe: unanchored checkpoint peer must veto grounding" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc2b"), fork_id: .Some("fork_rc2b") }
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { checkpoint_id: .Some("cp_shared"), request_id: .Some("q"), ..scope.clone() },
+        .Get, "/u", .None))?
+    // A is a DbChange (SqliteChangeset) with checkpoint_id=cp_shared and scenario_id=sa (no anchor)
+    let a = checked_fixture(make_db_change_event("a", "pa", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("ca"), tx_id: .Some("ta"),
+            checkpoint_id: .Some("cp_shared"), scenario_id: .Some("sa"), ..scope.clone()
+        }, "audit"))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { scenario_id: .Some("sb"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/b", .None))?
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), checkpoint_id: .Some("cp_shared"), scenario_id: .Some("sb") }],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("cw"), tx_id: .Some("tw"), ..scope.clone() }, "orders")
+    })?
+    let st = State.new()
+    for e in [u, a, b, w] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let wr = expect_some(resolve_event(st, "w"))?
+    assert wr.effective_run_id.is_none()
+    assert !wr.writer_known && wr.attribution != .Linked
+}
+
+// A view never knows a writer that the whole store does not.
+
+test "Probe: scoped view must not ground globally ungrounded writer" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc3"), fork_id: .Some("fork_rc3") }
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q"), ..scope.clone() }, .Get, "/u", .None))?
+    // Unscoped peer A contradicts verification_id=vb
+    let a = checked_fixture(make_http_event("a", "pa", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q"), verification_id: .Some("va") },
+        .Get, "/a", .None))?
+    // Runless B carries vb in scope (P, F)
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), ..scope.clone() },
+        .Get, "/b", .None))?
+    let r_ev = checked_fixture(make_http_event("r_ev", "pr", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { run_id: .Some("run_r"), process_run_id: .Some("proc_rc3"), ..scope.clone() },
+        .Get, "/r", .None))?
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds {
+                process_run_id: .Some("proc_rc3"), connection_id: .Some("c"), tx_id: .Some("t"), ..scope.clone()
+            }, "orders")
+    })?
+    let st = State.new()
+    for e in [u, a, b, r_ev, w] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let global_w = expect_some(resolve_event(st, "w"))?
+    assert !global_w.writer_known && global_w.attribution == .ObservedDuringRun
+    let g_view = query_run(st, "run_r", .All)
+    assert sorted_resolved_ids(g_view.observed_during_run).contains("w")
+
+    for s_view in [
+        query_run(st, "run_r", .OnlyFork("fork_rc3")),
+        query_run_scoped(st, "run_r", .All, .OnlyProject("proj_rc3")),
+        query_run_scoped(st, "run_r", .OnlyFork("fork_rc3"), .OnlyProject("proj_rc3")),
+    ] {
+        assert sorted_resolved_ids(s_view.observed_during_run).contains("w")
+    }
+}
+
+// A report that leaves fields out does not hide a contrary one.
+
+priv fn probe_rc4_check(selector_kind: u64, with_partial_u: bool, reverse: bool) -> ResolvedAttribution fails { std.NotFound, bdev.contract.ValidationError } {
+    // 0: request_id=q + verification_id=vb (disputed omitted checkpoint_id)
+    // 1: job_id=j + request_id=qb (disputed omitted verification_id)
+    // 2: trace_id=T (no span) + request_id=qb (disputed omitted verification_id)
+    // 3: verification_id=v + request_id=qb (disputed omitted checkpoint_id)
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc4"), fork_id: .Some("fork_rc4") }
+    let tid = "34343434343434343434343434343434"
+    let a = if selector_kind == 0 {
+        checked_fixture(make_http_event("a", "pa", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { request_id: .Some("q"), checkpoint_id: .Some("ca"), ..scope.clone() }, .Get, "/a", .None))?
+    } else if selector_kind == 1 {
+        checked_fixture(make_http_event("a", "pa", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { job_id: .Some("j"), verification_id: .Some("va"), ..scope.clone() }, .Get, "/a", .None))?
+    } else if selector_kind == 2 {
+        checked_fixture(make_http_event("a", "pa", 1, 10, bdev.contract.TraceContext { trace_id: .Some(tid.clone()) },
+            bdev.contract.CorrelationIds { verification_id: .Some("va"), ..scope.clone() }, .Get, "/a", .None))?
+    } else {
+        checked_fixture(make_http_event("a", "pa", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { verification_id: .Some("v"), checkpoint_id: .Some("ca"), ..scope.clone() }, .Get, "/a", .None))?
+    }
+    let u = if selector_kind == 0 {
+        checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { request_id: .Some("q"), ..scope.clone() }, .Get, "/u", .None))?
+    } else if selector_kind == 1 {
+        checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { job_id: .Some("j"), ..scope.clone() }, .Get, "/u", .None))?
+    } else if selector_kind == 2 {
+        checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext { trace_id: .Some(tid.clone()) },
+            scope, .Get, "/u", .None))?
+    } else {
+        checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { verification_id: .Some("v"), ..scope.clone() }, .Get, "/u", .None))?
+    }
+    let b = if selector_kind == 0 {
+        checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { verification_id: .Some("vb"), checkpoint_id: .Some("cb"), run_id: .Some("run_b"), ..scope.clone() }, .Get, "/b", .None))?
+    } else if selector_kind == 1 || selector_kind == 2 {
+        checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { request_id: .Some("qb"), verification_id: .Some("vb"), run_id: .Some("run_b"), ..scope.clone() }, .Get, "/b", .None))?
+    } else {
+        checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { request_id: .Some("qb"), checkpoint_id: .Some("cb"), run_id: .Some("run_b"), ..scope.clone() }, .Get, "/b", .None))?
+    }
+    let link = if selector_kind == 0 {
+        bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }
+    } else if selector_kind == 1 {
+        bdev.contract.EventLink { kind: .CausedBy, job_id: .Some("j"), request_id: .Some("qb") }
+    } else if selector_kind == 2 {
+        bdev.contract.EventLink { kind: .CausedBy, trace_id: .Some(tid), request_id: .Some("qb") }
+    } else {
+        bdev.contract.EventLink { kind: .CausedBy, verification_id: .Some("v"), request_id: .Some("qb") }
+    }
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [link],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c"), tx_id: .Some("t"), ..scope.clone() }, "orders")
+    })?
+    let st = State.new()
+    if reverse {
+        assert ingest_event(mut st, w) is .Accepted { .. }
+        assert ingest_event(mut st, b) is .Accepted { .. }
+        if with_partial_u { assert ingest_event(mut st, u) is .Accepted { .. } }
+        assert ingest_event(mut st, a) is .Accepted { .. }
+    } else {
+        assert ingest_event(mut st, a) is .Accepted { .. }
+        if with_partial_u { assert ingest_event(mut st, u) is .Accepted { .. } }
+        assert ingest_event(mut st, b) is .Accepted { .. }
+        assert ingest_event(mut st, w) is .Accepted { .. }
+    }
+    expect_some(resolve_event(st, "w"))?
+}
+
+test "Probe: control without partial u rejects" {
+    for kind in 0..4u64 {
+        let wr = probe_rc4_check(kind, false, false)?
+        assert !wr.writer_known && wr.effective_run_id.is_none()
+    }
+}
+
+test "Probe: partial u must not hide contrary peer" {
+    for kind in 0..4u64 {
+        for rev in [false, true] {
+            let wr = probe_rc4_check(kind, true, rev)?
+            assert !wr.writer_known && wr.effective_run_id.is_none()
+        }
+    }
+}
+
+// Naming an event does not hide what the other IDs of the link say.
+
+test "Probe: tx anchor must not turn conflicting into linked" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc5"), fork_id: .Some("fork_rc5") }
+    let u = checked_fixture(make_db_query_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_u"), tx_id: .Some("tx_u"), run_id: .Some("run_u"), ..scope.clone()
+        }, "orders"))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/b", .None))?
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("u"), request_id: .Some("q") }],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("conn_w"), tx_id: .Some("tx_w"), ..scope.clone() }, "orders")
+    })?
+    let tx_a = checked_fixture(make_db_query_event("tx_a", "ptx", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_u"), tx_id: .Some("tx_u"), request_id: .Some("q"), run_id: .Some("run_u"), ..scope.clone()
+        }, "orders"))?
+
+    let st = State.new()
+    for e in [u, b, w] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let before = expect_some(resolve_event(st, "w"))?
+    assert before.attribution == .Conflicting && !before.writer_known && before.effective_run_id.is_none()
+
+    assert ingest_event(mut st, tx_a) is .Accepted { .. }
+    let after = expect_some(resolve_event(st, "w"))?
+    assert after.attribution == .Conflicting && !after.writer_known && after.effective_run_id.is_none()
+}
+
+test "Probe: named link must not hide conflicting request run" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc5b"), fork_id: .Some("fork_rc5b") }
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("35353535353535353535353535353535"),
+        span_id: .Some("3500000000000001"),
+    }
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, span,
+        bdev.contract.CorrelationIds { request_id: .Some("q"), run_id: .Some("run_u"), ..scope.clone() },
+        .Get, "/u", .None))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/b", .None))?
+    let w_span = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, trace_id: span.trace_id.clone(), span_id: span.span_id.clone(), request_id: .Some("q") }],
+        ..make_db_change_event("w_span", "pws", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c1"), tx_id: .Some("t1"), ..scope.clone() }, "orders")
+    })?
+    let w_named = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("u"), trace_id: span.trace_id.clone(), span_id: span.span_id.clone(), request_id: .Some("q") }],
+        ..make_db_change_event("w_named", "pwn", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c2"), tx_id: .Some("t2"), ..scope.clone() }, "orders")
+    })?
+    let st = State.new()
+    for e in [u, b, w_span, w_named] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let rs = expect_some(resolve_event(st, "w_span"))?
+    let rn = expect_some(resolve_event(st, "w_named"))?
+    assert rs.attribution == .Conflicting
+    assert rn.attribution == .Conflicting
+}
+
+test "Probe: named link must not bypass foreign project wildcard rejection" {
+    // Unscoped u has (q, run_u); foreign-project b has (proj_other, q, run_b); w has proj_p.
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q"), run_id: .Some("run_u") }, .Get, "/u", .None))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_other"), request_id: .Some("q"), run_id: .Some("run_b") },
+        .Get, "/b", .None))?
+    let w_req = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q") }],
+        ..make_db_change_event("w_req", "pwr", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { project_id: .Some("proj_p"), connection_id: .Some("c1"), tx_id: .Some("t1") }, "orders")
+    })?
+    let w_named = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("u"), request_id: .Some("q") }],
+        ..make_db_change_event("w_named", "pwn", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { project_id: .Some("proj_p"), connection_id: .Some("c2"), tx_id: .Some("t2") }, "orders")
+    })?
+    let st = State.new()
+    for e in [u, b, w_req, w_named] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let rr = expect_some(resolve_event(st, "w_req"))?
+    let rn = expect_some(resolve_event(st, "w_named"))?
+    assert !rr.writer_known && rr.effective_run_id.is_none()
+    assert !rn.writer_known && rn.effective_run_id.is_none()
+}
+
+// IDs that a transaction supplies count like stated ones.
+
+test "Probe: tx inherited trace on span peer" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc6"), fork_id: .Some("fork_rc6") }
+    let tid = "36363636363636363636363636363636"
+    let sid = "3600000000000001"
+    let txa = checked_fixture(make_db_query_event("txa", "ptxa", 1, 10,
+        bdev.contract.TraceContext { trace_id: .Some(tid.clone()), span_id: .Some("3600000000000009") },
+        bdev.contract.CorrelationIds { connection_id: .Some("conn_1"), tx_id: .Some("tx_1"), ..scope.clone() },
+        "orders"))?
+    // j inherits trace_id = tid from tx_1 and carries span_id = sid and contrary verification_id va
+    let j_peer = checked_fixture(make_db_change_event("j_peer", "pj", 1, 10, .SqliteChangeset,
+        bdev.contract.TraceContext { span_id: .Some(sid.clone()) },
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_1"), tx_id: .Some("tx_1"), verification_id: .Some("va"), ..scope.clone()
+        }, "orders"))?
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10,
+        bdev.contract.TraceContext { trace_id: .Some(tid.clone()), span_id: .Some(sid.clone()) },
+        bdev.contract.CorrelationIds { request_id: .Some("q"), ..scope.clone() }, .Get, "/u", .None))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/b", .None))?
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("conn_w"), tx_id: .Some("tx_w"), ..scope.clone() }, "orders")
+    })?
+    let st = State.new()
+    for e in [txa, j_peer, u, b, w] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    assert expect_some(resolve_event(st, "j_peer"))?.effective_trace_id == .Some(tid)
+    let wr = expect_some(resolve_event(st, "w"))?
+    assert !wr.writer_known && wr.effective_run_id.is_none()
+}
+
+test "Probe: tx inherited request in field4" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc6b"), fork_id: .Some("fork_rc6b") }
+    let txa = checked_fixture(make_db_query_event("txa", "ptxa", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_1"), tx_id: .Some("tx_1"), request_id: .Some("q"), ..scope.clone()
+        }, "orders"))?
+    let j_peer = checked_fixture(make_db_change_event("j_peer", "pj", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds {
+            connection_id: .Some("conn_1"), tx_id: .Some("tx_1"), verification_id: .Some("va"), ..scope.clone()
+        }, "orders"))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/b", .None))?
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("conn_w"), tx_id: .Some("tx_w"), ..scope.clone() }, "orders")
+    })?
+    let st = State.new()
+    for e in [txa, j_peer, b, w] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    assert expect_some(resolve_event(st, "j_peer"))?.effective_request_id == .Some("q")
+    let wr = expect_some(resolve_event(st, "w"))?
+    assert !wr.writer_known && wr.effective_run_id.is_none()
+}
+
+// A writer without a scope is no easier to link than a job.
+
+test "Probe: unscoped writer must not skip scoped contrary peer" {
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q") }, .Get, "/u", .None))?
+    let a = checked_fixture(make_http_event("a", "pa", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_a"), request_id: .Some("q"), verification_id: .Some("va") },
+        .Get, "/a", .None))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), run_id: .Some("run_b") },
+        .Get, "/b", .None))?
+    let link = bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [link.clone()],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c"), tx_id: .Some("t") }, "orders")
+    })?
+    let j = checked_fixture(make_job_event("j", "pj", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { run_id: .Some("run_j"), job_id: .Some("job_rc7") },
+        [bdev.contract.EventLink { kind: .JobOrigin, ..link }], 1, .Succeeded))?
+    let st = State.new()
+    for e in [u, a, b, w, j] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let job = expect_some(query_job(st, "job_rc7"))?
+    let wr = expect_some(resolve_event(st, "w"))?
+    assert job.is_orphan
+    assert !wr.writer_known && wr.effective_run_id.is_none()
+}
+
+test "Probe: unscoped writer same span derived proj peer" {
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("37373737373737373737373737373737"),
+        span_id: .Some("3700000000000001"),
+    }
+    let p_ev = checked_fixture(make_http_event("p_ev", "pp", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_a"), request_id: .Some("req_p") }, .Get, "/p", .None))?
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, span,
+        bdev.contract.CorrelationIds { request_id: .Some("q") }, .Get, "/u", .None))?
+    let a = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("p_ev") }],
+        ..make_http_event("a", "pa", 1, 10, span,
+            bdev.contract.CorrelationIds { verification_id: .Some("va") }, .Get, "/a", .None)
+    })?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), run_id: .Some("run_b") }, .Get, "/b", .None))?
+    let link = bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [link.clone()],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c"), tx_id: .Some("t") }, "orders")
+    })?
+    let j = checked_fixture(make_job_event("j", "pj", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { run_id: .Some("run_j"), job_id: .Some("job_rc7b") },
+        [bdev.contract.EventLink { kind: .JobOrigin, ..link }], 1, .Succeeded))?
+    let st = State.new()
+    for e in [p_ev, u, a, b, w, j] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let job = expect_some(query_job(st, "job_rc7b"))?
+    let wr = expect_some(resolve_event(st, "w"))?
+    assert job.is_orphan
+    assert !wr.writer_known && wr.effective_run_id.is_none()
+}
+
+// Reports of one exact span share what links derive for them.
+
+test "Probe: same span contradictory derived runs must conflict" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc8"), fork_id: .Some("fork_rc8") }
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("38383838383838383838383838383838"),
+        span_id: .Some("3800000000000001"),
+    }
+    let a = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_a") }],
+        ..make_http_event("a", "pa", 1, 10, span, scope, .Get, "/a", .None)
+    })?
+    let b = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_b") }],
+        ..make_http_event("b", "pb", 1, 10, span, scope, .Get, "/b", .None)
+    })?
+    let child = checked_fixture(make_http_event("c", "pc", 1, 10,
+        bdev.contract.TraceContext { trace_id: span.trace_id.clone(), span_id: .Some("3800000000000002"), parent_span_id: span.span_id.clone() },
+        scope, .Get, "/c", .None))?
+    let st = State.new()
+    for e in [a, b, child] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let rc = expect_some(resolve_event(st, "c"))?
+    let ra = expect_some(resolve_event(st, "a"))?
+    let rb = expect_some(resolve_event(st, "b"))?
+    assert rc.attribution == .Conflicting
+    assert ra.attribution == .Conflicting && rb.attribution == .Conflicting
+}
+
+test "Probe: same span derived proj cannot skip exact span peer" {
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("39393939393939393939393939393939"),
+        span_id: .Some("3900000000000001"),
+    }
+    let p_main = checked_fixture(make_http_event("p_main", "pm", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_main"), request_id: .Some("r_m") }, .Get, "/m", .None))?
+    let p_other = checked_fixture(make_http_event("p_other", "po", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_other"), request_id: .Some("r_o") }, .Get, "/o", .None))?
+    let u = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("p_main") }],
+        ..make_http_event("u", "pu", 1, 10, span, bdev.contract.CorrelationIds { request_id: .Some("q") }, .Get, "/u", .None)
+    })?
+    let a = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("p_other") }],
+        ..make_http_event("a", "pa", 1, 10, span, bdev.contract.CorrelationIds { verification_id: .Some("va") }, .Get, "/a", .None)
+    })?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_main"), verification_id: .Some("vb"), run_id: .Some("run_b") },
+        .Get, "/b", .None))?
+    let w = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }],
+        ..make_db_change_event("w", "pw", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { project_id: .Some("proj_main"), connection_id: .Some("c"), tx_id: .Some("t") }, "orders")
+    })?
+    let st = State.new()
+    for e in [p_main, p_other, u, a, b, w] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let wr = expect_some(resolve_event(st, "w"))?
+    assert !wr.writer_known && wr.effective_run_id.is_none()
+}
+
+// Every ID that the link names must fit the same cause.
+
+test "Probe: dual request peer ver contradiction" {
+    let scope = bdev.contract.CorrelationIds { project_id: .Some("proj_rc9"), fork_id: .Some("fork_rc9") }
+    let span = bdev.contract.TraceContext {
+        trace_id: .Some("40404040404040404040404040404040"),
+        span_id: .Some("4000000000000001"),
+    }
+    let u = checked_fixture(make_http_event("u", "pu", 1, 10, span,
+        bdev.contract.CorrelationIds { request_id: .Some("q"), ..scope.clone() }, .Get, "/u", .None))?
+    let a = checked_fixture(make_http_event("a", "pa", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { request_id: .Some("q"), verification_id: .Some("va"), ..scope.clone() },
+        .Get, "/a", .None))?
+    let b = checked_fixture(make_http_event("b", "pb", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { verification_id: .Some("vb"), run_id: .Some("run_b"), ..scope.clone() },
+        .Get, "/b", .None))?
+    let w_req = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, request_id: .Some("q"), verification_id: .Some("vb") }],
+        ..make_db_change_event("w_req", "p1", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c1"), tx_id: .Some("t1"), ..scope.clone() }, "orders")
+    })?
+    let w_span = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, trace_id: span.trace_id.clone(), span_id: span.span_id.clone(), verification_id: .Some("vb") }],
+        ..make_db_change_event("w_span", "p2", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c2"), tx_id: .Some("t2"), ..scope.clone() }, "orders")
+    })?
+    let w_ev = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, event_id: .Some("u"), verification_id: .Some("vb") }],
+        ..make_db_change_event("w_ev", "p3", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { connection_id: .Some("c3"), tx_id: .Some("t3"), ..scope.clone() }, "orders")
+    })?
+    let st = State.new()
+    for e in [u, a, b, w_req, w_span, w_ev] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let rr = expect_some(resolve_event(st, "w_req"))?
+    let rs = expect_some(resolve_event(st, "w_span"))?
+    let re = expect_some(resolve_event(st, "w_ev"))?
+    assert !rr.writer_known && rr.effective_run_id.is_none()
+    assert !rs.writer_known && rs.effective_run_id.is_none()
+    assert !re.writer_known && re.effective_run_id.is_none()
+}
+
+test "Probe: run id plus fork cross project collision" {
+    let e1 = checked_fixture(make_http_event("e1", "p1", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_1"), fork_id: .Some("fork_1"), run_id: .Some("run_x") },
+        .Get, "/1", .None))?
+    let e2 = checked_fixture(make_http_event("e2", "p2", 1, 10, bdev.contract.TraceContext {},
+        bdev.contract.CorrelationIds { project_id: .Some("proj_2"), fork_id: .Some("fork_1"), run_id: .Some("run_x") },
+        .Get, "/2", .None))?
+    let w_bare = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_x") }],
+        ..make_db_change_event("w_bare", "pw1", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { project_id: .Some("proj_1"), fork_id: .Some("fork_1"), connection_id: .Some("c1"), tx_id: .Some("t1") }, "orders")
+    })?
+    let w_fork = checked_fixture(bdev.contract.ValidatedEvent {
+        links: [bdev.contract.EventLink { kind: .CausedBy, run_id: .Some("run_x"), fork_id: .Some("fork_1") }],
+        ..make_db_change_event("w_fork", "pw2", 1, 10, .SqliteChangeset, bdev.contract.TraceContext {},
+            bdev.contract.CorrelationIds { project_id: .Some("proj_1"), fork_id: .Some("fork_1"), connection_id: .Some("c2"), tx_id: .Some("t2") }, "orders")
+    })?
+    let st = State.new()
+    for e in [e1, e2, w_bare, w_fork] {
+        assert ingest_event(mut st, e) is .Accepted { .. }
+    }
+    let rb = expect_some(resolve_event(st, "w_bare"))?
+    let rf = expect_some(resolve_event(st, "w_fork"))?
+    assert rb.writer_known == rf.writer_known && rb.effective_run_id == rf.effective_run_id
+}
