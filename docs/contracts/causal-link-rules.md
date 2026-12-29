@@ -81,6 +81,8 @@ What one event derives can depend on what others derive, so the resolver works i
 
 Some events keep changing each other in a circle and never agree. An event that loses or replaces a value more than eight times is **unsettled**: a run, a project, a fork, a conflict or an unclear scope. It keeps what it states itself, and nothing is derived for it. It supports no link, supplies nothing to other events and leaves its transaction without an anchor. It is unknown, unless it has a conflict from its own evidence.
 
+A run or project has to go back to an event that states it, or for a run also to a link that names it. If its source stops counting while the rounds are still running, the events behind it could keep the value alive by supplying it to each other. The resolver looks for such values when the rounds end. The events that have them show no derived run or project and supply none.
+
 ## Known limit
 
 A few request splits still create a link, or gain a run, outside the three cases under priority 3. The checks report them as failures. Trying every split of the 9 million graphs with up to four reports finds 1,058 in 127 million request splits. Of these, 706 gain a run, and in 556 of them the result was a link without a run before. None of 60 million span splits creates a link or gains a run. The known shapes are:
