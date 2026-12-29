@@ -67,6 +67,12 @@ A link whose IDs match no stored report is unknown. It does not make the writer 
 
 This does not make attribution depend on arrival order. The same stored events always give the same answer, whatever order they arrived in. New evidence can turn unknown into linked.
 
+## Links that depend on each other
+
+What one event derives can depend on what others derive, so the resolver works in rounds. Each round reads only the results of the round before, and the first starts from what the events state themselves. The rounds of a group of related events are the same whatever else is stored.
+
+Some events keep changing each other in a circle and never agree. An event that loses or replaces a value more than eight times is **unsettled**: a run, a project, a fork, a conflict or an unclear scope. It keeps what it states itself, and nothing is derived for it. It supports no link, supplies nothing to other events and leaves its transaction without an anchor. It is unknown, unless it has a conflict from its own evidence.
+
 ## Known limit
 
 A few request splits still create a link, or gain a run, outside the three cases under priority 3. The checks report them as failures. Trying every split of the 9 million graphs with up to four reports finds 1,058 in 127 million request splits. Of these, 706 gain a run, and in 556 of them the result was a link without a run before. None of 60 million span splits creates a link or gains a run. The known shapes are:

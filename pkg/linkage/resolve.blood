@@ -67,6 +67,41 @@ priv struct EventTxInheritance {
     pub inherited_prov_fork: Option<str>,
 }
 
+/// What one resolution has decided for good. Every entry only ever grows, and each
+/// new pass starts from nothing but these and the stored events. A pass that adds
+/// nothing is the last one, so the passes end, and passes that only other events
+/// need change nothing here.
+priv struct Latches {
+    // No source of a run, scope or link for any other event.
+    pub disqualified: Vec<bool>,
+    // Kept losing values that it had, so nothing derived for it is certain.
+    pub unsettled: Vec<bool>,
+    pub event_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
+    pub replay_violated: Vec<bool>,
+    pub replay_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
+    pub replay_is_child: Vec<bool>,
+    pub run_reassigned: Vec<bool>,
+    pub tx_disqualified: std.SecureMap<str, bool>,
+    pub tx_durability: std.SecureMap<str, bool>,
+    pub tx_conflicts: std.SecureMap<str, Vec<bdev.contract.DerivedConflict>>,
+    // The trace and request of a transaction that put a report on a span in conflict.
+    // The conflict reaches the transaction, but the report stays on that span.
+    pub kept_ids: Vec<EventTxInheritance>,
+}
+
+/// The events of each transaction that a pass can see, and what the transaction gives them.
+priv struct TxRound {
+    pub groups: std.SecureMap<str, TxGroupAnalysis>,
+    pub inherited: Vec<EventTxInheritance>,
+}
+
+/// The contexts on which a pass agrees, or the events that keep it from agreeing.
+priv struct PassResult {
+    pub ctx: Vec<EventCausalCtx>,
+    pub tx: TxRound,
+    pub unsettled: Vec<u64> = [],
+}
+
 priv struct FieldResolution {
     pub value: Option<str>,
     pub conflict: Option<bdev.contract.DerivedConflict>,
@@ -103,6 +138,7 @@ priv struct ScopeGlobalHints {
     pub project_filter: ProjectFilter,
     pub event_conflicted: Vec<bool>,
     pub event_prov_scope_conflicted: Vec<bool>,
+    pub event_unsettled: Vec<bool> = [],
     pub event_invalid_parent: Vec<bool>,
     pub event_replay_violated: Vec<bool>,
     pub event_replay_is_child: Vec<bool>,
@@ -139,6 +175,7 @@ priv struct ResolvedStore {
     pub tx_inherited: Vec<EventTxInheritance>,
     pub writer_disqualified: Vec<bool>,
     pub writer_grounded: Vec<bool>,
+    pub unsettled: Vec<bool>,
     pub resolved: Vec<ResolvedAttribution>,
 }
 
@@ -1147,9 +1184,8 @@ priv fn compute_writer_grounded(
     let anchored_fork = grounded_fork.clone()
     let by_link: Vec<bool> = Vec.filled(n, false)
     let refused: Vec<bool> = Vec.filled(n, false)
-    let max_iters = saturating_add_u64(n, 1)
-    let iter: u64 = 0
-    while iter < max_iters {
+    // Each round but the last grounds another writer, and each new start refuses one.
+    while true {
         let cand_proj: Vec<Option<str>> = []
         let cand_fork: Vec<Option<str>> = []
         for j in 0..n {
@@ -1273,10 +1309,7 @@ priv fn compute_writer_grounded(
             grounded_proj = anchored_proj.clone()
             grounded_fork = anchored_fork.clone()
             by_link = Vec.filled(n, false)
-            iter = 0
-            continue
         }
-        iter = saturating_add_u64(iter, 1)
     }
 
     WriterGroundingResult {
@@ -1400,194 +1433,90 @@ priv fn extract_replay_refs(ev: bdev.contract.ValidatedEvent) -> ReplayRefSet {
     }
 }
 
-/// Stage 2 & inner propagation fixed-point: Conflict-aware, cycle-safe bounded synchronous
-/// fixed-point resolving multi-hop `CausedBy` / `JobOrigin` and `parent_span_id` inheritance for
-/// `run_id`, `project_id`, and transitive `fork_id` conflict checks.
-/// Strictly skips EVERY event with `disqualified[j] == true` as a source of run, project, or fork
-/// context, preserves separate execution runs for `JobExecution` and replay events, never fabricates
-/// `fork_id` onto forkless events, and runs identically for global and scoped passes via `allowed_mask`.
-priv fn run_causal_fixed_point(
+// An event may lose this many things in one pass before it counts as unsettled.
+priv const MOST_LOSSES: u64 = 8
+
+priv fn is_lost(a: Option<str>, b: Option<str>) -> bool { a.is_some() && a != b }
+
+// Whether a value that one round had is gone or replaced in the next one. What was
+// empty before does not count.
+priv fn loses_value(a: EventCausalCtx, b: EventCausalCtx) -> bool {
+    if is_lost(a.run_val, b.run_val) || is_lost(a.run_carrier, b.run_carrier) || is_lost(a.run_src_proj, b.run_src_proj)
+        || is_lost(a.run_src_fork, b.run_src_fork) || is_lost(a.proj_val, b.proj_val) || is_lost(a.proj_carrier, b.proj_carrier)
+        || is_lost(a.fork_ctx_val, b.fork_ctx_val) || is_lost(a.fork_ctx_carrier, b.fork_ctx_carrier)
+        || (a.prov_scope_conflicted && !b.prov_scope_conflicted) || (a.run_conflicted && !b.run_conflicted)
+        || (a.proj_conflicted && !b.proj_conflicted) || (a.fork_conflicted && !b.fork_conflicted)
+    {
+        return true
+    }
+    for had in a.conflicts {
+        if !has_conflict_for_field(b.conflicts, had.field) { return true }
+    }
+    false
+}
+
+// Whether a conflict that both rounds have names other sources in the next one.
+priv fn swaps_claims(a: EventCausalCtx, b: EventCausalCtx) -> bool {
+    for had in a.conflicts {
+        for has in b.conflicts {
+            if has.field != had.field { continue }
+            for claim in had.claims { if !has.claims.contains(claim) { return true } }
+        }
+    }
+    false
+}
+
+/// Finds the contexts on which all events agree: the run, project and fork that each
+/// has from itself, its transaction, its parent span and its links, and the conflicts
+/// between these. Disqualified events supply nothing, a job execution or a replay
+/// takes no run from a link, and no event gets a fork that it does not state.
+///
+/// Each round reads only the round before, and the first one starts from nothing. So
+/// the rounds of a group of related events are the same whatever else is stored.
+///
+/// Why this ends: an event can only gain so much before it loses something, and an
+/// event that loses something more than `MOST_LOSSES` times ends the pass and is
+/// latched as unsettled. A latched event derives nothing, so it never changes again,
+/// and there are only as many passes like that as there are events. Two events that
+/// take a conflict from each other can swap the sources it names for ever, without a
+/// change in what is in conflict. After as many swaps an event keeps them all.
+priv fn settle_contexts(
     state: State,
     facts: LinkFacts,
+    tx_members: Vec<(str, Vec<u64>)>,
     l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
     parent_walks: Vec<ParentWalkResult>,
-    tx_inherited: Vec<EventTxInheritance>,
-    disqualified: Vec<bool>,
-    replay_violated_latch: Vec<bool>,
-    replay_conflicts_latch: Vec<Vec<bdev.contract.DerivedConflict>>,
-    latched_event_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
+    latches: Latches,
     use_mask: bool,
     allowed_mask: Vec<bool>,
     hints: ScopeGlobalHints,
-) -> Vec<EventCausalCtx> {
+) -> PassResult {
     let n = state.events.len()
-    let cur: Vec<EventCausalCtx> = []
     let has_any_graph_edge = false
     let has_any_causal_link = false
-
-    let l1_proj_conf: Vec<bool> = []
-    let l1_run_conf: Vec<bool> = []
-    let l1_fork_conf: Vec<bool> = []
-    let base_disqualified: Vec<bool> = []
-
     for i in 0..n {
         let ev = state.events[i].event
-        let l1_has_any = l1_conflicts[i].len() > 0
-        let rep_viol = replay_violated_latch[i]
-            || replay_conflicts_latch[i].len() > 0
-            || (hints.active && hints.event_replay_violated[i])
-        let pw_bad = parent_walks[i].link_state == .InvalidParent
-            || parent_walks[i].conflicts.len() > 0
-            || (hints.active && hints.event_invalid_parent[i])
-        let tx_bad = tx_inherited[i].tx_has_conflict || tx_inherited[i].conflicts.len() > 0
-
-        l1_proj_conf.push(
-            has_conflict_for_field(l1_conflicts[i], .ProjectId)
-                || has_conflict_for_field(replay_conflicts_latch[i], .ProjectId)
-                || has_conflict_for_field(latched_event_conflicts[i], .ProjectId),
-        )
-        l1_run_conf.push(
-            has_conflict_for_field(l1_conflicts[i], .RunId)
-                || has_conflict_for_field(replay_conflicts_latch[i], .RunId)
-                || has_conflict_for_field(latched_event_conflicts[i], .RunId),
-        )
-        l1_fork_conf.push(
-            has_conflict_for_field(l1_conflicts[i], .ForkId)
-                || has_conflict_for_field(replay_conflicts_latch[i], .ForkId)
-                || has_conflict_for_field(latched_event_conflicts[i], .ForkId),
-        )
-        base_disqualified.push(
-            disqualified[i]
-                || l1_has_any
-                || rep_viol
-                || pw_bad
-                || tx_bad
-                || latched_event_conflicts[i].len() > 0,
-        )
-
         if (!use_mask || allowed_mask[i]) && (ev.links.len() > 0 || parent_walks[i].link_state == .Resolved) {
             has_any_graph_edge = true
             has_any_causal_link = has_any_causal_link || has_causal_link(ev)
         }
     }
-
-    // Round 0: base direct, layer-1 flags, parent-walk, latched conflicts, and current tx inheritance.
-    // Explicit causal links are evaluated uniformly in the Jacobi loop below via `evaluate_causal_link`.
-    for i in 0..n {
-        if use_mask && !allowed_mask[i] {
-            cur.push(empty_causal_ctx())
-            continue
-        }
-        let ev = state.events[i].event
-        let pw = parent_walks[i]
-        let txi = tx_inherited[i]
-        let tx_prov_compatible = opt_scope_compatible(ev.ids.project_id, txi.inherited_prov_proj)
-            && opt_scope_compatible(ev.ids.fork_id, txi.inherited_prov_fork)
-
-        let conflicts: Vec<bdev.contract.DerivedConflict> = []
-        push_all_conflicts(mut conflicts, pw.conflicts)
-        push_all_conflicts(mut conflicts, txi.conflicts)
-        push_all_conflicts(mut conflicts, latched_event_conflicts[i])
-
-        let proj_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-        if ev.ids.project_id is .Some(v) {
-            proj_claims.push(dclaim("event:${ev.event_id}", v))
-        }
-        if tx_prov_compatible {
-            if txi.inherited_project_id is .Some(v) {
-                proj_claims.push(dclaim(txi.anchor_label, v))
-            }
-        }
-
-        let run_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-        if ev.ids.run_id is .Some(v) {
-            run_claims.push(dclaim("event:${ev.event_id}", v))
-        }
-        if tx_prov_compatible {
-            if txi.inherited_run_id is .Some(v) {
-                run_claims.push(dclaim(txi.anchor_label, v))
-            }
-        }
-
-        let fork_claims: Vec<bdev.contract.DerivedConflictClaim> = []
-        if ev.ids.fork_id is .Some(v) {
-            fork_claims.push(dclaim("event:${ev.event_id}", v))
-        }
-
-        let proj_res = resolve_field_across_sources(.ProjectId, conflicts, proj_claims)
-        if proj_res.conflict is .Some(c) { conflicts.push(move c) }
-        let run_res = resolve_field_across_sources(.RunId, conflicts, run_claims)
-        if run_res.conflict is .Some(c) { conflicts.push(move c) }
-        let fork_res = resolve_field_across_sources(.ForkId, conflicts, fork_claims)
-        if fork_res.conflict is .Some(c) { conflicts.push(move c) }
-
-        let norm = if conflicts.len() > 0 { merge_derived_conflicts_uncapped(conflicts) } else { [] }
-        let proj_conf = l1_proj_conf[i] || has_conflict_for_field(norm, .ProjectId)
-        let run_conf = l1_run_conf[i] || has_conflict_for_field(norm, .RunId)
-        let fork_conf = l1_fork_conf[i] || has_conflict_for_field(norm, .ForkId)
-
-        let proj_val: Option<str> = if proj_conf { .None } else { proj_res.value }
-        let proj_carrier: Option<str> = if proj_val.is_some() && proj_claims.len() > 0 {
-            .Some(proj_claims[0].carrier.clone())
-        } else {
-            .None
-        }
-        let run_val: Option<str> = if run_conf || replay_violated_latch[i] { .None } else { run_res.value }
-        let run_carrier: Option<str> = if run_val.is_some() && run_claims.len() > 0 {
-            .Some(run_claims[0].carrier.clone())
-        } else {
-            .None
-        }
-        let fork_ctx_val: Option<str> = if fork_conf { .None } else { fork_res.value }
-        let fork_ctx_carrier: Option<str> = if fork_ctx_val.is_some() && fork_claims.len() > 0 {
-            .Some(fork_claims[0].carrier.clone())
-        } else {
-            .None
-        }
-        let run_src_proj: Option<str> = if tx_prov_compatible {
-            opt_or_str(proj_val, txi.inherited_prov_proj)
-        } else {
-            proj_val.clone()
-        }
-        let run_src_fork: Option<str> = if tx_prov_compatible {
-            opt_or_str(fork_ctx_val, txi.inherited_prov_fork)
-        } else {
-            fork_ctx_val.clone()
-        }
-
-        cur.push(EventCausalCtx {
-            run_val,
-            run_carrier,
-            run_src_proj,
-            run_src_fork,
-            prov_scope_conflicted: false,
-            run_conflicted: run_conf,
-            proj_val,
-            proj_carrier,
-            proj_conflicted: proj_conf,
-            fork_ctx_val,
-            fork_ctx_carrier,
-            fork_conflicted: fork_conf,
-            conflicts: norm,
-        })
-    }
-
-    if !has_any_graph_edge {
-        return cur
-    }
-
     let empty_grounded: Vec<bool> = Vec.filled(n, false)
-    let joined_spans = inherited_span_members(state, tx_inherited, use_mask, allowed_mask)
+    let cur: Vec<EventCausalCtx> = Vec.filled(n, empty_causal_ctx())
+    let tx = TxRound { groups: std.SecureMap.with_key(state.sip_key), inherited: Vec.filled(n, empty_tx_inheritance()) }
+    let joined_spans: std.SecureMap<str, Vec<u64>> = std.SecureMap.with_key(state.sip_key)
+    let losses: Vec<u64> = Vec.filled(n, 0)
+    let swaps: Vec<u64> = Vec.filled(n, 0)
+    // What changed in the round before. Everything has to be looked at once.
+    let moved: Vec<bool> = Vec.filled(n, true)
+    // The first round knows only what each event states and its transaction supplies.
+    let first = true
+    while true {
+        let tx_moved = inherit_from_transactions(
+            state, tx_members, l1_conflicts, parent_walks, latches, cur, moved, false, hints, mut tx,
+        )
+        if tx_moved.contains(true) { joined_spans = inherited_span_members(state, tx.inherited, use_mask, allowed_mask) }
 
-    // Synchronous Jacobi relaxation. A link can look conflicting before the runs that other
-    // links supply are known, so each round forms its conflicts again. Links that change each
-    // other's result in a circle start over, and then keep every conflict they reach.
-    let base = cur.clone()
-    let max_iters = saturating_add_u64(n, 1)
-    let circle = CircleSearch { before: Vec.filled(n, false), moved: Vec.filled(n, false) }
-    let keeps = false
-    let iter: u64 = 0
-    while iter < max_iters || !keeps {
         let source_disqualified: Vec<bool> = []
         let cand_proj: Vec<Option<str>> = []
         let cand_fork: Vec<Option<str>> = []
@@ -1595,7 +1524,16 @@ priv fn run_causal_fixed_point(
         for i in 0..n {
             let cev = state.events[i].event
             source_disqualified.push(
-                base_disqualified[i]
+                latches.disqualified[i]
+                    || l1_conflicts[i].len() > 0
+                    || latches.replay_violated[i]
+                    || latches.replay_conflicts[i].len() > 0
+                    || latches.event_conflicts[i].len() > 0
+                    || parent_walks[i].link_state == .InvalidParent
+                    || parent_walks[i].conflicts.len() > 0
+                    || (hints.active && (hints.event_replay_violated[i] || hints.event_invalid_parent[i]))
+                    || tx.inherited[i].tx_has_conflict
+                    || tx.inherited[i].conflicts.len() > 0
                     || cur[i].conflicts.len() > 0
                     || cur[i].run_conflicted
                     || cur[i].proj_conflicted
@@ -1613,9 +1551,9 @@ priv fn run_causal_fixed_point(
             cand_run.push(opt_or_str(cur[i].run_val, cev.ids.run_id))
         }
 
-        let stage: Option<LinkStage> = if has_any_causal_link {
+        let stage: Option<LinkStage> = if has_any_causal_link && !first {
             .Some(build_link_stage(
-                facts, tx_inherited, use_mask, allowed_mask, hints, source_disqualified, empty_grounded, cand_proj, cand_fork,
+                facts, tx.inherited, use_mask, allowed_mask, hints, source_disqualified, empty_grounded, cand_proj, cand_fork,
                 cand_run,
             ))
         } else {
@@ -1623,27 +1561,27 @@ priv fn run_causal_fixed_point(
         }
         let next = cur.clone()
         let changed = false
+        let unsettled: Vec<u64> = []
 
         for i in 0..n {
+            moved[i] = false
             if use_mask && !allowed_mask[i] { continue }
             let ev = state.events[i].event
             let pw = parent_walks[i]
-            let txi = tx_inherited[i]
-            let prev_self = cur[i]
-            let held = if keeps { cur[i] } else { base[i] }
+            // Without a link or parent, only the transaction can change anything.
+            if !first && !tx_moved[i] && ev.links.len() == 0 && pw.link_state != .Resolved { continue }
+            let txi = tx.inherited[i]
+            let follows = !first && !latches.unsettled[i]
             let allow_caused_by_run = ev.kind != .JobExecution && !is_replay_event(ev)
-
-            if ev.links.len() == 0 && pw.link_state != .Resolved { continue }
 
             let conflicts: Vec<bdev.contract.DerivedConflict> = []
             push_all_conflicts(mut conflicts, pw.conflicts)
             push_all_conflicts(mut conflicts, txi.conflicts)
-            push_all_conflicts(mut conflicts, latched_event_conflicts[i])
-            push_all_conflicts(mut conflicts, held.conflicts)
+            push_all_conflicts(mut conflicts, latches.event_conflicts[i])
 
-            let proj_conf = held.proj_conflicted
-            let run_conf = held.run_conflicted
-            let fork_conf = held.fork_conflicted
+            let proj_conf = is_in_conflict(l1_conflicts, latches, i, .ProjectId)
+            let run_conf = is_in_conflict(l1_conflicts, latches, i, .RunId)
+            let fork_conf = is_in_conflict(l1_conflicts, latches, i, .ForkId)
 
             let tx_prov_compatible = opt_scope_compatible(ev.ids.project_id, txi.inherited_prov_proj)
                 && opt_scope_compatible(ev.ids.fork_id, txi.inherited_prov_fork)
@@ -1702,7 +1640,7 @@ priv fn run_causal_fixed_point(
             let src_fork: Option<str> = ev.ids.fork_id.clone()
 
             // Propagate from immediate parent span events (only when parent is not disqualified).
-            if pw.link_state == .Resolved {
+            if follows && pw.link_state == .Resolved {
                 if ev.trace.trace_id is .Some(tid) {
                     if ev.trace.parent_span_id is .Some(psid) {
                         let skey = make_span_key(tid, psid)
@@ -1717,8 +1655,8 @@ priv fn run_causal_fixed_point(
                                 if pctx.proj_conflicted {
                                     push_conflicts_for_field(mut conflicts, l1_conflicts[pidx], .ProjectId)
                                     push_conflicts_for_field(mut conflicts, pctx.conflicts, .ProjectId)
-                                    push_conflicts_for_field(mut conflicts, replay_conflicts_latch[pidx], .ProjectId)
-                                    push_conflicts_for_field(mut conflicts, latched_event_conflicts[pidx], .ProjectId)
+                                    push_conflicts_for_field(mut conflicts, latches.replay_conflicts[pidx], .ProjectId)
+                                    push_conflicts_for_field(mut conflicts, latches.event_conflicts[pidx], .ProjectId)
                                     proj_conf = true
                                 } else if !source_disqualified[pidx] {
                                     if pctx.proj_val is .Some(pv) {
@@ -1728,8 +1666,8 @@ priv fn run_causal_fixed_point(
                                 if pctx.fork_conflicted {
                                     push_conflicts_for_field(mut conflicts, l1_conflicts[pidx], .ForkId)
                                     push_conflicts_for_field(mut conflicts, pctx.conflicts, .ForkId)
-                                    push_conflicts_for_field(mut conflicts, replay_conflicts_latch[pidx], .ForkId)
-                                    push_conflicts_for_field(mut conflicts, latched_event_conflicts[pidx], .ForkId)
+                                    push_conflicts_for_field(mut conflicts, latches.replay_conflicts[pidx], .ForkId)
+                                    push_conflicts_for_field(mut conflicts, latches.event_conflicts[pidx], .ForkId)
                                     fork_conf = true
                                 } else if !source_disqualified[pidx] {
                                     if pctx.fork_ctx_val is .Some(fv) {
@@ -1739,8 +1677,8 @@ priv fn run_causal_fixed_point(
                                 if pctx.run_conflicted {
                                     push_conflicts_for_field(mut conflicts, l1_conflicts[pidx], .RunId)
                                     push_conflicts_for_field(mut conflicts, pctx.conflicts, .RunId)
-                                    push_conflicts_for_field(mut conflicts, replay_conflicts_latch[pidx], .RunId)
-                                    push_conflicts_for_field(mut conflicts, latched_event_conflicts[pidx], .RunId)
+                                    push_conflicts_for_field(mut conflicts, latches.replay_conflicts[pidx], .RunId)
+                                    push_conflicts_for_field(mut conflicts, latches.event_conflicts[pidx], .RunId)
                                     run_conf = true
                                 } else if !source_disqualified[pidx] {
                                     if pctx.run_val is .Some(rv) {
@@ -1767,6 +1705,7 @@ priv fn run_causal_fixed_point(
             let link_verdicts: Vec<LinkVerdict> = []
             let link_scope_conflicted = false
             for asked in facts.links[i] {
+                if !follows { break }
                 let link = asked.link
                 // Replay references form one target across all links and the
                 // envelope. The isolation pass checks its project as a whole.
@@ -1881,8 +1820,8 @@ priv fn run_causal_fixed_point(
                             if explicit_event_target || !link_eval.eligible {
                                 push_conflicts_for_field(mut conflicts, l1_conflicts[tidx], .ProjectId)
                                 push_conflicts_for_field(mut conflicts, tctx.conflicts, .ProjectId)
-                                push_conflicts_for_field(mut conflicts, replay_conflicts_latch[tidx], .ProjectId)
-                                push_conflicts_for_field(mut conflicts, latched_event_conflicts[tidx], .ProjectId)
+                                push_conflicts_for_field(mut conflicts, latches.replay_conflicts[tidx], .ProjectId)
+                                push_conflicts_for_field(mut conflicts, latches.event_conflicts[tidx], .ProjectId)
                                 proj_conf = true
                             }
                         } else if !source_disqualified[tidx] {
@@ -1906,8 +1845,8 @@ priv fn run_causal_fixed_point(
                             if explicit_event_target || !link_eval.eligible {
                                 push_conflicts_for_field(mut conflicts, l1_conflicts[tidx], .ForkId)
                                 push_conflicts_for_field(mut conflicts, tctx.conflicts, .ForkId)
-                                push_conflicts_for_field(mut conflicts, replay_conflicts_latch[tidx], .ForkId)
-                                push_conflicts_for_field(mut conflicts, latched_event_conflicts[tidx], .ForkId)
+                                push_conflicts_for_field(mut conflicts, latches.replay_conflicts[tidx], .ForkId)
+                                push_conflicts_for_field(mut conflicts, latches.event_conflicts[tidx], .ForkId)
                                 fork_conf = true
                             }
                         } else {
@@ -1935,8 +1874,8 @@ priv fn run_causal_fixed_point(
                             if explicit_event_target || !link_eval.eligible {
                                 push_conflicts_for_field(mut conflicts, l1_conflicts[tidx], .RunId)
                                 push_conflicts_for_field(mut conflicts, tctx.conflicts, .RunId)
-                                push_conflicts_for_field(mut conflicts, replay_conflicts_latch[tidx], .RunId)
-                                push_conflicts_for_field(mut conflicts, latched_event_conflicts[tidx], .RunId)
+                                push_conflicts_for_field(mut conflicts, latches.replay_conflicts[tidx], .RunId)
+                                push_conflicts_for_field(mut conflicts, latches.event_conflicts[tidx], .RunId)
                                 // Reports on the other IDs of the link can state more runs.
                                 if link_eval.named_runs.len() > 0 {
                                     conflicts.push(bdev.contract.DerivedConflict {
@@ -1981,7 +1920,7 @@ priv fn run_causal_fixed_point(
             } else {
                 .None
             }
-            let run_val: Option<str> = if run_conf || replay_violated_latch[i] { .None } else { run_res.value }
+            let run_val: Option<str> = if run_conf || latches.replay_violated[i] { .None } else { run_res.value }
             let run_carrier: Option<str> = if run_val.is_some() && run_claims.len() > 0 {
                 .Some(run_claims[0].carrier.clone())
             } else {
@@ -2033,52 +1972,32 @@ priv fn run_causal_fixed_point(
                 fork_conflicted: fork_conf,
                 conflicts: norm,
             }
-            if !causal_ctx_eq(prev_self, updated) {
+            if swaps_claims(cur[i], updated) {
+                swaps[i] += 1
+                if swaps[i] > MOST_LOSSES {
+                    let kept: Vec<bdev.contract.DerivedConflict> = []
+                    for c in updated.conflicts { push_conflicts_for_field(mut kept, cur[i].conflicts, c.field) }
+                    add_conflicts(mut updated.conflicts, kept)
+                }
+            }
+            if !causal_ctx_eq(cur[i], updated) {
                 changed = true
-                circle.moved[i] = true
+                moved[i] = true
+                if loses_value(cur[i], updated) {
+                    losses[i] += 1
+                    if losses[i] > MOST_LOSSES { unsettled.push(i) }
+                }
             }
             next[i] = updated
         }
 
         cur = next
-        if !changed {
-            break
+        if unsettled.len() > 0 || (!changed && !first) || (first && !has_any_graph_edge && tx_members.len() == 0) {
+            return PassResult { ctx: cur, tx, unsettled }
         }
-        iter = saturating_add_u64(iter, 1)
-        if !keeps && (closes_circle(mut circle) || iter >= saturating_add_u64(max_iters, max_iters)) {
-            for i in 0..n {
-                if circle.moved[i] { cur[i] = base[i].clone() }
-            }
-            keeps = true
-            iter = 0
-        }
+        first = false
     }
-
-    cur
-}
-
-/// Finds out that only events in a circle, or fed by one, still change. An event changes only
-/// when something it reads changed one round earlier. If two windows of rounds in a row change
-/// the same set, each change in the second window needs a change in that set one round earlier.
-/// So each member reads another member, and all of them lead back to a circle. No event outside
-/// the set changes again unless the set makes it, so everything unrelated has settled.
-priv struct CircleSearch {
-    // Which events changed in the last whole window, and in the one after it.
-    pub before: Vec<bool>,
-    pub moved: Vec<bool>,
-    pub span: u64 = 1,
-    pub left: u64 = 1,
-}
-
-priv fn closes_circle(mut c: CircleSearch) -> bool {
-    c.left -= 1
-    if c.left > 0 { return false }
-    if c.before == c.moved { return true }
-    c.before = c.moved.clone()
-    c.moved = Vec.filled(c.moved.len(), false)
-    c.span = c.span * 2
-    c.left = c.span
-    false
+    PassResult { ctx: cur, tx }
 }
 
 // Isolation uses provisional context, while lineage uses finalized attribution.
@@ -2584,27 +2503,17 @@ priv fn select_tx_anchor_idx(state: State, anchor_idxs: Vec<u64>) -> Option<u64>
 /// monotonic disqualification flags, and non-disclosing global conflict flags.
 priv fn analyze_tx_group_from_contexts(
     state: State,
-    active_idxs: Vec<u64>,
+    tkey: str,
+    idxs: Vec<u64>,
     l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
     parent_walks: Vec<ParentWalkResult>,
     causal_ctx: Vec<EventCausalCtx>,
-    disqualified: Vec<bool>,
-    replay_violated_latch: Vec<bool>,
-    replay_conflicts_latch: Vec<Vec<bdev.contract.DerivedConflict>>,
-    latched_event_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
-    tx_is_disqualified: bool,
-    tx_durability_disqualified: bool,
-    tx_latched_conflicts: Vec<bdev.contract.DerivedConflict>,
+    latches: Latches,
     hints: ScopeGlobalHints,
-    settled: bool,
-) -> Option<TxGroupAnalysis> {
-    if active_idxs.len() == 0 {
-        return .None
-    }
-    let idxs = sort_indices_by_event_id(state, active_idxs)
-
+    count_links: bool,
+) -> TxGroupAnalysis {
     let conflicts: Vec<bdev.contract.DerivedConflict> = []
-    push_all_conflicts(mut conflicts, tx_latched_conflicts)
+    push_all_conflicts(mut conflicts, latches.tx_conflicts.get_cloned_str(tkey) ?? [])
     let tx_fields: Vec<bdev.contract.CarrierField> = [
         .ProjectId,
         .ForkId,
@@ -2620,7 +2529,7 @@ priv fn analyze_tx_group_from_contexts(
 
     let saw_committed = false
     let saw_rolled_back = false
-    let anchor_invalid = tx_is_disqualified
+    let anchor_invalid = latches.tx_disqualified.contains_str(tkey)
     let anchor_idxs: Vec<u64> = []
     let event_ids: Vec<str> = []
 
@@ -2636,14 +2545,14 @@ priv fn analyze_tx_group_from_contexts(
         let ev = state.events[idx].event
         let ctx = causal_ctx[idx]
         let pw = parent_walks[idx]
-        let rep_viol = replay_violated_latch[idx]
+        let rep_viol = latches.replay_violated[idx]
             || (hints.active && hints.event_replay_violated[idx])
-        let ev_disq = disqualified[idx]
+        let ev_disq = latches.disqualified[idx]
             || rep_viol
             || l1_conflicts[idx].len() > 0
             || pw.link_state == .InvalidParent
-            || (settled && (ctx.conflicts.len() > 0 || ctx.prov_scope_conflicted))
-            || latched_event_conflicts[idx].len() > 0
+            || (count_links && (ctx.conflicts.len() > 0 || ctx.prov_scope_conflicted))
+            || latches.event_conflicts[idx].len() > 0
         event_ids.push(ev.event_id.clone())
 
         if ev.durability == .Some(.Committed) {
@@ -2692,32 +2601,32 @@ priv fn analyze_tx_group_from_contexts(
         // Any conflicting replay member disqualifies the transaction immediately.
         if rep_viol {
             anchor_invalid = true
-            push_all_conflicts(mut conflicts, replay_conflicts_latch[idx])
+            push_all_conflicts(mut conflicts, latches.replay_conflicts[idx])
         }
 
         if is_tx_anchor_event(ev) {
             anchor_idxs.push(idx)
             push_all_conflicts(mut conflicts, l1_conflicts[idx])
-            if settled { push_all_conflicts(mut conflicts, ctx.conflicts) }
-            push_all_conflicts(mut conflicts, latched_event_conflicts[idx])
+            if count_links { push_all_conflicts(mut conflicts, ctx.conflicts) }
+            push_all_conflicts(mut conflicts, latches.event_conflicts[idx])
             if ev_disq {
                 anchor_invalid = true
             }
         } else {
             if ctx.run_conflicted {
                 push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .RunId)
-                if settled { push_conflicts_for_field(mut conflicts, ctx.conflicts, .RunId) }
-                push_conflicts_for_field(mut conflicts, latched_event_conflicts[idx], .RunId)
+                if count_links { push_conflicts_for_field(mut conflicts, ctx.conflicts, .RunId) }
+                push_conflicts_for_field(mut conflicts, latches.event_conflicts[idx], .RunId)
             }
             if ctx.proj_conflicted {
                 push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .ProjectId)
-                if settled { push_conflicts_for_field(mut conflicts, ctx.conflicts, .ProjectId) }
-                push_conflicts_for_field(mut conflicts, latched_event_conflicts[idx], .ProjectId)
+                if count_links { push_conflicts_for_field(mut conflicts, ctx.conflicts, .ProjectId) }
+                push_conflicts_for_field(mut conflicts, latches.event_conflicts[idx], .ProjectId)
             }
             if ctx.fork_conflicted {
                 push_conflicts_for_field(mut conflicts, l1_conflicts[idx], .ForkId)
-                if settled { push_conflicts_for_field(mut conflicts, ctx.conflicts, .ForkId) }
-                push_conflicts_for_field(mut conflicts, latched_event_conflicts[idx], .ForkId)
+                if count_links { push_conflicts_for_field(mut conflicts, ctx.conflicts, .ForkId) }
+                push_conflicts_for_field(mut conflicts, latches.event_conflicts[idx], .ForkId)
             }
         }
     }
@@ -2733,7 +2642,7 @@ priv fn analyze_tx_group_from_contexts(
     let fork_res = resolve_field_across_sources(.ForkId, conflicts, tx_fork_claims)
     if fork_res.conflict is .Some(c) { conflicts.push(move c) }
 
-    let durability_conflict = tx_durability_disqualified || (saw_committed && saw_rolled_back)
+    let durability_conflict = latches.tx_durability.contains_str(tkey) || (saw_committed && saw_rolled_back)
     let durability: bdev.contract.Durability = if durability_conflict {
         .Unknown
     } else if saw_committed {
@@ -2786,7 +2695,7 @@ priv fn analyze_tx_group_from_contexts(
         }
     }
 
-    .Some(TxGroupAnalysis {
+    TxGroupAnalysis {
         durability,
         durability_conflict,
         writer_known,
@@ -2800,7 +2709,124 @@ priv fn analyze_tx_group_from_contexts(
         attributed_prov_proj,
         attributed_prov_fork,
         event_ids: sorted_ids,
-    })
+    }
+}
+
+/// Analyses each transaction with an event that `moved`, and works out what its events
+/// take from it. Tells which events now take something else.
+///
+/// `count_links` also counts the conflicts and unclear scopes that links gave its events.
+/// That is only right once the contexts agree, because a link can look conflicting before
+/// the runs that other links supply are known.
+priv fn inherit_from_transactions(
+    state: State,
+    tx_members: Vec<(str, Vec<u64>)>,
+    l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>,
+    parent_walks: Vec<ParentWalkResult>,
+    latches: Latches,
+    ctx: Vec<EventCausalCtx>,
+    moved: Vec<bool>,
+    count_links: bool,
+    hints: ScopeGlobalHints,
+    mut tx: TxRound,
+) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(ctx.len(), false)
+    for (tkey, idxs) in tx_members {
+        let stale = false
+        for idx in idxs { stale = stale || moved[idx] }
+        if !stale { continue }
+        let txg = analyze_tx_group_from_contexts(
+            state, tkey, idxs, l1_conflicts, parent_walks, ctx, latches, hints, count_links,
+        )
+        for idx in idxs {
+            let ev = state.events[idx].event
+            let entry = empty_tx_inheritance()
+            entry.tx_has_conflict = txg.has_conflict
+            entry.conflicts = txg.conflicts.clone()
+            if !txg.has_conflict && !latches.unsettled[idx] && txg.anchor_event_id is .Some(aeid)
+                && state.event_index.get_cloned_str(aeid) is .Some(aidx)
+            {
+                let anchor = state.events[aidx].event
+                let ap = opt_or_str(opt_or_str(ctx[aidx].proj_val, anchor.ids.project_id), ctx[aidx].run_src_proj)
+                let af = opt_or_str(opt_or_str(ctx[aidx].fork_ctx_val, anchor.ids.fork_id), ctx[aidx].run_src_fork)
+                if !ctx[aidx].prov_scope_conflicted && opt_scope_compatible(ev.ids.project_id, ap) && opt_scope_compatible(ev.ids.fork_id, af) {
+                    entry.anchor_label = "tx_anchor:$aeid"
+                    entry.inherited_project_id = txg.attributed_project_id.clone()
+                    entry.inherited_run_id = txg.attributed_run_id.clone()
+                    entry.inherited_trace_id = txg.attributed_trace_id.clone()
+                    entry.inherited_request_id = txg.attributed_request_id.clone()
+                    entry.inherited_prov_proj = txg.attributed_prov_proj.clone()
+                    entry.inherited_prov_fork = txg.attributed_prov_fork.clone()
+                    if aeid != ev.event_id && is_tx_evidence_source(ev.evidence_source) && ev.trace.trace_id.is_none() && ev.ids.request_id.is_none() {
+                        entry.anchor_event_id = .Some(aeid.clone())
+                    }
+                }
+            }
+            if entry.inherited_trace_id.is_none() && latches.kept_ids[idx].inherited_trace_id.is_some() {
+                entry.inherited_trace_id = latches.kept_ids[idx].inherited_trace_id.clone()
+                entry.inherited_request_id = latches.kept_ids[idx].inherited_request_id.clone()
+            }
+            if !tx_inheritance_eq(tx.inherited[idx], entry) {
+                out[idx] = true
+                tx.inherited[idx] = entry
+            }
+        }
+        tx.groups.insert(tkey.clone(), txg)
+    }
+    out
+}
+
+/// Whether event `i` has a conflict on this field before anything is derived for it.
+priv fn is_in_conflict(
+    l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>>, latches: Latches, i: u64, field: bdev.contract.CarrierField,
+) -> bool {
+    has_conflict_for_field(l1_conflicts[i], field) || has_conflict_for_field(latches.event_conflicts[i], field)
+        || has_conflict_for_field(latches.replay_conflicts[i], field)
+}
+
+/// Adds conflicts to what an event or transaction already has. Tells whether that changed anything.
+priv fn add_conflicts(mut known: Vec<bdev.contract.DerivedConflict>, more: Vec<bdev.contract.DerivedConflict>) -> bool {
+    if more.len() == 0 { return false }
+    let all = known.clone()
+    push_all_conflicts(mut all, more)
+    let merged = merge_derived_conflicts_uncapped(all)
+    if merged == known { return false }
+    known = merged
+    true
+}
+
+/// Latches the transactions that `groups` finds in conflict, with all their events.
+priv fn latch_tx_conflicts(
+    tx_members: Vec<(str, Vec<u64>)>, groups: std.SecureMap<str, TxGroupAnalysis>, hints: ScopeGlobalHints, mut latches: Latches,
+) -> bool {
+    let grew = false
+    for (tkey, idxs) in tx_members {
+        // A view shows a conflict only where the whole store has it.
+        if hints.active && !hints_tx(hints.tx_global_has_conflict, tkey) { continue }
+        let .Some(txg) = groups.get_cloned_str(tkey) else { continue }
+        if !txg.has_conflict { continue }
+        if !latches.tx_disqualified.contains_str(tkey) {
+            latches.tx_disqualified.insert(tkey.clone(), true)
+            grew = true
+        }
+        if txg.durability_conflict && !latches.tx_durability.contains_str(tkey) {
+            latches.tx_durability.insert(tkey.clone(), true)
+            grew = true
+        }
+        let known = latches.tx_conflicts.get_cloned_str(tkey) ?? []
+        if add_conflicts(mut known, txg.conflicts) {
+            latches.tx_conflicts.insert(tkey.clone(), known)
+            grew = true
+        }
+        for idx in idxs {
+            if !latches.disqualified[idx] {
+                latches.disqualified[idx] = true
+                grew = true
+            }
+            if add_conflicts(mut latches.event_conflicts[idx], txg.conflicts) { grew = true }
+        }
+    }
+    grew
 }
 
 /// Unified activity-key collector (direct, parent-span, transitive causal-link, AND tx-derived runs).
@@ -3376,13 +3402,14 @@ priv fn resolve_store_core(
     let l1_conflicts: Vec<Vec<bdev.contract.DerivedConflict>> = []
     let parent_walks: Vec<ParentWalkResult> = []
     let replay_refs: Vec<ReplayRefSet> = []
-    let empty_txi: Vec<EventTxInheritance> = Vec.filled(n, empty_tx_inheritance())
-    let disqualified: Vec<bool> = []
-    let replay_violated_latch: Vec<bool> = []
-    let replay_conflicts_latch: Vec<Vec<bdev.contract.DerivedConflict>> = Vec.filled(n, [])
-    let replay_is_child_latch: Vec<bool> = if hints.active { hints.event_replay_is_child.clone() } else { Vec.filled(n, false) }
-    let latched_event_conflicts: Vec<Vec<bdev.contract.DerivedConflict>> = Vec.filled(n, [])
-    let run_reassigned_latch: Vec<bool> = Vec.filled(n, false)
+    let latches = Latches {
+        disqualified: [], unsettled: if hints.active { hints.event_unsettled.clone() } else { Vec.filled(n, false) },
+        event_conflicts: Vec.filled(n, []), replay_violated: [], replay_conflicts: Vec.filled(n, []),
+        replay_is_child: if hints.active { hints.event_replay_is_child.clone() } else { Vec.filled(n, false) },
+        run_reassigned: Vec.filled(n, false), tx_disqualified: std.SecureMap.with_key(state.sip_key),
+        tx_durability: std.SecureMap.with_key(state.sip_key), tx_conflicts: std.SecureMap.with_key(state.sip_key),
+        kept_ids: Vec.filled(n, empty_tx_inheritance()),
+    }
 
     let span_conflicts = collect_span_conflicts(state, facts, use_mask, allowed_mask)
     let has_any_replay = false
@@ -3391,17 +3418,16 @@ priv fn resolve_store_core(
         let pw = walk_parent_chain_masked(state, span_conflicts, i, use_mask, allowed_mask)
         let refs = extract_replay_refs(state.events[i].event)
         let init_rep_viol = refs.contradictory || (hints.active && hints.event_replay_violated[i])
-        let init_disq = l1.len() > 0
+        latches.disqualified.push(l1.len() > 0
             || pw.link_state == .InvalidParent
             || pw.conflicts.len() > 0
             || init_rep_viol
-            || (hints.active && hints.event_invalid_parent[i])
-
+            || latches.unsettled[i]
+            || (hints.active && hints.event_invalid_parent[i]))
+        latches.replay_violated.push(init_rep_viol)
         l1_conflicts.push(move l1)
         parent_walks.push(move pw)
         replay_refs.push(move refs)
-        disqualified.push(init_disq)
-        replay_violated_latch.push(init_rep_viol)
 
         if (!use_mask || allowed_mask[i]) && is_replay_event(state.events[i].event) {
             has_any_replay = true
@@ -3422,283 +3448,63 @@ priv fn resolve_store_core(
         if found.len() == 0 { continue }
         for i in group {
             push_all_conflicts(mut l1_conflicts[i], found)
-            disqualified[i] = true
+            latches.disqualified[i] = true
         }
     }
 
-    let raw_tx_keys: Vec<str> = []
-    state.tx_index.for_each { tkey, _ =>
-        raw_tx_keys.push(tkey.clone())
-    }
-    let sorted_tx_keys = sort_and_dedup_strings(raw_tx_keys)
-    let has_any_tx = sorted_tx_keys.len() > 0
-
-    let tx_disqualified: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
-    let tx_durability_latch: std.SecureMap<str, bool> = std.SecureMap.with_key(state.sip_key)
-    let latched_tx_conflicts: std.SecureMap<str, Vec<bdev.contract.DerivedConflict>> = std.SecureMap.with_key(state.sip_key)
-
-    // Pre-seed intrinsic direct transaction conflicts (raw field disagreement or durability conflict)
-    // before outer iter 0 so directly conflicting transactions never supply tentative context downstream.
-    if has_any_tx {
-        let empty_ctx: Vec<EventCausalCtx> = Vec.filled(n, empty_causal_ctx())
-        for tkey in sorted_tx_keys {
-            if state.tx_index.get_cloned_str(tkey) is .Some(raw_idxs) {
-                let active_idxs: Vec<u64> = []
-                for idx in raw_idxs {
-                    if !use_mask || allowed_mask[idx] {
-                        active_idxs.push(idx)
-                    }
-                }
-                if active_idxs.len() == 0 {
-                    continue
-                }
-                if analyze_tx_group_from_contexts(
-                    state,
-                    active_idxs,
-                    l1_conflicts,
-                    parent_walks,
-                    empty_ctx,
-                    disqualified,
-                    replay_violated_latch,
-                    replay_conflicts_latch,
-                    latched_event_conflicts,
-                    tx_disqualified.contains_str(tkey),
-                    tx_durability_latch.contains_str(tkey),
-                    [],
-                    hints,
-                    true,
-                ) is .Some(txg) {
-                    if txg.has_conflict {
-                        tx_disqualified.insert(tkey.clone(), true)
-                        if txg.durability_conflict {
-                            tx_durability_latch.insert(tkey.clone(), true)
-                        }
-                        if txg.conflicts.len() > 0 {
-                            latched_tx_conflicts.insert(tkey.clone(), txg.conflicts.clone())
-                        }
-                        for idx in active_idxs {
-                            disqualified[idx] = true
-                            if txg.conflicts.len() > 0 {
-                                let combined_ec = latched_event_conflicts[idx].clone()
-                                push_all_conflicts(mut combined_ec, txg.conflicts)
-                                latched_event_conflicts[idx] = merge_derived_conflicts_uncapped(combined_ec)
-                            }
-                        }
-                    }
-                }
-            }
+    let tx_keys: Vec<str> = []
+    state.tx_index.for_each { tkey, _ => tx_keys.push(tkey.clone()) }
+    // The visible events of each transaction, in `event_id` order.
+    let tx_members: Vec<(str, Vec<u64>)> = []
+    for tkey in sort_and_dedup_strings(tx_keys) {
+        let idxs: Vec<u64> = []
+        for idx in state.tx_index.get_cloned_str(tkey) ?? [] {
+            if !use_mask || allowed_mask[idx] { idxs.push(idx) }
         }
+        if idxs.len() > 0 { tx_members.push((tkey.clone(), sort_indices_by_event_id(state, idxs))) }
     }
+    let everything: Vec<bool> = Vec.filled(n, true)
+
+    // A transaction whose events state different values never supplies anything, not
+    // even in the first pass.
+    let stated = TxRound { groups: std.SecureMap.with_key(state.sip_key), inherited: Vec.filled(n, empty_tx_inheritance()) }
+    inherit_from_transactions(
+        state, tx_members, l1_conflicts, parent_walks, latches, Vec.filled(n, empty_causal_ctx()), everything, true, hints, mut stated,
+    )
+    latch_tx_conflicts(tx_members, stated.groups, hints, mut latches)
 
     let cur_ctx: Vec<EventCausalCtx> = []
-    let tx_inherited = empty_txi.clone()
-    // The trace and request of a transaction that put a report on a span in conflict.
-    // The conflict reaches the transaction, but the report stays on that span.
-    let kept_ids: Vec<EventTxInheritance> = empty_txi.clone()
+    let tx_inherited: Vec<EventTxInheritance> = []
     let tx_groups: std.SecureMap<str, TxGroupAnalysis> = std.SecureMap.with_key(state.sip_key)
 
-    let n2 = saturating_add_u64(n, n)
-    let n4 = saturating_add_u64(n2, n2)
-    let max_outer_iters = saturating_add_u64(
-        saturating_add_u64(n4, sorted_tx_keys.len()),
-        4,
-    )
-    let outer_iter: u64 = 0
-
-    while outer_iter < max_outer_iters {
-        // Step 1: Completely reset ALL derived propagation, tx inheritance, and tx group tables
-        // so previously disqualified evidence can NEVER linger or self-bootstrap downstream.
-        if outer_iter > 0 {
-            tx_inherited = empty_txi.clone()
-            tx_groups = std.SecureMap.with_key(state.sip_key)
-        }
-
-        // Step 2: Run the inner propagation fixed-point strictly skipping every `disqualified[i]` source.
-        // With transactions, the first pass already needs the IDs that they supply. A link decided
-        // without them could take a conflict into its own transaction, which would then keep it.
-        cur_ctx = if has_any_tx {
-            Vec.filled(n, empty_causal_ctx())
-        } else {
-            run_causal_fixed_point(
-                state,
-                facts,
-                l1_conflicts,
-                parent_walks,
-                tx_inherited,
-                disqualified,
-                replay_violated_latch,
-                replay_conflicts_latch,
-                latched_event_conflicts,
-                use_mask,
-                allowed_mask,
-                hints,
-            )
-        }
-
-        if has_any_tx {
-            // A conflict of a link reaches its own transaction only once the passes agree on it.
-            // Events that change each other in a circle start over and then keep their conflicts.
-            let max_inner_iters = saturating_add_u64(n, 2)
-            let circle = CircleSearch { before: Vec.filled(n, false), moved: Vec.filled(n, false) }
-            let settled = false
-            let inner_iter: u64 = 0
-            while inner_iter < max_inner_iters || !settled {
-                let next_tx_groups: std.SecureMap<str, TxGroupAnalysis> = std.SecureMap.with_key(state.sip_key)
-                let next_txi: Vec<EventTxInheritance> = []
-                for _ in 0..n {
-                    next_txi.push(empty_tx_inheritance())
-                }
-
-                for tkey in sorted_tx_keys {
-                    if state.tx_index.get_cloned_str(tkey) is .Some(raw_idxs) {
-                        let active_idxs: Vec<u64> = []
-                        for idx in raw_idxs {
-                            if !use_mask || allowed_mask[idx] {
-                                active_idxs.push(idx)
-                            }
-                        }
-                        if active_idxs.len() == 0 {
-                            continue
-                        }
-                        let t_is_disq = tx_disqualified.contains_str(tkey)
-                        let t_dur_disq = tx_durability_latch.contains_str(tkey)
-                        let t_latched: Vec<bdev.contract.DerivedConflict> = match latched_tx_conflicts.get_cloned_str(tkey) {
-                            .Some(cs) => cs,
-                            .None => [],
-                        }
-
-                        if analyze_tx_group_from_contexts(
-                            state,
-                            active_idxs,
-                            l1_conflicts,
-                            parent_walks,
-                            cur_ctx,
-                            disqualified,
-                            replay_violated_latch,
-                            replay_conflicts_latch,
-                            latched_event_conflicts,
-                            t_is_disq,
-                            t_dur_disq,
-                            t_latched,
-                            hints,
-                            settled,
-                        ) is .Some(txg) {
-                            let sorted_idxs = sort_indices_by_event_id(state, active_idxs)
-                            for idx in sorted_idxs {
-                                let ev = state.events[idx].event
-                                let entry = empty_tx_inheritance()
-                                entry.tx_has_conflict = txg.has_conflict
-                                entry.conflicts = txg.conflicts.clone()
-                                if !txg.has_conflict {
-                                    if txg.anchor_event_id is .Some(aeid) {
-                                        let anchor_prov_ok = match state.event_index.get_cloned_str(aeid) {
-                                            .Some(aidx) => {
-                                                let ap = opt_or_str(
-                                                    opt_or_str(cur_ctx[aidx].proj_val, state.events[aidx].event.ids.project_id),
-                                                    cur_ctx[aidx].run_src_proj,
-                                                )
-                                                let af = opt_or_str(
-                                                    opt_or_str(cur_ctx[aidx].fork_ctx_val, state.events[aidx].event.ids.fork_id),
-                                                    cur_ctx[aidx].run_src_fork,
-                                                )
-                                                !cur_ctx[aidx].prov_scope_conflicted
-                                                    && opt_scope_compatible(ev.ids.project_id, ap)
-                                                    && opt_scope_compatible(ev.ids.fork_id, af)
-                                            },
-                                            .None => false,
-                                        }
-                                        if anchor_prov_ok {
-                                            entry.anchor_label = "tx_anchor:$aeid"
-                                            entry.inherited_project_id = txg.attributed_project_id.clone()
-                                            entry.inherited_run_id = txg.attributed_run_id.clone()
-                                            entry.inherited_trace_id = txg.attributed_trace_id.clone()
-                                            entry.inherited_request_id = txg.attributed_request_id.clone()
-                                            entry.inherited_prov_proj = txg.attributed_prov_proj.clone()
-                                            entry.inherited_prov_fork = txg.attributed_prov_fork.clone()
-                                            if aeid != ev.event_id
-                                                && is_tx_evidence_source(ev.evidence_source)
-                                                && ev.trace.trace_id.is_none()
-                                                && ev.ids.request_id.is_none()
-                                            {
-                                                entry.anchor_event_id = .Some(aeid.clone())
-                                            }
-                                        }
-                                    }
-                                }
-                                if entry.inherited_trace_id.is_none() && kept_ids[idx].inherited_trace_id.is_some() {
-                                    entry.inherited_trace_id = kept_ids[idx].inherited_trace_id.clone()
-                                    entry.inherited_request_id = kept_ids[idx].inherited_request_id.clone()
-                                }
-                                next_txi[idx] = entry
-                            }
-                            next_tx_groups.insert(tkey.clone(), move txg)
-                        }
-                    }
-                }
-
-                let txi_changed = false
-                for i in 0..n {
-                    if !tx_inheritance_eq(tx_inherited[i], next_txi[i]) {
-                        txi_changed = true
-                    }
-                }
-                tx_groups = next_tx_groups
-                tx_inherited = next_txi
-
-                if !txi_changed && inner_iter > 0 {
-                    if settled { break }
-                    settled = true
-                    inner_iter = 1
-                    continue
-                }
-
-                let next_ctx = run_causal_fixed_point(
-                    state,
-                    facts,
-                    l1_conflicts,
-                    parent_walks,
-                    tx_inherited,
-                    disqualified,
-                    replay_violated_latch,
-                    replay_conflicts_latch,
-                    latched_event_conflicts,
-                    use_mask,
-                    allowed_mask,
-                    hints,
-                )
-                let ctx_changed = false
-                for i in 0..n {
-                    if !causal_ctx_eq(cur_ctx[i], next_ctx[i]) {
-                        ctx_changed = true
-                        circle.moved[i] = true
-                    }
-                }
-                cur_ctx = next_ctx
-                if !ctx_changed && inner_iter > 0 {
-                    if settled { break }
-                    settled = true
-                    inner_iter = 0
-                }
-                inner_iter = saturating_add_u64(inner_iter, 1)
-                if !settled && (closes_circle(mut circle) || inner_iter >= saturating_add_u64(max_inner_iters, max_inner_iters)) {
-                    for i in 0..n {
-                        if circle.moved[i] { cur_ctx[i] = empty_causal_ctx() }
-                    }
-                    settled = true
-                    inner_iter = 0
-                }
+    // Each pass starts from nothing but the latches, so evidence that turned out to be
+    // disqualified leaves no trace. A pass that latches nothing new is the last one.
+    // Every latch is one entry of a finite set for one event or transaction, and none is
+    // ever taken back, so the passes end without a limit on their number.
+    while true {
+        let pass = settle_contexts(
+            state, facts, tx_members, l1_conflicts, parent_walks, latches, use_mask, allowed_mask, hints,
+        )
+        if pass.unsettled.len() > 0 {
+            for i in pass.unsettled {
+                latches.unsettled[i] = true
+                latches.disqualified[i] = true
             }
+            continue
         }
+        cur_ctx = pass.ctx
+        tx_inherited = pass.tx.inherited
+        tx_groups = pass.tx.groups
 
         // Step 3 (Tier 1): Synchronous (Jacobi) replay isolation evaluation against the frozen
-        // snapshot of the current iteration — NEVER mutate `disqualified` or `replay_violated_latch`
+        // snapshot of the current iteration — NEVER mutate `latches`
         // in place while iterating across replays, guaranteeing 100% arrival-order invariance!
         let any_new_replay_disq = false
         if has_any_replay {
-            let next_replay_violated = replay_violated_latch.clone()
-            let next_replay_is_child = replay_is_child_latch.clone()
-            let next_replay_conflicts = replay_conflicts_latch.clone()
-            let next_disqualified = disqualified.clone()
+            let next_replay_violated = latches.replay_violated.clone()
+            let next_replay_is_child = latches.replay_is_child.clone()
+            let next_replay_conflicts = latches.replay_conflicts.clone()
+            let next_disqualified = latches.disqualified.clone()
 
             for i in 0..n {
                 if (!use_mask || allowed_mask[i]) && is_replay_event(state.events[i].event) {
@@ -3709,9 +3515,9 @@ priv fn resolve_store_core(
                         cur_ctx,
                         tx_inherited,
                         replay_refs,
-                        replay_violated_latch,
-                        replay_conflicts_latch,
-                        replay_is_child_latch,
+                        latches.replay_violated,
+                        latches.replay_conflicts,
+                        latches.replay_is_child,
                         use_mask,
                         allowed_mask,
                         hints,
@@ -3742,128 +3548,39 @@ priv fn resolve_store_core(
                 }
             }
 
-            replay_violated_latch = next_replay_violated
-            replay_is_child_latch = next_replay_is_child
-            replay_conflicts_latch = next_replay_conflicts
-            disqualified = next_disqualified
+            latches.replay_violated = next_replay_violated
+            latches.replay_is_child = next_replay_is_child
+            latches.replay_conflicts = next_replay_conflicts
+            latches.disqualified = next_disqualified
         }
         if any_new_replay_disq {
-            outer_iter = saturating_add_u64(outer_iter, 1)
             continue
         }
 
-        // Step 3 (Tier 2): Check transaction-group conflicts. If any transaction newly becomes
-        // disqualified, latch its conflict state and disqualify its active members, then restart
-        // from Step 1 so no stale transaction attribution lingers downstream.
-        let any_new_tx_disq = false
-        if has_any_tx {
-            for tkey in sorted_tx_keys {
-                if hints.active && !hints_tx(hints.tx_global_has_conflict, tkey) {
-                    continue
-                }
-                if tx_groups.get_cloned_str(tkey) is .Some(txg) {
-                    if txg.has_conflict {
-                        if !tx_disqualified.contains_str(tkey) {
-                            tx_disqualified.insert(tkey.clone(), true)
-                            any_new_tx_disq = true
-                        }
-                        if txg.durability_conflict && !tx_durability_latch.contains_str(tkey) {
-                            tx_durability_latch.insert(tkey.clone(), true)
-                            any_new_tx_disq = true
-                        }
-                        if txg.conflicts.len() > 0 {
-                            let prev_tc: Vec<bdev.contract.DerivedConflict> = match latched_tx_conflicts.get_cloned_str(tkey) {
-                                .Some(cs) => cs,
-                                .None => [],
-                            }
-                            let combined_tc = prev_tc.clone()
-                            push_all_conflicts(mut combined_tc, txg.conflicts)
-                            let merged_tc = merge_derived_conflicts_uncapped(combined_tc)
-                            if merged_tc != prev_tc {
-                                latched_tx_conflicts.insert(tkey.clone(), merged_tc)
-                                any_new_tx_disq = true
-                            }
-                        }
-                        if state.tx_index.get_cloned_str(tkey) is .Some(raw_idxs) {
-                            for idx in raw_idxs {
-                                if use_mask && !allowed_mask[idx] {
-                                    continue
-                                }
-                                if !disqualified[idx] {
-                                    disqualified[idx] = true
-                                    any_new_tx_disq = true
-                                }
-                                if txg.conflicts.len() > 0 {
-                                    let prev_ec = latched_event_conflicts[idx].clone()
-                                    let combined_ec = prev_ec.clone()
-                                    push_all_conflicts(mut combined_ec, txg.conflicts)
-                                    let merged_ec = merge_derived_conflicts_uncapped(combined_ec)
-                                    let had_run = has_conflict_for_field(prev_ec, .RunId)
-                                    let had_proj = has_conflict_for_field(prev_ec, .ProjectId)
-                                    let had_fork = has_conflict_for_field(prev_ec, .ForkId)
-                                    let now_run = has_conflict_for_field(merged_ec, .RunId)
-                                    let now_proj = has_conflict_for_field(merged_ec, .ProjectId)
-                                    let now_fork = has_conflict_for_field(merged_ec, .ForkId)
-                                    latched_event_conflicts[idx] = merged_ec
-                                    if (!had_run && now_run) || (!had_proj && now_proj) || (!had_fork && now_fork) {
-                                        any_new_tx_disq = true
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if any_new_tx_disq {
-            outer_iter = saturating_add_u64(outer_iter, 1)
-            continue
-        }
+        // Tier 2: transactions in conflict, now also through the links of their events.
+        let agreed = TxRound { groups: std.SecureMap.with_key(state.sip_key), inherited: tx_inherited.clone() }
+        inherit_from_transactions(
+            state, tx_members, l1_conflicts, parent_walks, latches, cur_ctx, everything, true, hints, mut agreed,
+        )
+        if latch_tx_conflicts(tx_members, agreed.groups, hints, mut latches) { continue }
 
-        // Step 3 (Tier 3): Check remaining per-event causal/link conflicts.
+        // Tier 3: the remaining conflicts of single events.
         let any_new_ev_disq = false
         for i in 0..n {
-            if use_mask && !allowed_mask[i] {
-                continue
+            if (use_mask && !allowed_mask[i]) || (hints.active && !hints.event_conflicted[i]) { continue }
+            if cur_ctx[i].conflicts.len() == 0 && tx_inherited[i].conflicts.len() == 0 && !tx_inherited[i].tx_has_conflict { continue }
+            if !latches.disqualified[i] {
+                latches.disqualified[i] = true
+                any_new_ev_disq = true
             }
-            if hints.active && !hints.event_conflicted[i] {
-                continue
-            }
-            let has_derived_conf = cur_ctx[i].conflicts.len() > 0
-                || tx_inherited[i].conflicts.len() > 0
-                || tx_inherited[i].tx_has_conflict
-            if has_derived_conf {
-                if !disqualified[i] {
-                    disqualified[i] = true
-                    any_new_ev_disq = true
-                }
-                if cur_ctx[i].conflicts.len() > 0 || tx_inherited[i].conflicts.len() > 0 {
-                    let prev_ec = latched_event_conflicts[i].clone()
-                    let combined_ec = prev_ec.clone()
-                    push_all_conflicts(mut combined_ec, cur_ctx[i].conflicts)
-                    push_all_conflicts(mut combined_ec, tx_inherited[i].conflicts)
-                    let merged_ec = merge_derived_conflicts_uncapped(combined_ec)
-                    let had_run = has_conflict_for_field(prev_ec, .RunId)
-                    let had_proj = has_conflict_for_field(prev_ec, .ProjectId)
-                    let had_fork = has_conflict_for_field(prev_ec, .ForkId)
-                    let now_run = has_conflict_for_field(merged_ec, .RunId)
-                    let now_proj = has_conflict_for_field(merged_ec, .ProjectId)
-                    let now_fork = has_conflict_for_field(merged_ec, .ForkId)
-                    latched_event_conflicts[i] = merged_ec
-                    if (!had_run && now_run) || (!had_proj && now_proj) || (!had_fork && now_fork) {
-                        any_new_ev_disq = true
-                    }
-                }
-            }
+            if add_conflicts(mut latches.event_conflicts[i], cur_ctx[i].conflicts) { any_new_ev_disq = true }
+            if add_conflicts(mut latches.event_conflicts[i], tx_inherited[i].conflicts) { any_new_ev_disq = true }
         }
-        if any_new_ev_disq {
-            outer_iter = saturating_add_u64(outer_iter, 1)
-            continue
-        }
+        if any_new_ev_disq { continue }
 
         // Reports of one exact span cannot end up with different runs, projects or forks.
         let any_new_span_disq = false
-        let joined = if has_any_tx { inherited_span_groups(state, tx_inherited, use_mask, allowed_mask) } else { [] }
+        let joined = inherited_span_groups(state, tx_inherited, use_mask, allowed_mask)
         for g in 0..joined.len() + span_groups.len() {
             let inherited = g < joined.len()
             let group = if inherited { joined[g].clone() } else { span_groups[g - joined.len()].clone() }
@@ -3873,57 +3590,46 @@ priv fn resolve_store_core(
                 found = merge_derived_conflicts_uncapped(found)
             }
             for i in group {
-                if found.len() > 0 && state.events[i].event.trace.trace_id.is_none() { kept_ids[i] = tx_inherited[i].clone() }
+                if found.len() > 0 && state.events[i].event.trace.trace_id.is_none() { latches.kept_ids[i] = tx_inherited[i].clone() }
+                let missing: Vec<bdev.contract.DerivedConflict> = []
                 for c in found {
                     // A view shows a conflict only where the whole store has it. An
                     // event that has the conflict already keeps its own claims.
                     if (hints.active && !(hints.event_conflicted[i] && hints.event_conflict_fields[i].contains(c.field)))
-                        || has_conflict_for_field(l1_conflicts[i], c.field)
-                        || has_conflict_for_field(latched_event_conflicts[i], c.field)
-                        || has_conflict_for_field(replay_conflicts_latch[i], c.field)
+                        || is_in_conflict(l1_conflicts, latches, i, c.field)
                     {
                         continue
                     }
-                    disqualified[i] = true
-                    latched_event_conflicts[i].push(c.clone())
-                    any_new_span_disq = true
+                    missing.push(c.clone())
                 }
-                if any_new_span_disq {
-                    latched_event_conflicts[i] = merge_derived_conflicts_uncapped(latched_event_conflicts[i])
+                if add_conflicts(mut latches.event_conflicts[i], missing) {
+                    latches.disqualified[i] = true
+                    any_new_span_disq = true
                 }
             }
         }
-        if any_new_span_disq {
-            outer_iter = saturating_add_u64(outer_iter, 1)
-            continue
-        }
+        if any_new_span_disq { continue }
 
-        // Step 3 (Tier 4): In scoped mode, once all purely in-scope conflicts have converged,
+        // Tier 4: In scoped mode, once all purely in-scope conflicts have converged,
         // apply any remaining cross-scope global disqualifications without disclosing excluded IDs,
         // and restart from Step 1 so no cross-scope disqualified source leaks downstream attribution.
         let any_new_hint_disq = false
         if hints.active {
-            for tkey in sorted_tx_keys {
-                if hints_tx(hints.tx_global_has_conflict, tkey) && !tx_disqualified.contains_str(tkey) {
-                    tx_disqualified.insert(tkey.clone(), true)
+            for (tkey, idxs) in tx_members {
+                if hints_tx(hints.tx_global_has_conflict, tkey) && !latches.tx_disqualified.contains_str(tkey) {
+                    latches.tx_disqualified.insert(tkey.clone(), true)
                     any_new_hint_disq = true
-                    if state.tx_index.get_cloned_str(tkey) is .Some(raw_idxs) {
-                        for idx in raw_idxs {
-                            if (!use_mask || allowed_mask[idx]) && !disqualified[idx] {
-                                disqualified[idx] = true
-                            }
-                        }
-                    }
+                    for idx in idxs { latches.disqualified[idx] = true }
                 }
-                if hints_tx(hints.tx_global_durability_conflict, tkey) && !tx_durability_latch.contains_str(tkey) {
-                    tx_durability_latch.insert(tkey.clone(), true)
+                if hints_tx(hints.tx_global_durability_conflict, tkey) && !latches.tx_durability.contains_str(tkey) {
+                    latches.tx_durability.insert(tkey.clone(), true)
                     any_new_hint_disq = true
                 }
             }
             for i in 0..n {
                 if !use_mask || allowed_mask[i] {
-                    if hints.event_conflicted[i] && !disqualified[i] {
-                        disqualified[i] = true
+                    if hints.event_conflicted[i] && !latches.disqualified[i] {
+                        latches.disqualified[i] = true
                         any_new_hint_disq = true
                     }
                     // View-filter monotonicity invariant: scoped resolution is a view filter and
@@ -3937,22 +3643,19 @@ priv fn resolve_store_core(
                         _ => false,
                     }
                     if run_reassigned {
-                        if !run_reassigned_latch[i] {
-                            run_reassigned_latch[i] = true
+                        if !latches.run_reassigned[i] {
+                            latches.run_reassigned[i] = true
                             any_new_hint_disq = true
                         }
-                        if !disqualified[i] {
-                            disqualified[i] = true
+                        if !latches.disqualified[i] {
+                            latches.disqualified[i] = true
                             any_new_hint_disq = true
                         }
                     }
                 }
             }
         }
-        if !any_new_hint_disq {
-            break
-        }
-        outer_iter = saturating_add_u64(outer_iter, 1)
+        if !any_new_hint_disq { break }
     }
 
     // Finalize replay results against clean converged post-disqualification contexts.
@@ -3969,9 +3672,9 @@ priv fn resolve_store_core(
             cur_ctx,
             tx_inherited,
             replay_refs,
-            replay_violated_latch,
-            replay_conflicts_latch,
-            replay_is_child_latch,
+            latches.replay_violated,
+            latches.replay_conflicts,
+            latches.replay_is_child,
             use_mask,
             allowed_mask,
             hints,
@@ -4021,7 +3724,7 @@ priv fn resolve_store_core(
 
         let all_conflicts: Vec<bdev.contract.DerivedConflict> = []
         push_all_conflicts(mut all_conflicts, l1_conflicts[i])
-        push_all_conflicts(mut all_conflicts, latched_event_conflicts[i])
+        push_all_conflicts(mut all_conflicts, latches.event_conflicts[i])
         push_all_conflicts(mut all_conflicts, ctx.conflicts)
         push_all_conflicts(mut all_conflicts, txi.conflicts)
         push_all_conflicts(mut all_conflicts, rv.conflicts)
@@ -4147,7 +3850,7 @@ priv fn resolve_store_core(
         }
         let eff_run: Option<str> = if rv.replay_violates_isolation
             || has_conflict_for_field(norm, .RunId)
-            || run_reassigned_latch[i]
+            || latches.run_reassigned[i]
         {
             .None
         } else {
@@ -4187,7 +3890,7 @@ priv fn resolve_store_core(
     let prov_fork_all: Vec<Option<str>> = []
     let prov_conflict_all: Vec<bool> = []
     for i in 0..n {
-        writer_disqualified.push(disqualified[i] || is_conflicting_all[i])
+        writer_disqualified.push(latches.disqualified[i] || is_conflicting_all[i])
         if use_mask && !allowed_mask[i] {
             prov_proj_all.push(.None)
             prov_fork_all.push(.None)
@@ -4633,6 +4336,7 @@ priv fn resolve_store_core(
         tx_inherited: move tx_inherited,
         writer_disqualified: move writer_disqualified,
         writer_grounded: move writer_grounded,
+        unsettled: latches.unsettled.clone(),
         resolved: final_resolved,
     }
 }
@@ -4758,6 +4462,7 @@ priv fn resolve_view(
         project_filter: project_filter.clone(),
         event_conflicted,
         event_prov_scope_conflicted,
+        event_unsettled: global.unsettled.clone(),
         event_invalid_parent,
         event_replay_violated,
         event_replay_is_child,
