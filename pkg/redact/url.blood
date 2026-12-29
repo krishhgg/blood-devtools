@@ -27,7 +27,7 @@ pub fn redact_url(raw: str, policy: RedactionPolicy) -> RedactedUrl {
 priv fn redact_route_at(raw: str, policy: RedactionPolicy, boundary: RedactionBoundary) -> RedactedUrl {
     let eff = policy.for_boundary(boundary)
     let out = redact_url_once(raw, eff, boundary, true)
-    settle_route(raw, mut out, eff, boundary)
+    out.route = settle_url_part(raw, mut out, eff, boundary, true)
     out.url = out.route.clone()
     out
 }
@@ -38,33 +38,88 @@ pub fn redact_url_at(
     boundary: RedactionBoundary,
 ) -> RedactedUrl {
     let eff = policy.for_boundary(boundary)
-    let out = redact_url_field_at(raw, eff, boundary)
-    settle_route(raw, mut out, eff, boundary)
-    out
-}
-
-/// Settles only `url`. The JSON sanitizer does not read a URL field's `route`.
-priv fn redact_url_field_at(raw: str, policy: RedactionPolicy, boundary: RedactionBoundary) -> RedactedUrl {
-    let eff = policy.for_boundary(boundary)
     let out = redact_url_once(raw, eff, boundary, false)
-    let first = projection_of(out.url, out.report)
-    let url = settle_from(raw, move first, REDACTED_MALFORMED_URL, eff.max_field_bytes) { s =>
-        let once = redact_url_once(s, eff, boundary, false)
-        projection_of(once.url, once.report)
-    }
-    record_projection(url, "url", mut out.report)
-    out.url = url.text
+    out.url = settle_url_part(raw, mut out, eff, boundary, false)
+    out.route = settle_url_part(raw, mut out, eff, boundary, true)
     out
 }
 
-priv fn settle_route(raw: str, mut out: RedactedUrl, eff: RedactionPolicy, boundary: RedactionBoundary) -> () {
-    let first = projection_of(out.route, out.report)
-    let route = settle_from(raw, move first, "/[REDACTED]", eff.max_field_bytes) { s =>
-        let once = redact_url_once(s, eff, boundary, true)
-        projection_of(once.route, once.report)
+/// A JSON field holds only one part, so its report must not mention the other.
+priv fn project_url_field(raw: str, eff: RedactionPolicy, boundary: RedactionBoundary, route: bool) -> ProjectedText {
+    let first = url_part(redact_url_once(raw, eff, boundary, route), route)
+    settle_url_from(raw, move first, eff, boundary, route)
+}
+
+priv fn settle_url_from(
+    raw: str,
+    move first: ProjectedText,
+    eff: RedactionPolicy,
+    boundary: RedactionBoundary,
+    route: bool,
+) -> ProjectedText {
+    settle_from(raw, first, if route { "/[REDACTED]" } else { REDACTED_MALFORMED_URL }, eff.max_field_bytes) { s =>
+        url_part(redact_url_once(s, eff, boundary, route), route)
     }
-    record_projection(route, "url.route", mut out.report)
-    out.route = route.text
+}
+
+/// The first pass already named what it removed. Name the part as a whole only
+/// when settling went on to change it.
+priv fn settle_url_part(
+    raw: str,
+    mut out: RedactedUrl,
+    eff: RedactionPolicy,
+    boundary: RedactionBoundary,
+    route: bool,
+) -> str {
+    let part = settle_url_from(raw, url_part(out, route), eff, boundary, route)
+    if part.unsettled.is_some() {
+        record_projection(part, if route { "url.route" } else { "url" }, mut out.report)
+    }
+    part.text
+}
+
+priv fn url_part(u: RedactedUrl, route: bool) -> ProjectedText {
+    ProjectedText {
+        text: if route { u.route.clone() } else { u.url.clone() },
+        redacted: u.report.has_redactions(),
+        truncated: vec_contains_str(u.report.truncated_fields, if route { "url.route" } else { "url" }),
+    }
+}
+
+/// Whether a path holds `//user@host`, which a reader could take for a network
+/// authority. An encoded slash or at sign counts as the character. An at sign
+/// that starts a later segment is an ordinary name such as `@scope`.
+priv fn path_has_userinfo(path: str) -> bool {
+    let n = path.len()
+    let i: u64 = 0
+    let slashes: u64 = 0
+    let leading = true
+    let after_two = false
+    while i < n {
+        let (b, next) = decoded_path_byte(path, i)
+        if b == '/' {
+            if slashes == 0u64 && i > 0u64 { leading = false }
+            slashes = slashes + 1u64
+        } else {
+            let starts_segment = slashes > 0u64
+            if starts_segment { after_two = slashes >= 2u64 }
+            slashes = 0
+            if b == '@' && after_two && (leading || !starts_segment) { return true }
+        }
+        i = next
+    }
+    false
+}
+
+/// Reads one path byte and the position after it. `%2F` and `%40` count as the
+/// characters they stand for, also when their own percent sign is encoded.
+priv fn decoded_path_byte(path: str, at: u64) -> (u8, u64) {
+    if path.byte(at) != '%' { return (path.byte(at), at + 1u64) }
+    let i = at + 1u64
+    while matches_exact_at(path, i, "25") { i = i + 2u64 }
+    if matches_exact_at(path, i, "40") { return ('@', i + 2u64) }
+    if matches_ascii_icase_at(path, i, "2f") { return ('/', i + 2u64) }
+    ('%', at + 1u64)
 }
 
 /// One unsettled pass, for use with `settle_projection` only.
@@ -182,15 +237,14 @@ priv fn redact_url_once(
         return malformed_url_result(move report, eff.max_field_bytes)
     }
 
-    // A leading //user@host is ambiguous even inside a full URL's
-    // extracted path. Strip the authority on the first pass, before caps.
-    if route_field && path.len() >= 2u64 && path.byte(0) == '/' && path.byte(1) == '/' {
-        let end = find_byte_in_range(path, 2u64, path.len(), '/').unwrap_or(path.len())
-        if find_byte_in_range(path, 2u64, end, '@').is_some() {
-            had_userinfo = true
-            path = "/[REDACTED]"
-            report.record_redacted("url.userinfo")
-        }
+    // `//user@host` is ambiguous even inside a full URL's extracted path.
+    // Remove it from both parts on the first pass, before caps.
+    if path_has_userinfo(path) {
+        had_userinfo = true
+        path = "/[REDACTED]"
+        report.record_redacted("url.userinfo")
+        report.record_redacted("url")
+        report.record_redacted("url.route")
     }
 
     // Replace a local path before joining it to the sanitized authority.
@@ -200,7 +254,10 @@ priv fn redact_url_once(
         report.record_redacted("url.local_path")
     }
     out_url.push_str(path)
-    let route_raw = if path.is_empty() { "/" } else { path }
+    // Only a route field may keep a leading double slash. Read as a URL again,
+    // it would name an authority.
+    let extra = if route_field { 0u64 } else { extra_leading_slashes(path) }
+    let route_raw = if path.is_empty() { "/" } else { path[extra..path.len()].clone() }
 
     // Scrub inline secrets in scheme/host/path BEFORE optionally appending
     // redacted query parameter keys (`?k=[REDACTED]`) so `scrub_inline_secrets`
@@ -278,6 +335,12 @@ priv fn redact_url_once(
         malformed: false,
         report,
     }
+}
+
+priv fn extra_leading_slashes(path: str) -> u64 {
+    let i: u64 = 0
+    while i + 1u64 < path.len() && path.byte(i + 1u64) == '/' { i = i + 1u64 }
+    i
 }
 
 priv struct AuthorityParse {

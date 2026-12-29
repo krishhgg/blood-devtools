@@ -18,7 +18,6 @@ priv struct JsonWalkState {
     pub depth_exceeded: bool,
     /// Whether the next pass may choose other rules than this one: an object
     /// key was cut or scrubbed, or a denied field kept an earlier marker.
-    pub needs_settling: bool,
     pub report: RedactionReport,
 }
 
@@ -61,8 +60,6 @@ pub fn redact_json_payload_for_project(
     redact_json_payload_impl(raw_json, policy, boundary, event_project_id, true)
 }
 
-/// Rules depend on object keys and on what sibling fields contain. When this
-/// pass may have changed that, settle the whole document like a single field.
 priv fn redact_json_payload_impl(
     raw_json: str,
     policy: RedactionPolicy,
@@ -70,34 +67,43 @@ priv fn redact_json_payload_impl(
     explicit_project_id: Option<str>,
     use_explicit: bool,
 ) -> RedactedJson {
-    let (first, needs_settling) = redact_json_payload_once(raw_json, policy, boundary, explicit_project_id, use_explicit)
-    let out = first
-    if !needs_settling || !out.valid_json { return out }
+    settle_document(raw_json, policy.max_body_bytes) { s =>
+        redact_json_payload_once(s, policy, boundary, explicit_project_id, use_explicit)
+    }
+}
+
+/// `settle_projection` for a whole document. Rules depend on object keys, on
+/// sibling fields and on whether the document is contract JSON, and any pass may
+/// change those. Repeat `pass` until it changes nothing. The report covers every
+/// pass that did. A document that no pass can read is already its placeholder.
+priv fn settle_document(raw_json: str, max_bytes: u64, pass: str -> RedactedJson) -> RedactedJson {
+    let out = pass(raw_json)
+    if !out.valid_json || out.json == raw_json { return out }
     for _ in 0..MAX_SETTLE_PASSES {
-        let (next, _) = redact_json_payload_once(out.json, policy, boundary, explicit_project_id, use_explicit)
+        let next = pass(out.json)
         if next.json == out.json { return out }
         out.report.merge(next.report)
         out.depth_exceeded = out.depth_exceeded || next.depth_exceeded
+        out.diagnostic = next.diagnostic
         out.valid_json = next.valid_json
         out.json = next.json
         if !out.valid_json { return out }
     }
     out.report.record_truncated("$$root")
-    let max_bytes = policy.max_body_bytes
     let placeholder = format_truncated_payload_placeholder(raw_json.len(), max_bytes)
     out.json = limit_json_output(move placeholder, max_bytes, mut out.report)
     out.valid_json = !out.json.is_empty()
     out
 }
 
-/// One unsettled pass. Also returns whether the document needs settling.
+/// One unsettled pass, for use inside `settle_document` only.
 priv fn redact_json_payload_once(
     raw_json: str,
     policy: RedactionPolicy,
     boundary: RedactionBoundary,
     explicit_project_id: Option<str>,
     use_explicit: bool,
-) -> (RedactedJson, bool) {
+) -> RedactedJson {
     let eff = policy.for_boundary(boundary)
     let max_depth = eff.effective_max_json_depth()
     let raw_len = raw_json.len()
@@ -109,20 +115,21 @@ priv fn redact_json_payload_once(
         report.record_omitted("$$depth_exceeded")
         let placeholder = format_depth_exceeded_placeholder(max_depth, .Some(raw_len))
         let diag = redact_diagnostic_from_raw(boundary, .DepthExceeded, raw_json, .None)
-        return (RedactedJson {
+        return RedactedJson {
             json: limit_json_output(move placeholder, eff.max_body_bytes, mut report),
             valid_json: false,
             depth_exceeded: true,
             diagnostic: .Some(diag),
             report,
-        }, false)
+        }
     }
 
-    let resolved_project_id = resolve_json_event_project_id(
-        raw_json,
-        explicit_project_id,
-        use_explicit,
-    )
+    // Without an explicit scope, only an object's own `project_id` counts.
+    let resolved_project_id: Option<str> = if use_explicit {
+        resolve_json_event_project_id(raw_json, explicit_project_id)
+    } else {
+        .None
+    }
     let root_scope_denied = use_explicit && resolved_project_id.is_none()
 
     let state = JsonWalkState {
@@ -132,12 +139,10 @@ priv fn redact_json_payload_once(
         explicit_project_id: explicit_project_id.clone(),
         max_depth,
         depth_exceeded: false,
-        needs_settling: false,
         report,
     }
 
-    let bytes = std.bytes.of_str(raw_json)
-    let cursor = std.json.Cursor.new(bytes)
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw_json))
 
     let walked = try {
         let out_val = sanitize_json_value(
@@ -154,11 +159,9 @@ priv fn redact_json_payload_once(
             false,
         )?
         // Reject trailing non-whitespace tokens after root value.
-        let check_cursor = std.json.Cursor.new(bytes)
-        check_cursor.skip_value()?
-        if !check_cursor.at_end() {
+        if !cursor.at_end() {
             fail std.json.Bad {
-                at: check_cursor.offset(),
+                at: cursor.offset(),
                 field: .None,
                 expected: "end of input",
                 found: .Other,
@@ -170,25 +173,25 @@ priv fn redact_json_payload_once(
             state.report.record_omitted("$$malformed_json")
             let placeholder = format_malformed_json_placeholder(raw_len)
             let diag = redact_json_diagnostic(boundary, raw_json, b)
-            return (RedactedJson {
+            return RedactedJson {
                 json: limit_json_output(move placeholder, state.policy.max_body_bytes, mut state.report),
                 valid_json: false,
                 depth_exceeded: state.depth_exceeded,
                 diagnostic: .Some(diag),
                 report: state.report,
-            }, false)
+            }
         }
     }
 
     // A marker from an earlier, larger budget must also fit this boundary.
     let final_json = limit_json_output(move walked, state.policy.max_body_bytes, mut state.report)
 
-    (RedactedJson {
+    RedactedJson {
         valid_json: !final_json.is_empty(),
         json: final_json,
         depth_exceeded: state.depth_exceeded,
         report: state.report,
-    }, state.needs_settling)
+    }
 }
 
 priv fn limit_json_output(move json: str, max_bytes: u64, mut report: RedactionReport) -> str {
@@ -262,11 +265,9 @@ priv fn sanitize_json_value(
             )?
         },
         .Object => {
-            let raw_slice = c.raw()?
-            let preserved_opt = try_preserve_any_placeholder_marker(raw_slice, mut state, path)
-            if preserved_opt is .Some(preserved) {
+            if read_placeholder_marker(c) is .Some(pm) {
                 c.skip_value()?
-                return preserved
+                return keep_marker(pm, mut state, path)
             }
             if depth >= state.max_depth {
                 c.skip_value()?
@@ -426,12 +427,12 @@ priv fn redis_scalar_requires_omission(raw: str, field: RedisField, preview: Jso
 /// Read through a separate cursor so a decision about a later field can
 /// protect earlier siblings without modifying the writer or its report.
 priv fn raw_redis_value_is_credential_bearing(
-    raw_slice: [u8],
+    source: std.json.Cursor,
     vk: std.json.Kind,
     field: RedisField,
     preview: JsonPreview,
 ) -> bool fails { std.json.Bad } {
-    let c = std.json.Cursor.new(raw_slice)
+    let c = source
     if vk is .Str {
         return redis_scalar_requires_omission(c.as_str()?, field, preview)
     }
@@ -483,13 +484,13 @@ priv fn json_sql_requires_omission(
 /// - credential-touching SQL statement detection, and
 /// - tabular `columns` + `rows`/`values`/`data` credential-column masking.
 priv fn peek_object_metadata(
-    raw_slice: [u8],
+    source: std.json.Cursor,
     preview: JsonPreview,
     container_ctx: ContainerContext,
     already_force_cred: bool,
     policy_project: Option<str>,
 ) -> ObjectMetaPeek fails { std.json.Bad } {
-    let pc = std.json.Cursor.new(raw_slice)
+    let pc = source
     let max_field_bytes = preview.cap
     let mask: Vec<bool> = []
     if !(pc.kind()? is .Object) {
@@ -572,9 +573,7 @@ priv fn peek_object_metadata(
                     sibling_kind_norm = norm_val
                     sibling_kind_ctx = kctx
                     if !(kctx is .None) {
-                        let capped_val = truncate_utf8_bytes(kind_val, max_field_bytes).text
-                        sibling_kind_preserved = is_pure_schema_key_ident(raw_key)
-                            && (container_context_for_event_kind(capped_val) == kctx)
+                        sibling_kind_preserved = kind_is_kept(raw_key, kind_val, preview)
                     }
                 } else {
                     if norm_val != sibling_kind_norm
@@ -585,12 +584,7 @@ priv fn peek_object_metadata(
                         discriminator_conflict = true
                         sibling_kind_preserved = false
                     } else {
-                        let capped_val = truncate_utf8_bytes(kind_val, max_field_bytes).text
-                        if !is_pure_schema_key_ident(raw_key)
-                            || (container_context_for_event_kind(capped_val) != kctx)
-                        {
-                            sibling_kind_preserved = false
-                        }
+                        sibling_kind_preserved = sibling_kind_preserved && kind_is_kept(raw_key, kind_val, preview)
                     }
                 }
             } else {
@@ -618,10 +612,10 @@ priv fn peek_object_metadata(
             }
         } else if !force_cred {
             if redis_field_for_peek(ak, in_redis) is .Some(field) {
-                force_cred = raw_redis_value_is_credential_bearing(f.value.raw()?, vk, field, preview)?
+                force_cred = raw_redis_value_is_credential_bearing(f.value, vk, field, preview)?
             } else if ak == "payload" {
                 if sibling_kind_ctx is .Redis {
-                    force_cred = peek_redis_payload(f.value.raw()?, vk, 1u64, preview)?
+                    force_cred = peek_redis_payload(f.value, vk, 1u64, preview)?
                 } else if !seen_kind {
                     deferred_payload_check = true
                 }
@@ -640,9 +634,9 @@ priv fn peek_object_metadata(
                 }
             } else if ak == "request" || ak == "req" {
                 if in_redis {
-                    force_cred = peek_redis_payload(f.value.raw()?, vk, 1u64, preview)?
+                    force_cred = peek_redis_payload(f.value, vk, 1u64, preview)?
                 } else if in_sql && (vk is .Object) {
-                    force_cred = peek_object_sql_touches_credentials(f.value.raw()?, 1u64, preview, policy_project, mut sql_signals)?
+                    force_cred = peek_object_sql_touches_credentials(f.value, 1u64, preview, policy_project, mut sql_signals)?
                 }
             }
         }
@@ -686,7 +680,7 @@ priv fn peek_object_metadata(
     }
 
     if deferred_payload_check && !force_cred && (sibling_kind_ctx is .Redis) {
-        if peek_object_redis_payload_only(raw_slice, preview)? {
+        if peek_object_redis_payload_only(source, preview)? {
             force_cred = true
         }
     }
@@ -712,12 +706,20 @@ priv fn peek_object_metadata(
     }
 }
 
-priv fn peek_object_redis_payload_only(raw_slice: [u8], preview: JsonPreview) -> bool fails { std.json.Bad } {
-    let pc = std.json.Cursor.new(raw_slice)
+/// Whether the `kind` that this pass writes still names the same domain. If it
+/// does not, the payload beside it may not be written under that domain's rules.
+priv fn kind_is_kept(raw_key: str, kind: str, preview: JsonPreview) -> bool {
+    let written = project_plain_json_string(kind, preview.boundary, preview.cap)
+    is_pure_schema_key_ident(raw_key)
+        && container_context_for_event_kind(written.text) == container_context_for_event_kind(kind)
+}
+
+priv fn peek_object_redis_payload_only(source: std.json.Cursor, preview: JsonPreview) -> bool fails { std.json.Bad } {
+    let pc = source
     while true {
         let .Some(f) = pc.next_field()? else { break }
         if strip_alnum_lower(f.key_str()?) == "payload"
-            && peek_redis_payload(f.value.raw()?, f.value.kind()?, 1u64, preview)?
+            && peek_redis_payload(f.value, f.value.kind()?, 1u64, preview)?
         {
             return true
         }
@@ -728,28 +730,28 @@ priv fn peek_object_redis_payload_only(raw_slice: [u8], preview: JsonPreview) ->
 
 /// Bounded sub-object peek for nested `request`/`req`/`payload` inside Redis.
 priv fn peek_redis_payload(
-    raw_slice: [u8],
+    source: std.json.Cursor,
     vk: std.json.Kind,
     nest_depth: u64,
     preview: JsonPreview,
 ) -> bool fails { std.json.Bad } {
     if !(vk is .Object) {
-        return raw_redis_value_is_credential_bearing(raw_slice, vk, .Arguments, preview)?
+        return raw_redis_value_is_credential_bearing(source, vk, .Arguments, preview)?
     }
     if nest_depth > 2u64 {
         return false
     }
-    let pc = std.json.Cursor.new(raw_slice)
+    let pc = source
     while true {
         let .Some(f) = pc.next_field()? else { break }
         let ak = strip_alnum_lower(f.key_str()?)
         let child_kind = f.value.kind()?
         if redis_field_for_peek(ak, true) is .Some(field) {
-            if raw_redis_value_is_credential_bearing(f.value.raw()?, child_kind, field, preview)? {
+            if raw_redis_value_is_credential_bearing(f.value, child_kind, field, preview)? {
                 return true
             }
         } else if ak == "request" || ak == "req" {
-            if peek_redis_payload(f.value.raw()?, child_kind, nest_depth + 1u64, preview)? {
+            if peek_redis_payload(f.value, child_kind, nest_depth + 1u64, preview)? {
                 return true
             }
         }
@@ -760,7 +762,7 @@ priv fn peek_redis_payload(
 
 /// Bounded sub-object peek for nested `request`/`req` inside `.Sql`.
 priv fn peek_object_sql_touches_credentials(
-    raw_slice: [u8],
+    source: std.json.Cursor,
     nest_depth: u64,
     preview: JsonPreview,
     policy_project: Option<str>,
@@ -769,7 +771,7 @@ priv fn peek_object_sql_touches_credentials(
     if nest_depth > 2u64 {
         return false
     }
-    let pc = std.json.Cursor.new(raw_slice)
+    let pc = source
     if !(pc.kind()? is .Object) {
         return false
     }
@@ -806,8 +808,7 @@ priv fn peek_object_sql_touches_credentials(
                 f.value.skip_value()?
             }
         } else if (ak == "request" || ak == "req") && (vk is .Object) {
-            let sub_raw = f.value.raw()?
-            if peek_object_sql_touches_credentials(sub_raw, nest_depth + 1u64, preview, policy_project, mut local)? {
+            if peek_object_sql_touches_credentials(f.value, nest_depth + 1u64, preview, policy_project, mut local)? {
                 return true
             }
             f.value.skip_value()?
@@ -1155,8 +1156,8 @@ priv fn is_clean_header_name_token(s: str) -> bool {
 /// Non-recursing peek over a raw JSON header array to decide whether it is a
 /// flat alternating `rawHeaders` pair array (`["k1", "v1", "k2", "v2", ...]`)
 /// versus a header-line / tuple / object array.
-priv fn peek_headers_array_is_flat_pairs(raw_slice: [u8]) -> bool fails { std.json.Bad } {
-    let pc = std.json.Cursor.new(raw_slice)
+priv fn peek_headers_array_is_flat_pairs(source: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let pc = source
     if !(pc.kind()? is .Array) {
         return false
     }
@@ -1358,7 +1359,7 @@ priv fn sanitize_json_headers_array(
     path: str,
     depth: u64,
 ) -> str fails { std.json.Bad } {
-    let is_flat_pairs = peek_headers_array_is_flat_pairs(c.raw()?)?
+    let is_flat_pairs = peek_headers_array_is_flat_pairs(c)?
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     let idx: u64 = 0
@@ -1431,8 +1432,14 @@ priv fn sanitize_json_headers_array(
                 let lower = to_ascii_lower(trimmed)
                 flat_allow_val = is_safe_header(lower)
                 flat_expect_val = true
-                let emitted_name = sanitize_header_name_str(trimmed, lower, mut state, elem_path)
-                out.push_str(encode_json_string(emitted_name))
+                // The next pass recognizes this shape by its names, so a marker
+                // needs the form of a name here.
+                let name = sanitize_header_name_str(trimmed, lower, mut state, elem_path)
+                if !is_clean_header_name_token(name) {
+                    let marker = truncate_utf8_bytes("redacted", state.policy.max_field_bytes).text
+                    name = if marker.is_empty() { "-" } else { marker }
+                }
+                out.push_str(encode_json_string(name))
             } else {
                 let cleaned_lines = sanitize_header_lines_str(raw_s, mut state, elem_path)
                 out.push_str(encode_json_string(cleaned_lines))
@@ -1463,7 +1470,13 @@ priv fn project_header_name(trimmed_name: str, lower_name: str, cap: u64) -> Pro
     if is_safe_header(lower_name) || is_exact_sensitive_key(lower_name) {
         return ProjectedText { text: lower_name.clone(), redacted: false, truncated: false }
     }
-    project_json_name(trimmed_name, cap, true)
+    let name = project_json_name(trimmed_name, cap, true)
+    // A name cut to an allowlisted one must not gain that header's permissions
+    // or take its place.
+    if is_safe_header(name.text) {
+        return ProjectedText { text: truncate_utf8_bytes("[redacted]", cap).text, redacted: true, truncated: true }
+    }
+    name
 }
 
 priv fn sanitize_json_object(
@@ -1576,12 +1589,11 @@ priv fn sanitize_json_object_impl(
     //   `.Credential`, and
     // - tabular `columns` + `rows`/`values`/`data` classify as `.RowValues`
     //   only at root or in database contexts, with credential cells masked.
-    let raw_obj = c.raw()?
     let preview = JsonPreview {
         boundary: state.boundary,
         cap: state.policy.max_field_bytes,
     }
-    let nv_peek = peek_object_metadata(raw_obj, preview, container_ctx, force_cred, state.policy.project_id)?
+    let nv_peek = peek_object_metadata(c, preview, container_ctx, force_cred, state.policy.project_id)?
     let cur_scope_denied = scope_denied || nv_peek.force_cred
     let cur_project_id: Option<str> = if cur_scope_denied {
         .None
@@ -1664,10 +1676,6 @@ priv fn sanitize_json_object_impl(
             key.text
         }
         let field_path = join_field_path(path, emitted_key)
-        // Assume that a rewritten key changes the rules. Rule 6 takes this back
-        // for a plain value that no rule selects under either key.
-        let settling_before = state.needs_settling
-        if key_was_scrubbed || key_was_truncated { state.needs_settling = true }
         if key_was_scrubbed {
             state.report.record_redacted(field_path)
         }
@@ -1735,6 +1743,9 @@ priv fn sanitize_json_object_impl(
         let is_redis_key = is_redis_ctx_key
             || ((container_ctx is .None | .Redis) && is_redis_key_field_alnum(alnum_key))
 
+        // A value that an earlier pass already withheld.
+        let earlier: Option<PreservedMarker> = if vk_peek is .Object { read_placeholder_marker(val_cursor) } else { .None }
+
         // Resolve absorbing denials before any specialized handler or opt-in.
         let credential_denied = cur_force_cred && !credential_field_is_structure(
             container_ctx, alnum_key, vk_peek, val_cursor,
@@ -1768,25 +1779,16 @@ priv fn sanitize_json_object_impl(
             continue
         }
         if mandatory is .Some(denied) {
-            // A value withheld by an earlier pass keeps its marker. Once the
-            // denial is gone, this key's own rule may want it in another form.
+            // A value withheld by an earlier pass keeps its marker.
             if (vk_peek is .Str) && val_cursor.as_str()? == REDACTED_MARKER {
-                state.needs_settling = true
                 state.report.record_redacted(field_path)
                 entries.insert(move emitted_key, encode_json_string(REDACTED_MARKER))
                 continue
             }
             let raw = val_cursor.raw()?
-            let marker: Option<str> = if vk_peek is .Object {
-                try_preserve_category_or_tight_cap_marker(
-                    raw, denied, state.policy.max_field_bytes, mut state, field_path,
-                )
-            } else {
-                .None
-            }
             val_cursor.skip_value()?
-            if marker is .Some(preserved) {
-                entries.insert(move emitted_key, move preserved)
+            if earlier is .Some(pm) && marker_fits(pm, denied, state.policy.max_field_bytes) {
+                entries.insert(move emitted_key, keep_marker(pm, mut state, field_path))
             } else {
                 state.report.record_omitted(field_path)
                 entries.insert(move emitted_key, format_omitted_category_marker(raw.len, denied))
@@ -1796,17 +1798,10 @@ priv fn sanitize_json_object_impl(
 
         // An earlier credential denial is final. The text that caused it may
         // already be scrubbed, so later rules must not reshape its marker.
-        if vk_peek is .Object {
-            let marker_raw = val_cursor.raw()?
-            // Markers are short, so skip the parse for ordinary objects.
-            if marker_raw.len <= 128u64 && read_placeholder_marker(marker_raw) is .Some(earlier) {
-                if earlier.category == .Some(PayloadCategory.Credential) {
-                    val_cursor.skip_value()?
-                    state.report.record_omitted(field_path)
-                    entries.insert(move emitted_key, earlier.json)
-                    continue
-                }
-            }
+        if earlier is .Some(pm) && pm.category == .Some(PayloadCategory.Credential) {
+            val_cursor.skip_value()?
+            entries.insert(move emitted_key, keep_marker(pm, mut state, field_path))
+            continue
         }
 
         // Name/label fields inside name/value header or credential entries.
@@ -1869,11 +1864,9 @@ priv fn sanitize_json_object_impl(
         if is_header_container_key_alnum(flat_key, alnum_key, key_is_sensitive) {
             let vk = val_cursor.kind()?
             if vk is .Object {
-                let raw_hdr = val_cursor.raw()?
-                let preserved_opt = try_preserve_any_placeholder_marker(raw_hdr, mut state, field_path)
-                if preserved_opt is .Some(preserved) {
+                if earlier is .Some(pm) {
                     val_cursor.skip_value()?
-                    entries.insert(move emitted_key, move preserved)
+                    entries.insert(move emitted_key, keep_marker(pm, mut state, field_path))
                     continue
                 }
                 if next_depth >= state.max_depth {
@@ -1923,15 +1916,9 @@ priv fn sanitize_json_object_impl(
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_u = val_cursor.as_str()?
-                let red_u = redact_url_field_at(raw_u, state.policy, state.boundary)
-                if red_u.report.has_redactions() {
-                    state.report.record_redacted(field_path)
-                }
-                if red_u.report.truncated {
-                    state.report.record_truncated(field_path)
-                }
-                let encoded = encode_json_string(red_u.url)
-                entries.insert(move emitted_key, move encoded)
+                let url = project_url_field(raw_u, state.policy, state.boundary, false)
+                record_projection(url, field_path, mut state.report)
+                entries.insert(move emitted_key, encode_json_string(url.text))
                 continue
             }
         }
@@ -1944,15 +1931,9 @@ priv fn sanitize_json_object_impl(
             let vk = val_cursor.kind()?
             if vk is .Str {
                 let raw_r = val_cursor.as_str()?
-                let red_u = redact_route_at(raw_r, state.policy, state.boundary)
-                if red_u.report.has_redactions() {
-                    state.report.record_redacted(field_path)
-                }
-                if red_u.report.truncated {
-                    state.report.record_truncated(field_path)
-                }
-                let encoded = encode_json_string(red_u.route)
-                entries.insert(move emitted_key, move encoded)
+                let route = project_url_field(raw_r, state.policy, state.boundary, true)
+                record_projection(route, field_path, mut state.report)
+                entries.insert(move emitted_key, encode_json_string(route.text))
                 continue
             }
             if http_path && !(vk is .Null) {
@@ -2055,17 +2036,17 @@ priv fn sanitize_json_object_impl(
             }
         }
 
-        // Rule 3g2: Preserve clean, valid contract `project_id` opaque IDs
-        // without `max_field_bytes` truncation (matching `export.blood` so a
-        // `project_id` is never truncated into a colliding prefix across passes).
-        if alnum_key == "projectid" && !nv_peek.project_id_bad {
-            let vk = val_cursor.kind()?
-            if vk is .Str {
-                let raw_pid = val_cursor.as_str()?
-                let encoded = encode_json_string(raw_pid)
-                entries.insert(move emitted_key, move encoded)
-                continue
+        // Rule 3g2: A clean, valid contract `project_id` ignores the field cap,
+        // as in `export.blood`. A cut or scrubbed one would name another project,
+        // so an invalid or ambiguous one becomes a marker, which is not an id.
+        if alnum_key == "projectid" && !(vk_peek is .Null) {
+            let identity = if nv_peek.project_id_bad { REDACTED_MARKER } else { val_cursor.as_str()? }
+            if nv_peek.project_id_bad {
+                val_cursor.skip_value()?
+                state.report.record_redacted(field_path)
             }
+            entries.insert(move emitted_key, encode_json_string(identity))
+            continue
         }
 
         // Rule 3h: Redis command strings (`redis_command`/`redis_cmd` at root
@@ -2209,10 +2190,9 @@ priv fn sanitize_json_object_impl(
                 entries.insert(move emitted_key, encode_json_string(REDACTED_MARKER))
                 continue
             }
-            let raw_slice = val_cursor.raw()?
             let promoted_to_cred = match base_cat {
                 .RedisValue => (is_direct_redis_cmd_obj && nv_peek.has_sensitive_name)
-                    || raw_redis_value_is_credential_bearing(raw_slice, vk_peek, .Arguments, preview)?,
+                    || raw_redis_value_is_credential_bearing(val_cursor, vk_peek, .Arguments, preview)?,
                 _ => false,
             }
             let cat: PayloadCategory = if promoted_to_cred {
@@ -2224,21 +2204,12 @@ priv fn sanitize_json_object_impl(
             // across passes without losing category/byte_len under tight caps,
             // while still rejecting spoofed mismatched categories on unambiguous
             // fields under normal caps.
-            if vk_peek is .Object {
-                let preserved_opt = try_preserve_category_or_tight_cap_marker(
-                    raw_slice,
-                    cat,
-                    state.policy.max_field_bytes,
-                    mut state,
-                    field_path,
-                )
-                if preserved_opt is .Some(preserved) {
-                    val_cursor.skip_value()?
-                    entries.insert(move emitted_key, move preserved)
-                    continue
-                }
+            if earlier is .Some(pm) && marker_fits(pm, cat, state.policy.max_field_bytes) {
+                val_cursor.skip_value()?
+                entries.insert(move emitted_key, keep_marker(pm, mut state, field_path))
+                continue
             }
-            let raw_val_len = raw_slice.len
+            let raw_val_len = val_cursor.raw()?.len
             let post_cap_preserved = if promoted_to_cred || became_wrapper || lost_wrapper {
                 false
             } else if is_tabular_rows {
@@ -2326,7 +2297,9 @@ priv fn sanitize_json_object_impl(
             // nested credentials and enforce max_body_bytes.
             let allowed_json = if vk_peek is .Str {
                 let s = val_cursor.as_str()?
-                let cap = min_u64(state.policy.max_body_bytes, state.policy.max_field_bytes)
+                let body = state.policy.max_body_bytes
+                let field = state.policy.max_field_bytes
+                let cap = if body == 0u64 { field } else { min_u64(body, field) }
                 let cleaned = sanitize_plain_json_string(s, mut state, field_path, cap)
                 encode_json_string(cleaned)
             } else {
@@ -2402,12 +2375,6 @@ priv fn sanitize_json_object_impl(
             continue
         }
 
-        if !structured && !key_selects_rule_alnum(emitted_alnum)
-            && !is_header_container_key_alnum(normalize_field_name_flat(emitted_key), emitted_alnum, false)
-        {
-            state.needs_settling = settling_before
-        }
-
         // Rule 6: Recurse on all other values, propagating container context,
         // per-object `cur_project_id`, and monotonic `cur_scope_denied`.
         let child_json = sanitize_json_value(
@@ -2442,25 +2409,10 @@ priv fn sanitize_json_headers_object(
         let raw_name = f.key_str()?
         let trimmed_name = raw_name.trim()
         let lower_name = to_ascii_lower(trimmed_name)
-        let preserve_hdr = is_safe_header(lower_name) || is_exact_sensitive_key(lower_name)
-        let hdr_was_scrubbed = false
-        let hdr_was_truncated = false
-        let emitted_name: str = if preserve_hdr {
-            lower_name.clone()
-        } else {
-            let name = project_json_name(trimmed_name, state.policy.max_field_bytes, true)
-            hdr_was_scrubbed = name.redacted
-            hdr_was_truncated = name.truncated
-            name.text
-        }
-        let field_path = join_field_path(path, emitted_name)
-        if hdr_was_scrubbed || hdr_was_truncated { state.needs_settling = true }
-        if hdr_was_scrubbed {
-            state.report.record_redacted(field_path)
-        }
-        if hdr_was_truncated {
-            state.report.record_truncated(field_path)
-        }
+        let name = project_header_name(trimmed_name, lower_name, state.policy.max_field_bytes)
+        let field_path = join_field_path(path, name.text)
+        record_projection(name, field_path, mut state.report)
+        let emitted_name = name.text.clone()
         let val_cursor = f.value
         let vk = val_cursor.kind()?
 
@@ -2613,7 +2565,7 @@ priv fn emit_secure_map_as_json_object(entries: std.SecureMap<str, str>) -> str 
         if i > 0u64 {
             out.push_byte(',')
         }
-        std.json.push_str(mut out, ks[i])
+        push_json_string(mut out, ks[i])
         out.push_byte(':')
         out.push_str(vs[i])
     }
@@ -2623,8 +2575,27 @@ priv fn emit_secure_map_as_json_object(entries: std.SecureMap<str, str>) -> str 
 
 priv fn encode_json_string(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
-    std.json.push_str(mut out, s)
+    push_json_string(mut out, s)
     out.into_str_lossy()
+}
+
+/// Most keys, names and markers are short printable ASCII, which needs no
+/// escaping, so only other strings go through the general encoder.
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) -> () {
+    let plain = s.len() <= 128u64
+    let i: u64 = 0
+    while plain && i < s.len() {
+        let b = s.byte(i)
+        plain = b >= 0x20u8 && b <= 0x7eu8 && b != '"' && b != '\\'
+        i = i + 1u64
+    }
+    if !plain {
+        std.json.push_str(mut out, s)
+        return
+    }
+    out.push_byte('"')
+    out.push_str(s)
+    out.push_byte('"')
 }
 
 priv fn marker_category_is_kept(found: PayloadCategory, expected: PayloadCategory, max_field_bytes: u64) -> bool {
@@ -2634,69 +2605,43 @@ priv fn marker_category_is_kept(found: PayloadCategory, expected: PayloadCategor
         || max_field_bytes < 20u64
 }
 
-/// Preserves a valid canonical omission/placeholder marker inside Rule 4a:
-/// - Always preserves matching `expected_cat`, strictly un-allowable categories
+/// Whether a marker from an earlier pass may stand for a field of
+/// `expected_cat` inside Rule 4a:
+/// - Always for a matching category, strictly un-allowable categories
 ///   (`.Credential`, `.JobPayload`), `.RowValues` inside `.Sql` (when a
 ///   discriminator like `db.change` was truncated to `db.`), non-category
 ///   placeholders (depth/malformed/truncated), AND any valid canonical omission
 ///   marker when `max_field_bytes < 20` (where sibling discriminators may have
 ///   been capped).
-/// - Under normal caps (`>= 20`), rejects spoofed mismatched categories on
+/// - Under normal caps (`>= 20`), never for spoofed mismatched categories on
 ///   unambiguous fields (e.g. `request_body` carrying `category: "sql_params"`).
-priv fn try_preserve_category_or_tight_cap_marker(
-    raw_slice: [u8],
-    expected_cat: PayloadCategory,
-    max_field_bytes: u64,
-    mut state: JsonWalkState,
-    path: str,
-) -> Option<str> {
-    let fld = if path.is_empty() { "$$root" } else { path }
-    let .Some(pm) = read_placeholder_marker(raw_slice) else {
-        return .None
-    }
-    let allow_preserve = match pm.category {
+priv fn marker_fits(pm: PreservedMarker, expected_cat: PayloadCategory, max_field_bytes: u64) -> bool {
+    match pm.category {
         .None => true,
         .Some(mcat) => marker_category_is_kept(mcat, expected_cat, max_field_bytes),
     }
-    if !allow_preserve {
-        return .None
-    }
+}
+
+/// Writes a marker from an earlier pass again without applying `max_field_bytes`
+/// to it, and repeats its omission or truncation report.
+priv fn keep_marker(pm: PreservedMarker, mut state: JsonWalkState, path: str) -> str {
+    let fld = if path.is_empty() { "$$root" } else { path }
     if pm.is_truncation {
         state.report.record_truncated(fld)
     } else {
         state.report.record_omitted(fld)
     }
-    .Some(pm.json)
+    pm.json.clone()
 }
 
 /// Recognizes any valid redaction omission or placeholder marker emitted by
-/// `bdev.redact` and re-emits it canonically without applying `max_field_bytes`
-/// key/value truncation, while preserving omission/truncation reporting.
+/// `bdev.redact`, in its canonical form.
 ///
 /// Rejects any object with extra keys, duplicate keys, false flags, invalid
 /// numbers, or unrecognized enum strings so untrusted callers cannot spoof markers.
-priv fn try_preserve_any_placeholder_marker(
-    raw_slice: [u8],
-    mut state: JsonWalkState,
-    path: str,
-) -> Option<str> {
-    let fld = if path.is_empty() { "$$root" } else { path }
-    match read_placeholder_marker(raw_slice) {
-        .Some(pm) => {
-            if pm.is_truncation {
-                state.report.record_truncated(fld)
-            } else {
-                state.report.record_omitted(fld)
-            }
-            .Some(pm.json)
-        },
-        .None => .None,
-    }
-}
-
-priv fn read_placeholder_marker(raw_slice: [u8]) -> Option<PreservedMarker> {
+priv fn read_placeholder_marker(source: std.json.Cursor) -> Option<PreservedMarker> {
     try {
-        parse_valid_any_placeholder_marker(raw_slice)?
+        parse_valid_any_placeholder_marker(source)?
     } catch {
         b => {
             let _ = b.at
@@ -2760,8 +2705,8 @@ priv fn is_known_contract_error_code_str(s: str) -> bool {
         || s == "batch_producer_mismatch"
 }
 
-priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedMarker> fails { std.json.Bad } {
-    let c = std.json.Cursor.new(raw_slice)
+priv fn parse_valid_any_placeholder_marker(source: std.json.Cursor) -> Option<PreservedMarker> fails { std.json.Bad } {
+    let c = source
     if !(c.kind()? is .Object) {
         return .None
     }
@@ -2878,12 +2823,8 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
                     category: .Some(cat),
                 })
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("omitted_by_policy", true)
-            w.field_u64("byte_len", byte_len)
-            w.end_object()
-            return .Some(PreservedMarker { json: w.finish(), is_truncation: false, category: .None })
+            let json = "{\"omitted_by_policy\":true,\"byte_len\":$byte_len}"
+            return .Some(PreservedMarker { json, is_truncation: false, category: .None })
         }
     }
 
@@ -2931,45 +2872,23 @@ priv fn parse_valid_any_placeholder_marker(raw_slice: [u8]) -> Option<PreservedM
     .None
 }
 
+// Markers hold only numbers and fixed names, so none of these needs escaping.
 priv fn format_omitted_category_marker(byte_len: u64, cat: PayloadCategory) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("omitted_by_policy", true)
-    w.field_u64("byte_len", byte_len)
-    w.field_str("category", cat.as_str())
-    w.end_object()
-    w.finish()
+    let name = cat.as_str()
+    "{\"omitted_by_policy\":true,\"byte_len\":$byte_len,\"category\":\"$name\"}"
 }
 
 priv fn format_malformed_json_placeholder(original_byte_len: u64) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("redacted_malformed_json", true)
-    w.field_u64("original_byte_len", original_byte_len)
-    w.end_object()
-    w.finish()
+    "{\"redacted_malformed_json\":true,\"original_byte_len\":$original_byte_len}"
 }
 
 priv fn format_depth_exceeded_placeholder(max_depth: u64, original_byte_len: Option<u64>) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("redacted_depth_exceeded", true)
-    w.field_u64("max_depth", max_depth)
-    if original_byte_len is .Some(n) {
-        w.field_u64("original_byte_len", n)
-    }
-    w.end_object()
-    w.finish()
+    let tail = if original_byte_len is .Some(n) { ",\"original_byte_len\":$n}" } else { "}" }
+    "{\"redacted_depth_exceeded\":true,\"max_depth\":$max_depth$tail"
 }
 
 priv fn format_truncated_payload_placeholder(original_byte_len: u64, max_bytes: u64) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("truncated", true)
-    w.field_u64("original_byte_len", original_byte_len)
-    w.field_u64("max_bytes", max_bytes)
-    w.end_object()
-    w.finish()
+    "{\"truncated\":true,\"original_byte_len\":$original_byte_len,\"max_bytes\":$max_bytes}"
 }
 
 priv fn json_nesting_exceeds_parser_limit(raw: str, limit: u64) -> bool {
@@ -3088,12 +3007,8 @@ priv fn scan_top_level_project_id(raw_json: str) -> TopLevelProjectIdScan {
 priv fn resolve_json_event_project_id(
     raw_json: str,
     explicit_project_id: Option<str>,
-    use_explicit: bool,
 ) -> Option<str> {
     let scanned = scan_top_level_project_id(raw_json)
-    if !use_explicit {
-        return scanned.valid_id
-    }
     let .Some(exp_pid) = explicit_project_id else {
         return .None
     }
@@ -3377,19 +3292,6 @@ priv fn is_canonical_preserved_json_key_alnum(
 
 priv fn is_redis_key_field_alnum(a: str) -> bool {
     a == "keypattern" || a == "rediskey"
-}
-
-/// Whether a rule outside the payload categories acts on this key by name.
-priv fn key_selects_rule_alnum(a: str) -> bool {
-    is_url_field_key_alnum(a) || is_route_field_key_alnum(a) || is_host_field_key_alnum(a)
-        || is_sql_text_key_alnum(a) || is_sql_fingerprint_key_alnum(a)
-        || is_sha256_digest_key_alnum(a) || is_error_text_key_alnum(a)
-        || is_nv_name_key_alnum(a) || is_nv_value_key_alnum(a)
-        || is_tabular_columns_key_alnum(a) || is_tabular_rows_key_alnum(a)
-        || is_contract_omission_flag_key_alnum(a) || is_reserved_marker_key_alnum(a)
-        || redis_field_for_peek(a, true).is_some()
-        || a == "path" || a == "kind" || a == "eventkind" || a == "projectid" || a == "primarykeydigest"
-        || a == "table" || a == "sqlstatement" || a == "db" || a == "dbindex"
 }
 
 priv fn is_sql_fingerprint_key_alnum(a: str) -> bool {
