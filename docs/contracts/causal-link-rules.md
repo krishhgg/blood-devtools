@@ -67,6 +67,8 @@ A run conflict on the source names the run in the link, if any, and the runs of 
 - When the link has no support: the reports that rule 8 finds in dispute.
 - When the conflict comes from the named event: the runs in that conflict, and the reports that the link names in the scope of that event.
 
+A database writer in such a conflict still keeps the snapshots of those runs from being credited. It does not affect a snapshot of another run, unless the two share a fork, process or connection.
+
 ## Links to a cause that is not stored
 
 A link whose IDs match no stored report is unknown. It does not make the writer known, and it does not credit a snapshot to a run. The link appears when a report of the cause arrives, and disappears if that report is no longer stored.
