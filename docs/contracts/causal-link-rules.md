@@ -8,7 +8,7 @@ A `caused_by` or `job_origin` link names its cause by some set of IDs. This page
 
 - A **report** is one stored event other than the event that carries the link.
 - The **source** is the event that carries the link. A **writer** is a database source without its own trace or request.
-- A **selector** is one part of the link: the named event, an exact span (`trace_id` with `span_id`), a trace alone, a request, a job, a verification, a checkpoint, a scenario, or a run. A selector that no report matches is ignored, except that a named event and an exact span must exist.
+- A **selector** is one part of the link: the named event, an exact span (`trace_id` with `span_id`), a trace alone, a request, a job, a verification, a checkpoint, a scenario, or a run. Rule 12 says which of them must match a stored report.
 - The **component** of a report is every report reachable from it through exact spans and request IDs.
 - A **verdict** is linked with a run, linked without a run, unknown, or conflicting.
 
@@ -31,18 +31,35 @@ When two rules pull in different directions, the earlier line wins.
 2. **Support and contradiction are separate.** A report that is conflicting, ungrounded or outside the view cannot support a link. It can still contradict one.
 3. **Scope.** A report counts unless its project or fork is explicitly different from the source's, or from the fork the link names. If the source has no scope and the complete match has one, runs from an explicitly different scope do not count. A writer without a project gets no link when two projects claim the request it names. An unscoped report cannot stand in for a foreign owner of the same ID, even when that owner is itself conflicting.
 4. **Identity.** A component follows exact spans and request IDs, and never passes through an explicitly foreign report. It does not follow traces, jobs, verifications, checkpoints or scenarios.
-5. **Derived values.** A trace or request inherited from a transaction counts as the report's own for every selector.
-6. **Vetoes.** Each selector needs a report that can have every ID the link names. A value the report states decides for it. For a value it omits, any contrary value in its component rules it out. If it was selected by a trace, job, verification, checkpoint or scenario, so does a contrary value on any other report selected the same way, or in that report's component. The reports chosen for different selectors must also agree on the IDs that the link omits.
-7. **Several values.** When a component holds several values for a field, one report in it must state the link's value for every disputed field at once. That report must be eligible. If the dispute is on the exact span of the report being checked, the settling report must be on that span too.
+5. **Derived values.** A trace or request inherited from a transaction counts as the report's own for every selector. A report also holds each request, job, verification, checkpoint and scenario on which the reports of its exact span state exactly one value. Reports of that span whose project or fork differs from its own are left out of this.
+6. **Vetoes.** Each selector needs a report that can have every ID the link names. A value the report holds decides for it. For a value it omits, any contrary value in its component rules it out. If it was selected by a trace, job, verification, checkpoint or scenario, so does a contrary value in the component of any other report selected the same way, even where that other report states a value of its own. The reports chosen for different selectors must also agree on the IDs that the link omits. Reports found through a run the link names need not match its other IDs, because one run holds many requests.
+7. **Several values.** When a component holds several values for a field, one report in it must state the link's value for every disputed field at once. That report must be eligible. Nothing settles a contrary value on the exact span of the report being checked.
 8. **Runs.**
    - Runs on a request or exact span that the link names must agree. So must runs on a trace, but only when the link names no span, and a report about a different request does not count there.
+   - A run on the job that the link names also counts, even when its report was not chosen, if the component of that report states every request, job, verification, checkpoint and scenario in the link. IDs that no report states are left out of this.
+   - A run that the link names is the run it supplies. A different run on the request, trace, span or job it names conflicts. A different run on its verification, checkpoint or scenario does not, because many runs can share those.
    - A replay never disputes the run of the original. A report about a different verification, checkpoint, scenario or job neither disputes nor supplies a run.
    - Reports selected by event, span, request, job or trace supply the run.
    - Runs around a selected report that states none can only veto.
-   - Reports selected only by verification, checkpoint or scenario supply the run when nothing above does, and only if they all agree. Such a report cannot supply the run if it states a value for a field on which the component of a report selected by event, span or request holds several values, because it may describe another attempt.
+   - Reports selected only by verification, checkpoint or scenario supply the run when nothing above does, and only if they all agree. Such a report cannot supply the run if it states a value for a field on which the component of a report selected by event, span or request holds several values, because it may describe another attempt. If one of these reports has a component that states every ID in the link, differing runs conflict even when none of them can supply the run.
    - If an unscoped report supplies the run while a scoped report shares the request, any other run on the trace conflicts, whatever its request.
    - A link without support is conflicting when the reports it names state two runs, and unknown otherwise.
-9. **Span conflicts.** A carrier conflict, or two values for run, project, fork, request, verification, checkpoint or scenario, affects every report of that exact span.
-10. **Named events.** An ID that the named event states itself does not bring in a run from other reports, even when the event has no run. Rule 8 still applies to every request, trace or span the link names.
+9. **Span conflicts.** A carrier conflict, or two values for run, project, fork, request, verification, checkpoint or scenario, affects every report of that exact span. It does not reach reports off that span through their request.
+10. **Named events.** A job, verification, checkpoint or scenario that the named event or its exact span states does not bring in a run from other reports, even when the event has no run. Rule 8 still applies to every request, trace or span the link names.
 11. **Run-only links.** A run ID claimed by two projects supports no link, whatever the fork.
-12. **Unknown stays unknown.** Timestamps, ports and arrival order never affect a verdict.
+12. **What a link must name.** A named event or exact span must be stored. Any other link needs a run it names, or at least one ID that a stored report states. IDs that no report states are otherwise ignored. A link that names only verifications, checkpoints or scenarios supports nothing.
+13. **Unknown stays unknown.** Timestamps, ports and arrival order never affect a verdict.
+
+## Links to a cause that is not stored
+
+A link whose IDs match no stored report is unknown. It does not make the writer known, and it does not credit a snapshot to a run. The link appears when a report of the cause arrives, and disappears if that report is no longer stored.
+
+This does not make attribution depend on arrival order. The same stored events always give the same answer, whatever order they arrived in. New evidence can turn unknown into linked.
+
+## Known limit
+
+A few request splits still create a link, or gain a run, outside the three cases under priority 3. Generated tests find about one to three in 3 million. The checks report them as failures. The known shapes are:
+
+- A value leaves a conflicted span for a report that the link does not select.
+- A checkpoint leaves a report that sits beside a different checkpoint on the same request.
+- The named report leaves a span on which another report states a different verification.

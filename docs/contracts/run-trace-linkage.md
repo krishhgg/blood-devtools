@@ -159,7 +159,7 @@ Producers must never send `attribution` on `IngestEventEnvelope`. Validators rej
 
 - `direct`: correlation IDs came directly from the local execution context of the run.
 - `propagated`: correlation IDs arrived via a valid inbound propagation carrier (`traceparent`, `x-bdev-*`, or job context).
-- `linked`: connected to a run or trace through an explicit entry in `links[]`.
+- `linked`: connected to a run or trace through an explicit entry in `links[]`. For `caused_by` and `job_origin`, the [causal link rules](./causal-link-rules.md) say when that entry is supported.
 - `observed_during_run`: unattributed activity observed on the target while a run was active, with no causal or context proof.
 - `unattributed`: no run, trace, or explicit link is present.
 - `conflicting`: two or more carriers or links supplied contradictory values for the same correlation field.
@@ -233,7 +233,7 @@ Binding non-heuristic rules:
 1. Never infer trace, request, run, or fork attribution from timestamps, port numbers, PID alone, matching HTTP routes, or SQL similarity. Mark concurrent unattributed work explicitly as `observed_during_run`.
 2. Standalone operation never requires sibling identifiers (`project_id`, `worktree_id`, `preview_id`, `group_id`, `service_id`, `scenario_id`, `checkpoint_id`, `fork_id`, `verification_id`) or access to sibling databases.
 3. Missing mutation events never prove that a database row stayed unchanged. Proving `check_kind: "row_unchanged"` with `outcome: "passed"` requires `before_observed: true`, `after_observed: true`, and no differing `before_digest`/`after_digest`.
-4. Out-of-order arrival must not change `attribution`. Only `link_state` may transition from `parent_missing` to `resolved` when the parent arrives later.
+4. Out-of-order arrival must not change `attribution`: the same stored events give the same result in any order. A new event can still change it by adding evidence. For example, a `caused_by` link whose IDs match nothing stored is unknown until its cause arrives. `link_state` may transition from `parent_missing` to `resolved` when the parent arrives later.
 5. Duplicate `(producer_id, producer_seq)` with identical normalized content is idempotent. A duplicate `(producer_id, producer_seq)` with conflicting content must be rejected and counted as a producer sequence conflict.
 
 ## Validation boundary: structural vs semantic
