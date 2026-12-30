@@ -1,0 +1,627 @@
+namespace bdev.redact
+
+@derive(Eq, Show)
+pub struct RedactedUrl {
+    pub url: str,
+    /// The path, with exactly one leading slash. Read as a URL again, a second
+    /// one would name a host. JSON and event `route` fields are never read as
+    /// URLs, so they may keep more than one.
+    pub route: str,
+    pub had_userinfo: bool,
+    pub had_query: bool,
+    pub had_fragment: bool,
+    pub malformed: bool,
+    pub report: RedactionReport,
+}
+
+/// Sanitizes a URL or request target:
+/// - ALWAYS strips `user:pass@` userinfo (even under `synthetic_opt_in`).
+/// - Strips fragments (`#...`) unconditionally.
+/// - Strips query strings by default, or rewrites query values to `[REDACTED]`
+///   when `policy.keep_query_param_names` is true on non-export boundaries.
+/// - Handles malformed URLs safely with ZERO leaked raw bytes.
+pub fn redact_url(raw: str, policy: RedactionPolicy) -> RedactedUrl {
+    redact_url_at(raw, policy, .PrePersistence)
+}
+
+// Already projected paths may begin with any number of slashes. Only
+// URL fields interpret a leading double slash as a network authority.
+// A route has no authority, so `url` repeats the settled `route`.
+priv fn redact_route_at(raw: str, policy: RedactionPolicy, boundary: RedactionBoundary) -> RedactedUrl {
+    let eff = policy.for_boundary(boundary)
+    let out = redact_url_once(raw, eff, boundary, true)
+    out.route = settle_url_part(raw, mut out, eff, boundary, true)
+    out.url = out.route.clone()
+    out
+}
+
+pub fn redact_url_at(
+    raw: str,
+    policy: RedactionPolicy,
+    boundary: RedactionBoundary,
+) -> RedactedUrl {
+    let eff = policy.for_boundary(boundary)
+    let out = redact_url_once(raw, eff, boundary, false)
+    out.url = settle_url_part(raw, mut out, eff, boundary, false)
+    out.route = settle_url_part(raw, mut out, eff, boundary, true)
+    out
+}
+
+/// A JSON field holds only one part, so its report must not mention the other.
+priv fn project_url_field(raw: str, eff: RedactionPolicy, boundary: RedactionBoundary, route: bool) -> ProjectedText {
+    let first = url_part(redact_url_once(raw, eff, boundary, route), route)
+    settle_url_from(raw, move first, eff, boundary, route)
+}
+
+priv fn settle_url_from(
+    raw: str,
+    move first: ProjectedText,
+    eff: RedactionPolicy,
+    boundary: RedactionBoundary,
+    route: bool,
+) -> ProjectedText {
+    settle_from(raw, first, if route { "/[REDACTED]" } else { REDACTED_MALFORMED_URL }, eff.max_field_bytes) { s =>
+        url_part(redact_url_once(s, eff, boundary, route), route)
+    }
+}
+
+/// The first pass already named what it removed. Name the part as a whole only
+/// when settling went on to change it.
+priv fn settle_url_part(
+    raw: str,
+    mut out: RedactedUrl,
+    eff: RedactionPolicy,
+    boundary: RedactionBoundary,
+    route: bool,
+) -> str {
+    let part = settle_url_from(raw, url_part(out, route), eff, boundary, route)
+    if part.unsettled.is_some() {
+        record_projection(part, if route { "url.route" } else { "url" }, mut out.report)
+    }
+    part.text
+}
+
+priv fn url_part(u: RedactedUrl, route: bool) -> ProjectedText {
+    ProjectedText {
+        text: if route { u.route.clone() } else { u.url.clone() },
+        redacted: u.report.has_redactions(),
+        truncated: vec_contains_str(u.report.truncated_fields, if route { "url.route" } else { "url" }),
+    }
+}
+
+/// Whether a path holds `//user@host`, which a reader could take for a network
+/// authority. An encoded slash or at sign counts as the character. An at sign
+/// that starts a later segment is an ordinary name such as `@scope`.
+priv fn path_has_userinfo(path: str) -> bool {
+    let n = path.len()
+    let i: u64 = 0
+    let slashes: u64 = 0
+    let leading = true
+    let after_two = false
+    while i < n {
+        let (b, next) = decoded_path_byte(path, i)
+        if b == '/' {
+            if slashes == 0u64 && i > 0u64 { leading = false }
+            slashes = slashes + 1u64
+        } else {
+            let starts_segment = slashes > 0u64
+            if starts_segment { after_two = slashes >= 2u64 }
+            slashes = 0
+            if b == '@' && after_two && (leading || !starts_segment) { return true }
+        }
+        i = next
+    }
+    false
+}
+
+/// Reads one path byte and the position after it. `%2F` and `%40` count as the
+/// characters they stand for, also when their own percent sign is encoded.
+priv fn decoded_path_byte(path: str, at: u64) -> (u8, u64) {
+    if path.byte(at) != '%' { return (path.byte(at), at + 1u64) }
+    let i = at + 1u64
+    while matches_exact_at(path, i, "25") { i = i + 2u64 }
+    if matches_exact_at(path, i, "40") { return ('@', i + 2u64) }
+    if matches_ascii_icase_at(path, i, "2f") { return ('/', i + 2u64) }
+    ('%', at + 1u64)
+}
+
+/// One unsettled pass, for use with `settle_projection` only.
+/// `eff` is already restricted to `boundary`.
+priv fn redact_url_once(
+    raw: str,
+    eff: RedactionPolicy,
+    boundary: RedactionBoundary,
+    route_field: bool,
+) -> RedactedUrl {
+    let report = RedactionReport.new(raw.len())
+
+    // Recognize canonical `[REDACTED_MALFORMED_URL]` (and its exact
+    // `max_field_bytes`-truncated prefix when `max_field_bytes < 24`) as an
+    // idempotent fixed point across repeated passes.
+    let malformed_capped = truncate_utf8_bytes(REDACTED_MALFORMED_URL, eff.max_field_bytes)
+    if raw == REDACTED_MALFORMED_URL
+        || (eff.max_field_bytes < REDACTED_MALFORMED_URL.len() && raw == malformed_capped.text)
+    {
+        if malformed_capped.truncated {
+            report.record_truncated("url")
+        }
+        return malformed_url_result(move report, eff.max_field_bytes)
+    }
+
+    if raw.is_empty() || has_disallowed_url_bytes(raw) {
+        report.record_redacted("url.malformed")
+        return malformed_url_result(move report, eff.max_field_bytes)
+    }
+
+    let n = raw.len()
+
+    // Locate fragment `#` first.
+    let frag_pos = find_byte_in_range(raw, 0, n, '#')
+    let had_fragment = frag_pos.is_some()
+    let before_frag = match frag_pos {
+        .Some(pos) => pos,
+        .None => n,
+    }
+    if had_fragment {
+        report.record_redacted("url.fragment")
+    }
+
+    // Locate query `?` before fragment.
+    let query_pos = find_byte_in_range(raw, 0, before_frag, '?')
+    let had_query = query_pos.is_some()
+    let before_query = match query_pos {
+        .Some(pos) => pos,
+        .None => before_frag,
+    }
+    if had_query {
+        report.record_redacted("url.query")
+    }
+
+    // Parse either origin-form `/path`, scheme-relative `//authority/path`,
+    // or full `scheme://authority/path`.
+    let scheme_end_opt = find_scheme_sep(raw, before_query)
+    let out_url = std.bytes.Bytes.with_capacity(before_query)
+    let path: str = ""
+    let had_userinfo = false
+
+    if raw.byte(0) == '/' {
+        if !route_field && before_query >= 2u64 && raw.byte(1) == '/' {
+            // Scheme-relative URL: //authority/path
+            let auth_res = parse_authority_and_path(raw, 2u64, before_query)
+            if !auth_res.valid {
+                report.record_redacted("url.malformed")
+                return malformed_url_result(move report, eff.max_field_bytes)
+            }
+            had_userinfo = auth_res.had_userinfo
+            if had_userinfo {
+                report.record_redacted("url.userinfo")
+            }
+            out_url.push_str("//")
+            let hs = scrub_private_hosts_once(auth_res.host_port)
+            if hs.redacted {
+                report.record_redacted("url.private_host")
+            }
+            out_url.push_str(hs.text)
+            path = auth_res.path
+        } else {
+            // Origin-form path: /v1/orders
+            let path_buf = std.bytes.Bytes.with_capacity(before_query)
+            path_buf.push_str_range(raw, 0, before_query)
+            path = path_buf.into_str_lossy()
+        }
+    } else if scheme_end_opt is .Some(scheme_end) {
+        if !is_valid_scheme(raw, scheme_end) {
+            report.record_redacted("url.malformed")
+            return malformed_url_result(move report, eff.max_field_bytes)
+        }
+        let auth_start = scheme_end + 3u64
+        let auth_res = parse_authority_and_path(raw, auth_start, before_query)
+        if !auth_res.valid {
+            report.record_redacted("url.malformed")
+            return malformed_url_result(move report, eff.max_field_bytes)
+        }
+        had_userinfo = auth_res.had_userinfo
+        if had_userinfo {
+            report.record_redacted("url.userinfo")
+        }
+        for k in 0..scheme_end {
+            out_url.push_byte(ascii_to_lower_byte(raw.byte(k)))
+        }
+        out_url.push_str("://")
+        let hs = scrub_private_hosts_once(auth_res.host_port)
+        if hs.redacted {
+            report.record_redacted("url.private_host")
+        }
+        out_url.push_str(hs.text)
+        path = auth_res.path
+    } else {
+        // Neither origin-form nor valid scheme://authority -> treat as malformed.
+        report.record_redacted("url.malformed")
+        return malformed_url_result(move report, eff.max_field_bytes)
+    }
+
+    // `//user@host` is ambiguous even inside a full URL's extracted path.
+    // Remove it from both parts on the first pass, before caps.
+    if path_has_userinfo(path) {
+        had_userinfo = true
+        path = "/[REDACTED]"
+        report.record_redacted("url.userinfo")
+        report.record_redacted("url")
+        report.record_redacted("url.route")
+    }
+
+    // Replace a local path before joining it to the sanitized authority.
+    // A free-text marker would consume the path separator and invalidate the URL.
+    if (boundary is .PreExport | .PreDiagnosticLogging) && scrub_local_paths_once(path).redacted {
+        path = "/[REDACTED]"
+        report.record_redacted("url.local_path")
+    }
+    out_url.push_str(path)
+    let route_raw = if path.is_empty() { "/" } else { path.clone() }
+
+    // Scrub inline secrets in scheme/host/path BEFORE optionally appending
+    // redacted query parameter keys (`?k=[REDACTED]`) so `scrub_inline_secrets`
+    // can enforce strict `?[REDACTED]` equality on arbitrary embedded URLs.
+    let scrubbed_url = scrub_inline_secrets_once(out_url.into_str_lossy())
+    let final_url = scrubbed_url.text
+    if scrubbed_url.redacted {
+        report.record_redacted("url.path")
+    }
+
+    // Optionally retain redacted query parameter keys (`?k=[REDACTED]`) on
+    // non-export boundaries (`eff.keep_query_param_names` is forced false on
+    // `PreExport` and `PreDiagnosticLogging`).
+    if had_query && eff.keep_query_param_names {
+        if query_pos is .Some(qpos) {
+            let q_start = qpos + 1u64
+            let q_redacted = format_redacted_query_keys(raw, q_start, before_frag)
+            if !q_redacted.is_empty() {
+                final_url = "$final_url?$q_redacted"
+            }
+        }
+    }
+
+    let scrubbed_route = scrub_inline_secrets_once(route_raw)
+    let final_route = scrubbed_route.text
+    if scrubbed_route.redacted {
+        report.record_redacted("url.route")
+    }
+
+    // Always scrub private non-loopback hosts BEFORE truncation on every boundary
+    // so capture-time caps cannot truncate away private DNS suffixes.
+    let uh = scrub_private_hosts_once(final_url)
+    final_url = uh.text
+    if uh.redacted {
+        report.record_redacted("url.private_host")
+    }
+    let rh = scrub_private_hosts_once(final_route)
+    final_route = rh.text
+    if rh.redacted {
+        report.record_redacted("url.private_host")
+    }
+
+    // A scheme-relative target can also spell a home path across the
+    // authority boundary. Do not preserve either side of an ambiguous match.
+    if (boundary is .PreExport | .PreDiagnosticLogging) && scrub_local_paths_once(final_url).redacted {
+        final_url = "/[REDACTED]"
+        final_route = "/[REDACTED]"
+        report.record_redacted("url.local_path")
+    }
+
+    let capped_url_res = truncate_utf8_bytes(final_url, eff.max_field_bytes)
+    let out_final_url = if capped_url_res.truncated {
+        report.record_truncated("url")
+        // Never keep part of a marker such as `?k=[REDA`.
+        if would_slice_atomic_bracket_marker(final_url, eff.max_field_bytes) {
+            truncate_utf8_bytes(REDACTED_MALFORMED_URL, eff.max_field_bytes).text
+        } else {
+            capped_url_res.text
+        }
+    } else {
+        capped_url_res.text
+    }
+    // Only a route field may keep a leading double slash. Drop the others after
+    // scrubbing, because `//` marks what follows as a host. Dropped slashes still
+    // count against the cap, so dropping them never shows more of a path, but any
+    // cap keeps the first one.
+    let extra = if route_field { 0u64 } else { extra_leading_slashes(final_route) }
+    if extra > 0u64 { final_route = final_route[extra..final_route.len()].clone() }
+    let limit = min_u64(eff.max_field_bytes, 512u64)
+    let route_limit = if extra < limit { limit - extra } else { min_u64(limit, 1u64) }
+    let capped_route = truncate_utf8_bytes(final_route, route_limit)
+    if capped_route.truncated {
+        report.record_truncated("url.route")
+    }
+
+    RedactedUrl {
+        url: out_final_url,
+        route: capped_route.text,
+        had_userinfo,
+        had_query,
+        had_fragment,
+        malformed: false,
+        report,
+    }
+}
+
+priv fn extra_leading_slashes(path: str) -> u64 {
+    let i: u64 = 0
+    while i + 1u64 < path.len() && path.byte(i + 1u64) == '/' { i = i + 1u64 }
+    i
+}
+
+priv struct AuthorityParse {
+    pub valid: bool,
+    pub had_userinfo: bool,
+    pub host_port: str,
+    pub path: str,
+}
+
+priv fn parse_authority_and_path(raw: str, auth_start: u64, limit: u64) -> AuthorityParse {
+    if auth_start >= limit {
+        return AuthorityParse { valid: false, had_userinfo: false, host_port: "", path: "" }
+    }
+    let slash_opt = find_byte_in_range(raw, auth_start, limit, '/')
+    let auth_end = match slash_opt {
+        .Some(pos) => pos,
+        .None => limit,
+    }
+
+    // Use the LAST '@' in the authority so passwords containing '@' are completely stripped.
+    let last_at: Option<u64> = .None
+    let i = auth_start
+    while i < auth_end {
+        if raw.byte(i) == '@' {
+            last_at = .Some(i)
+        }
+        i = i + 1u64
+    }
+
+    let had_userinfo = last_at.is_some()
+    let host_start = match last_at {
+        .Some(pos) => pos + 1u64,
+        .None => auth_start,
+    }
+
+    if host_start >= auth_end {
+        return AuthorityParse { valid: false, had_userinfo, host_port: "", path: "" }
+    }
+    if !is_valid_host_port(raw, host_start, auth_end) {
+        return AuthorityParse { valid: false, had_userinfo, host_port: "", path: "" }
+    }
+
+    let host_buf = std.bytes.Bytes.with_capacity(auth_end - host_start)
+    host_buf.push_str_range(raw, host_start, auth_end - host_start)
+
+    let path_len = limit - auth_end
+    let path_buf = std.bytes.Bytes.with_capacity(path_len)
+    if path_len > 0u64 {
+        path_buf.push_str_range(raw, auth_end, path_len)
+    }
+
+    AuthorityParse {
+        valid: true,
+        had_userinfo,
+        host_port: host_buf.into_str_lossy(),
+        path: path_buf.into_str_lossy(),
+    }
+}
+
+priv fn is_valid_host_port(raw: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    // IPv6 literal host: [::1] or [::1]:8080
+    if raw.byte(start) == '[' {
+        let close_opt = find_byte_in_range(raw, start + 1u64, end, ']')
+        let .Some(close_pos) = close_opt else { return false }
+        if close_pos <= start + 1u64 {
+            return false
+        }
+        for j in (start + 1u64)..close_pos {
+            let b = raw.byte(j)
+            let ok = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'f')
+                || (b >= 'A' && b <= 'F')
+                || b == ':'
+                || b == '.'
+            if !ok {
+                return false
+            }
+        }
+        let after = close_pos + 1u64
+        if after == end {
+            return true
+        }
+        if raw.byte(after) != ':' || after + 1u64 >= end {
+            return false
+        }
+        return all_ascii_digits(raw, after + 1u64, end)
+    }
+
+    let colon_opt = find_byte_in_range(raw, start, end, ':')
+    let host_end = match colon_opt {
+        .Some(pos) => pos,
+        .None => end,
+    }
+    if host_end <= start {
+        return false
+    }
+    for j in start..host_end {
+        let b = raw.byte(j)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    if colon_opt is .Some(cpos) {
+        if cpos + 1u64 >= end {
+            return false
+        }
+        return all_ascii_digits(raw, cpos + 1u64, end)
+    }
+    true
+}
+
+priv fn all_ascii_digits(s: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_scheme(s: str, end: u64) -> bool {
+    if end == 0u64 || end > 32u64 {
+        return false
+    }
+    let first = s.byte(0)
+    let first_alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+    if !first_alpha {
+        return false
+    }
+    for i in 1..end {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '+'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_scheme_sep(s: str, limit: u64) -> Option<u64> {
+    if limit < 4u64 {
+        return .None
+    }
+    let max_i = limit - 3u64
+    let i: u64 = 0
+    while i <= max_i {
+        if s.byte(i) == ':' && s.byte(i + 1u64) == '/' && s.byte(i + 2u64) == '/' {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_byte_in_range(s: str, start: u64, end: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < end {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_disallowed_url_bytes(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if is_disallowed_url_byte(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_redacted_query_keys(raw: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    let emitted: u64 = 0
+    while i < end && emitted < 64u64 {
+        let amp_opt = find_byte_in_range(raw, i, end, '&')
+        let seg_end = match amp_opt {
+            .Some(pos) => pos,
+            .None => end,
+        }
+        if seg_end > i {
+            let eq_opt = find_byte_in_range(raw, i, seg_end, '=')
+            let key_end = match eq_opt {
+                .Some(pos) => pos,
+                .None => seg_end,
+            }
+            let key_len = key_end - i
+            if key_len > 0u64 {
+                // Check the whole name: a cut can hide what makes it private.
+                let whole = raw[i..key_end].clone()
+                let kstr = truncate_utf8_bytes(whole, 64u64).text
+                if emitted > 0u64 {
+                    out.push_byte('&')
+                }
+                if is_safe_query_key_token(kstr)
+                    && !scrub_inline_secrets_once(whole).redacted
+                    && !scrub_private_hosts_once(whole).redacted {
+                    out.push_str(kstr)
+                } else {
+                    out.push_str(REDACTED_MARKER)
+                }
+                out.push_byte('=')
+                out.push_str(REDACTED_MARKER)
+                emitted = emitted + 1u64
+            }
+        }
+        if seg_end >= end {
+            break
+        }
+        i = seg_end + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_safe_query_key_token(k: str) -> bool {
+    let n = k.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    for i in 0..n {
+        let b = k.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn malformed_url_result(move report: RedactionReport, max_field_bytes: u64) -> RedactedUrl {
+    let capped_u = truncate_utf8_bytes(REDACTED_MALFORMED_URL, max_field_bytes)
+    if capped_u.truncated {
+        report.record_truncated("url")
+    }
+    let route_limit = if max_field_bytes < 512u64 { max_field_bytes } else { 512u64 }
+    let capped_r = truncate_utf8_bytes("/[REDACTED]", route_limit)
+    if capped_r.truncated {
+        report.record_truncated("url.route")
+    }
+    RedactedUrl {
+        url: capped_u.text,
+        route: capped_r.text,
+        had_userinfo: false,
+        had_query: false,
+        had_fragment: false,
+        malformed: true,
+        report,
+    }
+}

@@ -1,0 +1,942 @@
+namespace bdev.redact
+
+// One group for each finding of an independent review, with nearby forms. The
+// table in `table_tests.blood` searches around them.
+
+priv fn at_all(raw: str, p: RedactionPolicy, call: (str, RedactionPolicy, RedactionBoundary) -> str) -> str needs { std.test.Asserts } {
+    let out = call(raw, p, .PrePersistence)
+    for b in ALL_BOUNDARIES {
+        let got = call(raw, p, b)
+        if got != out { std.test.fail_msg("raw=$raw at=${b.as_str()} got=$got other=$out") }
+        if call(got, p, b) != got { std.test.fail_msg("raw=$raw at=${b.as_str()} first=$got second=${call(got, p, b)}") }
+    }
+    out
+}
+
+priv fn json_of(raw: str, p: RedactionPolicy, b: RedactionBoundary) -> str { redact_json_payload_at(raw, p, b).json }
+priv fn route_of(raw: str, p: RedactionPolicy, b: RedactionBoundary) -> str { redact_url_at(raw, p, b).route }
+priv fn url_of(raw: str, p: RedactionPolicy, b: RedactionBoundary) -> str { redact_url_at(raw, p, b).url }
+
+priv fn check_or(ok: bool, message: str) needs { std.test.Asserts } {
+    if !ok { std.test.fail_msg(message) }
+}
+
+// ---- 1. A document that is one value
+
+test "a document may be a single value" {
+    for raw in ["null", "true", "false", "0", "-1.5", "\"hello\"", " null "] {
+        for b in ALL_BOUNDARIES {
+            let r = redact_json_payload_at(raw, RedactionPolicy.default(), b)
+            assert r.valid_json && r.json == raw.trim()
+            assert redact_json_payload_for_project(raw, RedactionPolicy.default(), b, .Some("p")).json == raw.trim()
+        }
+        let e = sanitize_for_export(raw, RedactionPolicy.default())
+        assert e.valid_json && e.json == raw.trim()
+    }
+    for raw in ["", "nul", "null null", "true,", "\"a", "0 1"] {
+        assert !redact_json_payload_at(raw, RedactionPolicy.default(), .PreExport).valid_json
+    }
+}
+
+test "a single text value is still scrubbed" {
+    let p = RedactionPolicy.default()
+    assert at_all("\"password=BLUE\"", p, json_of) == "\"password=[REDACTED]\""
+    assert at_all("\"db.internal\"", p, json_of) == "\"redacted-host.invalid\""
+}
+
+test "the null fallback of a small document cap stays null" {
+    for cap in 4..60u64 {
+        let p = RedactionPolicy.default().with_caps(cap, 65536)
+        for raw in ["{\"a\":1} trailing", "{\"message\":\"${"x".repeat(80)}\"}", "null"] {
+            let first = redact_json_payload_at(raw, p, .PreExport)
+            let second = redact_json_payload_at(first.json, p, .PreExport)
+            assert first.json.len() <= cap && second.json == first.json && second.valid_json
+        }
+    }
+}
+
+// ---- 2. and 8. The slashes in front of a route
+
+test "a private host after the first slashes of a route is scrubbed" {
+    for host in ["db.internal", "db.corp", "10.20.30.4", "[fd00::1]"] {
+        for slashes in ["//", "///", "/////"] {
+            let raw = "https://example.org$slashes$host"
+            assert at_all(raw, RedactionPolicy.default(), route_of) == "/redacted-host.invalid"
+            assert at_all("$raw/v1", RedactionPolicy.default(), route_of) == "/redacted-host.invalid/v1"
+        }
+    }
+    assert at_all("https://example.org/db.internal", RedactionPolicy.default(), route_of) == "/db.internal"
+}
+
+test "a small cap keeps one slash of a route and reports a cut" {
+    for cap in 1..5u64 {
+        let r = redact_url_at("https://example.com/////v1/orders", default_cap(cap), .PreExport)
+        assert r.route == "/"
+        assert r.report.truncated && vec_contains_str(r.report.truncated_fields, "url.route")
+        assert !vec_contains_str(r.report.redacted_fields, "url.route")
+    }
+    assert redact_url_at("https://example.com/////v1/orders", default_cap(0), .PreExport).route == ""
+    // Four dropped slashes still count: seven bytes leave three.
+    assert redact_url_at("https://example.com/////v1/orders", default_cap(7), .PreExport).route == "/v1"
+}
+
+// ---- 3. Short secrets in a project id
+
+test "a project id of any length is checked for a secret" {
+    for secret in ["sk-12345678", "hf_12345678", "ghp_12345678", "npm_12345678", "glpat-12345678", "xoxb-12345678"] {
+        assert at_all("{\"project_id\":\"$secret\"}", RedactionPolicy.default(), json_of) == r#"{"project_id":"[REDACTED]"}"#
+    }
+    for id in ["p", "proj_1", "sk-1", "hf_demo", "my-project"] {
+        assert at_all("{\"project_id\":\"$id\"}", RedactionPolicy.default(), json_of) == "{\"project_id\":\"$id\"}"
+    }
+}
+
+// ---- 4. Secrets in query names
+
+test "a query name with a secret becomes the marker" {
+    let p = RedactionPolicy.default().with_keep_query_param_names(true)
+    let long = "a".repeat(60)
+    for name in ["sk-12345678", "ghp_12345678", "x.sk-12345678", "$long.sk-12345678", "${long}aaaa.sk-12345678", "db.internal", "10.20.30.4"] {
+        for b in [RedactionBoundary.PrePersistence, .PreIndexing] {
+            let url = url_of("https://example.com/orders?$name=1", p, b)
+            if url != "https://example.com/orders?[REDACTED]=[REDACTED]" { std.test.fail_msg("name=$name url=$url") }
+            assert url_of(url, p, b) == url
+        }
+    }
+    assert url_of("https://example.com/orders?page=1", p, .PrePersistence) == "https://example.com/orders?page=[REDACTED]"
+}
+
+// ---- 5. SQL text after a removed secret
+
+test "SQL text with a secret loses every literal" {
+    for (raw, want) in [
+        ("ghp_1234567890abcdef-- a'BLUE'", "[REDACTED] a?"),
+        ("/* password=x */ SELECT 'BLUE', 7", "/* password=[REDACTED] */ SELECT ?, ?"),
+        ("SELECT a FROM t WHERE b='BLUE' -- sk-12345678", "SELECT a FROM t WHERE b=? -- [REDACTED]"),
+    ] {
+        let out = redact_sql_credential_literals(raw).text
+        if out != want { std.test.fail_msg("raw=$raw out=$out want=$want") }
+        assert redact_sql_credential_literals(out).text == out
+    }
+    assert redact_sql_credential_literals("SELECT a FROM t WHERE b='BLUE'").text == "SELECT a FROM t WHERE b='BLUE'"
+}
+
+// ---- 6. Every scrubber is settled
+
+test "a second user name or path inside a path is removed at once" {
+    for raw in [
+        r"C:\Users\alice\dir\Users\BLUE\f", r"C:\Users\alice\Users\BLUE", "/Users/alice/Users/BLUE/f", "/home/alice//home/BLUE/f",
+        r"C:\Users\alice\Users\C:\Users\BLUE\f", r"C:\Users\alice\{C:\Users\BLUE\f}", r"C:\Users\alice\Users\/home/BLUE/f",
+        "/Users//home/BLUE/f", r"\\\\host\share\Users\BLUE\f",
+    ] {
+        for out in [scrub_local_paths(raw).text, scrub_report_path(raw)] {
+            if out.contains("BLUE") { std.test.fail_msg("raw=$raw out=$out") }
+            assert scrub_local_paths(out).text == out && scrub_report_path(out) == out
+        }
+    }
+}
+
+test "an unclosed private key after an Authorization label is removed at once" {
+    for raw in ["Authorization: -----BEGIN PRIVATE KEY-----BLUE", "Authorization: -----BEGIN BLUE", "Cookie: -----BEGIN RSA PRIVATE KEY-----\nBLUE"] {
+        let out = scrub_inline_secrets(raw)
+        if out.text.contains("BLUE") { std.test.fail_msg("raw=$raw out=${out.text}") }
+        assert out.redacted && scrub_inline_secrets(out.text).text == out.text
+    }
+}
+
+// ---- 7. Header names
+
+priv fn refused_name(name: str, cap: u64, b: RedactionBoundary) -> str needs { std.test.Asserts } {
+    let h = redact_header_entries_at([HeaderEntry { name: name.clone(), value: "BLUE" }], default_cap(cap), b)
+    assert h.len() == 0u64 && h.redacted_header_names.len() == 1u64
+    h.redacted_header_names[0].clone()
+}
+
+test "the name of a refused header is never an accepted one" {
+    for name in ["accept-foo", "accept_foo", "Accept foo", "host-", "date\u{e9}", "via-x", "content-type-x", "x-request-id2", "a-c-c-e-p-t"] {
+        for cap in 0..20u64 {
+            for b in ALL_BOUNDARIES {
+                let got = refused_name(name, cap, b)
+                if is_safe_header(got) { std.test.fail_msg("name=$name cap=$cap got=$got") }
+                let json = redact_json_payload_at("{\"redacted_header_names\":[${table_json(name)}]}", default_cap(cap), b).json
+                if json.contains("\"accept\"") || json.contains("\"host\"") || json.contains("\"date\"") || json.contains("\"via\"") { std.test.fail_msg("name=$name cap=$cap json=$json") }
+            }
+        }
+    }
+}
+
+test "a safe header with a secret value reports its own name" {
+    for name in ["accept", "Accept", "content-type", "x_request_id"] {
+        let h = redact_header_entries_at([HeaderEntry { name: name.clone(), value: "password=BLUE" }], RedactionPolicy.default(), .PreExport)
+        assert h.redacted_header_names.len() == 1u64
+        assert strip_alnum_lower(h.redacted_header_names[0]) == strip_alnum_lower(name)
+    }
+}
+
+test "a safe header has three spellings" {
+    for name in ["content-type", "content_type", "contenttype", "contentType", "Content-Type", "CONTENT_TYPE", "accept", "Accept", "x-bdev-run-id", "x_bdev_run_id", "xBdevRunId"] {
+        if !is_safe_header(name) { std.test.fail_msg("refused $name") }
+    }
+    for name in [
+        "a-c-c-e-p-t", "accept-", "accept---", "-accept", "_accept", "content--type", "content-_type", "conte-nttype",
+        "x-requestid", "x-request_id", "x_request-id", "content.type", "content type", "accept\u{e9}", "", "-", "x-bdev-other-id",
+    ] {
+        if is_safe_header(name) { std.test.fail_msg("accepted $name") }
+    }
+    for name in ["a-c-c-e-p-t", "accept---", "x-requestid"] {
+        assert redact_header_entries_at([HeaderEntry { name: name.clone(), value: "BLUE" }], RedactionPolicy.default(), .PreExport).len() == 0u64
+    }
+}
+
+// ---- 9. The length in a placeholder
+
+test "a placeholder states the length of the caller's document" {
+    let long = "password=x -- ${"/Users/sam/f ".repeat(12)}"
+    for raw in ["{\"message\":\"$long\"}", "[\"$long\",\"db.internal\"]", "{\"a\":\"db.internal\"} trailing", "{\"a\":"] {
+        for cap in [54u64, 60, 70, 80, 100] {
+            let p = RedactionPolicy.default().with_caps(cap, 65536)
+            for json in [redact_json_payload_at(raw, p, .PreExport).json, sanitize_for_export(raw, p).json] {
+                let stated = !json.contains("original_byte_len") || json.contains("\"original_byte_len\":${raw.len()}")
+                check_or(stated, "cap=$cap raw=${raw.len()} json=$json")
+            }
+        }
+    }
+}
+
+test "a pass that makes a document grow states the first length" {
+    // The first pass drops 64 spaces, and the second adds a field of the contract.
+    let event = "{${" ".repeat(64)}${table_event_json(0, "/orders")[1..]}".replace("\"body_omitted\":true", "\"body_omitted\":true,\"redacted_header_names\":[\"Authorization\"]")
+    let full = sanitize_for_export(event, RedactionPolicy.default()).json
+    let seen: u64 = 0
+    for cap in [full.len() - 28u64, full.len() - 10u64, full.len() - 1u64] {
+        let json = sanitize_for_export(event, RedactionPolicy.default().with_caps(cap, 65536)).json
+        if json.starts_with("{\"truncated\"") {
+            seen = seen + 1u64
+            if !json.contains("\"original_byte_len\":${event.len()},") { std.test.fail_msg("cap=$cap len=${event.len()} json=$json") }
+        }
+    }
+    assert seen > 0u64
+}
+
+// ---- Found by the table: what follows a redacted query
+
+test "a secret that a URL query or fragment cuts in two is removed whole" {
+    for tail in [
+        "Bearer BLUE", "token: BLUE", "api_key: BLUE", "Authorization: BLUE BLUE", "Cookie: a=BLUE; b=BLUE", "password='BLUE BLUE'",
+        "\"password\":\"BLUE\"", r"C:\Users\BLUE", r"C:\Users\BLUE\Bearer BLUE", "-----BEGIN PRIVATE KEY-----BLUE-----END PRIVATE KEY-----",
+    ] {
+        for url in ["https://e.com/a?$tail", "https://e.com/a?k=$tail", "https://e.com/a#$tail", "see https://e.com/a?k=1&j=$tail"] {
+            for out in [scrub_inline_secrets(url).text, scrub_report_path(url), redact_error_text(url, RedactionPolicy.default()).text] {
+                check_or(!out.contains("BLUE"), "url=$url out=$out")
+            }
+        }
+    }
+}
+
+test "text after an ordinary query stays" {
+    assert scrub_inline_secrets("GET https://e.com/a?q=1 took 7 ms").text == "GET https://e.com/a?[REDACTED] took 7 ms"
+    assert scrub_inline_secrets("https://e.com/a?q='two words' ok").text == "https://e.com/a?[REDACTED] words' ok"
+    assert scrub_inline_secrets("https://e.com/a#top: next").text == "https://e.com/a#[REDACTED]: next"
+}
+
+test "a login after a local path is removed" {
+    for raw in [r"C:\Users\bob https://u:BLUE@e.com/", r"C:\Users\bob redis://:BLUE@e.com", r"\\https://u:BLUE@e.com/"] {
+        assert !scrub_report_path(raw).contains("BLUE")
+        for b in ALL_BOUNDARIES { assert !refused_name(raw, 65536, b).contains("blue") }
+        let key = redact_json_payload_at("{${table_json(raw)}:1}", RedactionPolicy.default(), .PreExport).json
+        assert !key.contains("BLUE")
+    }
+}
+
+test "a name loses the secret or host that follows a local path" {
+    for raw in [r"C:\Users\bob\db.internal", r"//C:\Users\bob\token: BLUE", r"https://e.com//C:\Users\bob\Bearer BLUE"] {
+        for out in [scrub_report_path(raw), refused_name(raw, 65536, .PreExport)] {
+            check_or(!out.contains("BLUE") && !out.contains("blue") && !out.contains("db"), "raw=$raw out=$out")
+        }
+    }
+}
+
+test "a private IPv6 address after a label is removed" {
+    for raw in ["host:fd00::1", "k:fe80::9", "peer=fd00::1", "at fe80::9, retry"] {
+        let out = scrub_private_hosts(raw).text
+        check_or(!out.contains("fd00") && !out.contains("fe80"), "raw=$raw out=$out")
+    }
+}
+
+test "a token after the scheme in the value of a sensitive key is removed" {
+    for (raw, want) in [
+        ("x-auth-token: Bearer BLUE", "x-auth-token: [REDACTED]"), ("api_key=Basic BLUE, next", "api_key=[REDACTED], next"),
+        ("token: Digest  BLUE more", "token: [REDACTED] more"), ("password=x more", "password=[REDACTED] more"), ("secret: Bearer", "secret: [REDACTED]"),
+    ] {
+        let out = scrub_inline_secrets(raw).text
+        check_or(out == want && scrub_inline_secrets(out).text == out, "raw=$raw out=$out want=$want")
+    }
+}
+
+test "a one-word Redis command is scrubbed" {
+    for raw in ["password=BLUE", "sk-BLUE5678", "blue.internal", "/Users/blue/f", "https://u:BLUE@e.com/"] {
+        let out = scrub_redis_command_string(raw).text
+        if out.contains("BLUE") || out.contains("blue") { std.test.fail_msg("raw=$raw out=$out") }
+    }
+    assert scrub_redis_command_string("PING").text == "PING"
+}
+
+// ---- Names that have both a secret and a local path
+
+priv const MIXED_NAMES: [(str, str); 13] = [
+    ("https://e.com/a?k=/home/sam blue", "https://e.com/a?[REDACTED]"),
+    (r"C:\Users\sam https://u:BLUE@h/", "<local-path>[REDACTED]"),
+    (r"C:\Users\sam blue\token: BLUE", "<local-path>[REDACTED]"),
+    (r"//C:\Users\sam\token: BLUE", "<local-path>[REDACTED]"),
+    ("/Users/sam/f?password=BLUE", "<local-path>[REDACTED]"),
+    ("Bearer BLUE /home/sam blue", "Bearer [REDACTED]"),
+    ("password=/home/sam blue", "password=[REDACTED]"),
+    ("https://u:BLUE@h/home/sam blue", "https://[REDACTED]"),
+    // A slash or a backslash ends the host, so the path pass removes these two.
+    (r"https://u:C:\Users\sam blue@h/", "https://u:<local-path>/"),
+    ("https://u:/home/sam blue@h/", "https://u:<local-path>/"),
+    ("https://[REblue:BLUE@h/home/sam", "https://[REDACTED]"),
+    ("message /home/sam blue token=BLUE", "message <local-path>[REDACTED]"),
+    ("db.internal \u{e9} /home/sam blue sk-BLUE5678", "redacted-host.invalid \u{e9} [REDACTED]"),
+]
+
+test "a name with a secret and a local path keeps only the text before them" {
+    for (raw, want) in MIXED_NAMES {
+        let out = scrub_report_path(raw)
+        check_or(out == want && scrub_report_path(out) == out, "raw=$raw out=$out want=$want")
+        let r = RedactionReport.new(0)
+        r.record_redacted(raw)
+        r.record_truncated(raw)
+        r.record_omitted(raw)
+        for fields in [r.redacted_fields.clone(), r.truncated_fields.clone(), r.omitted_fields.clone()] {
+            check_or(fields.len() == 1u64 && fields[0] == want, "raw=$raw field=${fields[0]}")
+        }
+    }
+}
+
+priv fn shows_mixed(text: str) -> bool {
+    let low = to_ascii_lower(text)
+    low.contains("sam") || low.contains("blue")
+}
+
+/// `NAME` in the document is a mixed name, and `LINE` a header line with it.
+/// Larger shapes take the names in parts, to stay inside the VM's memory cap.
+priv fn mixed_in(shape: str, from: u64, to: u64) needs { std.test.Asserts } {
+    for n in from..to {
+        let (raw, _) = MIXED_NAMES[n]
+        let doc = shape.replace("NAME", table_json(raw)).replace("LINE", table_json("$raw: x"))
+        for cap in [0u64, 1, 5, 9, 10, 11, 20, 65536] {
+            for b in ALL_BOUNDARIES {
+                let r = redact_json_payload_at(doc, default_cap(cap), b)
+                if shows_mixed(r.json) || json_of(r.json, default_cap(cap), b) != r.json { std.test.fail_msg("doc=$doc cap=$cap out=${r.json}") }
+                for f in r.report.redacted_fields { if shows_mixed(f) { std.test.fail_msg("doc=$doc cap=$cap field=$f") } }
+                for f in r.report.truncated_fields { if shows_mixed(f) { std.test.fail_msg("doc=$doc cap=$cap field=$f") } }
+            }
+        }
+    }
+}
+
+test "a mixed JSON key loses the user and the password" { mixed_in("{NAME:1}", 0, 13) }
+test "a mixed name in a header object loses the user and the password (1)" { mixed_in("{\"headers\":{NAME:1}}", 0, 5) }
+test "a mixed name in a header object loses the user and the password (2)" { mixed_in("{\"headers\":{NAME:1}}", 5, 9) }
+test "a mixed name in a header object loses the user and the password (3)" { mixed_in("{\"headers\":{NAME:1}}", 9, 13) }
+test "a mixed name in a flat header array loses the user and the password" { mixed_in("{\"headers\":[NAME,\"x\"]}", 0, 13) }
+test "a mixed name in a header pair loses the user and the password (1)" { mixed_in("{\"headers\":[[NAME,\"x\"]]}", 0, 5) }
+test "a mixed name in a header pair loses the user and the password (2)" { mixed_in("{\"headers\":[[NAME,\"x\"]]}", 5, 9) }
+test "a mixed name in a header pair loses the user and the password (3)" { mixed_in("{\"headers\":[[NAME,\"x\"]]}", 9, 13) }
+test "a mixed name in a header entry loses the user and the password (1)" { mixed_in("{\"headers\":[{\"name\":NAME,\"value\":\"x\"}]}", 0, 5) }
+test "a mixed name in a header entry loses the user and the password (2)" { mixed_in("{\"headers\":[{\"name\":NAME,\"value\":\"x\"}]}", 5, 9) }
+test "a mixed name in a header entry loses the user and the password (3)" { mixed_in("{\"headers\":[{\"name\":NAME,\"value\":\"x\"}]}", 9, 13) }
+test "a mixed name in an array of header lines loses the user and the password" { mixed_in("{\"headers\":[LINE]}", 0, 13) }
+test "a mixed name in header text loses the user and the password" { mixed_in("{\"headers\":LINE}", 0, 13) }
+test "a mixed name in a list of header names loses the user and the password (1)" { mixed_in("{\"redacted_header_names\":[NAME]}", 0, 5) }
+test "a mixed name in a list of header names loses the user and the password (2)" { mixed_in("{\"redacted_header_names\":[NAME]}", 5, 9) }
+test "a mixed name in a list of header names loses the user and the password (3)" { mixed_in("{\"redacted_header_names\":[NAME]}", 9, 13) }
+
+test "a mixed name of a refused header loses the user and the password" {
+    for (raw, _) in MIXED_NAMES {
+        for cap in [0u64, 1, 5, 9, 10, 11, 20, 65536] {
+            for b in ALL_BOUNDARIES {
+                let name = refused_name(raw, cap, b)
+                check_or(!shows_mixed(name) && refused_name(name, cap, b) == name, "raw=$raw cap=$cap name=$name")
+            }
+        }
+    }
+}
+
+test "a mixed key keeps its value" {
+    for b in ALL_BOUNDARIES {
+        for (raw, want) in [
+            (r#"{"https://e.com/a?k=/home/sam lee":1,"z":3}"#, r#"{"https://e.com/a?[REDACTED]":1,"z":3}"#),
+            (r#"{"C:\\Users\\bob https://u:PW@h/":2,"z":3}"#, r#"{"<local-path>[REDACTED]":2,"z":3}"#),
+            (r#"{"message /home/sam lee sk-abcdefgh":4,"z":3}"#, r#"{"message <local-path>[REDACTED]":4,"z":3}"#),
+        ] {
+            let out = json_of(raw, RedactionPolicy.default(), b)
+            check_or(out == want, "raw=$raw out=$out want=$want")
+        }
+    }
+}
+
+test "a report field with only a path or only a secret keeps its other text" {
+    for (raw, want) in [
+        ("/Users/sam/f", "<local-path>/f"), ("a./home/sam/f", "a.<local-path>/f"), ("token=BLUE", "token=[REDACTED]"),
+        ("https://e.com/a?k=1 b", "https://e.com/a?[REDACTED] b"), ("header.accept", "header.accept"),
+    ] {
+        let out = scrub_report_path(raw)
+        check_or(out == want && scrub_report_path(out) == out, "raw=$raw out=$out want=$want")
+    }
+}
+
+// ---- Removed text that holds the start of the next secret
+
+test "a label joined to a removed value keeps its own value hidden" {
+    for (raw, want) in [
+        ("https://e.com/a?token: A,api_key: BLUE", "https://e.com/a?[REDACTED]"), ("https://e.com/a#token: A;password: BLUE ok", "https://e.com/a#[REDACTED] ok"),
+        ("https://e.com/a?token: A,Cookie:a=1; b=BLUE", "https://e.com/a?[REDACTED]"), ("https://e.com/a?token: A,password=\"BLUE BLUE\" ok", "https://e.com/a?[REDACTED] ok"),
+        ("https://e.com/a?token: A,Bearer BLUE", "https://e.com/a?[REDACTED]"), ("https://e.com/a?token: A,-----BEGIN PRIVATE KEY-----BLUE-----END PRIVATE KEY-----", "https://e.com/a?[REDACTED]"),
+        ("x-auth-token: Bearer A,api_key: BLUE", "x-auth-token: [REDACTED],api_key: [REDACTED]"), ("x-auth-token: Bearer A&api_key: BLUE", "x-auth-token: [REDACTED]"),
+        ("Bearer A/api_key: BLUE ok", "Bearer [REDACTED] ok"), ("sk-12345678password: BLUE", "[REDACTED]"), ("https://e.com/a?token=\"BLUE BLUE\"", "https://e.com/a?[REDACTED]"),
+        (r"https://e.com/a?k=C:\a\token : BLUE ok", "https://e.com/a?[REDACTED] ok"), ("https://e.com/a?token: ab\\ncd,\napi_key: BLUE", "https://e.com/a?[REDACTED]\napi_key: [REDACTED]"),
+    ] {
+        let out = scrub_inline_secrets(raw).text
+        check_or(out == want && scrub_inline_secrets(out).text == out, "raw=$raw out=$out want=$want")
+        for text in [scrub_report_path(raw), redact_error_text(raw, RedactionPolicy.default()).text] { check_or(!text.contains("BLUE"), "raw=$raw text=$text") }
+    }
+}
+
+test "a user name joined to a removed value is removed whole" {
+    for raw in ["https://e.com/a?token: A,/home/sam blue", "x-auth-token: Bearer /home/sam blue", r"https://e.com/a?token: A,C:\Users\sam blue\f", "Bearer A&/Users/sam blue"] {
+        for out in [scrub_inline_secrets(raw).text, scrub_report_path(raw), redact_error_text_at(raw, RedactionPolicy.default(), .PreExport).text] {
+            check_or(!out.contains("sam") && !out.contains("blue"), "raw=$raw out=$out")
+        }
+    }
+}
+
+// ---- A quoted secret label in SQL text
+
+priv const SQL_LABELS: [(str, str); 11] = [
+    ("'api_key': BLUE", "?"), ("SELECT 1 \"password\": BLUE BLUE", "SELECT ? ?"), ("SELECT a, 'token' \t\n: BLUE", "SELECT a, ?"),
+    ("SELECT a, \"token\" /* c */ -- d\n : BLUE;\nBLUE", "SELECT a, ?"), ("E'api_key':BLUE", "?"), ("$$$$password$$$$: BLUE", "?"), ("a `password` : BLUE", "a ?"),
+    ("x-auth-token: Bearer A,\"password\": BLUE", "x-auth-token: [REDACTED],?"), ("https://e.com/a?token: A 'api_key': BLUE", "https://e.com/a?[REDACTED] ?"),
+    ("{\"name\": 'x', \"password\": BLUE, \"b\": 1}", "{?: ?, ?"), ("a \\\"password\\\": BLUE", "a \\?"),
+]
+
+test "a quoted secret label in SQL text removes the rest" {
+    for (raw, want) in SQL_LABELS {
+        for out in [redact_sql_literal(raw).text, redact_sql_credential_literals(raw).text] {
+            check_or(out == want && redact_sql_literal(out).text == out, "raw=$raw out=$out want=$want")
+        }
+    }
+    let error = redact_error_text("failed: SELECT a FROM t WHERE b='c' AND \"password\": x; BLUE", RedactionPolicy.default()).text
+    check_or(!error.contains("BLUE"), "error=$error")
+}
+
+priv fn sql_label_caps(from: u64, to: u64) needs { std.test.Asserts } {
+    for (raw, _) in SQL_LABELS {
+        for cap in from..to {
+            let p = RedactionPolicy.default().with_caps(65536u64, cap)
+            for doc in ["{\"sql\":${table_json(raw)}}", "{\"project_id\":\"p\",\"statement_fingerprint\":${table_json(raw)}}"] {
+                let json = redact_json_payload_at(doc, p, ALL_BOUNDARIES[cap % 4u64]).json
+                check_or(!json.contains("BLUE"), "cap=$cap raw=$raw json=$json")
+            }
+        }
+    }
+}
+
+test "a quoted secret label in SQL text at a small cap (1)" { sql_label_caps(0, 14) }
+test "a quoted secret label in SQL text at a small cap (2)" { sql_label_caps(14, 28) }
+test "a quoted secret label in SQL text at a small cap (3)" { sql_label_caps(28, 41) }
+
+test "SQL that only looks like a quoted secret label is kept" {
+    for (raw, want) in [
+        ("SELECT 'x'::text, b", "SELECT ?::text, b"), ("SELECT \"password\"::text, b", "SELECT ?::text, b"), ("SELECT 'password' ::text, b", "SELECT ? ::text, b"),
+        ("SELECT a FROM t WHERE data->>'password' = x", "SELECT a FROM t WHERE data->>? = x"), ("SELECT 'a' || :name, b", "SELECT ? || :name, b"),
+        ("SELECT a FROM t WHERE \"token\" = :name AND c", "SELECT a FROM t WHERE ? = :name AND c"), ("SELECT a[1:2], b[x:y]", "SELECT a[?:?], b[x:y]"),
+        ("SELECT 'name' : b", "SELECT ? : b"),
+    ] {
+        let out = redact_sql_literal(raw).text
+        check_or(out == want, "raw=$raw out=$out want=$want")
+    }
+}
+
+// ---- Text that real programs print. `formats_tests.blood` has the whole lines.
+
+/// Checks what `scrub` returns for each input, and that a second call keeps it.
+priv fn check_scrub(rows: Vec<(str, str)>, scrub: str -> str) needs { std.test.Asserts } {
+    for (raw, want) in rows {
+        let out = scrub(raw)
+        check_or(out == want && scrub(out) == out, "raw=$raw out=$out want=$want")
+    }
+}
+
+test "a private key block is removed to its last line" {
+    for label in ["EC PRIVATE KEY", "PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
+        for (sep, comment) in [("\n", ""), ("\r\n", ""), ("\n", "-- ")] {
+            let whole = "$comment-----BEGIN $label-----$sep${comment}BLUE$sep${comment}BLUE$sep$comment-----END $label-----"
+            for raw in [whole.clone(), "SELECT a FROM t$sep$whole$sep", "$comment-----BEGIN $label-----$sep${comment}BLUE", "failed: SELECT a FROM t WHERE b='c'$sep$whole"] {
+                for out in [
+                    redact_sql_literal(raw).text, redact_sql_credential_literals(raw).text, scrub_inline_secrets(raw).text,
+                    redact_error_text(raw, RedactionPolicy.default()).text,
+                    redact_json_payload("{\"sql\":${table_json(raw)}}", RedactionPolicy.default()).json,
+                    redact_json_payload("{\"project_id\":\"p\",\"statement_fingerprint\":${table_json(raw)}}", RedactionPolicy.default()).json,
+                ] { check_or(!out.contains("BLUE"), "raw=$raw out=$out") }
+            }
+        }
+    }
+    let sql = "SELECT a\n-- -----BEGIN PRIVATE KEY-----\n-- BLUE\n-- -----END PRIVATE KEY-----\nFROM t"
+    let out = redact_sql_literal(sql).text
+    check_or(out == "SELECT a\n-- [REDACTED_PRIVATE_KEY]\nFROM t", "out=$out")
+}
+
+test "a certificate is not a private key" {
+    let raw = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    let both = "$raw\n-----BEGIN PRIVATE KEY-----\nBLUE\n-----END PRIVATE KEY-----\nok"
+    check_scrub([(raw.clone(), raw.clone()), (both, "$raw\n[REDACTED_PRIVATE_KEY]\nok")]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a flag and a name with a prefix have a value" {
+    check_scrub([
+        ("dump --password=BLUE db", "dump --password=[REDACTED] db"), ("dump --password BLUE db", "dump --password [REDACTED] db"),
+        ("--api-key \"BLUE BLUE\" x", "--api-key \"[REDACTED]\" x"), ("--token BLUE --verbose", "--token [REDACTED] --verbose"),
+        ("-secret: BLUE", "-secret: [REDACTED]"), ("//r.example.com/:_authToken=BLUE", "//r.example.com/:_authToken=[REDACTED]"),
+        ("password => BLUE", "password => [REDACTED]"), ("{:password=>\"BLUE\", :id=>1}", "{:password=>\"[REDACTED]\", :id=>1}"),
+        ("--password --verbose x", "--password --verbose x"), ("--token-count 5", "--token-count 5"),
+        ("--password-file /etc/x", "--password-file /etc/x"), ("--password-file=/etc/x", "--password-file=/etc/x"), ("--token-count=5", "--token-count=5"),
+        ("token=a/--token-count=BLUE ok", "token=[REDACTED] ok"), ("--no-password db", "--no-password db"), ("tool --password", "tool --password"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a header name that lost a secret is withheld when it does not fit" {
+    for raw in ["-token: BLUE?Basic BLUE", "-token--secret-: BLUE", "--password=BLUE"] {
+        for b in ALL_BOUNDARIES {
+            let name = table_value(14, raw, RedactionPolicy.default().with_caps(65536, 16), b)
+            check_or(!name.contains("BLUE") && !name.contains("token") && !name.contains("password"), "raw=$raw name=$name")
+        }
+    }
+}
+
+test "a URL as the value of a sensitive name is removed to its end" {
+    check_scrub([
+        ("auth_url=https://e.com/cb?code=1&state=BLUE ok", "auth_url=[REDACTED] ok"), ("token_url: https://e.com/a,BLUE;BLUE&c=BLUE ok", "token_url: [REDACTED] ok"),
+        ("password=jdbc:mysql://e.com/a?b=c&d=BLUE ok", "password=[REDACTED] ok"), ("token=A&page=2", "token=[REDACTED]&page=2"),
+        ("(auth_url=https://e.com/cb?code=BLUE) ok", "(auth_url=[REDACTED]) ok"),
+        ("token: https://e.com/a&/home/sam BLUE", "token: [REDACTED]"), ("token: https://e.com/a;'api_key':'BLUE BLUE' ok", "token: [REDACTED] ok"),
+        ("token: https://e.com/a,'api_key'=\"BLUE BLUE\" ok", "token: [REDACTED] ok"), ("token: https://e.com/a&/home/sam lee?api_key: BLUE", "token: [REDACTED]"), ("token: https://e.com/a?k=C:\\Users\\sam BLUE\\f", "token: [REDACTED]"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a second home directory in a Windows path is found in any letter case" {
+    for dir in ["users", "USERS", "Users", "Documents and Settings", "documents and settings", "home"] {
+        for sep in ["\\", "/", "\\\\"] {
+            let raw = "C:${sep}Users${sep}al${sep}d$sep$dir${sep}BLUE${sep}f.txt"
+            for out in [scrub_local_paths(raw).text, scrub_report_path(raw), redact_error_text_at(raw, RedactionPolicy.default(), .PreExport).text] {
+                check_or(!out.contains("BLUE") && out.starts_with("<local-path>"), "raw=$raw out=$out")
+            }
+        }
+    }
+}
+
+test "a private address after a label with a dash, a dot or an underscore is hidden" {
+    for label in ["host-1", "web_1", "pod-a", "db-01", "svc.1", "a-beef"] {
+        for address in ["fd00::1", "fe80::1"] {
+            let out = scrub_private_hosts("$label:$address up").text
+            check_or(!out.contains(address) && out.contains(label) && out.ends_with(" up"), "label=$label out=$out")
+        }
+    }
+    for raw in ["2001:db8:fd00::1 up", "2001:db8::1 up"] { check_or(scrub_private_hosts(raw).text == raw, "raw=$raw") }
+}
+
+test "a quoted or folded token after a scheme is removed" {
+    check_scrub([
+        ("x-auth-token: Bearer \"BLUE BLUE\" ok", "x-auth-token: [REDACTED] ok"), ("x-auth-token: Bearer 'BLUE' ok", "x-auth-token: [REDACTED] ok"),
+        ("x-auth-token: Bearer\n  BLUE ok", "x-auth-token: [REDACTED] ok"), ("x-auth-token: Bearer\r\n\tBLUE", "x-auth-token: [REDACTED]"),
+        ("x-auth-token: Bearer \\\"BLUE\\\" ok", "x-auth-token: [REDACTED] ok"), ("x-auth-token: Bearer\naccept: a", "x-auth-token: [REDACTED]\naccept: a"),
+        ("x-auth-token: Bearer \"password\":\"BLUE\"", "x-auth-token: [REDACTED] \"password\":\"[REDACTED]\""), ("x-auth-token: Bearer 'api_key' = BLUE", "x-auth-token: [REDACTED] 'api_key' = [REDACTED]"),
+        ("--token 'api_key': BLUE", "--token 'api_key': [REDACTED]"), ("--token api_key: BLUE ok", "--token [REDACTED] ok"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a chain of labels in one value is removed whole" {
+    for head in ["token=", "Bearer "] {
+        let out = scrub_inline_secrets("$head${"a/token=".repeat(60)}x ok").text
+        check_or(out == "$head[REDACTED] ok", "out=$out")
+    }
+}
+
+test "a pair after a removed value stays" {
+    check_scrub([
+        ("(api_key:abc/token, request_id=42)", "(api_key:[REDACTED], request_id=42)"), ("(api_key: abc/token, request_id=42)", "(api_key: [REDACTED], request_id=42)"),
+        ("(\"token\", \"BLUE\")", "(\"token\", \"[REDACTED]\")"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a value inside a call is removed to its closing bracket" {
+    check_scrub([
+        ("password: Some(\"BLUE\") }", "password: [REDACTED] }"), ("password: Some(\\\"BLUE\\\") }", "password: [REDACTED] }"), ("token=A(B(\"x\\\")BLUE\")), id=1", "token=[REDACTED], id=1"),
+        ("token=A(\"BLUE BLUE\" x", "token=[REDACTED] x"), ("token=A(\"BLUE BLUE\nok", "token=[REDACTED]\nok"), ("token: parse(", "token: [REDACTED]"),
+        ("token: A(\"-----BEGIN PRIVATE KEY-----\nBLUE\n-----END PRIVATE KEY-----\n ok", "token: [REDACTED]\n ok"), ("name: Some(\"bob\")", "name: Some(\"bob\")"),
+        ("{\"msg\":\"password: Some(\\\"BLUE\\\")\"}", "{\"msg\":\"password: [REDACTED]\"}"),
+    ]) { s => scrub_inline_secrets(s).text }
+    let long = "x".repeat(2000)
+    let out = scrub_inline_secrets("password: Some(\"$long\") ok").text
+    check_or(out == "password: [REDACTED]) ok", "out=$out")
+}
+
+test "a flag in a list of arguments has the next text as its value" {
+    check_scrub([
+        ("[\"a\", \"--password\" , \"BLUE BLUE\", \"x\"]", "[\"a\", \"--password\" , \"[REDACTED]\", \"x\"]"), ("['a','--pass','BLUE']", "['a','--pass','[REDACTED]']"),
+        ("[\\\"a\\\",\\\"--token\\\",\\\"BLUE\\\"]", "[\\\"a\\\",\\\"--token\\\",\\\"[REDACTED]\\\"]"), ("[\"a\", \"--token\", \"--x\"]", "[\"a\", \"--token\", \"--x\"]"),
+        ("[\"a\", \"--token-count\", \"5\"]", "[\"a\", \"--token-count\", \"5\"]"), ("[\"a\", \"--token\", 5]", "[\"a\", \"--token\", 5]"),
+    ]) { s => scrub_inline_secrets(s).text }
+    let json = redact_json_payload("[\"redis-cli\",\"--pass\",\"BLUE\",\"ping\"]", RedactionPolicy.default()).json
+    check_or(json == "[\"redis-cli\",\"--pass\",\"[REDACTED]\",\"ping\"]", "json=$json")
+}
+
+test "the query of a path from the root is removed and the path stays" {
+    check_scrub([
+        ("GET /cb?code=BLUE&state=x HTTP/1.1", "GET /cb?[REDACTED] HTTP/1.1"), ("{'p': '/a/b?x=BLUE', 'q': 1}", "{'p': '/a/b?[REDACTED]', 'q': 1}"),
+        ("to=/a?x=BLUE#BLUE ok", "to=/a?[REDACTED]#[REDACTED] ok"), ("p:/files:x?x=BLUE ok", "p:/files:x?[REDACTED] ok"),
+        ("/a?password=/home/BLUE BLUE/x ok", "/a?[REDACTED] ok"), ("https://e.com/a#d=C:\\Users\\BLUE BLUE\\x ok", "https://e.com/a#[REDACTED] ok"),
+        ("and/or? /a/b? /a#b", "and/or? /a/b? /a#b"), ("src/a?b", "src/a?b"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "SQL functions hide the password of a role" {
+    for raw in ["ALTER USER bob PASSWORD 'BLUE'", "CREATE ROLE bob LOGIN PASSWORD 'BLUE'"] {
+        for out in [redact_sql_literal(raw).text, redact_sql_credential_literals(raw).text] { check_or(out.ends_with("PASSWORD ?"), "raw=$raw out=$out") }
+    }
+}
+
+test "a private key block that touches a value is hidden with it" {
+    let key = "-----BEGIN PRIVATE KEY-----\nBLUE\n\nBLUE\n-----END PRIVATE KEY-----"
+    check_scrub([
+        ("token=abc$key ok", "token=[REDACTED] ok"), ("Bearer abc$key ok", "Bearer [REDACTED] ok"), ("x-auth-token: Bearer abc$key ok", "x-auth-token: [REDACTED] ok"),
+        ("password=\"$key\" ok", "password=\"[REDACTED]\" ok"), ("password=\\\"$key\\\" ok", "password=\\\"[REDACTED]\\\" ok"), ("token: Bearer '$key' ok", "token: [REDACTED]' ok"),
+        ("Cookie: a=b$key; c=BLUE\n\nok", "Cookie: [REDACTED]\n\nok"), ("token=a-----BEGIN CERTIFICATE----- ok", "token=[REDACTED] CERTIFICATE----- ok"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "many labelled values next to a path become one marker" {
+    for part in ["--password=\\\\h\\", "/home/--password=", "--password=C:\\users\\", "token=\\\\h\\"] {
+        let out = scrub_inline_secrets(part.repeat(600)).text
+        check_or(out.len() < 40u64, "out=$out")
+    }
+}
+
+test "a cookie or a quoted token in a URL is hidden whole" {
+    check_scrub([
+        ("token=https://e.com/?Cookie=a; b=BLUE\n\nok", "token=[REDACTED]\n\nok"), ("token=https://e.com//Cookie:a=1; b=BLUE", "token=[REDACTED]"),
+        ("x-auth-token = https://e.com/&Authorization=a; b=BLUE\"Bearer BLUE", "x-auth-token = [REDACTED]"), ("token=https://e.com/cookie/1 ok", "token=[REDACTED] ok"), ("token=https://e.com/cookie, ok: 1", "token=[REDACTED], ok: 1"),
+        ("GET https://e.com/?cookie=1 ok", "GET https://e.com/?[REDACTED] ok"), ("https://e.com/a?x-auth-token: Bearer \"BLUE BLUE\" ok", "https://e.com/a?[REDACTED] ok"),
+        ("https://e.com/a?token: Bearer \\\"BLUE\\\" ok", "https://e.com/a?[REDACTED] ok"), ("https://e.com/a?token: Bearer [REDACTED] ok", "https://e.com/a?[REDACTED] ok"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a scheme after a dash hides its token" {
+    check_scrub([
+        ("x -Bearer BLUE ok", "x -Bearer [REDACTED] ok"), ("x --Bearer BLUE ok", "x --Bearer [REDACTED] ok"), ("token=/home/bob smith -Bearer BLUE", "token=[REDACTED]"),
+        ("https://e.com/a?k=-Bearer BLUE ok", "https://e.com/a?[REDACTED] ok"), ("token=/home/bob smith -digest BLUE", "token=[REDACTED]"),
+        ("t --api-key BLUE ok", "t --api-key [REDACTED] ok"), ("t --api-key --verbose ok", "t --api-key --verbose ok"), ("non-Bearer x", "non-Bearer x"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a query goes on through marks that browsers and JSON leave in it" {
+    check_scrub([
+        ("| https://e.com/a?a=1 | 200 |", "| https://e.com/a?[REDACTED] | 200 |"),
+        ("{\"url\":\"https://e.com/a?k=1\"}", "{\"url\":\"https://e.com/a?[REDACTED]\"}"),
+        ("https://e.com/a?k=1\\nnext line", "https://e.com/a?[REDACTED]\\nnext line"),
+        ("https://e.com/a?token=1\\nnext line", "https://e.com/a?[REDACTED] line"),
+        ("https://e.com/a?consent_cookie=yes loaded in 3 ms", "https://e.com/a?[REDACTED] loaded in 3 ms"),
+        ("{u:https://e.com/a?k=1}, b", "{u:https://e.com/a?[REDACTED]}, b"),
+        ("see `https://e.com/a?k=1`, ok", "see `https://e.com/a?[REDACTED]`, ok"),
+        ("\"{\\\"u\\\":\\\"https://e.com/a?token=1\\\"}\"", "\"{\\\"u\\\":\\\"https://e.com/a?[REDACTED]\\\"}\""),
+        ("https:\\/\\/u:BLUE@e.com\\/a?k=BLUE\\u0026c=BLUE#BLUE|BLUE ok", "https:\\/\\/[REDACTED]@e.com\\/a?[REDACTED]#[REDACTED] ok"),
+        ("/cb?token=1|BLUE HTTP/1.1", "/cb?[REDACTED] HTTP/1.1"),
+        ("/cb?password=[BLUE, BLUE] t", "/cb?[REDACTED] t"),
+        ("/cb?Cookie:a=BLUE; b=BLUE", "/cb?[REDACTED]"), ("/cb?password: [BLUE, BLUE] t", "/cb?[REDACTED] t"),
+        ("https://e.com/a?k=1\\u0026Bearer BLUE ok", "https://e.com/a?[REDACTED] ok"), ("https://e.com/a?k=1\\u0026Cookie: a=1; b=BLUE", "https://e.com/a?[REDACTED]"), ("password: https://e.com/token:1|BLUE ok", "password: [REDACTED] ok"),
+        ("token=https:\\/\\/e.com\\/a?k=BLUE ok", "token=[REDACTED] ok"),
+        ("/cb?password=Some(\"BLUE BLUE\") t", "/cb?[REDACTED] t"),
+        ("https://e.com/a?q={a:{b:1}}} ok", "https://e.com/a?[REDACTED]} ok"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "each root of a nested home path is read, and its user name goes" {
+    let rows: Vec<(str, str)> = [
+        ("https://e.com/a?k=/Users/Users/bob smith", "https://e.com/a?[REDACTED]"),
+        ("https://e.com/a?k=/home//home/bob smith", "https://e.com/a?[REDACTED]"),
+        ("/cb?k=/private/Users/Users//bob smith x", "/cb?[REDACTED]"),
+        ("token=///home//home//home/bob smith", "token=[REDACTED]"),
+        ("token=C:///Users/bob smith", "token=[REDACTED]"),
+        ("https://e.com/a?k=//h/s/Users/bob/home/ann smith", "https://e.com/a?[REDACTED]"),
+        ("https://e.com/a?k=/home//home//a b/c next", "https://e.com/a?[REDACTED] next"),
+    ]
+    check_scrub(rows) { s => scrub_inline_secrets(s).text }
+}
+
+test "a path or a URL without a scheme as a secret is removed with its query" {
+    let rows: Vec<(str, str)> = [
+        ("auth_url=/oauth/callback?code=1&state=x ok", "auth_url=[REDACTED] ok"),
+        ("auth_url=//example.com/cb?code=1&state=x ok", "auth_url=[REDACTED] ok"),
+        ("password=//bob:p,x@example.com/cb ok", "password=[REDACTED] ok"),
+        ("auth_url=jdbc:oracle:thin://e.com:1521/orcl?a=1&b=x ok", "auth_url=[REDACTED] ok"),
+        ("password=/abc&x=1", "password=[REDACTED]&x=1"),
+        ("password=//abc/@x,y", "password=[REDACTED],y"),
+        ("password=/a?b&x", "password=[REDACTED]&x"),
+    ]
+    check_scrub(rows) { s => scrub_inline_secrets(s).text }
+}
+
+test "a question mark without a name and a value starts no query" {
+    let rows: Vec<(str, str)> = [
+        ("/a+?/", "/a+?/"), ("/cb?x", "/cb?x"), ("/cb?x&y", "/cb?x&y"), ("/cb?x&y=1", "/cb?[REDACTED]"),
+        ("/cb?[REDACTED]", "/cb?[REDACTED]"), ("https://e.com/a?x", "https://e.com/a?[REDACTED]"),
+    ]
+    check_scrub(rows) { s => scrub_inline_secrets(s).text }
+}
+
+/// A folded header line in a raw block hides what the same header hides in an
+/// object, for one way to fold a line and a third of the values.
+priv fn folded_hides(fold: str, part: u64) needs { std.test.Asserts } {
+    let parts: Vec<str> = [
+        "Bearer$$F ZQ", "x-auth-token: Bearer$$F ZQ", "token=$$F ZQ", "Basic$$F ZQ$$F next", "a$$F b$$F token=$$F ZQ",
+        "-----BEGIN PRIVATE KEY-----$$F ZQ$$F ZQ$$F -----END PRIVATE KEY-----", "--password \\$$F ZQ", "Bearer$$F \"ZQ ZQ\"",
+        "https://e.com/a?k=1$$F Bearer$$F ZQ", "a$$F Cookie: a=ZQ;$$F b=ZQ",
+    ]
+    for k in 0..parts.len() {
+        if k % 3u64 != part { continue }
+        let value = parts[k].replace("$$F", fold)
+        let docs: Vec<str> = ["{\"headers\":{\"accept\":${table_json(value)}}}"]
+        for raw in ["Accept: $value", "Accept: $value\r\nHost: e.com", "X-Foo: a\r\n b\r\nAccept: $value", "Accept: $value$fold \n ZQ", "X-Foo: $value", "Authorization: $value", " ZQ\nAccept: a"] {
+            docs.push("{\"headers\":${table_json(raw)}}")
+            docs.push("{\"headers\":[${table_json(raw)}]}")
+        }
+        for doc in docs { for b in ALL_BOUNDARIES {
+            let out = redact_json_payload_at(doc, RedactionPolicy.default(), b).json
+            check_or(!out.contains("ZQ") && redact_json_payload_at(out, RedactionPolicy.default(), b).json == out, "raw=$doc got=$out")
+        } }
+    }
+}
+
+test "a folded header line hides the same as an object, with a line feed (1)" { folded_hides("\n", 0) }
+test "a folded header line hides the same as an object, with a line feed (2)" { folded_hides("\n", 1) }
+test "a folded header line hides the same as an object, with a line feed (3)" { folded_hides("\n", 2) }
+test "a folded header line hides the same as an object, with a carriage return (1)" { folded_hides("\r\n", 0) }
+test "a folded header line hides the same as an object, with a carriage return (2)" { folded_hides("\r\n", 1) }
+test "a folded header line hides the same as an object, with a carriage return (3)" { folded_hides("\r\n", 2) }
+test "a folded header line hides the same as an object, with spaces (1)" { folded_hides("\n  ", 0) }
+test "a folded header line hides the same as an object, with spaces (2)" { folded_hides("\n  ", 1) }
+test "a folded header line hides the same as an object, with spaces (3)" { folded_hides("\n  ", 2) }
+test "a folded header line hides the same as an object, with a tab (1)" { folded_hides("\n\t", 0) }
+test "a folded header line hides the same as an object, with a tab (2)" { folded_hides("\n\t", 1) }
+test "a folded header line hides the same as an object, with a tab (3)" { folded_hides("\n\t", 2) }
+test "a folded header line hides the same as an object, with a carriage return and a tab (1)" { folded_hides("\r\n \t", 0) }
+test "a folded header line hides the same as an object, with a carriage return and a tab (2)" { folded_hides("\r\n \t", 1) }
+test "a folded header line hides the same as an object, with a carriage return and a tab (3)" { folded_hides("\r\n \t", 2) }
+
+test "ordinary folded header lines stay" {
+    let rows: Vec<(str, str)> = [
+        ("{\"headers\":\"Accept: a,\\r\\n  b,\\r\\n\\tc\\r\\nHost: e.com\"}", "{\"headers\":\"accept: a,\\n b,\\n c\\nhost: e.com\"}"),
+        ("{\"headers\":\"Accept:\\n  a\"}", "{\"headers\":\"accept: \\n a\"}"),
+        ("{\"headers\":\"X-Foo: a\\n b\\nAccept: c\"}", "{\"headers\":\"x-foo: [OMITTED]\\naccept: c\"}"),
+    ]
+    check_scrub(rows) { s => redact_json_payload_at(s, RedactionPolicy.default(), .PreExport).json }
+}
+
+test "a token in quotes is hidden after a scheme alone, and a backtick ends a path" {
+    let rows: Vec<(str, str)> = [
+        ("auth failed: Bearer 'x y' ok", "auth failed: Bearer [REDACTED] ok"),
+        ("Basic \"plan\" ok", "Basic [REDACTED] ok"),
+        ("Bearer \\\"x\\\" ok", "Bearer [REDACTED] ok"),
+        ("Bearer \"x y\nz", "Bearer \"[REDACTED]\nz"),
+        ("Bearer \"password\": x ok", "Bearer \"password\": [REDACTED] ok"),
+        ("x(\"Bearer \" + y, \"z\")", "x(\"Bearer \" + y, \"z\")"),
+        ("see `/cb?code=x`y, ok", "see `/cb?[REDACTED]`y, ok"),
+        ("token=`/cb?a=1&b=x`, ok", "token=[REDACTED], ok"),
+    ]
+    check_scrub(rows) { s => scrub_inline_secrets(s).text }
+}
+
+test "a separator of two or three characters stays, and a Go login keeps its user and host" {
+    let rows: Vec<(str, str)> = [
+        ("password := x ok", "password := [REDACTED] ok"),
+        ("password == x ok", "password == [REDACTED] ok"),
+        ("password === \"x\" ok", "password === \"[REDACTED]\" ok"),
+        ("password == ? AND a", "password == ? AND a"),
+        ("bob:x@tcp(e.com:3306)/db", "bob:[REDACTED]@tcp(e.com:3306)/db"),
+        ("a:b c:x@unix(/tmp/s)/db", "a:b c:[REDACTED]@unix(/tmp/s)/db"),
+        ("mysql://bob:x@tcp(e.com)/db", "mysql://[REDACTED]@tcp(e.com)/db"),
+        ("password=bob:p&x@tcp(e.com)/db ok", "password=[REDACTED])/db ok"),
+        ("a:https://e.com/a?d=b:x@tcp(e.com)/db&code=y ok", "a:https://e.com/a?[REDACTED] ok"),
+        ("a:x@tcp(b:y@tcp(c)/d", "a:[REDACTED]@tcp(b:[REDACTED]@tcp(c)/d"),
+        ("x-auth-token: Token x ok", "x-auth-token: [REDACTED] ok"),
+        ("token: Token expired", "token: [REDACTED] expired"),
+        ("--auth-token Token x", "--auth-token [REDACTED] x"),
+    ]
+    check_scrub(rows) { s => scrub_inline_secrets(s).text }
+}
+
+/// `raw` as each function shows it, also as a value and as a statement in JSON.
+priv fn key_outputs(raw: str) -> [(str, str); 7] {
+    let p = RedactionPolicy.default()
+    let quoted = table_json(raw)
+    [
+        ("scrub_inline_secrets", scrub_inline_secrets(raw).text), ("redact_error_text", redact_error_text(raw, p).text),
+        ("redact_sql_literal", redact_sql_literal(raw).text), ("redact_sql_credential_literals", redact_sql_credential_literals(raw).text),
+        ("sanitize_text_for_export", sanitize_text_for_export(raw, p).text),
+        ("a JSON value", redact_json_payload("{\"note\":$quoted}", p).json), ("SQL in JSON", redact_json_payload("{\"sql\":$quoted}", p).json),
+    ]
+}
+
+/// A text of a key after a line that starts another key where it should end.
+priv fn check_key_end(lead: str) needs { std.test.Asserts } {
+    let begin = "-----BEGIN PRIVATE KEY-----"
+    let end = "-----END PRIVATE KEY-----"
+    for middle in [
+        "-----END -----BEGIN PRIVATE KEY-----", "-----END X -----BEGIN PRIVATE KEY-----", "-----END -----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "-----END CERTIFICATE----------BEGIN RSA PRIVATE KEY-----", "-----END X -----END Y -----BEGIN PRIVATE KEY-----",
+        "-----end x -----begin private key-----", "-----END PUBLIC KEY----- PRIVATE KEY-----",
+        "-----END X -----x-----END PRIVATE KEY-----BEGIN RSA PRIVATE KEY-----", "-----END PRIVATE KEY-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    ] {
+        for sep in ["\n", "\r\n", "\\n", " ", ""] {
+            for raw in ["$lead$begin$sep$middle${sep}BLUE$sep$end", "$lead$begin$sep$middle${sep}BLUE"] {
+                for (name, out) in key_outputs(raw) { check_or(!out.contains("BLUE"), "$name raw=$raw out=$out") }
+            }
+        }
+    }
+}
+
+test "an end line without a private key label does not end a private key in text" { check_key_end("failed: ") }
+
+test "an end line without a private key label does not end a private key in SQL" { check_key_end("SELECT 1 -- ") }
+
+test "an end line right after a broken one ends the private key" {
+    let begin = "-----BEGIN PRIVATE KEY-----"
+    let end = "-----END PRIVATE KEY-----"
+    check_scrub([
+        ("$begin\n-----END X $end ok", "[REDACTED_PRIVATE_KEY] ok"), ("$begin\n-----END -----BEGIN PRIVATE KEY-----\nBLUE\n$end ok", "[REDACTED_PRIVATE_KEY] ok"),
+        ("$begin\nBLUE\n${end}BEGIN CERTIFICATE-----\nMIIB", "[REDACTED_PRIVATE_KEY]BEGIN CERTIFICATE-----\nMIIB"),
+    ]) { s => scrub_inline_secrets(s).text }
+}
+
+test "a quote in a private key opens no literal in SQL" {
+    let begin = "-----BEGIN PRIVATE KEY-----"
+    let end = "-----END PRIVATE KEY-----"
+    let rows: Vec<(str, str)> = [
+        ("$begin\nBLUE \"a\\\"", "[REDACTED_PRIVATE_KEY]"),
+        ("$begin\nComment: \"a\\\"\nBLUE\n$end\nok", "[REDACTED_PRIVATE_KEY]\nok"),
+        ("SELECT a -- $begin\nBLUE 'a\\'\nBLUE\n$end ok", "SELECT a -- [REDACTED_PRIVATE_KEY] ok"),
+        // The literal ends in the next key.
+        ("SELECT a -- $begin\nBLUE'\n$end x\n$begin\nBLUE'BLUE\n$end\n, 'it\\'s' FROM t", "SELECT a -- [REDACTED_PRIVATE_KEY]?\n, ?"),
+    ]
+    check_scrub(rows.clone()) { s => redact_sql_literal(s).text }
+    for (raw, _) in rows { for (name, out) in key_outputs(raw) { check_or(!out.contains("BLUE"), "$name raw=$raw out=$out") } }
+}
+
+test "the value of a flag at the end of a line in SQL leaves the next line as it is" {
+    check_scrub([
+        ("--token \\\n(b, 'it\\'s') ok", "--token [REDACTED]\n(b, ?) ok"),
+        ("--token \\\n(\"it\\\"s\")", "--token [REDACTED]\n(?"),
+    ]) { s => redact_sql_literal(s).text }
+}
+
+// Whole and broken lines of a key: 6 that start a private key, 4 that end one, and the rest.
+// The first one stands only after dashes, which it shares with the line before it.
+const KEY_PIECES: [str; 34] = [
+    "BEGIN PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----begin private key-----", "-----BEGIN PRIVATE KEY-----\n",
+    "-----END PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----", "-----END PGP PRIVATE KEY BLOCK-----", "-----end private key-----",
+    "-----END ", "-----END X ", "-----END X -----", "-----END CERTIFICATE-----", "-----BEGIN ", "-----BEGIN X ", "-----BEGIN CERTIFICATE-----", "-----END PRIVATE KEY\n", "-----",
+    "\n", "\n", "\r\n", "\\n", " ", "-- ",
+    // Only in a key: outside of one a quote starts a literal, and the literal ends the key in it.
+    "'", "\"", "\"a\\\"", "'a\\'", "`", "$$a$$", "E'", "https://", "@",
+]
+
+/// Nothing shows between the first line of a private key and its end line.
+priv fn key_check_random(from: u64, count: u64) needs { std.test.Asserts } {
+    let hidden: u64 = 0
+    for seed in from..from + count {
+        let random = QuoteRandom { state: seed * 7919u64 + 5u64 }
+        let raw = ["", "SELECT 1 -- ", "failed: "][seed % 3u64].clone()
+        let inside: Vec<str> = []
+        let open = false
+        for part in 0..3u64 + quote_next(mut random, 9) {
+            // Each third part is text with a name of its own.
+            if part % 3u64 == 2u64 {
+                let text = "BLUE${QUOTE_NAMES[part..part + 1u64]}"
+                if open { inside.push(text.clone()) }
+                raw.push(text)
+            } else {
+                let piece = quote_next(mut random, KEY_PIECES.len())
+                // The first piece takes the dashes of the line before it.
+                if (piece == 0u64 && !raw.ends_with("-----")) || (piece >= 25u64 && !open) { continue }
+                if piece < 10u64 { open = piece < 6u64 }
+                raw.push(KEY_PIECES[piece])
+            }
+        }
+        if inside.is_empty() { continue }
+        hidden = hidden + inside.len()
+        for (name, out) in key_outputs(raw) {
+            for text in inside { check_or(!out.contains(text), "$name shows $text raw=$raw out=$out") }
+        }
+    }
+    check_or(hidden > count / 2u64, "only $hidden texts in a key")
+}
+
+test "random lines of keys: nothing shows before the end line of a private key, part 1" { key_check_random(0, 50) }
+
+test "random lines of keys: nothing shows before the end line of a private key, part 2" { key_check_random(50, 50) }
+
+test "random lines of keys: nothing shows before the end line of a private key, part 3" { key_check_random(100, 50) }
+
+test "random lines of keys: nothing shows before the end line of a private key, part 4" { key_check_random(150, 50) }
+
+/// Lists of arguments, and what is left of them. `@` is a marker. What a label hides can be a
+/// label too, and then the value after it is hidden.
+priv const LABEL_LISTS: [(str, str); 14] = [
+    ("[\"docker\",\"login\",\"-u\",\"oauth2accesstoken\",\"--password\",\"ZQ\"]", "[\"docker\",\"login\",\"-u\",\"oauth2accesstoken\",@,@]"),
+    ("[\"twine\",\"upload\",\"-u\",\"__token__\",\"--password\",\"ZQ\",\"a\"]", "[\"twine\",\"upload\",\"-u\",\"__token__\",@,@,\"a\"]"),
+    ("[\"vault\",\"token\",\"--token\",\"ZQ\"]", "[\"vault\",\"token\",@,@]"),
+    ("[\"gcloud\",\"auth\",\"--access-token\",\"ZQ\"]", "[\"gcloud\",\"auth\",@,@]"),
+    ("[\"x\",\"--password\",\"--token\",\"--pass\",\"ZQ\",\"a\"]", "[\"x\",\"--password\",@,@,@,\"a\"]"),
+    ("[\"x\",\"secret\",\"password\",[\"ZQ\"],\"a\"]", "[\"x\",\"secret\",@,@,\"a\"]"),
+    ("[\"curl\",\"-H\",\"Authorization\",\"Bearer\",\"ZQ\",\"a\"]", "[\"curl\",\"-H\",\"Authorization\",@,@,\"a\"]"),
+    ("[\"x\",\"auth\",\" basic \",\"ZQ\"]", "[\"x\",\"auth\",@,@]"),
+    ("[\"x\",\"auth\",\"AWS4-HMAC-SHA256\",\"ZQ\"]", "[\"x\",\"auth\",@,@]"),
+    // Nothing else changes.
+    ("[\"x\",\"--password\",\"ZQ\",\"a\",\"b\"]", "[\"x\",\"--password\",@,\"a\",\"b\"]"),
+    ("[\"x\",\"--password\",\"Bearer ZQ\",\"a\"]", "[\"x\",\"--password\",@,\"a\"]"),
+    ("[\"x\",\"--password\",[\"--token\"],\"a\"]", "[\"x\",\"--password\",@,\"a\"]"),
+    ("[\"x\",\"--password\",\"\",\"a\"]", "[\"x\",\"--password\",@,\"a\"]"),
+    ("[\"accept\",\"*/*\",\"authorization\",\"ZQ\",\"host\",\"a\"]", "[\"accept\",\"*/*\",\"authorization\",@,\"host\",\"a\"]"),
+]
+
+priv fn check_label_lists(from: u64, end: u64) needs { std.test.Asserts } {
+    let failed = ""
+    for (list, kept) in LABEL_LISTS[from..end] {
+        let expected = kept.replace("@", "\"$REDACTED_MARKER\"")
+        for b in ALL_BOUNDARIES { for (raw, want) in [("{\"argv\":$list}", "{\"argv\":$expected}"), ("{\"a\":[$list]}", "{\"a\":[$expected]}")] {
+            let out = redact_json_payload_at(raw, RedactionPolicy.default(), b).json
+            let again = redact_json_payload_at(out, RedactionPolicy.default(), b).json
+            if out != want || again != out { failed.push("\n  $raw\n  -> $out\n  <> $want") }
+        } }
+    }
+    check_or(failed == "", "not as expected:$failed")
+}
+
+test "JSON lists: the value after a hidden label is hidden, part 1" { check_label_lists(0, 7) }
+
+test "JSON lists: the value after a hidden label is hidden, part 2" { check_label_lists(7, 14) }
+
+/// A cap can cut the label.
+priv fn check_cut_label_lists(from: u64, end: u64) needs { std.test.Asserts } {
+    for (list, _) in LABEL_LISTS[from..end] { for cap in [1u64, 4, 6, 7, 9, 12, 16, 20] {
+        let p = RedactionPolicy.default().with_caps(65536, cap)
+        let out = redact_json_payload_at("{\"argv\":$list}", p, .PreExport).json
+        let again = redact_json_payload_at(out, p, .PreExport).json
+        check_or(!out.contains("ZQ") && again == out, "cap $cap $list\n  -> $out\n  -> $again")
+    } }
+}
+
+test "JSON lists: the value after a label that a cap cuts is hidden, part 1" { check_cut_label_lists(0, 7) }
+
+test "JSON lists: the value after a label that a cap cuts is hidden, part 2" { check_cut_label_lists(7, 14) }

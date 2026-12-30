@@ -1,0 +1,315 @@
+namespace bdev.redact
+
+// The same rule as `stability_tests.blood`, for whole documents and for every
+// public entry point: the second export equals the first. These cases are the
+// ones where one pass picks a rule from text that the same pass changes.
+
+priv fn check_twice(raw: str, p: RedactionPolicy, b: RedactionBoundary) -> str needs { std.test.Asserts } {
+    let first = redact_json_payload_at(raw, p, b)
+    let second = redact_json_payload_at(first.json, p, b)
+    let x = first.json
+    let y = second.json
+    if !first.valid_json || x != y {
+        let at = b.as_str()
+        let cap = p.max_field_bytes
+        std.test.fail_msg("cap=$cap at=$at raw=$raw first=$x second=$y")
+    }
+    x
+}
+
+/// The output of every boundary, which these inputs must not depend on.
+priv fn same_everywhere(raw: str, p: RedactionPolicy) -> str needs { std.test.Asserts } {
+    let out = check_twice(raw, p, .PrePersistence)
+    for b in [RedactionBoundary.PreIndexing, .PreDiagnosticLogging, .PreExport] {
+        assert check_twice(raw, p, b) == out
+    }
+    out
+}
+
+priv fn default_cap(cap: u64) -> RedactionPolicy {
+    capped(RedactionPolicy.default(), cap)
+}
+
+priv fn opted_in(project: str) -> RedactionPolicy {
+    RedactionPolicy.for_local_test_target(project, SyntheticOptIn.all_for_local_test_target())
+}
+
+// ---- URLs: login details inside a path
+
+test "a login inside a URL path never reaches url or route" {
+    for path in [
+        "//alice:BLUE@host/orders", "///alice:BLUE@host/orders", "//alice:BLUE%40host/orders",
+        "//alice:BLUE%2540host/orders", "//alice:BL@UE@host/orders", "//alice@BLUE@host",
+        "/a//alice:BLUE@host/orders", "/%2falice:BLUE@host", "/%2F%2Falice:BLUE%40host/x",
+    ] {
+        for prefix in ["https://example.com", "//example.com"] {
+            for cap in [0u64, 9, 14, 22, 27, 34, 40, 65536] {
+                for b in ALL_BOUNDARIES {
+                    let r = redact_url_at("$prefix$path", default_cap(cap), b)
+                    assert !r.url.contains("alice") && !r.url.contains("BL") && !r.url.contains("UE")
+                    assert !r.route.contains("alice") && !r.route.contains("BL") && !r.route.contains("UE")
+                    assert r.had_userinfo
+                }
+            }
+        }
+    }
+}
+
+test "a login inside a URL path is removed as a whole path" {
+    for b in ALL_BOUNDARIES {
+        let r = redact_url_at("https://example.com//alice:BLUE@host/orders", RedactionPolicy.default(), b)
+        assert r.url == "https://example.com/[REDACTED]"
+        assert r.route == "/[REDACTED]"
+        for f in ["url.userinfo", "url", "url.route"] { assert vec_contains_str(r.report.redacted_fields, f) }
+        let json = redact_json_payload_at(r#"{"url":"https://example.com//alice:BLUE@host/orders"}"#, RedactionPolicy.default(), b)
+        assert json.json == r#"{"url":"https://example.com/[REDACTED]"}"#
+    }
+}
+
+test "an at sign in an ordinary path stays" {
+    for path in ["/@scope/pkg", "/npm/@scope/pkg", "/u/me@example/x", "/npm//@scope/pkg", "/a%40b/c"] {
+        for b in ALL_BOUNDARIES {
+            let r = redact_url_at("https://example.com$path", RedactionPolicy.default(), b)
+            assert r.url == "https://example.com$path"
+            assert r.route == path
+            assert !r.had_userinfo && !r.report.has_redactions()
+        }
+    }
+}
+
+test "a returned route passed back in as a URL does not change" {
+    for raw in [
+        "https://example.org//static01.localhost/icons", "https://example.org///a//b", "https://example.org//",
+        "https://example.org//a:b/c", "//example.org//x/y", "https://example.org/a//b?q=1", "/orders", "bad",
+    ] {
+        for cap in [0u64, 1, 2, 6, 7, 12, 65536] {
+            for b in ALL_BOUNDARIES {
+                let p = default_cap(cap)
+                let first = redact_url_at(raw, p, b).route
+                let second = redact_url_at(first, p, b).route
+                if first != second { std.test.fail_msg("raw=$raw cap=$cap first=$first second=$second") }
+            }
+        }
+    }
+    let r = redact_url_at("https://example.org//static01.localhost/icons", RedactionPolicy.default(), .PreExport)
+    assert r.route == "/static01.localhost/icons"
+}
+
+test "a URL report names only the part that changed" {
+    let p = RedactionPolicy.default()
+    let cut = redact_url_at("https://very-long-hostname.example.com/a", default_cap(20), .PrePersistence)
+    assert cut.route == "/a"
+    assert cut.report.truncated_fields == ["url"]
+    assert !cut.report.has_redactions()
+    let query = redact_url_at("https://example.com/orders?a=1", p, .PrePersistence)
+    assert query.route == "/orders"
+    assert query.report.redacted_fields == ["url.query"]
+    let login = redact_url_at("https://u:p@example.com/orders", p, .PrePersistence)
+    assert !vec_contains_str(login.report.redacted_fields, "url.route")
+    let host = redact_url_at("https://db.internal/orders", p, .PrePersistence)
+    assert !vec_contains_str(host.report.redacted_fields, "url.route")
+    let route = redact_url_at("https://example.com/v1/orders-and-more", default_cap(12), .PrePersistence)
+    assert route.report.truncated_fields == ["url", "url.route"]
+}
+
+// ---- Documents that become contract JSON during the first pass
+
+priv const LATE_META: str = r#""carrier_conflicts":[{"field":"service_id","claims":[{"carrier":"x","value":"val 'CANARY'"},{"carrier":"y","value":"ok"}]}],"#
+
+priv fn late_event(route: str, names: str) -> str {
+    "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"event_id\":\"ev_1\",\"producer_id\":\"prod_1\",\"producer_seq\":\"1\",\"project_id\":\"proj_1\",\"time_unix_ns\":\"1000\",\"completeness\":\"complete\",\"evidence_source\":\"instrumented_span\",\"kind\":\"http.request\",$LATE_META\"payload\":{\"method\":\"GET\",\"route\":\"$route\",\"status_code\":200,\"body_omitted\":true,\"redacted_header_names\":[$names]}}"
+}
+
+priv fn late_long_route() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/v1/")
+    for _ in 0..520u64 { out.push_byte('a') }
+    out.into_str_lossy()
+}
+
+priv fn late_stored(event: str) -> str {
+    "{\"ingest_seq\":\"1\",\"envelope\":$event,\"derived\":{\"attribution\":\"direct\",\"link_state\":\"root\",\"attribution_conflicts\":[]}}"
+}
+
+priv fn late_batch(event: str) -> str {
+    "{\"contract_id\":\"bdev.run-trace-linkage/1.0.0-rc1\",\"schema_version\":\"1.0.0-rc1\",\"batch_id\":\"b_1\",\"producer_id\":\"prod_1\",\"sent_unix_ns\":\"2000\",\"events\":[$event]}"
+}
+
+priv fn check_late_export(raw: str) needs { std.test.Asserts } {
+    let p = RedactionPolicy.default()
+    let first = sanitize_for_export(raw, p)
+    let second = sanitize_for_export(first.json, p)
+    let x = first.json
+    let y = second.json
+    if x != y || x.contains("CANARY") { std.test.fail_msg("first=$x second=$y") }
+    assert first.valid_json && first.diagnostic.is_none()
+    assert first.report.original_byte_len == raw.len()
+    assert first.report.has_redactions() || first.report.truncated
+    assert bdev.contract.validate_ingest_event_json(x).is_ok()
+        || bdev.contract.validate_stored_event_json(x).is_ok()
+        || bdev.contract.validate_ingest_batch_json(x).is_ok()
+}
+
+test "an envelope that becomes valid on the first pass exports as a contract event" {
+    check_late_export(late_event("/orders", "\"Authorization\""))
+}
+
+test "an envelope whose route is cut into range exports as a contract event" {
+    check_late_export(late_event(late_long_route(), "\"x-a\""))
+}
+
+test "a stored record that becomes valid on the first pass exports as one" {
+    check_late_export(late_stored(late_event("/orders", "\"Authorization\"")))
+}
+
+test "a batch that becomes valid on the first pass exports as one" {
+    check_late_export(late_batch(late_event("/orders", "\"Authorization\"")))
+}
+
+// ---- Header containers
+
+test "a scrubbed name in a flat header list keeps the other pairs" {
+    for name in ["ghp_1234567890abcdef", "sk-abcdefghijklmnopqrstuvwxyz"] {
+        let out = same_everywhere("{\"headers\":[\"$name\",\"BLUE\",\"accept\",\"text/plain\"]}", RedactionPolicy.default())
+        assert out.contains(r#""accept","text/plain"]"#)
+        assert !out.contains(name) && !out.contains("BLUE")
+        let _ = same_everywhere("{\"headers\":[\"$name\",\"BLUE\"]}", RedactionPolicy.default())
+    }
+    for cap in [0u64, 1, 6] {
+        let _ = same_everywhere(r#"{"headers":["x-custom","BLUE"]}"#, default_cap(cap))
+        let out = same_everywhere(r#"{"headers":["x-custom","BLUE","accept","text/plain"]}"#, default_cap(cap))
+        assert out.contains("\"accept\",\"${truncate_utf8_bytes("text/plain", cap).text}\"") && !out.contains("BLUE")
+    }
+}
+
+test "a header name cut to an allowlisted one gains nothing" {
+    for (cap, raw) in [
+        (6u64, r#"{"headers":[{"name":"accept-foo","url":"https://example.com"}]}"#),
+        (6u64, r#"{"headers":[{"name":"accept-foo","key_pattern":"a:1"}]}"#),
+        (6u64, r#"{"headers":[{"name":"accept-foo","headers":"x: 1"}]}"#),
+        (10u64, r#"{"headers":[{"name":"user-agent-foo","route":"/orders"}]}"#),
+    ] {
+        let out = same_everywhere(raw, default_cap(cap))
+        assert !out.contains("\"accept\"") && !out.contains("\"user-agent\"")
+        assert out.contains(r#":"[REDACTED]"}]}"#)
+    }
+    for raw in [r#"{"headers":["accept-foo","BLUE"]}"#, r#"{"headers":[["accept-foo","BLUE"]]}"#, r#"{"headers":{"accept-foo":"BLUE"}}"#] {
+        let out = same_everywhere(raw, default_cap(6))
+        assert !out.contains("\"accept\"") && !out.contains("BLUE")
+    }
+}
+
+test "a cut header name does not replace the real header" {
+    for raw in [
+        r#"{"headers":{"accept":"text/plain","accept-foo":"BLUE"}}"#,
+        r#"{"headers":{"accept-foo":"BLUE","accept":"text/plain"}}"#,
+    ] {
+        let out = same_everywhere(raw, default_cap(10))
+        assert out.contains(r#""accept":"text/plain""#) && !out.contains("BLUE")
+        let short = same_everywhere(raw, default_cap(6))
+        assert short.contains(r#""accept":"text/p""#) && !short.contains("BLUE")
+    }
+}
+
+test "recorded header names are settled and fit the field cap" {
+    for cap in [0u64, 1, 6, 10, 65536] {
+        for name in ["sk.aaaaaaaaaaaaaaaaaaaaaaaa", "x-very-long-custom-header-name", "X-A", "", "x.local", "authorization"] {
+            for b in ALL_BOUNDARIES {
+                let p = default_cap(cap)
+                let first = redact_header_entries_at([HeaderEntry { name: name.clone(), value: "v" }], p, b).redacted_header_names[0].clone()
+                let second = redact_header_entries_at([HeaderEntry { name: first.clone(), value: "v" }], p, b).redacted_header_names[0].clone()
+                // The contract needs a name even when the cap leaves no room.
+                if first != second || (first.len() > cap && first != "-") {
+                    std.test.fail_msg("cap=$cap name=$name first=$first second=$second")
+                }
+                assert first == project_redacted_header_name(name, cap, b).text
+            }
+        }
+    }
+}
+
+// ---- Discriminators and identities
+
+test "a payload follows the kind that is written" {
+    for (cap, raw) in [
+        (65536u64, r#"{"kind":"redis.local","payload":{"key":"user:123"}}"#),
+        (65536u64, r#"{"kind":"redis.local","payload":{"db":0,"key":"orders:123"}}"#),
+        (65536u64, r#"{"kind":"job.local","payload":{"before_digest":"x"}}"#),
+        (65536u64, r#"{"kind":"http.local","payload":{"before_digest":"x"}}"#),
+        (13u64, r#"{"kind":"redis.a.localhost","payload":{"key":"user:123"}}"#),
+        (65536u64, r#"{"event_kind":"redis.x/Users/sam/a","payload":{"key":"user:123"}}"#),
+    ] {
+        let p = default_cap(cap)
+        for b in ALL_BOUNDARIES {
+            let out = check_twice(raw, p, b)
+            // One pass is already right, so settling has nothing left to do.
+            assert redact_json_payload_once(raw, raw.len(), p, b, .None, false).json == out
+        }
+    }
+}
+
+test "a project id is never cut into another identity" {
+    let id = "myproj_123456789012345"
+    let p = capped(opted_in(id), 22)
+    for bad in ["$id/bad", "${id}6.local", "$id bad", "$id\\u0000", "-$id"] {
+        for b in ALL_BOUNDARIES {
+            let out = check_twice("{\"project_id\":\"$bad\",\"sql\":\"[REDACTED_MALFORMED_URL]\",\"params\":[\"BLUE\"]}", p, b)
+            assert out.contains(r#""project_id":"[REDACTED]""#) && !out.contains("BLUE") && !out.contains(id)
+        }
+    }
+    for cap in [0u64, 4, 65536] {
+        let long = late_long_route().replace("/", "x")
+        for bad in [long, "a b", "db.internal", "/Users/sam/x", ""] {
+            assert same_everywhere(json_field("project_id", bad), default_cap(cap)) == r#"{"project_id":"[REDACTED]"}"#
+        }
+        assert same_everywhere(json_field("project_id", id), default_cap(cap)) == json_field("project_id", id)
+    }
+}
+
+test "conflicting project ids identify no project" {
+    let p = opted_in("p")
+    for raw in [
+        r#"{"project_id":"q","project_id":"p","sql":"SELECT 1","params":["BLUE"]}"#,
+        r#"{"project_id":"p","projectId":"q","sql":"SELECT 1","params":["BLUE"]}"#,
+        r#"{"project_id":"p","projectId":7,"sql":"SELECT 1","params":["BLUE"]}"#,
+    ] {
+        let out = check_twice(raw, p, .PrePersistence)
+        assert !out.contains("BLUE") && !out.contains(r#":"p""#) && !out.contains(r#":"q""#)
+    }
+}
+
+// ---- Body limit
+
+test "a body limit of zero means no limit for strings as for objects" {
+    let p = opted_in("p").with_caps(0, 64)
+    assert check_twice(r#"{"project_id":"p","request_body":"hello world"}"#, p, .PrePersistence)
+        == r#"{"project_id":"p","request_body":"hello world"}"#
+    assert check_twice(r#"{"project_id":"p","request_body":{"msg":"hello world"}}"#, p, .PrePersistence)
+        == r#"{"project_id":"p","request_body":{"msg":"hello world"}}"#
+    // The field cap still applies.
+    assert check_twice(r#"{"project_id":"p","request_body":"hello world"}"#, p.with_caps(0, 5), .PrePersistence)
+        == r#"{"project_id":"p","request_body":"hello"}"#
+}
+
+// ---- SQL text
+
+test "SQL text beside a removed secret is settled" {
+    for sql in [
+        "password=x-- BLUE'x'", "password=x/* 'BLUE'", "Bearer abcdefgh-- a\"BLUE", "password=x-- 172.16.0.1",
+        "SET k `password=x`", "SELECT a FROM t WHERE b='BLUE'",
+    ] {
+        let literal = redact_sql_literal(sql)
+        assert redact_sql_literal(literal.text).text == literal.text
+        let credential = redact_sql_credential_literals(sql)
+        assert redact_sql_credential_literals(credential.text).text == credential.text
+        assert literal.report.original_byte_len == sql.len() && literal.report.has_redactions()
+    }
+    assert !redact_sql_literal("Bearer abcdefgh-- a\"BLUE").text.contains("BLUE")
+}
+
+test "dropping slashes from a route shows no more of the path" {
+    for b in ALL_BOUNDARIES {
+        assert redact_url_at("https://example.org//u:BLUE", default_cap(5), b).route == "/u:B"
+        assert redact_url_at("https://example.org//u:BLUE", RedactionPolicy.default(), b).route == "/u:BLUE"
+    }
+}
