@@ -126,9 +126,13 @@ pub struct SafeDiagnostic {
 ///
 /// Error text also removes everything in quotes, so it hides some of these. In a path
 /// with plain backslashes, `"C:\Users\a\" and "X"`, it reads the last `\"` as an escaped
-/// quote and shows `X`. It reads the apostrophe of a name as a quote, and `rb'a ` and
-/// `don't` in quotes as a word: `O'Brien 'X'`, `rb'a X'`, `'don't X'`.
-/// `--password 'a\' --host b` loses the rest of the line. The
+/// quote and shows `X`. An apostrophe between two letters can be a quote or a part of a
+/// word: what either reading has in quotes goes, so the rest of a text after `O'Brien` goes
+/// too. Three forms are read in one way only: a word with a short end, `key'a X'`, a
+/// letter that starts a literal, `b'day 'X'`, and in a statement `N'Djamena 'X'`. After a
+/// statement, a secret or a path can take the first quote of a text:
+/// `SELECT 1 --password=a/b 'c X'`. The values of a key show without a label before it:
+/// `ERROR: Key (email)=(X) exists`. `--password 'a\' --host b` loses the rest of the line. The
 /// fields for Redis commands, SQL and JSON have their own stricter rules. The
 /// tables in `formats_tests.blood` hold real lines for each promise and limit.
 pub fn redact_error_text(raw: str, policy: RedactionPolicy) -> RedactedText {
@@ -187,6 +191,8 @@ priv fn ErrorTextPass.projection(p: ErrorTextPass) -> ProjectedText {
 priv struct UnreadQuotes {
     text: str,
     copies: CopyMap,
+    /// Whether the raw text has an apostrophe between two letters.
+    is_doubtful: bool,
     pg_detail: bool,
     pg_statement: bool,
     inline_secret: bool,
@@ -200,6 +206,8 @@ priv fn scrub_before_quotes(raw: str, boundary: RedactionBoundary) -> UnreadQuot
     // normalize standalone SQL statements.
     let has_quotes = contains_either_byte(raw, '"', '\'')
     let copies = CopyMap { on: has_quotes }
+    let is_doubtful = has_quotes && has_word_apostrophe(raw)
+    copies.is_doubtful = is_doubtful
     let pg = strip_postgres_detail_and_statement_traced(raw, mut copies)
 
     // Step 2: Scrub inline credentials, connection strings, Bearer/Basic, JWTs, API keys.
@@ -225,6 +233,7 @@ priv fn scrub_before_quotes(raw: str, boundary: RedactionBoundary) -> UnreadQuot
     UnreadQuotes {
         text: paths.text,
         copies,
+        is_doubtful,
         pg_detail: pg.stripped_detail,
         pg_statement: pg.redacted_statement,
         inline_secret: secrets.redacted,
@@ -239,7 +248,8 @@ priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) 
     // What stood in quotes at first must not come out of them because one of these
     // steps took a quote. A removed path can hold a quote that opens nothing, as in
     // `O'Brien`, or the start of the next text, as in `/home/bob 'a/b'`: ask for both.
-    if before.copies.on && (before.pg_statement || before.inline_secret || before.private_host || before.local_path) {
+    let is_rewritten = false
+    if before.is_doubtful || (before.copies.on && (before.pg_statement || before.inline_secret || before.private_host || before.local_path)) {
         let (hidden, skipped) = read_hidden_quotes(raw, before.copies, false)
         let shown = shows_hidden_quote(raw, before.text, before.copies, hidden)
         // Without a skipped quote the two lists are the same.
@@ -248,9 +258,16 @@ priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) 
             shown = shown || shows_hidden_quote(raw, before.text, before.copies, most)
             hidden = join_spans(hidden, most)
         }
+        if before.is_doubtful {
+            let doubtful = list_doubtful_quotes(raw, before.copies)
+            if !has_same_spans(hidden, doubtful) {
+                shown = shown || shows_hidden_quote(raw, before.text, before.copies, doubtful)
+                hidden = join_spans(hidden, doubtful)
+            }
+        }
         if shown {
             before.text = write_hidden_quotes(before.text, before.copies, hidden)
-            before.inline_secret = true
+            is_rewritten = true
         }
     }
 
@@ -261,7 +278,7 @@ priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) 
 
     // Step 6: Enforce byte cap on UTF-8 boundary without slicing inside
     // `[REDACTED]` markers or leaving destabilizing credential prefixes.
-    let capped = truncate_scrubbed_text_preserving_markers(quoted.text, cap, before.inline_secret)
+    let capped = truncate_scrubbed_text_preserving_markers(quoted.text, cap, before.inline_secret || is_rewritten)
 
     ErrorTextPass {
         text: capped.text,
@@ -270,7 +287,7 @@ priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) 
         inline_secret: before.inline_secret,
         private_host: before.private_host,
         local_path: before.local_path,
-        quoted_value: quoted.redacted,
+        quoted_value: quoted.redacted || is_rewritten,
         truncated: capped.truncated,
     }
 }
@@ -453,17 +470,20 @@ priv fn strip_postgres_detail_and_statement_traced(raw: str, mut copies: CopyMap
             let (read_end, plan) = read_sql_statement(raw, i)
             let stmt_end = extend_over_private_key(raw, i, read_end)
             if stmt_end > i && looks_like_dml_sql_span(raw, i, stmt_end) {
+                // No quote after a doubtful one is certain: only the text before it stays.
+                let known = stmt_end
+                if copies.is_doubtful { known = find_doubtful_sql_quote(raw, i, stmt_end) ?? stmt_end }
                 let stmt_buf = std.bytes.Bytes.with_capacity(stmt_end - i)
                 stmt_buf.push_str_range(raw, i, stmt_end - i)
                 // Its own rules read the quotes in a statement: no copy of it is noted.
-                let (red_stmt, cut) = redact_sql_literal_pass(stmt_buf.into_str_lossy(), plan)
+                let (red_stmt, cut) = redact_sql_literal_pass(stmt_buf.into_str_lossy(), plan, known - i)
                 push_copy(mut out, mut copies, raw, copied, i)
                 out.push_str(red_stmt.text)
                 if red_stmt.report.has_redactions() {
                     redacted_statement = true
                 }
                 // The value of a secret label can go on after the statement.
-                i = if cut { n } else { stmt_end }
+                i = if cut || known < stmt_end { n } else { stmt_end }
                 copied = i
                 continue
             }
@@ -879,26 +899,175 @@ priv fn list_hidden_quotes(raw: str, copies: CopyMap, most: bool) -> Vec<TextSpa
 priv fn read_hidden_quotes(raw: str, copies: CopyMap, most: bool) -> (Vec<TextSpan>, bool) {
     let spans: Vec<TextSpan> = []
     let skipped = false
-    let (at, next, removed) = (0u64, 0u64, 0u64)
+    let part = RemovedPart { next: 0, start: 0 }
+    let at: u64 = 0
     while find_error_quote(raw, at) is .Some(text) {
         let quote = text - 1u64
-        while next < copies.spans.len() && copies.spans[next].from + copies.spans[next].len <= quote { next = next + 1u64 }
-        let copy = if next < copies.spans.len() { copies.spans[next] } else { CopySpan { from: raw.len(), to: 0, len: 0 } }
-        if copy.from > quote && (!most || (quote > 0u64 && is_ascii_alnum(raw.byte(quote - 1u64)) && !follows_string_prefix(raw, quote))) {
-            if next > 0u64 { removed = max_u64(removed, copies.spans[next - 1u64].from + copies.spans[next - 1u64].len) }
-            while removed < quote && (is_ascii_ws(raw.byte(removed)) || raw.byte(removed) == '\\') { removed = removed + 1u64 }
-            if removed < quote {
-                skipped = true
-                // The next one in the same part can open a text: `/home/O'Brien 'a/b'`.
-                at = if most { text } else { copy.from }
-                continue
-            }
+        let follows_word = quote > 0u64 && is_ascii_alnum(raw.byte(quote - 1u64)) && !follows_string_prefix(raw, quote)
+        if (!most || follows_word) && is_inside_removed(raw, copies, mut part, quote) {
+            skipped = true
+            // The next one in the same part can open a text: `/home/O'Brien 'a/b'`.
+            at = if most { text } else if part.next < copies.spans.len() { copies.spans[part.next].from } else { raw.len() }
+            continue
         }
         let found = read_quoted_value(raw, at, text)
         if !found.is_marker { spans.push(TextSpan { start: found.start, end: found.end, quote: raw.byte(quote) }) }
         at = found.end
     }
     (spans, skipped)
+}
+
+/// The removed part before the copy `next`, from its first byte that is no space or
+/// backslash, or from as far as it was read.
+@derive(Copy)
+priv struct RemovedPart {
+    next: u64,
+    start: u64,
+}
+
+/// Whether `at` is in a part that is no copy, and more than spaces and backslashes of
+/// it stand before. The calls with one `part` need `at` in order.
+priv fn is_inside_removed(raw: str, copies: CopyMap, mut part: RemovedPart, at: u64) -> bool {
+    while part.next < copies.spans.len() && copies.spans[part.next].from + copies.spans[part.next].len <= at { part.next = part.next + 1u64 }
+    if part.next < copies.spans.len() && copies.spans[part.next].from <= at { return false }
+    if part.next > 0u64 { part.start = max_u64(part.start, copies.spans[part.next - 1u64].from + copies.spans[part.next - 1u64].len) }
+    while part.start < at && (is_ascii_ws(raw.byte(part.start)) || raw.byte(part.start) == '\\') { part.start = part.start + 1u64 }
+    part.start < at
+}
+
+/// Whether the `'` at `at` stands between two letters or digits.
+priv fn is_word_apostrophe(raw: str, at: u64) -> bool {
+    if at == 0u64 || at + 1u64 >= raw.len() { return false }
+    let (before, after) = (raw.byte(at - 1u64), raw.byte(at + 1u64))
+    (is_ascii_alnum(after) || is_accent_lead(after)) && (is_ascii_alnum(before) || (at > 1u64 && before >= 0x80u8 && is_accent_lead(raw.byte(at - 2u64))))
+}
+
+/// Whether `b` starts a Latin letter with an accent.
+priv fn is_accent_lead(b: u8) -> bool { b >= 0xc3u8 && b <= 0xc9u8 }
+
+priv fn has_word_apostrophe(raw: str) -> bool {
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let found = at + (raw[at..n].find("'") ?? n - at)
+        if found < n && is_word_apostrophe(raw, found) { return true }
+        at = found + 1u64
+    }
+    false
+}
+
+/// Whether the `'` at `at` starts a literal for sure: `b'x'`, `rb'x'`, `E'x'`. One letter
+/// with a capital letter on both sides can be a name, as in `N'Djamena`.
+priv fn opens_literal(raw: str, at: u64) -> bool {
+    if !follows_string_prefix(raw, at) { return false }
+    let b = raw.byte(at - 1u64)
+    if at > 1u64 && is_ascii_alnum(raw.byte(at - 2u64)) {
+        let a = raw.byte(at - 2u64)
+        return (a == 'r' && b == 'b') || (a == 'b' && b == 'r') || !is_contraction(raw, at)
+    }
+    // The second one in `rock'n'roll` starts nothing.
+    if at > 1u64 && raw.byte(at - 2u64) == '\'' { return false }
+    b >= 'a' || raw.byte(at + 1u64) < 'A' || raw.byte(at + 1u64) > 'Z'
+}
+
+/// The quote in the statement `raw[from..end]` after which no quote is certain: the first
+/// one that is or has an apostrophe between two letters, as in `SELECT 1 failed: can't open
+/// 'a'` and `SELECT 'O'Brien'`. A comment stays, so a word such as `don't` is no quote in it before
+/// another one.
+priv fn find_doubtful_sql_quote(raw: str, from: u64, end: u64) -> Option<u64> {
+    let p = from
+    // Where a comment ends, and whether every `"` from here on is open.
+    let (comment_end, is_open) = (from, false)
+    let has_quote = false
+    while p < end {
+        let b = raw.byte(p)
+        if p >= comment_end && (matches_exact_at(raw, p, "--") || matches_exact_at(raw, p, "/*")) {
+            comment_end = p + 2u64
+            has_quote = false
+            if b == '-' {
+                while comment_end < end && raw.byte(comment_end) != '\n' && raw.byte(comment_end) != '\r' { comment_end = comment_end + 1u64 }
+            } else {
+                while comment_end < end && !matches_exact_at(raw, comment_end - 2u64, "*/") { comment_end = comment_end + 1u64 }
+            }
+        }
+        if b == '"' && p >= comment_end && !is_open {
+            let closed = find_closed_quote(raw, p, false) ?? 0u64
+            is_open = closed == 0u64
+            if !is_open {
+                p = closed
+                continue
+            }
+        }
+        if b == '\'' {
+            let is_word = is_word_apostrophe(raw, p)
+            if p < comment_end {
+                if is_word && (has_quote || !is_contraction(raw, p) || opens_literal(raw, p)) { return .Some(p) }
+                has_quote = has_quote || !is_word
+            } else {
+                if is_word && !opens_literal(raw, p) && !is_sql_prefix_before(raw, p) { return .Some(p) }
+                let text_end = min_u64(end, find_closed_quote(raw, p, false) ?? end)
+                for q in p + 1u64..text_end { if raw.byte(q) == '\'' && is_word_apostrophe(raw, q) { return .Some(p) } }
+                p = max_u64(p + 1u64, text_end)
+                continue
+            }
+        }
+        p = p + 1u64
+    }
+    .None
+}
+
+priv fn is_sql_prefix_before(raw: str, quote: u64) -> bool {
+    is_sql_str_prefix(raw.byte(quote - 1u64)) && (quote == 1u64 || !is_sql_ident_char(raw.byte(quote - 2u64)))
+}
+
+/// What some reading of the apostrophes in `raw` has in quotes. One between two letters
+/// can be a quote or a part of a word: `user O'Brien cannot open 'a'`, `read 'don't a'`.
+/// No quote after it is certain, so the last text goes on to the end. A word such as
+/// `don't` opens none, and an apostrophe inside a removed part goes with its value.
+priv fn list_doubtful_quotes(raw: str, copies: CopyMap) -> Vec<TextSpan> {
+    let spans: Vec<TextSpan> = []
+    let part = RemovedPart { next: 0, start: 0 }
+    let n = raw.len()
+    let (at, p) = (0u64, 0u64)
+    while p < n {
+        let b = raw.byte(p)
+        let is_word = b == '\'' && is_word_apostrophe(raw, p)
+        let opens = if is_word { opens_literal(raw, p) } else { b == '"' || b == '\'' }
+        if is_word && !opens && !is_contraction(raw, p) && !is_inside_removed(raw, copies, mut part, p) {
+            spans.push(TextSpan { start: p, end: n, quote: b })
+            return spans
+        }
+        p = p + 1u64
+        if !opens { continue }
+        let found = read_quoted_value(raw, at, p)
+        if b == '\'' {
+            let q = p
+            while q < found.end {
+                if raw.byte(q) == '\'' && is_word_apostrophe(raw, q) {
+                    if !is_inside_removed(raw, copies, mut part, q) {
+                        spans.push(TextSpan { start: found.start, end: n, quote: b })
+                        return spans
+                    }
+                    // It goes with its value and closes nothing.
+                    if q + 1u64 == found.end {
+                        while found.end < n && raw.byte(found.end) != '\'' { found.end = found.end + 1u64 }
+                        found = QuotedValue { start: found.start, end: min_u64(n, found.end + 1u64), is_marker: false }
+                    }
+                }
+                q = q + 1u64
+            }
+        }
+        if !found.is_marker { spans.push(TextSpan { start: found.start, end: found.end, quote: b }) }
+        at = found.end
+        p = at
+    }
+    spans
+}
+
+priv fn has_same_spans(first: Vec<TextSpan>, second: Vec<TextSpan>) -> bool {
+    if first.len() != second.len() { return false }
+    for i in 0..first.len() { if first[i].start != second[i].start || first[i].end != second[i].end { return false } }
+    true
 }
 
 /// What stands in one of two lists, in order. Spans that overlap become one.
@@ -1544,7 +1713,7 @@ pub fn redact_sql_literal(sql: str) -> RedactedText {
 
 /// One unsettled pass, for callers that settle the whole field themselves.
 priv fn redact_sql_literal_once(sql: str) -> RedactedText {
-    redact_sql_literal_pass(sql, plan_sql(sql, 0, false)).0
+    redact_sql_literal_pass(sql, plan_sql(sql, 0, false), sql.len()).0
 }
 
 /// True when the quoted text in `start..end` is a sensitive label with a value:
@@ -1597,8 +1766,8 @@ priv fn scrub_sql_comment(sql: str, start: u64, line: u64, end: u64) -> (ScrubRe
 
 /// The pass itself. The flag is set when it removed a quoted secret label and
 /// everything after it: the end of such a value is not known. A text that can be read
-/// in more than one way has a plan with its literals.
-priv fn redact_sql_literal_pass(sql: str, plan: Option<SqlPlan>) -> (RedactedText, bool) {
+/// in more than one way has a plan with its literals. The text after `known` goes.
+priv fn redact_sql_literal_pass(sql: str, plan: Option<SqlPlan>, known: u64) -> (RedactedText, bool) {
     let n = sql.len()
     let cut = false
     let out = std.bytes.Bytes.with_capacity(n)
@@ -1609,10 +1778,10 @@ priv fn redact_sql_literal_pass(sql: str, plan: Option<SqlPlan>) -> (RedactedTex
     let query_name_end: u64 = 0
     let literals: Vec<SqlSpan> = []
     let has_plan = plan.is_some()
-    let limit = n
+    let limit = known
     let label = SQL_ALL
     if plan is .Some(found) {
-        limit = min_u64(n, found.cut)
+        limit = min_u64(known, found.cut)
         label = found.label
         literals = found.spans.clone()
     }
