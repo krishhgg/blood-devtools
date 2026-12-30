@@ -126,7 +126,9 @@ pub struct SafeDiagnostic {
 ///
 /// Error text also removes everything in quotes, so it hides some of these. In a path
 /// with plain backslashes, `"C:\Users\a\" and "X"`, it reads the last `\"` as an escaped
-/// quote and shows `X`. `--password 'a\' --host b` loses the rest of the line. The
+/// quote and shows `X`. It reads the apostrophe of a name as a quote, and `rb'a ` and
+/// `don't` in quotes as a word: `O'Brien 'X'`, `rb'a X'`, `'don't X'`.
+/// `--password 'a\' --host b` loses the rest of the line. The
 /// fields for Redis commands, SQL and JSON have their own stricter rules. The
 /// tables in `formats_tests.blood` hold real lines for each promise and limit.
 pub fn redact_error_text(raw: str, policy: RedactionPolicy) -> RedactedText {
@@ -235,11 +237,19 @@ priv fn redact_error_text_once(raw: str, cap: u64, boundary: RedactionBoundary) 
     let before = scrub_before_quotes(raw, boundary)
 
     // What stood in quotes at first must not come out of them because one of these
-    // steps took a quote.
+    // steps took a quote. A removed path can hold a quote that opens nothing, as in
+    // `O'Brien`, or the start of the next text, as in `/home/bob 'a/b'`: ask for both.
     if before.copies.on && (before.pg_statement || before.inline_secret || before.private_host || before.local_path) {
-        let hidden = list_hidden_quotes(raw, before.copies, false)
-        if shows_hidden_quote(raw, before.text, before.copies, hidden) {
-            before.text = write_hidden_quotes(before.text, before.copies, join_spans(hidden, list_hidden_quotes(raw, before.copies, true)))
+        let (hidden, skipped) = read_hidden_quotes(raw, before.copies, false)
+        let shown = shows_hidden_quote(raw, before.text, before.copies, hidden)
+        // Without a skipped quote the two lists are the same.
+        if skipped {
+            let most = list_hidden_quotes(raw, before.copies, true)
+            shown = shown || shows_hidden_quote(raw, before.text, before.copies, most)
+            hidden = join_spans(hidden, most)
+        }
+        if shown {
+            before.text = write_hidden_quotes(before.text, before.copies, hidden)
             before.inline_secret = true
         }
     }
@@ -843,23 +853,44 @@ priv fn is_contraction(input: str, at: u64) -> bool {
     after >= n || (!is_ascii_alpha_byte(input.byte(after)) && !is_sql_digit(input.byte(after)) && input.byte(after) != '\'' && input.byte(after) != '_')
 }
 
+/// Whether the letters before the quote at `at` are the start of a literal, as in `b'x'`
+/// and `rb'x'`, and no name such as `O'Brien`.
+priv fn follows_string_prefix(raw: str, at: u64) -> bool {
+    let p = at
+    while p > 0u64 && at - p < 3u64 && is_ascii_alnum(raw.byte(p - 1u64)) {
+        p = p - 1u64
+        let b = raw.byte(p) | 32u8
+        if b != 'b' && b != 'u' && b != 'r' && b != 'f' && b != 'x' && b != 'n' && b != 'e' { return false }
+    }
+    at - p > 0u64 && at - p < 3u64
+}
+
 /// The parts of `raw` that `scrub_quoted_error_values` hides, with their quotes. A quote
 /// inside a part that is no copy opens none: it goes with its value, as in `?q=O'Brien`.
 /// One at the start of such a part does, and any quote can close one. With `most`, only
-/// a quote after a letter or digit opens none: a removed part can also hold the start of
-/// the next text in quotes.
+/// a quote after a word opens none: a removed part can also hold the start of the next
+/// text in quotes, as in `/home/bob 'a/b'`.
 priv fn list_hidden_quotes(raw: str, copies: CopyMap, most: bool) -> Vec<TextSpan> {
+    let (spans, _) = read_hidden_quotes(raw, copies, most)
+    spans
+}
+
+/// The list of `list_hidden_quotes`, and whether some quote opened none.
+priv fn read_hidden_quotes(raw: str, copies: CopyMap, most: bool) -> (Vec<TextSpan>, bool) {
     let spans: Vec<TextSpan> = []
-    let (at, next) = (0u64, 0u64)
+    let skipped = false
+    let (at, next, removed) = (0u64, 0u64, 0u64)
     while find_error_quote(raw, at) is .Some(text) {
         let quote = text - 1u64
         while next < copies.spans.len() && copies.spans[next].from + copies.spans[next].len <= quote { next = next + 1u64 }
         let copy = if next < copies.spans.len() { copies.spans[next] } else { CopySpan { from: raw.len(), to: 0, len: 0 } }
-        if copy.from > quote && (!most || (quote > 0u64 && is_ascii_alnum(raw.byte(quote - 1u64)))) {
-            let removed = if next == 0u64 { 0u64 } else { copies.spans[next - 1u64].from + copies.spans[next - 1u64].len }
+        if copy.from > quote && (!most || (quote > 0u64 && is_ascii_alnum(raw.byte(quote - 1u64)) && !follows_string_prefix(raw, quote))) {
+            if next > 0u64 { removed = max_u64(removed, copies.spans[next - 1u64].from + copies.spans[next - 1u64].len) }
             while removed < quote && (is_ascii_ws(raw.byte(removed)) || raw.byte(removed) == '\\') { removed = removed + 1u64 }
             if removed < quote {
-                at = copy.from
+                skipped = true
+                // The next one in the same part can open a text: `/home/O'Brien 'a/b'`.
+                at = if most { text } else { copy.from }
                 continue
             }
         }
@@ -867,7 +898,7 @@ priv fn list_hidden_quotes(raw: str, copies: CopyMap, most: bool) -> Vec<TextSpa
         if !found.is_marker { spans.push(TextSpan { start: found.start, end: found.end, quote: raw.byte(quote) }) }
         at = found.end
     }
-    spans
+    (spans, skipped)
 }
 
 /// What stands in one of two lists, in order. Spans that overlap become one.
@@ -942,12 +973,13 @@ priv fn write_hidden_quotes(text: str, copies: CopyMap, hidden: Vec<TextSpan>) -
     out.into_str_lossy()
 }
 
-/// Writes `text[from..end]` without its quotes and the backslashes before them.
+/// Writes `text[from..end]` without its quotes and the backslashes before them. The `'` of
+/// a word such as `don't` is no quote.
 priv fn push_without_quotes(mut out: std.bytes.Bytes, text: str, from: u64, end: u64) -> () {
     let run = from
     while run < end {
         let to = run
-        while to < end && text.byte(to) != '"' && text.byte(to) != '\'' { to = to + 1u64 }
+        while to < end && text.byte(to) != '"' && (text.byte(to) != '\'' || (to >= from + 2u64 && to + 3u64 < end && is_contraction(text, to))) { to = to + 1u64 }
         let kept = max_u64(run, to - count_backslashes(text, to))
         out.push_str_range(text, run, kept - run)
         run = to + 1u64
